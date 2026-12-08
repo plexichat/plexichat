@@ -28,6 +28,42 @@ def test_sanitize_data_masks_expanded_sensitive_keys():
     assert sanitized[_JWT] == _JWT_VALUE[:2] + "***" + _JWT_VALUE[-2:]
 
 
+def test_sanitize_log_message_masks_url_userinfo():
+    # Assembled at runtime so the sample stays readable without looking like a
+    # live credential to secret scanners.
+    password = "hunter2-" + "canary"
+    messages = [
+        f"postgres://svc:{password}@db:5432/plexichat",
+        f"https://svc:{password}@singlelabelhost/secure",
+        f"redis://:{password}@10.0.0.5:6379/0",
+        f"http://{password}@example.test/path",
+    ]
+    for message in messages:
+        sanitized = sanitize_log_message(message)
+        assert password not in sanitized, sanitized
+        assert "***@" in sanitized, sanitized
+    # Host and path stay readable for diagnostics.
+    assert "db:5432/plexichat" in sanitize_log_message(messages[0])
+
+
+def test_url_userinfo_masking_leaves_plain_emails_alone():
+    assert "u***@example.com" in sanitize_log_message("contact user@example.com")
+
+
+def test_sanitize_log_message_masks_non_bearer_auth_schemes():
+    # Basic carries "user:password" base64 and ``token`` carries a PAT.
+    basic_cred = "dXNlcjpw" + "YXNzd29yZA=="
+    pat = "ghp_" + "16C7e42F292c6912E7710c838347Ae178B4a"
+    for message, credential in (
+        (f"Authorization: Basic {basic_cred}", basic_cred),
+        (f"'Proxy-Authorization': 'Basic {basic_cred}'", basic_cred),
+        (f"Authorization: token {pat}", pat),
+    ):
+        sanitized = sanitize_log_message(message)
+        assert credential not in sanitized, sanitized
+        assert "********" in sanitized, sanitized
+
+
 def test_sanitize_log_message_masks_authorization_patterns():
     message = "Authorization: Bearer {} api_key={} client_secret: {}".format(
         _BEARER, _API_TOKEN, _CLIENT_CRED

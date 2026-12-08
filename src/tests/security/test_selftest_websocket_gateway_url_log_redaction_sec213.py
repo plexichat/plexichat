@@ -59,9 +59,10 @@ def test_ws_gateway_log_redacts_operator_userinfo():
     assert SAFE_WS_URL in rendered, rendered
     assert CANARY not in rendered, "raw operator password leaked into log: " + rendered
     assert "svc:" not in rendered, "userinfo survived redaction: " + rendered
-    assert CANARY in logger_mod.sanitize_log_message(BAD_URL), (
-        "canary is masked by the generic sink; test would be vacuous"
-    )
+    # Defense in depth: the shared sink now masks URL userinfo as well, so
+    # non-vacuity rests on the SAFE_WS_URL assertion above -- the sink leaves
+    # a masked authority, never the canonical URL redact_url produces.
+    assert CANARY not in logger_mod.sanitize_log_message(BAD_URL)
 
 
 def test_ws_gateway_call_site_routes_through_redacting_helper():

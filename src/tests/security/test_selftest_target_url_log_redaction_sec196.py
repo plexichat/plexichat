@@ -42,9 +42,10 @@ def test_selftest_target_log_redacts_url_userinfo():
     assert SAFE_URL in rendered, rendered
     assert CANARY not in rendered, "raw operator password leaked into log: " + rendered
     assert "svc:" not in rendered, "userinfo survived redaction: " + rendered
-    assert CANARY in logger_mod.sanitize_log_message(BAD_URL), (
-        "canary is masked by the generic sink; test would be vacuous"
-    )
+    # Defense in depth: the shared sink now masks URL userinfo as well, so
+    # non-vacuity rests on the SAFE_URL assertion above -- the sink leaves a
+    # masked authority, never the canonical URL redact_url produces.
+    assert CANARY not in logger_mod.sanitize_log_message(BAD_URL)
 
 
 def test_runner_target_call_sites_use_redacting_helper():

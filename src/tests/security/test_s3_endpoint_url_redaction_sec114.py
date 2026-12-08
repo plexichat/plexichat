@@ -50,10 +50,10 @@ def test_connection_rejects_endpoint_userinfo_before_logging(monkeypatch):
             endpoint_url=ENDPOINT,
         )
 
-    # Non-vacuous: this credential is NOT masked by the generic sink.
-    assert CANARY in logger_mod.sanitize_log_message(ENDPOINT), (
-        "canary is masked by the generic sink; test would be vacuous"
-    )
+    # Defense in depth: the shared sink now masks URL userinfo as well.
+    # Non-vacuity rests on the redact_url() equality below -- the sink leaves
+    # a masked authority, never the credential-free canonical URL.
+    assert CANARY not in logger_mod.sanitize_log_message(ENDPOINT)
     rendered = "\n".join(captured)
     assert CANARY not in rendered, "raw endpoint password leaked into log: " + rendered
     assert "svc:" not in rendered, "userinfo survived redaction: " + rendered
