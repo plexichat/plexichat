@@ -48,9 +48,10 @@ api = sys.modules["src.api"]
 # (and the routes module imported through them) would otherwise shadow the real
 # packages for every later test in this worker: ``from .avatars import router``
 # then fails with "cannot import name 'router' ... (unknown location)" in the
-# shared ``test_client`` fixture. Drop them now, children first; the handles
-# bound above keep pointing at the same objects.
-sys.modules.pop("src.api.routes.avatars.routes", None)
+# shared ``test_client`` fixture. Drop the stub packages only: the real
+# ``...avatars.routes`` module object imported through them stays cached so the
+# app and every later test keep patching the same object (a second import would
+# leave a handler bound to the first copy).
 for _name in reversed(_STUBBED):
     sys.modules.pop(_name, None)
 _STUBBED.clear()

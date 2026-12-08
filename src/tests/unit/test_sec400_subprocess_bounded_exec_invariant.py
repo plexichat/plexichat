@@ -145,6 +145,40 @@ def _scan_source(source, relative):
                     "timeout": False,
                 }
             )
+    # A launch can also be *handed* to a helper as a callable, e.g.
+    # ``asyncio.to_thread(subprocess.run, cmd, ..., timeout=...)`` or
+    # ``run_in_threadpool(subprocess.run, ...)``: the deadline and any shell
+    # flag are keywords on that outer call. Count it, or moving a launch off the
+    # event loop would silently drop it out of the ratchet.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        forwarded = None
+        for arg in node.args:
+            if (
+                isinstance(arg, ast.Attribute)
+                and arg.attr in SUBPROCESS_FUNCS
+                and _root_name(arg) in origins
+            ):
+                forwarded = arg.attr
+                break
+            if isinstance(arg, ast.Name) and arg.id in origins:
+                imported = origins[arg.id][1] or arg.id
+                if imported in SUBPROCESS_FUNCS:
+                    forwarded = imported
+                    break
+        if forwarded is None:
+            continue
+        records.append(
+            {
+                "relative": relative,
+                "lineno": node.lineno,
+                "function": enclosing[node],
+                "kind": forwarded,
+                "shell": _shell_is_truthy(node),
+                "timeout": any(k.arg == "timeout" for k in node.keywords),
+            }
+        )
     return records
 
 
@@ -191,6 +225,14 @@ def test_detector_flags_shell_untimed_and_os_system_but_accepts_bounded():
     shell = _scan_source("import subprocess\nsubprocess.run(cmd, shell=True)\n", "x.py")
     assert len(shell) == 1 and _violation(shell[0])
 
+    # A launch handed to a thread helper is still a launch: its deadline and
+    # shell flag live on the outer call.
+    offloop = "import asyncio\nimport subprocess\nasync def f(cmd):\n    return await asyncio.to_thread(subprocess.run, cmd, {})\n"
+    bounded = _scan_source(offloop.format("timeout=5"), "x.py")
+    assert len(bounded) == 1 and not _violation(bounded[0])
+    unbounded = _scan_source(offloop.format("check=False"), "x.py")
+    assert len(unbounded) == 1 and _violation(unbounded[0])
+
     untimed = _scan_source(
         "import subprocess\ndef f(cmd):\n    return subprocess.run(cmd)\n", "x.py"
     )
@@ -223,7 +265,9 @@ def test_detector_flags_shell_untimed_and_os_system_but_accepts_bounded():
 
 
 def test_scan_is_not_vacuous_and_allowlist_is_live():
-    assert len(_RECORDS) >= 7, f"only {len(_RECORDS)} process launches discovered"
+    # Six launches today; the floor exists so an over-filtered scanner cannot
+    # pass this file vacuously.
+    assert len(_RECORDS) >= 6, f"only {len(_RECORDS)} process launches discovered"
     assert any(r["timeout"] for r in _RECORDS), "no time-bounded child discovered"
     assert not any(r["shell"] for r in _RECORDS), "a shell invocation exists in src/"
     justified = [

@@ -65,6 +65,11 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "hold the leader inside the loader so the followers are observably waiting",
     ),
+    "artifacts/test_try_combine_offloads_event_loop.py": (
+        1,
+        "yield inside the heartbeat task so a loop task is observably running "
+        "while the ffmpeg combine sits in its worker thread",
+    ),
     "auth/test_2fa_attempt_atomic_incr_expire.py": (
         1,
         "stand in for the cache round trip that makes the increment race deterministic",
@@ -173,10 +178,6 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "yield to the loop so the fire-and-forget ACK broadcast runs",
     ),
-    "auth/test_api_token_verify_cache.py": (
-        1,
-        "let the short access-token verify cache TTL expire",
-    ),
     "automod/test_ai_check_backpressure.py": (
         1,
         "poll a backpressure predicate until it flips inside a stubbed caller",
@@ -244,6 +245,11 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "avatars/test_checksum_cache_bound_m5.py": (
         1,
         "let the bounded checksum-cache TTL expire",
+    ),
+    "database/test_cache_cross_worker_flight.py": (
+        3,
+        "yield between background-task gathers so the scheduled refreshes run, "
+        "and poll a 5 ms tick for the sync SWR claim to finish",
     ),
     "database/test_cache_request_local_coalescing.py": (
         1,
