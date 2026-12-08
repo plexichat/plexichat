@@ -44,6 +44,5 @@ def test_create_thumbnails_drafts_before_copying(monkeypatch):
     assert set(results) == {64, 128}
     assert decoded_sizes, "expected the source to be decoded"
     assert max(max(size) for size in decoded_sizes) < max(width, height), (
-        "thumbnail fan-out decoded the source at full resolution: "
-        f"{decoded_sizes[:4]}"
+        f"thumbnail fan-out decoded the source at full resolution: {decoded_sizes[:4]}"
     )

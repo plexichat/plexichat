@@ -525,10 +525,7 @@ class MessageStatusService(BaseService):
         try:
             # Read position always advances, even when public receipts are off.
             self._participant_repo.update_last_read_bulk(
-                [
-                    (conv, user_id, target, now)
-                    for conv, (target, _) in targets.items()
-                ],
+                [(conv, user_id, target, now) for conv, (target, _) in targets.items()],
                 auto_commit=not supports_txn,
             )
             if ranges:

@@ -67,9 +67,7 @@ def _install_promotion_race(monkeypatch, servers, target, state):
     monkeypatch.setattr(servers, "_get_member_role_rows", racing_role_rows)
 
 
-def test_timeout_denied_when_target_promoted_in_gap(
-    server_with_members, monkeypatch
-):
+def test_timeout_denied_when_target_promoted_in_gap(server_with_members, monkeypatch):
     server, _owner, admin_user, member_user, _outsider, _admin_role, servers = (
         server_with_members
     )

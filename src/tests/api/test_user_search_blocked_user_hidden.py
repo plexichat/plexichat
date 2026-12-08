@@ -124,9 +124,7 @@ def test_block_lookup_failure_fails_closed(monkeypatch):
 
 def test_block_set_only_relationship_source_is_honoured(monkeypatch):
     """Alternate relationship objects exposing only block sets still deny."""
-    _expect_not_found(
-        monkeypatch, _SetsOnly(_Relationships([(BLOCKED, VIEWER)]))
-    )
+    _expect_not_found(monkeypatch, _SetsOnly(_Relationships([(BLOCKED, VIEWER)])))
 
 
 def test_unblocked_user_still_resolves(monkeypatch):

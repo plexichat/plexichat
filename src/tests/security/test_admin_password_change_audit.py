@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
@@ -84,9 +83,7 @@ def test_successful_password_change_writes_audit_row(monkeypatch):
     seen, sink = _sink()
     _install(monkeypatch, (True, "Password updated successfully"), sink)
 
-    response = asyncio.run(
-        admin_auth_route.admin_change_password(_Request(), _Body())
-    )
+    response = asyncio.run(admin_auth_route.admin_change_password(_Request(), _Body()))
 
     assert response.success is True
     assert len(seen) == 1
@@ -119,9 +116,7 @@ def test_audit_failure_does_not_mask_the_password_change(monkeypatch):
 
     _install(monkeypatch, (True, "Password updated successfully"), _raising_sink)
 
-    response = asyncio.run(
-        admin_auth_route.admin_change_password(_Request(), _Body())
-    )
+    response = asyncio.run(admin_auth_route.admin_change_password(_Request(), _Body()))
     assert response.success is True
 
 
