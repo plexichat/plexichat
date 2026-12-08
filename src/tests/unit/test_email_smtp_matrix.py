@@ -26,6 +26,12 @@ class FakeSMTP:
     def __exit__(self, *exc):
         return False
 
+    def quit(self):
+        return None
+
+    def close(self):
+        return None
+
     def starttls(self, context=None):
         self.starttls_calls += 1
         if self.fail_starttls:

@@ -5,9 +5,11 @@ on *every* send -- even for non-TLS senders that never used it. Building that
 context loads and parses the system trust store, which is the dominant cost of
 a short email send and was paid once per verification/reset/notification mail.
 
-The context is now built lazily (only when TLS is enabled) and cached once per
+The context is built lazily (only when TLS is enabled) and cached once per
 sender instance under double-checked locking. It is never process-global, so
 no configuration or credential state can cross sender/worker boundaries.
+Because the sender also keeps one SMTP session alive between sends, STARTTLS
+now runs once per session rather than once per message.
 """
 
 import smtplib
@@ -32,6 +34,12 @@ class RecordingSMTP:
 
     def __exit__(self, *exc):
         return False
+
+    def quit(self):
+        return None
+
+    def close(self):
+        return None
 
     def starttls(self, context=None):
         with self._lock:
@@ -82,10 +90,10 @@ def test_context_built_once_and_reused_across_sends(monkeypatch):
     for i in range(6):
         assert sender.send(f"user{i}@example.com", "Subject", "Body") is True
 
-    # Before: 6 trust-store loads (one per send). After: exactly one.
+    # One context for the one session every send travelled over.
     assert len(calls) == 1
-    assert len(contexts) == 6
-    assert all(ctx is calls[0] for ctx in contexts)
+    assert len(contexts) == 1
+    assert contexts[0] is calls[0]
 
 
 def test_no_context_built_when_tls_disabled(monkeypatch):
@@ -124,8 +132,8 @@ def test_concurrent_sends_build_exactly_one_context(monkeypatch):
 
     assert all(results)
     assert len(calls) == 1
-    assert len(contexts) == 8
-    assert all(ctx is calls[0] for ctx in contexts)
+    assert len(contexts) == 1
+    assert contexts[0] is calls[0]
 
 
 def test_distinct_senders_do_not_share_context(monkeypatch):

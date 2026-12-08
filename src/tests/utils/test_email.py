@@ -34,7 +34,7 @@ class TestEmailSender(unittest.TestCase):
             from_email="noreply@example.com",
         )
 
-        instance = mock_smtp.return_value.__enter__.return_value
+        instance = mock_smtp.return_value
 
         result = sender.send(
             to="recipient@example.com", subject="Test Subject", body="Test Body"
@@ -56,7 +56,7 @@ class TestEmailSender(unittest.TestCase):
             from_email="noreply@example.com",
         )
 
-        instance = mock_smtp.return_value.__enter__.return_value
+        instance = mock_smtp.return_value
         instance.send_message.side_effect = Exception("SMTP error")
 
         result = sender.send(

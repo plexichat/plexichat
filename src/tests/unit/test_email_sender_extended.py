@@ -27,6 +27,12 @@ class FakeSMTP:
         self.closed = True
         return False
 
+    def quit(self):
+        self.closed = True
+
+    def close(self):
+        self.closed = True
+
     def starttls(self, context=None):
         self.started_tls = True
 
@@ -70,6 +76,9 @@ def test_send_plain_success(fake_smtp):
     assert msg["Subject"] == "Subject"
     assert msg["From"] == "noreply@example.com"
     assert msg["To"] == "to@example.com"
+    # The session stays open for reuse; close() releases it.
+    assert inst.closed is False
+    s.close()
     assert inst.closed is True
 
 
@@ -135,8 +144,13 @@ def test_smtp_stage_failures_return_false(fake_smtp, monkeypatch, fail_stage):
     assert _sender().send("to@example.com", "S", "b") is False
 
 
-def test_multiple_recipients_each_call(fake_smtp):
+def test_multiple_recipients_reuse_one_connection(fake_smtp):
     s = _sender()
     assert s.send("a@example.com", "S", "b") is True
     assert s.send("b@example.com", "S", "b") is True
-    assert len(fake_smtp.instances) == 2
+    # Both messages travel over the one authenticated session.
+    assert len(fake_smtp.instances) == 1
+    assert [m["To"] for m in fake_smtp.instances[0].sent] == [
+        "a@example.com",
+        "b@example.com",
+    ]
