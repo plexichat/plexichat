@@ -52,3 +52,33 @@ def test_get_batch_by_ids_empty_list_issues_no_statement():
 
     assert repo.get_batch_by_ids([]) == []
     assert db.fetch_calls == []
+
+
+@pytest.mark.messaging
+def test_get_batch_by_ids_deduplicates_before_chunking():
+    """A repeated id must not buy a second bind or a second chunk.
+
+    BEFORE: ``[1..N] + [1..N]`` was sliced by position, so the same ids were
+    bound twice and (once the repeat crossed the chunk boundary) every row
+    came back twice. AFTER: first-appearance dedupe keeps exactly one bind
+    per id, so the same request is one statement and one row per id.
+    """
+    db = _RecordingDB()
+    repo = MessageRepository(db)
+    unique = list(range(1, _MAX_BULK_CHUNK + 1))
+
+    rows = repo.get_batch_by_ids(unique + unique)
+
+    assert [row["id"] for row in rows] == unique
+    assert len(db.fetch_calls) == 1
+    assert len(db.fetch_calls[0][1]) == _MAX_BULK_CHUNK
+
+
+@pytest.mark.messaging
+def test_get_batch_by_ids_keeps_first_appearance_order():
+    db = _RecordingDB()
+    repo = MessageRepository(db)
+
+    repo.get_batch_by_ids([3, 1, 3, 2, 1])
+
+    assert db.fetch_calls[0][1] == (3, 1, 2)

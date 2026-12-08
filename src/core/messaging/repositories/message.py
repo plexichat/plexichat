@@ -111,7 +111,7 @@ class MessageRepository(BaseRepository[Message]):
         )
 
     def get_batch_by_ids(self, msg_ids: List[SnowflakeID]) -> List[Dict[str, Any]]:
-        """Get multiple messages by ID (bounded IN chunks).
+        """Get multiple messages by ID (deduplicated, bounded IN chunks).
 
         Callers hand this an arbitrary id list (the status/reader batch
         services forward their request ids straight through), so one
@@ -119,12 +119,24 @@ class MessageRepository(BaseRepository[Message]):
         bind-parameter ceiling. Split into ``_MAX_BULK_CHUNK`` slices: the
         union of the per-chunk rows is the same result set as the single
         statement because every id belongs to exactly one chunk.
+
+        Duplicate ids are collapsed first (order of first appearance kept),
+        matching ``Database.fetch_many_by_ids`` and the SQL ``IN`` semantics
+        inside a single chunk: a repeated id used to bind a second parameter
+        and could return the same row twice once it crossed a chunk boundary.
         """
         if not msg_ids:
             return []
+        unique_ids: List[SnowflakeID] = []
+        seen = set()
+        for msg_id in msg_ids:
+            if msg_id in seen:
+                continue
+            seen.add(msg_id)
+            unique_ids.append(msg_id)
         rows: List[Dict[str, Any]] = []
-        for start in range(0, len(msg_ids), _MAX_BULK_CHUNK):
-            chunk = msg_ids[start : start + _MAX_BULK_CHUNK]
+        for start in range(0, len(unique_ids), _MAX_BULK_CHUNK):
+            chunk = unique_ids[start : start + _MAX_BULK_CHUNK]
             in_clause, params = self._build_in_clause(chunk)
             rows.extend(
                 self._fetch_all(
