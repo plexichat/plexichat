@@ -1572,7 +1572,19 @@ class DatabaseExecutionMixin:
         # *_STATE helper in `_query_is_cacheable` fail closed independently.
         # Pure classification of the SQL text is memoized (bounded): the
         # identical hot statement no longer re-runs every predicate per call.
-        cacheable = _query_is_cacheable(query)
+        #
+        # A read issued inside an open transaction must not touch the shared
+        # cache in either direction. Its connection may see this thread's
+        # uncommitted writes, and the cache is process-wide: filling it here
+        # let OTHER threads/connections observe a row that was never committed
+        # -- a dirty read that outlived the transaction's ROLLBACK for the rest
+        # of the TTL. Serving from it is just as wrong: a value cached outside
+        # the transaction can be newer than this transaction's snapshot.
+        # Bypass lookup and fill while in a transaction; committed reads
+        # outside one keep the cache.
+        cacheable = _query_is_cacheable(query) and not getattr(
+            self, "in_transaction", False
+        )
 
         cache_key = f"one:{query}:{params}"
 
@@ -1647,7 +1659,13 @@ class DatabaseExecutionMixin:
         # The consolidated _AUTH_STATE_TABLES matcher and every per-table
         # *_STATE helper in `_query_is_cacheable` fail closed independently.
         # See fetch_one: classification is pure in the SQL text and memoized.
-        cacheable = _query_is_cacheable(query)
+        # See also fetch_one: the process-wide result cache is bypassed for
+        # reads inside an open transaction, in both directions, so uncommitted
+        # rows can never leak to another thread and a transaction never sees a
+        # value newer than its own snapshot.
+        cacheable = _query_is_cacheable(query) and not getattr(
+            self, "in_transaction", False
+        )
 
         cache_key = f"all:{query}:{params}"
 
