@@ -183,16 +183,24 @@ def test_expiry_rechecked_on_cache_hit(auth_manager, monkeypatch):
     """A token that expires inside the TTL is denied without a re-introspect."""
     mgr = _mgr(auth_manager)
     token = mgr.create_api_access_token(
-        "expiring", created_by=1, expires_at=int(time.time() * 1000) + 150
+        "expiring", created_by=1, expires_at=int(time.time() * 1000) + 60_000
     )
     calls = _count_introspections(monkeypatch, mgr)
 
     assert (
         mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA) is True
     )
-    time.sleep(0.25)
 
-    # Cache TTL is 10s, but the cached expiry is already past: denied on the hit.
+    # Cross the expiry boundary deterministically instead of sleeping past a
+    # wall-clock margin: move the authoritative expiry into the past, exactly
+    # what the passage of time (or a peer worker shortening it) does. The warm
+    # verdict is still inside its 10s TTL, so a False below can only come from
+    # the cache-hit expiry re-check, never from a cache miss.
+    mgr._db.execute(
+        "UPDATE auth_api_access_tokens SET expires_at = ? WHERE id = ?",
+        (int(time.time() * 1000) - 1, token.id),
+    )
+
     assert (
         mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA)
         is False
@@ -222,9 +230,14 @@ def test_exact_secret_still_required(auth_manager):
     assert mgr.verify_api_access_token(raw, ip_address=_IP, user_agent=_UA) is True
 
 
-def test_cache_is_bounded(auth_manager):
+def test_cache_is_bounded(auth_manager, monkeypatch):
     """Distinct credentials cannot grow the cache past its hard bounds."""
     mgr = _mgr(auth_manager)
+    # Isolate the capacity bound from the 10s production TTL: on a loaded
+    # runner the 2000+ introspections below take longer than the TTL, so
+    # expired entries would be reclaimed (``expirations``) before the entry
+    # cap is ever breached and ``evictions`` could stay 0.
+    monkeypatch.setattr(_API_TOKEN_VERIFY_CACHE, "_ttl", 3600.0)
     for i in range(_API_TOKEN_VERIFY_MAX_ENTRIES + 50):
         # Arbitrary (never-issued) credentials: each introspects and caches a
         # negative verdict under a unique digest.
