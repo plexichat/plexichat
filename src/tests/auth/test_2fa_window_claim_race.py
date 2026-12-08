@@ -54,9 +54,7 @@ def _adjacent_codes(secret):
 
 
 def _race_completions(auth_manager, mgr, monkeypatch, user_id, codes):
-    challenges = [
-        mgr._create_2fa_challenge(user_id, None, None, None) for _ in codes
-    ]
+    challenges = [mgr._create_2fa_challenge(user_id, None, None, None) for _ in codes]
     read_barrier = threading.Barrier(len(codes))
     gate = {"on": True}
     real_fetch_one = mgr._db.fetch_one
@@ -103,20 +101,14 @@ def _live_sessions(db, user_id):
     return row["c"]
 
 
-def test_concurrent_adjacent_codes_mint_one_session(
-    auth_manager, db, monkeypatch
-):
-    monkeypatch.setattr(
-        totp_module, "_replay_cache", TOTPReplayCache(ttl_seconds=90)
-    )
+def test_concurrent_adjacent_codes_mint_one_session(auth_manager, db, monkeypatch):
+    monkeypatch.setattr(totp_module, "_replay_cache", TOTPReplayCache(ttl_seconds=90))
     user, secret = _make_2fa_user(auth_manager, "race_window_user")
     mgr = auth_manager._get_manager()
 
     with frozen_totp_time():
         codes = _adjacent_codes(secret)
-        outcomes = _race_completions(
-            auth_manager, mgr, monkeypatch, user.id, codes
-        )
+        outcomes = _race_completions(auth_manager, mgr, monkeypatch, user.id, codes)
 
     kinds = [outcome[0] for outcome in outcomes]
     assert kinds.count("success") == 1, f"exactly one window redemption: {outcomes}"
@@ -125,9 +117,7 @@ def test_concurrent_adjacent_codes_mint_one_session(
 
 
 def test_concurrent_same_code_mints_one_session(auth_manager, db, monkeypatch):
-    monkeypatch.setattr(
-        totp_module, "_replay_cache", TOTPReplayCache(ttl_seconds=90)
-    )
+    monkeypatch.setattr(totp_module, "_replay_cache", TOTPReplayCache(ttl_seconds=90))
     user, secret = _make_2fa_user(auth_manager, "race_replay_user")
     mgr = auth_manager._get_manager()
 

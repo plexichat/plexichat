@@ -93,9 +93,7 @@ def test_many_sends_in_one_loop_construct_one_client(pooled):
     assert stats["sends"] == _SENDS
     assert len(_Client.posts) == _SENDS
     # Requests stay pinned to the address the SSRF gate approved.
-    assert all(
-        url == "https://93.184.216.34:443" + _PATH for url, _ in _Client.posts
-    )
+    assert all(url == "https://93.184.216.34:443" + _PATH for url, _ in _Client.posts)
     assert all(
         kwargs["headers"].get("x-plexijoin-signature") for _, kwargs in _Client.posts
     )

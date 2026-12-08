@@ -121,7 +121,7 @@ def _persisted_notification_ids(db, notif_ids: List[SnowflakeID]) -> set:
         chunk = ids[start : start + _UNREAD_BULK_CHUNK_SIZE]
         placeholders = ",".join("?" for _ in chunk)
         rows = db.fetch_all(
-            "SELECT id FROM notif_notifications " f"WHERE id IN ({placeholders})",
+            f"SELECT id FROM notif_notifications WHERE id IN ({placeholders})",
             tuple(chunk),
         )
         for row in rows or []:

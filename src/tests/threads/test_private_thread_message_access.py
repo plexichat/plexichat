@@ -5,7 +5,9 @@ treats every server member as a participant of the thread's conversation)."""
 from src.core.threads import ThreadType
 
 
-def test_private_thread_message_not_readable_by_non_member(server_with_channel, modules):
+def test_private_thread_message_not_readable_by_non_member(
+    server_with_channel, modules
+):
     owner, member1, member2, server, channel, servers, threads = server_with_channel
 
     thread = threads.create_thread(
@@ -39,9 +41,9 @@ def test_private_thread_message_not_readable_by_non_member(server_with_channel, 
     threads.add_member(owner.id, thread.id, member1.id)
     assert modules.messaging.get_message(member1.id, mid) is not None
     assert (
-        modules.messaging._participant_svc.are_participants_bulk(
-            [conv_id], member1.id
-        )[conv_id]
+        modules.messaging._participant_svc.are_participants_bulk([conv_id], member1.id)[
+            conv_id
+        ]
         is True
     )
     threads.remove_member(owner.id, thread.id, member1.id)

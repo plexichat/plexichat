@@ -717,9 +717,7 @@ class AuthenticationMiddleware:
                 # last Set-Cookie — so every later request 401'd until sign-in.
                 already_issued = any(
                     key.lower() == b"set-cookie"
-                    and any(
-                        value.lstrip().startswith(name) for name in cookie_names
-                    )
+                    and any(value.lstrip().startswith(name) for name in cookie_names)
                     for key, value in (message.get("headers") or [])
                 )
                 if 200 <= status < 400 and not already_issued:

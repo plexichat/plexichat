@@ -41,7 +41,9 @@ def _reaper(db, auth_manager, tmp_path):
     return reaper
 
 
-def _insert_session(db, user_id, session_id, *, expires_at, revoked=0, last_activity=None):
+def _insert_session(
+    db, user_id, session_id, *, expires_at, revoked=0, last_activity=None
+):
     now = int(time.time() * 1000)
     db.execute(
         "INSERT INTO auth_sessions "
@@ -72,9 +74,7 @@ def test_harvest_erases_long_expired_sessions_and_keeps_recent_ones(
     # A live session must never be touched.
     _insert_session(db, user.id, 9_000_000_003, expires_at=now + _DAY_MS)
     # Revoked but not yet expired: keeps its row until expiry passes.
-    _insert_session(
-        db, user.id, 9_000_000_004, expires_at=now + _DAY_MS, revoked=1
-    )
+    _insert_session(db, user.id, 9_000_000_004, expires_at=now + _DAY_MS, revoked=1)
 
     _reaper(db, auth_manager, tmp_path).harvest()
 
