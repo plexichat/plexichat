@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.voice.signaling.sfu.paths import ensure_within_recording_dir
+from src.utils.subprocess_env import subprocess_env
 
 RECORDING_FORMATS = {
     "webm": ("audio/webm", "webm"),
@@ -610,6 +611,7 @@ class RecordingManager:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                env=subprocess_env(),
             )
             if result.returncode != 0:
                 return None
@@ -650,6 +652,7 @@ class RecordingManager:
                 capture_output=True,
                 text=True,
                 timeout=300,
+                env=subprocess_env(),
             )
             # One stat serves both the regular-file gate and the non-empty
             # check. ``os.path.isfile`` used to stat ``out_path`` for the

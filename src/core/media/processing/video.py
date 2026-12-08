@@ -16,6 +16,7 @@ from typing import Optional
 
 import utils.config as config
 import utils.logger as logger
+from src.utils.subprocess_env import subprocess_env
 
 from ._metadata_cache import MetadataResultCache
 from ..models import VideoMetadata
@@ -183,6 +184,7 @@ class VideoProcessor:
                 capture_output=True,
                 text=True,
                 timeout=self._timeout,
+                env=subprocess_env(),
             )
 
             if result.returncode != 0:
@@ -260,6 +262,7 @@ class VideoProcessor:
                 input=video_data,
                 capture_output=True,
                 timeout=self._timeout,
+                env=subprocess_env(),
             )
 
             if result.returncode != 0:
