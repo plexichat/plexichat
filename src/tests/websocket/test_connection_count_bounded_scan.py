@@ -90,7 +90,7 @@ def _manager(monkeypatch, fake, now=10_000):
 
 def _live_lease(member, now=10_000):
     worker, _, conn = member.partition(":")
-    return "conn:%s:info" % conn, {
+    return session_module.connection_info_key(conn), {
         "worker": worker,
         "expires_at": str(now + 60_000),
     }

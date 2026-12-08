@@ -46,7 +46,7 @@ def _manager(monkeypatch, fake):
     return sm
 
 
-KEY = "conn:conn-x:info"
+KEY = session_module.connection_info_key("conn-x")
 
 
 def test_owner_renewal_extends_own_lease(monkeypatch):

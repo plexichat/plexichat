@@ -95,7 +95,7 @@ def fake(monkeypatch):
 def test_registry_key_outside_user_cache_globs(fake):
     key = session_module.connection_registry_key(42)
 
-    assert key == "gateway:connections:42"
+    assert key == "{conn}:gateway:connections:42"
     assert fnmatch.fnmatch(key, "user:*42*") is False
     assert fnmatch.fnmatch(key, "user:42*") is False
     # Documents the collision that motivated the namespace move.

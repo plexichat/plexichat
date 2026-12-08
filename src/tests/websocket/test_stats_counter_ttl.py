@@ -87,7 +87,7 @@ def test_registration_sets_safety_ttl_on_shared_connections_counter(monkeypatch)
     sm._valkey_register_connection(42, "conn-1")
 
     key = session_module.TOTAL_CONNECTIONS_COUNTER_KEY
-    assert key == "stats:total_connections"
+    assert key == "{conn}:stats:total_connections"
     assert fake.counters[key] == 1
     assert (key, session_module.TOTAL_CONNECTIONS_STATS_TTL_S) in fake.expire_calls
     # Same 24h safety window as the per-user registry SET.

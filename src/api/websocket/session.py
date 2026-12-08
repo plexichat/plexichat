@@ -39,6 +39,17 @@ REPLAY_SCOPE_KEY = "__gateway_authz_scope"
 #: whole 24h safety TTL (which also keeps getting pushed out by new adds).
 CONNECTION_LEASE_TTL_S = 120
 
+#: Hash tag shared by every connection-coordination key (info hashes, the
+#: live-socket gauge and the per-user registry). Redis Cluster refuses a
+#: multi-key command or Lua script unless every key hashes to the same slot,
+#: and this family is used that way in two places: the atomic teardown script
+#: (info hash + counter + registry member in one EVAL) and the owner-scan
+#: script (many info hashes in one EVAL). ``{conn}`` pins the whole family to
+#: one slot. This does not lose horizontal scale: the gauge is already a
+#: single hot key on every connect/disconnect, and the number of gateway
+#: connections is bounded by the total-connection ceiling.
+CONNECTION_KEY_TAG = "{conn}"
+
 #: Shared gauge of live gateway sockets, incremented on registration and
 #: decremented by the atomic unregister script. It carried NO TTL, so the
 #: increment of every worker that crashed (or whose registry member was
@@ -46,7 +57,7 @@ CONNECTION_LEASE_TTL_S = 120
 #: for the lifetime of the broker. Give it the same 24h safety TTL as the
 #: per-user registry SET below, refreshed on every registration, so a
 #: crashed fleet's leaked increments self-heal instead of accumulating.
-TOTAL_CONNECTIONS_COUNTER_KEY = "stats:total_connections"
+TOTAL_CONNECTIONS_COUNTER_KEY = f"{CONNECTION_KEY_TAG}:stats:total_connections"
 TOTAL_CONNECTIONS_STATS_TTL_S = 86400
 
 #: Upper bound on how many global connection members one count check may
@@ -83,7 +94,10 @@ _CONNECTION_REGISTRY_SCAN_PAGES = (
 #: the counter decremented while the member survived. One Lua script is atomic
 #: (all keys or none), so a script error can never expose a half-released
 #: connection. KEYS are prefixed by ``eval_lua`` like every other Valkey
-#: command, so the same key shapes are used here as on the read paths.
+#: command, so the same key shapes are used here as on the read paths. Every
+#: key in the family carries the ``{conn}`` hash tag (CONNECTION_KEY_TAG), so
+#: Redis Cluster accepts this three-key script: a script may only touch keys
+#: that hash to the slot it runs on.
 #:
 #: The counter's safety TTL is re-armed HERE as well. Registration refreshes it
 #: (TOTAL_CONNECTIONS_STATS_TTL_S), but the teardown used to issue a bare DECR:
@@ -134,12 +148,22 @@ return 1
 #: profile update on any node, dropping the global per-user connection count
 #: (and the bounded ghost-lease bookkeeping) until sockets re-registered.
 #: ``gateway:connections:`` cannot match those globs.
-CONNECTION_REGISTRY_PREFIX = "gateway:connections:"
+CONNECTION_REGISTRY_PREFIX = f"{CONNECTION_KEY_TAG}:gateway:connections:"
 
 
 def connection_registry_key(user_id: int) -> str:
     """Key of the cross-worker gateway connection set for ``user_id``."""
     return f"{CONNECTION_REGISTRY_PREFIX}{user_id}"
+
+
+def connection_info_key(connection_id: str) -> str:
+    """Key of the cross-worker gateway connection record for ``connection_id``.
+
+    Carries the family hash tag so every key touched by the multi-key
+    teardown/owner scripts lands in one cluster slot (see
+    :data:`CONNECTION_KEY_TAG`).
+    """
+    return f"{CONNECTION_KEY_TAG}:conn:{connection_id}:info"
 
 
 def _bounded_registry_members(client: Any, key: str) -> tuple:
@@ -1344,7 +1368,7 @@ class SessionManager:
             #    heartbeat) re-adds the member. The lease is therefore written
             #    and given its TTL first; a crash in between leaves only an
             #    unreferenced hash that expires on its own.
-            info_key = f"conn:{connection_id}:info"
+            info_key = connection_info_key(connection_id)
             client.hset(info_key, "worker", self._worker_id)
             client.hset(info_key, "user_id", str(user_id))
             client.hset(
@@ -1397,7 +1421,7 @@ class SessionManager:
             result = eval_lua(
                 _UNREGISTER_CONNECTION_LUA,
                 [
-                    f"conn:{connection_id}:info",
+                    connection_info_key(connection_id),
                     TOTAL_CONNECTIONS_COUNTER_KEY,
                     connection_registry_key(user_id),
                 ],
@@ -1439,7 +1463,7 @@ class SessionManager:
         if not client:
             return
         try:
-            info_key = f"conn:{connection_id}:info"
+            info_key = connection_info_key(connection_id)
             now = _now_ms()
             ttl_ms = CONNECTION_LEASE_TTL_S * 1000
             # Due check first: heartbeats arrive far more often than the
@@ -1517,7 +1541,9 @@ class SessionManager:
             orphan = True
             if sep and conn_id:
                 try:
-                    info = cast(Dict[Any, Any], client.hgetall(f"conn:{conn_id}:info"))
+                    info = cast(
+                        Dict[Any, Any], client.hgetall(connection_info_key(conn_id))
+                    )
                     # Clients differ on whether hash keys are bytes or str.
                     raw_expiry = info.get("expires_at") or info.get(b"expires_at")
                     raw_owner = info.get("worker") or info.get(b"worker")
@@ -1908,7 +1934,7 @@ class SessionManager:
             # the 24h TTL and inflates get_user_connection_count past the
             # per-user connection cap. Fall back to our own worker id when
             # the info hash has already expired (same-worker case).
-            owner_worker = client.hget(f"conn:{connection_id}:info", "worker")
+            owner_worker = client.hget(connection_info_key(connection_id), "worker")
             if isinstance(owner_worker, bytes):
                 owner_worker = owner_worker.decode("utf-8", "replace")
             if not owner_worker:

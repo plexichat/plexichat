@@ -20,6 +20,7 @@ import pytest
 import src.core.database as database_module
 from src.api.websocket import dispatcher as dispatcher_module
 from src.api.websocket.dispatcher import GatewayDispatcher
+from src.api.websocket.session import connection_info_key
 from src.core.events.models import Event
 from src.core.events.types import EventType
 
@@ -69,7 +70,7 @@ class _Valkey:
         self.keys.append((str(key), str(field)))
         if self.boom:
             raise RuntimeError("broker error")
-        return self.owners.get(str(key).split(":")[1])
+        return self.owners.get(str(key))
 
 
 def _wire(monkeypatch, connections, client):
@@ -104,7 +105,12 @@ def _event() -> Event:
 def test_sibling_owned_socket_is_not_delivered_locally(monkeypatch):
     mine = _Conn("conn-A", 7001)
     sibling = _Conn("conn-B", 7001)
-    client = _Valkey({"conn-A": b"worker-A", "conn-B": b"worker-B"})
+    client = _Valkey(
+        {
+            connection_info_key("conn-A"): b"worker-A",
+            connection_info_key("conn-B"): b"worker-B",
+        }
+    )
     dispatcher = _wire(monkeypatch, [mine, sibling], client)
 
     sent = asyncio.run(dispatcher.dispatch_event(_event(), [7001]))
@@ -112,13 +118,18 @@ def test_sibling_owned_socket_is_not_delivered_locally(monkeypatch):
     assert sent == 1
     assert len(mine.sent) == 1
     assert len(sibling.sent) == 0
-    assert ("conn:conn-B:info", "worker") in client.keys
+    assert (connection_info_key("conn-B"), "worker") in client.keys
 
 
 def test_cross_worker_replay_is_owner_scoped(monkeypatch):
     mine = _Conn("conn-A", 7001)
     sibling = _Conn("conn-B", 7001)
-    client = _Valkey({"conn-A": "worker-A", "conn-B": "worker-B"})
+    client = _Valkey(
+        {
+            connection_info_key("conn-A"): "worker-A",
+            connection_info_key("conn-B"): "worker-B",
+        }
+    )
     dispatcher = _wire(monkeypatch, [mine, sibling], client)
 
     sent = asyncio.run(

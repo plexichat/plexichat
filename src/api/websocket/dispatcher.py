@@ -15,7 +15,12 @@ from src.core.events.snowflakes import stringify_snowflake_ids
 
 from .opcodes import GatewayCloseCode, GatewayOpcode
 from .connection import Connection
-from .session import REPLAY_SCOPE_KEY, SessionManager, _replay_scope_id
+from .session import (
+    REPLAY_SCOPE_KEY,
+    SessionManager,
+    _replay_scope_id,
+    connection_info_key,
+)
 from .intents import filter_event_by_intents
 from .rendering import PayloadRenderCache, freeze_payload
 
@@ -79,7 +84,9 @@ _BLOCKED_MAP_UNSET = object()
 # per recipient (see ``_connection_owner_is_local``). A 200-socket event paid
 # 200 sequential broker round trips before the first frame was sent. Resolve
 # every recipient's owner in ONE script invocation instead; KEYS are prefixed
-# by ValkeyClient.eval_lua exactly as the single-key hget path expects. A
+# by ValkeyClient.eval_lua exactly as the single-key hget path expects, and
+# every info key carries the ``{conn}`` hash tag (CONNECTION_KEY_TAG in
+# session.py) so Redis Cluster keeps the whole multi-key script in one slot. A
 # missing hash yields a false value, which the caller maps to the existing
 # at-least-once "unknown owner -> deliver locally" fallback.
 _CONNECTION_OWNERS_LUA = """
@@ -781,7 +788,7 @@ class GatewayDispatcher:
             client = get_valkey_client()
             if client is None:
                 return True
-            owner = client.hget(f"conn:{connection_id}:info", "worker")
+            owner = client.hget(connection_info_key(connection_id), "worker")
         except Exception:
             return True
         if isinstance(owner, bytes):
@@ -837,7 +844,7 @@ class GatewayDispatcher:
         try:
             owners = eval_lua(
                 _CONNECTION_OWNERS_LUA,
-                [f"conn:{cid}:info" for cid in connection_ids],
+                [connection_info_key(cid) for cid in connection_ids],
             )
         except Exception as e:
             logger.debug(f"Batch connection-owner lookup failed: {e}")
