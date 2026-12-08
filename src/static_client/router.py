@@ -634,14 +634,24 @@ class StaticClientMiddleware:
         await self._send_file(send, resolved, method == "HEAD", scope, outcome)
 
     def _resolve(self, root: Path, path: str) -> Optional[_ResolvedFile]:
+        try:
+            root = root.resolve()
+        except (OSError, RuntimeError):
+            return None
+
         rel = path.lstrip("/")
-        if rel == "":
-            candidate = root / "index.html"
-        else:
-            candidate = (root / rel).resolve()
+        # Resolve EVERY candidate before the confinement check. ``resolve``
+        # follows symlinks, so this is what makes the check below meaningful;
+        # skipping it for the implicit ``index.html`` (``/``) used to serve a
+        # symlink that pointed outside the install root.
+        try:
+            candidate = (root / (rel or "index.html")).resolve()
+        except (OSError, RuntimeError, ValueError):
+            # Symlink loop, unreadable component or embedded NUL byte.
+            return None
 
         try:
-            candidate.relative_to(root.resolve())
+            candidate.relative_to(root)
         except ValueError:
             return None
 
@@ -659,17 +669,24 @@ class StaticClientMiddleware:
             if stat.S_ISREG(candidate_stat.st_mode):
                 return self._classify(candidate)
             if stat.S_ISDIR(candidate_stat.st_mode):
-                index = candidate / "index.html"
+                # The directory itself is confined, but ``index.html`` is a
+                # separate path that may be a symlink out of the root. Resolve
+                # and confine it exactly like a request candidate.
+                try:
+                    index = (candidate / "index.html").resolve()
+                    index.relative_to(root)
+                except (OSError, RuntimeError, ValueError):
+                    return None
                 if index.is_file():
                     return self._classify(index)
                 return None
 
         for matcher, html_file in self._spa_matchers:
             if matcher.match(path):
-                html_path = (root / html_file).resolve()
                 try:
-                    html_path.relative_to(root.resolve())
-                except ValueError:
+                    html_path = (root / html_file).resolve()
+                    html_path.relative_to(root)
+                except (OSError, RuntimeError, ValueError):
                     continue
                 if html_path.is_file():
                     return _ResolvedFile(
