@@ -136,3 +136,100 @@ def test_distinct_servers_authorities_do_not_share_cache():
     ) == [THIRD]
     assert second.get_member_calls == 1
     assert second.get_channel_calls == 2
+
+
+class BulkServers(CountingServers):
+    """Servers double exposing the set-based ``channels.view`` resolver."""
+
+    def __init__(
+        self,
+        members,
+        viewers=None,
+        *,
+        bulk_error=None,
+        bulk_result=None,
+        server_id=SERVER,
+    ):
+        super().__init__(members, server_id=server_id)
+        self.viewers = set(members if viewers is None else viewers)
+        self.bulk_error = bulk_error
+        self.bulk_result = bulk_result
+        self.bulk_calls = []
+
+    def get_channel_view_user_ids(self, user_ids, server_id, channel_id):
+        self.bulk_calls.append((list(user_ids), server_id, channel_id))
+        if self.bulk_error is not None:
+            raise self.bulk_error
+        if self.bulk_result is not None:
+            return self.bulk_result
+        return {uid for uid in user_ids if uid in self.viewers}
+
+
+def test_bulk_view_resolution_replaces_member_walk(monkeypatch):
+    """The cold audience is resolved in one bulk call, not one per member."""
+    relationships = _Relationships()
+    monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    servers = BulkServers(members=[ACTOR, OTHER, THIRD], viewers={ACTOR, THIRD})
+    handler = VoiceHandler(servers_module=servers)
+
+    assert handler._get_typing_recipient_ids(
+        ACTOR, CHANNEL, SERVER, include_self=True
+    ) == [ACTOR, THIRD]
+    assert servers.bulk_calls == [([ACTOR, OTHER, THIRD], SERVER, CHANNEL)]
+    assert servers.get_channel_calls == 0
+    assert servers.get_member_calls == 1
+
+
+def test_bulk_view_empty_verdict_is_not_a_fallback(monkeypatch):
+    """A real empty collection is a verdict: no per-member walk follows."""
+    relationships = _Relationships()
+    monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    servers = BulkServers(members=[ACTOR, OTHER], viewers=set())
+    handler = VoiceHandler(servers_module=servers)
+
+    assert (
+        handler._get_typing_recipient_ids(ACTOR, CHANNEL, SERVER, include_self=True)
+        == []
+    )
+    assert servers.get_channel_calls == 0
+
+
+def test_bulk_view_failure_falls_back_to_member_walk(monkeypatch):
+    """A raising bulk resolver must not empty the audience: walk per member."""
+    relationships = _Relationships()
+    monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    servers = BulkServers(
+        members=[ACTOR, OTHER, THIRD], bulk_error=RuntimeError("permission store down")
+    )
+    handler = VoiceHandler(servers_module=servers)
+
+    assert handler._get_typing_recipient_ids(
+        ACTOR, CHANNEL, SERVER, include_self=True
+    ) == [ACTOR, OTHER, THIRD]
+    assert servers.get_channel_calls == 3
+
+
+def test_bulk_view_malformed_reply_falls_back_to_member_walk(monkeypatch):
+    """A non-collection reply (mock auto-attribute) is not an empty verdict."""
+    relationships = _Relationships()
+    monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    servers = BulkServers(members=[ACTOR, OTHER], bulk_result=object())
+    handler = VoiceHandler(servers_module=servers)
+
+    assert handler._get_typing_recipient_ids(
+        ACTOR, CHANNEL, SERVER, include_self=True
+    ) == [ACTOR, OTHER]
+    assert servers.get_channel_calls == 2
+
+
+def test_non_int_member_ids_never_reach_bulk_resolver(monkeypatch):
+    """Malformed member ids are rejected before the int()-coercing bulk call."""
+    relationships = _Relationships()
+    monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    servers = BulkServers(members=["05", True, OTHER, THIRD])
+    handler = VoiceHandler(servers_module=servers)
+
+    assert handler._get_typing_recipient_ids(
+        ACTOR, CHANNEL, SERVER, include_self=True
+    ) == [OTHER, THIRD]
+    assert servers.bulk_calls[0][0] == [OTHER, THIRD]

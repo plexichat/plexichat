@@ -829,24 +829,61 @@ class VoiceHandler:
                 server_id, exclude_user_id=None
             )
 
-            viewers = []
-            for member_user_id in member_user_ids or []:
-                # SECURITY: ``get_member_user_ids`` is the raw
-                # ``srv_members.user_id`` projection with no type filtering,
-                # and downstream gates coerce with ``int()``. A
-                # malformed-but-coercible value ("05"->5, True->1, 5.9->5)
-                # must never enter the cached audience, or a warm read would
-                # launder it into a principal that never proved view rights.
-                # ``type()`` also rejects bool; genuine int ids pass verbatim.
-                # (Parity with the typing audience in ``presence.py``.)
-                if type(member_user_id) is not int:
-                    continue
+            # SECURITY: ``get_member_user_ids`` is the raw
+            # ``srv_members.user_id`` projection with no type filtering, and
+            # downstream gates coerce with ``int()``. A malformed-but-coercible
+            # value ("05"->5, True->1, 5.9->5) must never enter the cached
+            # audience, or a warm read would launder it into a principal that
+            # never proved view rights. ``type()`` also rejects bool; genuine
+            # int ids pass verbatim. Filter ONCE, before either resolver: the
+            # bulk resolver below int()-coerces its inputs, so it must never
+            # see a malformed id in the first place.
+            # (Parity with the typing audience in ``presence.py``.)
+            genuine_member_ids = [
+                member_user_id
+                for member_user_id in member_user_ids or []
+                if type(member_user_id) is int
+            ]
+
+            # PERF: resolving ``channels.view`` with one ``get_channel`` call
+            # per member re-reads the channel row, the membership and the
+            # permission snapshot for every member on every cold audience. The
+            # servers manager exposes a set-based resolver that answers the
+            # exact same per-member verdict with a fixed number of queries
+            # (see ``ServerManager.get_channel_view_user_ids``). Use it when
+            # available; keep the per-member walk for doubles/older
+            # deployments that do not implement it, and fall back to it when
+            # the bulk read raises or returns a non-collection (a mock's
+            # auto-created callable must not be trusted as an empty verdict).
+            viewers = None
+            bulk_resolver = getattr(self._servers, "get_channel_view_user_ids", None)
+            if callable(bulk_resolver):
                 try:
-                    if self._servers.get_channel(channel_id, member_user_id):
-                        viewers.append(member_user_id)
-                except Exception as member_error:
-                    logger.debug(f"voice state visibility check failed: {member_error}")
-                    continue
+                    resolved = bulk_resolver(
+                        list(genuine_member_ids), int(server_id), int(channel_id)
+                    )
+                    # Only a real collection is a verdict. Admit genuine int
+                    # ids only: ``True`` compares equal to member 1 and would
+                    # otherwise launder a non-principal into the warm cache.
+                    if isinstance(resolved, (set, frozenset, list, tuple)):
+                        allowed = {uid for uid in resolved if type(uid) is int}
+                        viewers = [uid for uid in genuine_member_ids if uid in allowed]
+                except Exception as bulk_error:
+                    logger.debug(
+                        f"voice audience bulk visibility check failed: {bulk_error}"
+                    )
+                    viewers = None
+            if viewers is None:
+                viewers = []
+                for member_user_id in genuine_member_ids:
+                    try:
+                        if self._servers.get_channel(channel_id, member_user_id):
+                            viewers.append(member_user_id)
+                    except Exception as member_error:
+                        logger.debug(
+                            f"voice state visibility check failed: {member_error}"
+                        )
+                        continue
 
             _voice_audience_cache.put(cache_key, viewers)
 
