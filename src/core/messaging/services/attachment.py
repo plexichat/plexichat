@@ -55,6 +55,18 @@ class AttachmentService(BaseService):
         if msg_row.get("deleted"):
             raise MessageNotFoundError("Message not found")
 
+        # Authorship is not a standing write grant: a user who authored a
+        # message but was later removed from the conversation (kick/ban/group
+        # leave) must not keep mutating it. Every sibling message write path
+        # (edit_message / delete_message / update_message_metadata / pin)
+        # re-checks membership at write time; the attachment mutators did not.
+        # Mirror edit_message's oracle: a non-participant sees "not found" so
+        # message existence cannot be probed from outside the conversation.
+        if not self._participant_svc.is_participant(
+            msg_row["conversation_id"], user_id
+        ):
+            raise MessageNotFoundError("Message not found")
+
         if msg_row["author_id"] != user_id:
             raise MessageAccessDeniedError("Can only add attachments to own messages")
 
@@ -154,7 +166,18 @@ class AttachmentService(BaseService):
             raise AttachmentNotFoundError("Attachment not found")
 
         msg_row = self._message_repo.get_by_id(row["message_id"])
-        if not msg_row or msg_row["author_id"] != user_id:
+        if not msg_row:
+            raise MessageNotFoundError("Message not found")
+
+        # Same standing-grant rule as add_attachment: a removed participant
+        # must not keep deleting attachments from a conversation they can no
+        # longer access. The non-participant oracle matches edit/delete.
+        if not self._participant_svc.is_participant(
+            msg_row["conversation_id"], user_id
+        ):
+            raise MessageNotFoundError("Message not found")
+
+        if msg_row["author_id"] != user_id:
             raise MessageAccessDeniedError("Can only delete own attachments")
 
         self._repo.soft_delete(attachment_id)
