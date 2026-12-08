@@ -954,6 +954,16 @@ BULK_OPS: tuple[BulkOp, ...] = (
         "recipient can pick up another user's credentials. Decryption and "
         "failure semantics match the scalar path and no state is mutated.",
     ),
+    BulkOp(
+        "avatar scan-verdict memo clear",
+        "src/core/avatars/manager/upload_guard.py",
+        "clear_scan_memo",
+        "allowlist",
+        ("_scan_memo_lock", "_scan_memo.clear()"),
+        "Cache-only: takes the memo lock and drops the in-process scan-verdict "
+        "map. No row, file or user record is touched, so there is nothing to "
+        "authorize and no request-scoped state can be widened.",
+    ),
 )
 
 REGISTRY: dict[tuple[str, str], BulkOp] = {
