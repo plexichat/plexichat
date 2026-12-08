@@ -32,6 +32,18 @@ _SESSION_CLEANUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 _SESSION_CLEANUP_BATCH = 500
 _SESSION_CLEANUP_MAX_BATCHES = 20
 
+# Bounded lease for ONE account's purge. Every API/worker node runs its own
+# reaper against the SAME database, so the due SELECT is only a hint: without
+# an atomic claim two nodes purge the same frozen account concurrently
+# (duplicate PURGE_STARTED/PURGED audit rows, racing media/DSAR scrubs and
+# double deletes). The claim is stamped into ``auth_users.updated_at`` -- a
+# row that is being purged has no other writer -- so no schema change is
+# needed. A node that dies mid-purge leaves the stamp behind; once the lease
+# lapses another node may retry, so an account is never lost.
+_PURGE_LEASE_MS = 60 * 60 * 1000
+_PURGE_LEASE_MIN_MS = 60 * 1000
+_PURGE_LEASE_MAX_MS = 24 * 60 * 60 * 1000
+
 
 def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
     """False when the object name names a request other than this row's own.
@@ -235,6 +247,60 @@ class AccountReaper:
                 return candidate
         return (int(scheduled_at) * 1000) + (int(grace_days) * 86400 * 1000)
 
+    def _purge_lease_ms(self) -> int:
+        """Bounded duration of one worker's claim over an account being purged."""
+        raw = self._reaper_config.get("purge_lease_seconds", _PURGE_LEASE_MS // 1000)
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError):
+            seconds = _PURGE_LEASE_MS // 1000
+        return max(_PURGE_LEASE_MIN_MS, min(seconds * 1000, _PURGE_LEASE_MAX_MS))
+
+    def _claim_for_purge(self, user_id: int, now: int) -> "int | None":
+        """Atomically lease one due frozen account for THIS worker.
+
+        Returns the stamp written to ``auth_users.updated_at`` when this
+        caller won, or ``None`` when a sibling worker already owns the
+        account (its stamp lies in the future) or the account stopped being
+        due (cancelled/delayed) between the due SELECT and this write.
+
+        The conditional UPDATE is the single-winner decision, exactly like the
+        DSAR/scheduled-message/push claims: a driver that cannot report an
+        affected-row count is NOT a winner (fail closed), otherwise every node
+        would purge.
+        """
+        claim_stamp = now + self._purge_lease_ms()
+        cursor = self._db.execute(
+            "UPDATE auth_users SET updated_at = ? "
+            "WHERE id = ? AND deletion_status = 'frozen' AND deletion_at <= ? "
+            "AND COALESCE(updated_at, 0) <= ?",
+            (claim_stamp, user_id, now, now),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            return None
+        return claim_stamp
+
+    def _release_purge_claim(
+        self, user_id: int, claim_stamp: int, prior_updated_at: object
+    ) -> None:
+        """Restore the pre-claim stamp so a failed purge retries next cycle.
+
+        Owner-guarded: only a row still carrying THIS worker's stamp is
+        touched, so a lease that lapsed and was re-claimed by a sibling is
+        never released underneath it. After a successful purge the row is
+        gone and this is a no-op.
+        """
+        restore = prior_updated_at if isinstance(prior_updated_at, int) else 0
+        try:
+            self._db.execute(
+                "UPDATE auth_users SET updated_at = ? WHERE id = ? AND updated_at = ?",
+                (restore, user_id, claim_stamp),
+            )
+        except Exception as exc:
+            # A failed release only delays the retry until the lease lapses.
+            logger.debug(f"Reaper: could not release purge claim for {user_id}: {exc}")
+
     def _run_forever(self):
         interval = self._reaper_config.get("interval_hours", 24) * 3600
         while self._is_running:
@@ -292,10 +358,15 @@ class AccountReaper:
         self._cleanup_auth_sessions()
         self._cleanup_suite_tickets()
 
-        # Find users ready for purge
+        # Find users ready for purge. A row whose ``updated_at`` is in the
+        # future is leased by another worker's in-flight purge (or a crashed
+        # one whose lease has not lapsed), so it is not selected here; that
+        # keeps a busy batch from starving due rows behind claimed ones.
         purge_list = self._db.fetch_all(
-            "SELECT id, username FROM auth_users WHERE deletion_status = 'frozen' AND deletion_at <= ? LIMIT ?",
-            (now, batch_size),
+            "SELECT id, username, updated_at FROM auth_users "
+            "WHERE deletion_status = 'frozen' AND deletion_at <= ? "
+            "AND COALESCE(updated_at, 0) <= ? LIMIT ?",
+            (now, now, batch_size),
         )
 
         if not purge_list:
@@ -329,6 +400,18 @@ class AccountReaper:
                 # on GDPR erasure). Record the failure as a tamper-evident audit
                 # event naming the account with a fixed reason, then continue.
                 uid = user["id"]
+                # MULTI-WORKER: claim the account before any erasure side
+                # effect. The due SELECT above is shared by every node, so
+                # without this two workers purge the same account at once. A
+                # lost claim means a sibling owns it this cycle; skip it and
+                # never touch its data.
+                claim_stamp = self._claim_for_purge(uid, now)
+                if claim_stamp is None:
+                    logger.debug(
+                        f"Reaper: account {uid} is claimed by another worker; "
+                        "skipping this cycle"
+                    )
+                    continue
                 try:
                     self.purge_user(uid, user["username"])
                 except Exception as exc:
@@ -345,7 +428,12 @@ class AccountReaper:
                         user["username"],
                         exc,
                     )
-                    continue
+                finally:
+                    # Failed purges must be retryable immediately by the next
+                    # cycle; a successful one has already deleted the row (the
+                    # release is then a no-op). Owner-guarded so an expired
+                    # lease re-claimed by a sibling is never released under it.
+                    self._release_purge_claim(uid, claim_stamp, user["updated_at"])
         finally:
             # Direct purge callers must resolve this probe themselves.
             self._batch_audit_has_target_col = None

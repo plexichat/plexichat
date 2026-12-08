@@ -47,17 +47,32 @@ class _CountingDB:
         self.fail_probe_times = fail_probe_times
         self.probes = 0
         self.executed = []
+        # Accounts currently leased by a harvest claim (see AccountReaper).
+        self.claimed = set()
 
     def fetch_one(self, sql, params=()):
         return None
 
     def fetch_all(self, sql, params=()):
         if "FROM auth_users WHERE deletion_status = 'frozen'" in sql:
-            return [{"id": uid, "username": f"u{uid}"} for uid in self.user_ids]
+            return [
+                {"id": uid, "username": f"u{uid}", "updated_at": 0}
+                for uid in self.user_ids
+            ]
         return []
 
     def execute(self, sql, params=()):
         self.executed.append((sql, tuple(params)))
+        if sql.startswith("UPDATE auth_users SET updated_at = ?"):
+            if "COALESCE(updated_at, 0) <= ?" in sql:
+                # Harvest claim: single winner per account.
+                if params[1] in self.claimed:
+                    return SimpleNamespace(rowcount=0)
+                self.claimed.add(params[1])
+                return SimpleNamespace(rowcount=1)
+            # Owner-guarded release after a purge attempt.
+            self.claimed.discard(params[1])
+            return SimpleNamespace(rowcount=1)
         return SimpleNamespace(rowcount=0)
 
     def column_exists(self, table, column):
