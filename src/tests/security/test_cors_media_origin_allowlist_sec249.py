@@ -12,12 +12,21 @@ import types
 
 _REPO = pathlib.Path(__file__).resolve().parents[3]
 _pkg = sys.modules.get("src.api")
-if _pkg is None or not getattr(_pkg, "__path__", None):
+_stubbed = _pkg is None or not getattr(_pkg, "__path__", None)
+if _stubbed:
     _pkg = types.ModuleType("src.api")
     _pkg.__path__ = [str(_REPO / "src" / "api")]
     sys.modules["src.api"] = _pkg
 
 from src.api import media_serving  # noqa: E402
+
+# The stub exists only so this canary does not depend on the whole app import
+# path. Leaving it in sys.modules would shadow the real package for every later
+# test in this worker (they call ``src.api.get_*`` from the shared app
+# fixture), so drop it now; ``media_serving`` keeps the handle it was imported
+# with.
+if _stubbed:
+    sys.modules.pop("src.api", None)
 
 
 def test_attacker_origin_never_gets_credentialed_cors():
