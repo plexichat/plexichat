@@ -134,7 +134,9 @@ class TestMediaChecksumIndexPlan:
             (SHARED_CHECKSUM_QUERY, SHARED_CHECKSUM_PARAMS),
         ],
     )
-    def test_checksum_lookups_seek_instead_of_scanning(self, indexed_conn, query, params):
+    def test_checksum_lookups_seek_instead_of_scanning(
+        self, indexed_conn, query, params
+    ):
         plan = _plan(indexed_conn, query, params)
         assert INDEX_NAME in plan, f"plan:\n{plan}"
         assert "SCAN media_files" not in plan, f"full scan regressed:\n{plan}"

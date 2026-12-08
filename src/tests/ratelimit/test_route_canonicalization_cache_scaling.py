@@ -239,4 +239,3 @@ def test_filled_unknown_registry_cannot_poison_canonical_routes(rate_limit_clock
     ]
     assert allowed[:limit] == [True] * limit
     assert allowed[limit] is False
-

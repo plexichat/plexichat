@@ -60,7 +60,9 @@ class TestPrefixScanMatchesFullFilter:
             timestamps = sorted(unix_now - rng.random() * 15 for _ in range(size))
             cost = rng.choice([0, 1, 1, 1, 2, 3])
 
-            expected = _reference({"timestamps": list(timestamps)}, config, cost, unix_now)
+            expected = _reference(
+                {"timestamps": list(timestamps)}, config, cost, unix_now
+            )
             actual = sliding_window(
                 {"timestamps": list(timestamps)}, config, cost, unix_now
             )
@@ -141,7 +143,9 @@ class TestPrefixScanNeverDropsLiveEntries:
         config = _config(requests=5, window_seconds=10.0, burst=0)
         for _ in range(500):
             unix_now = 1_000.0 + rng.random()
-            timestamps = sorted(unix_now - rng.random() * 20 for _ in range(rng.randrange(0, 8)))
+            timestamps = sorted(
+                unix_now - rng.random() * 20 for _ in range(rng.randrange(0, 8))
+            )
             if timestamps:
                 timestamps.append(timestamps[0] - rng.random() * 5)
 
