@@ -1141,9 +1141,22 @@ async def oauth_callback(
     # or missing cookie means some other party supplied the state value.
     if state_record and state_record.cookie_issued:
         state_cookie = request.cookies.get(OAUTH_STATE_COOKIE)
-        if not state_cookie or not hmac_module.compare_digest(
-            state_cookie, callback_data.state or ""
-        ):
+        # SECURITY: compare UTF-8 encodings -- hmac.compare_digest raises
+        # TypeError on non-ASCII str inputs (Cookie headers decode as
+        # latin-1), which would turn a malformed client cookie into a 500.
+        # A 500 is distinguishable from the uniform rejection for an unknown
+        # state, so it would re-open the state-token existence oracle this
+        # gate is meant to close. Encode both sides and fail closed on any
+        # non-string cookie value instead.
+        cookie_matches = (
+            isinstance(state_cookie, str)
+            and bool(state_cookie)
+            and hmac_module.compare_digest(
+                state_cookie.encode("utf-8"),
+                (callback_data.state or "").encode("utf-8"),
+            )
+        )
+        if not cookie_matches:
             logger.warning(
                 f"OAuth callback rejected for {provider}: state cookie "
                 f"{'mismatch' if state_cookie else 'missing'}"

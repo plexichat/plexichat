@@ -110,3 +110,43 @@ async def test_missing_state_cookie_is_indistinguishable_from_unknown_state():
     unknown_state, _ = await _state_failure_response("Invalid state token")
     assert unknown_state.status_code == cookie_failure.status_code
     assert unknown_state.detail == cookie_failure.detail
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_state_cookie_returns_uniform_rejection():
+    """A malformed cookie must not crash the constant-time gate into a 500.
+
+    ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII ``str`` inputs.
+    Cookie headers are decoded as latin-1, so a client can present a non-ASCII
+    value for ``plexichat_oauth_state``. Crashing there produced a 500 that is
+    distinguishable from the uniform 400 for an unknown state -- i.e. it told
+    the caller that the presented state token really existed. The comparison
+    must encode both sides and reject exactly like any other cookie mismatch.
+    """
+    state_record = SimpleNamespace(
+        nonce=None,
+        nonce_value=None,
+        cookie_issued=True,
+        pkce_challenge=None,
+    )
+    request = SimpleNamespace(
+        cookies={oauth_mod.OAUTH_STATE_COOKIE: "é"}, client=("1.2.3.4", 1)
+    )
+    with (
+        patch.object(oauth_mod.api, "get_auth", return_value=MagicMock()),
+        patch.object(oauth_mod, "_redirect_uri_is_allowed", return_value=True),
+        patch.object(
+            oauth_mod, "verify_oauth_state", return_value=(True, state_record, None)
+        ),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await oauth_mod.oauth_callback(request, MagicMock(), "google", _body())
+
+    malformed_cookie = exc.value
+    assert malformed_cookie.status_code == 400
+    assert malformed_cookie.detail["error"]["message"] == _STATIC_MESSAGE
+
+    # Non-vacuous: identical to the "never existed" branch.
+    unknown_state, _ = await _state_failure_response("Invalid state token")
+    assert unknown_state.status_code == malformed_cookie.status_code
+    assert unknown_state.detail == malformed_cookie.detail
