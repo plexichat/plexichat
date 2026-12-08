@@ -600,10 +600,12 @@ class Keyring:
 
         Args:
             include_blind_index_root_key: When True, persist the
-                ``blind_index_root_key`` field. This is required for
-                full keyring saves (e.g. from ``__init__``) but skipped
-                by the locked helper used by ``get_key()``/``rotate()``
-                which only mutate the key/version metadata.
+                ``blind_index_root_key`` field. Every full-file rewrite
+                must pass True: this method replaces the whole payload, so
+                omitting an already-loaded root key deletes it from disk and
+                a later KEK rotation re-derives a different root, breaking
+                every blind index. The flag is kept explicit only so a
+                reader can see that the write is lossless.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -763,12 +765,22 @@ class Keyring:
         Ensures any pending fallback->dedicated-KEK migration is applied before
         writing, so eligible writes never persist a fallback-derived keyring under
         ambiguous state.
+
+        SECURITY: every full-file rewrite persists the blind-index root key.
+        Omitting it here (the old behaviour) silently dropped already-persisted
+        root material whenever a pepper was created or a data key was rotated.
+        The next process then re-derived the root from the live KEK, which is
+        indistinguishable while the KEK is unchanged -- but a later KEK
+        rotation re-derives a *different* root and invalidates every blind
+        index (email lookup, token lookup, IP/UA binding) at once. The root is
+        deliberately independent of key rotation; only a full save may ever
+        write the file.
         """
         if self._loaded_via_fallback or self._migration_blocked_reason:
             self._migrate_fallback_to_dedicated_kek(strict=True)
             self._assert_safe_to_persist()
             return
-        self._write_atomic(include_blind_index_root_key=False)
+        self._write_atomic(include_blind_index_root_key=True)
 
     def rotate(self) -> int:
         """Generate a new key version and make it current."""
