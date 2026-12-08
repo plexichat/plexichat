@@ -102,6 +102,10 @@ class SearchResultCache:
         self.hits = 0
         self.misses = 0
 
+    def delete(self, key: Hashable) -> None:
+        """Drop one entry (e.g. a warm value that failed live revalidation)."""
+        self._entries.pop(key, None)
+
     def __len__(self) -> int:
         return len(self._entries)
 

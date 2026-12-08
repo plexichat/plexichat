@@ -266,9 +266,29 @@ class AccessControlMixin(SearchManagerBase):
         channel_id: Optional[int] = None,
     ) -> List[int]:
         if conversation_id:
-            if self._can_access_conversation(user_id, conversation_id):
-                return [conversation_id]
-            return []
+            if not self._can_access_conversation(user_id, conversation_id):
+                return []
+            # A participant row (or a server-membership fallback) is NOT a
+            # read grant for a server channel: every member of the server is a
+            # participant regardless of the per-channel ``messages.read``
+            # override. Resolve the authoritative backing channel from the
+            # conversation id and require the read grant there before this id
+            # may scope a search (or a memoized result page). Fail closed when
+            # the lookup cannot be proven; a genuine DM/group has no backing
+            # channel and stays gated by participation.
+            scoped_id = self._as_id(conversation_id)
+            if scoped_id is None:
+                return []
+            backing_channel = self._backing_channels_for_conversations([scoped_id]).get(
+                scoped_id
+            )
+            if backing_channel is _UNPROVEN_BACKING_CHANNEL:
+                return []
+            if isinstance(backing_channel, int):
+                readable = self._can_access_channels_bulk(user_id, [backing_channel])
+                if not readable.get(backing_channel, False):
+                    return []
+            return [conversation_id]
 
         if channel_id:
             # One srv_channels point read supplies both the conversation alias
