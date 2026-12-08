@@ -32,23 +32,33 @@ def rule_content_key(rule: Any, rule_class: Type[Any]) -> tuple:
 
     ``config`` is a JSON column, so a canonical (sorted-key) dump is a stable
     representation even when the dict was deserialized in a different order.
+    When the rule still carries the raw JSON text it was deserialized from
+    (``Rule.config_json``, set by ``row_to_rule``), that text is used as-is:
+    re-serializing the parsed dict on every message was measurable per-message
+    work on the evaluation hot path. The two forms are tagged so a raw string
+    can never collide with a canonical dump of a different config.
     ``default=str`` keeps exotic values hashable instead of raising; the
     fallback covers a config that cannot be rendered at all.
     """
     config = getattr(rule, "config", None)
-    try:
-        config_repr = json.dumps(
-            config, sort_keys=True, separators=(",", ":"), default=str
-        )
-    except (TypeError, ValueError):
-        config_repr = repr(config)
+    raw_config = getattr(rule, "config_json", None)
+    if isinstance(raw_config, str):
+        config_key: Any = ("raw", raw_config)
+    else:
+        try:
+            config_repr = json.dumps(
+                config, sort_keys=True, separators=(",", ":"), default=str
+            )
+        except (TypeError, ValueError):
+            config_repr = repr(config)
+        config_key = ("dump", config_repr)
     return (
         getattr(rule, "id", None),
         getattr(rule, "rule_type", None),
         getattr(rule, "name", None),
         getattr(rule, "updated_at", None),
         rule_class,
-        config_repr,
+        config_key,
     )
 
 

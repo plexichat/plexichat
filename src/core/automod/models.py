@@ -138,6 +138,12 @@ class Rule:
     updated_at: int
     created_by: SnowflakeID
     check_all: bool = False
+    # Raw JSON text ``config`` was deserialized from, when the rule came from a
+    # stored row. The compiled-rule cache keys on rule content; re-serializing
+    # the parsed dict for every message was pure per-message work when the exact
+    # source text is already in hand. ``None`` for programmatically built rules,
+    # which fall back to a canonical dump of ``config``.
+    config_json: Optional[str] = None
 
 
 @dataclass
