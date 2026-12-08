@@ -657,6 +657,14 @@ class WebhookRetryQueue:
         record suppressed before any POST; records whose worker dies
         mid-delivery are re-claimed by the next poller once the bounded
         claim lease (``CLAIM_LEASE_MS``) expires, under a fresh owner token.
+
+        A re-claim of an expired lease consumes one attempt, exactly like a
+        recorded delivery failure would. Without that accounting a poison
+        delivery that crashed or hung its worker on every attempt was
+        re-claimed forever (``attempt_count`` never advanced because no
+        worker survived to write a failure ack) and could never reach the
+        dead-letter queue. Rows whose budget is exhausted by re-claims are
+        resolved to ``dead_letter`` here and are not returned to the caller.
         """
         self._ensure_claim_columns()
         now = self._get_timestamp()
@@ -673,9 +681,17 @@ class WebhookRetryQueue:
         # first); the outer status guard makes each row a compare-and-swap,
         # and RETURNING reports only the rows this statement actually
         # changed. No per-row UPDATE round-trip and no pre-claim SELECT.
+        #
+        # ``attempt_count`` advances by one only when the row being claimed
+        # was already 'delivering' -- i.e. this is a re-claim after its
+        # worker's lease expired. SET expressions see the OLD row on both
+        # backends, so the CASE reads the pre-claim status. A first claim of
+        # a pending/retrying row stays free; the failure ack accounts it.
         cursor = self._db.execute(
             """UPDATE webhook_retry_queue
-               SET status = 'delivering', updated_at = ?, claimed_by = ?, lease_expires_at = ?
+               SET status = 'delivering', updated_at = ?, claimed_by = ?, lease_expires_at = ?,
+                   attempt_count = COALESCE(attempt_count, 0)
+                       + CASE WHEN status = 'delivering' THEN 1 ELSE 0 END
                WHERE id IN (
                    SELECT id FROM webhook_retry_queue
                    WHERE (status IN ('pending', 'retrying') AND next_retry_at <= ?)
@@ -726,10 +742,85 @@ class WebhookRetryQueue:
                     data["metadata"] = {}
             results.append(data)
 
+        # A row whose budget was exhausted by lease re-claims must not be
+        # delivered again: it has already outlived MAX attempts' worth of
+        # workers. Resolve it to the dead-letter queue (owner-guarded, so a
+        # sibling that somehow took it over is untouched) and keep it out of
+        # the delivery batch.
+        exhausted_ids = {
+            data["id"] for data in results if self._attempts_exhausted(data)
+        }
+        if exhausted_ids:
+            dead_lettered = self._dead_letter_exhausted_claims(exhausted_ids, now)
+            if dead_lettered:
+                logger.warning(
+                    f"Moved {dead_lettered} webhook delivery(ies) to dead letter "
+                    "queue after exhausting retries across claim leases"
+                )
+            results = [data for data in results if data.get("id") not in exhausted_ids]
+
         # RETURNING order is not guaranteed by either backend; keep the
         # original oldest-first processing order (id breaks ties).
         results.sort(key=lambda r: (r.get("next_retry_at", 0), r.get("id", 0)))
         return results
+
+    def _attempts_exhausted(self, record: Dict[str, Any]) -> bool:
+        """Whether a claimed row has no delivery attempt left.
+
+        Counters come from the row and are treated as untrusted: the same
+        clamps used by the failure transition bound them, so a tampered
+        ``max_attempts`` cannot dead-letter a healthy row (or keep a poison
+        one alive).
+        """
+        try:
+            attempts = int(record.get("attempt_count") or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        raw_max_attempts: Any = record.get("max_attempts")
+        try:
+            max_attempts = int(raw_max_attempts)
+        except (TypeError, ValueError):
+            max_attempts = self.MAX_RETRIES
+        attempts = max(0, attempts)
+        max_attempts = max(1, min(max_attempts, self.MAX_ALLOWED_RETRIES))
+        return attempts >= max_attempts
+
+    def _dead_letter_exhausted_claims(self, retry_ids: Iterable[int], now: int) -> int:
+        """Resolve claimed rows that exhausted their budget to ``dead_letter``.
+
+        Owner-guarded: only rows this worker just claimed as ``delivering``
+        are touched, so a lease already reclaimed by a sibling is never
+        resolved from under it. The IN list is chunked like
+        :meth:`renew_claims` to keep each statement and its parameter tuple
+        bounded.
+        """
+        ids: List[int] = []
+        for raw in retry_ids or ():
+            try:
+                ids.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        dead_lettered = 0
+        for start in range(0, len(ids), self.CLAIM_RENEW_CHUNK):
+            chunk = ids[start : start + self.CLAIM_RENEW_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            result = self._db.execute(
+                f"""UPDATE webhook_retry_queue
+                    SET status = 'dead_letter', updated_at = ?,
+                        claimed_by = NULL, lease_expires_at = NULL
+                    WHERE id IN ({placeholders})
+                      AND status = 'delivering'
+                      AND claimed_by = ?""",
+                (now, *chunk, self._owner_id),
+            )
+            try:
+                changed = int(getattr(result, "rowcount", 0) or 0)
+            except (TypeError, ValueError):
+                changed = 0
+            dead_lettered += max(0, changed)
+        return dead_lettered
 
     def get_dead_letter_queue(
         self, webhook_id: Optional[int] = None, limit: int = 50
