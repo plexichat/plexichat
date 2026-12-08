@@ -1,5 +1,6 @@
 import os
 import json
+import stat
 import tempfile
 import yaml
 import logging
@@ -16,6 +17,97 @@ INTERPOLATION_RE = re.compile(r"\$\{([^}:]+)(?::-(.*?))?\}")
 
 # Sentinel used to distinguish a cached None from a cache miss in get().
 _CACHE_SENTINEL = object()
+
+# Key-name fragments that mark a config value as secret-bearing. This mirrors
+# utils.secretrefs.literal_guard (kept local because this package is also
+# vendored standalone, without the application's secretrefs layer): the config
+# document holds resolved credentials after ${VAR} interpolation/secretref
+# resolution, so a secret-shaped key with a value means the file must not be
+# readable by other local users.
+_SECRET_KEY_HINTS = (
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "passphrase",
+    "private_key",
+    "signing_key",
+    "api_key",
+    "apikey",
+    "access_key",
+    "accesskey",
+    "client_secret",
+    "pin",
+    "token",
+)
+
+# Suffixes that look secret-ish but are not (lengths, toggles, locations, ...).
+_NON_SECRET_SUFFIXES = (
+    "_url",
+    "_uri",
+    "_ttl",
+    "_bytes",
+    "_length",
+    "_len",
+    "_enabled",
+    "_days",
+    "_hours",
+    "_minutes",
+    "_seconds",
+    "_limit",
+    "_path",
+    "_dir",
+    "_env",
+    "_file",
+    "_id",
+    "_name",
+    "_policy",
+    "_threshold",
+    "_interval",
+    "_count",
+    "_size",
+    "_ms",
+    "_percent",
+    "_ratio",
+    "_type",
+    "_mode",
+    "_query",
+    "_method",
+)
+
+
+def _secret_bearing_key(key: str) -> bool:
+    """True when *key* names a config field that may hold a secret."""
+    lowered = key.lower()
+    if lowered.endswith(_NON_SECRET_SUFFIXES):
+        return False
+    return any(hint in lowered for hint in _SECRET_KEY_HINTS)
+
+
+def _has_config_value(value: Any) -> bool:
+    """True for a scalar/container that carries an actual (non-empty) value."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (dict, list, tuple, set)):
+        return bool(value)
+    return True
+
+
+def _contains_secret_values(node: Any) -> bool:
+    """True when *node* holds a non-empty value under a secret-shaped key."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if _secret_bearing_key(str(key)) and _has_config_value(value):
+                return True
+            if _contains_secret_values(value):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        return any(_contains_secret_values(item) for item in node)
+    return False
+
 
 # Hard bounds on config parsing. ``yaml.safe_load`` prevents arbitrary object
 # construction, but it is still a recursive-descent parser over an unbounded
@@ -430,6 +522,56 @@ class ConfigLoader:
         # The config dict was just (re)built — any cached get() result is stale.
         self._invalidate_cache()
         self._mark_source_version()
+        self._harden_secret_file_permissions()
+
+    def _harden_secret_file_permissions(self) -> None:
+        """Tighten a secret-bearing config file to owner-only (0600).
+
+        Once environment interpolation and ``secretref:`` resolution have run,
+        the in-memory document holds real credentials (database/cache/S3
+        passwords, generated signing keys). The file on disk historically kept
+        the process umask (0644 under the common 022) or whatever mode an older
+        install created, so any local user could read those secrets -- the docs
+        already tell operators to keep the file at 0600, this enforces it.
+
+        Only a regular file that is group/other-accessible is touched, and only
+        when the document actually holds a secret-shaped value: a non-secret
+        config keeps its mode, since shared deployments may rely on group read.
+        The descriptor is opened ``O_NOFOLLOW`` so a symlink swapped in at the
+        path cannot redirect the chmod at another file.
+        """
+        if os.name == "nt" or not _contains_secret_values(self.config):
+            return
+        try:
+            fd = os.open(self.config_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            # Missing/unreadable file or a symlink at the path: the loader's
+            # own write path (atomic replace) never writes through either.
+            return
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return
+            mode = stat.S_IMODE(info.st_mode)
+            if not mode & 0o077:
+                return
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:  # pragma: no cover - POSIX has fchmod
+                os.chmod(self.config_path, 0o600)
+            logger.warning(
+                "Secret-bearing config file %s had mode %o; restricted to 0600",
+                self.config_path,
+                mode,
+            )
+        except OSError as exc:
+            logger.warning(
+                "Could not restrict secret-bearing config %s to 0600: %s",
+                self.config_path,
+                exc,
+            )
+        finally:
+            os.close(fd)
 
     def _deep_merge(
         self, base: Dict[str, Any], override: Dict[str, Any]
@@ -490,10 +632,16 @@ class ConfigLoader:
         parent = os.path.dirname(os.path.abspath(self.config_path))
         os.makedirs(parent, exist_ok=True)
         # A brand-new config uses the same umask-derived mode a plain
-        # open(path, "w") would have produced (mkstemp always creates 0600).
-        umask = os.umask(0)
-        os.umask(umask)
-        file_mode = 0o666 & ~umask
+        # open(path, "w") would have produced (mkstemp always creates 0600),
+        # unless it already carries secret-shaped values: a defaults document
+        # with credentials (or ${VAR} placeholders for them) must never be
+        # group/world-readable, not even for the instant before the first save.
+        if _contains_secret_values(self.default_config):
+            file_mode = 0o600
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            file_mode = 0o666 & ~umask
         temp_path: Optional[str] = None
         try:
             fd, temp_path = tempfile.mkstemp(
@@ -642,7 +790,10 @@ class ConfigLoader:
         config file is preserved (or a standard umask-derived mode is used
         for new files) to keep this write path consistent with
         ``_create_default_config`` and to avoid silently locking other
-        users/processes out of the config.
+        users/processes out of the config. Exception: when the document holds
+        secret-shaped values (resolved credentials, generated keys) the file
+        is forced to 0600 -- a world-readable copy of the deployment's
+        secrets is worse than a shared-reader convenience.
         """
         parent = os.path.dirname(self.config_path) or "."
         os.makedirs(parent, exist_ok=True)
@@ -655,6 +806,8 @@ class ConfigLoader:
             umask = os.umask(0)
             os.umask(umask)
             file_mode = 0o666 & ~umask
+        if _contains_secret_values(self.config):
+            file_mode = 0o600
         temp_path: Optional[str] = None
         try:
             fd, temp_path = tempfile.mkstemp(
