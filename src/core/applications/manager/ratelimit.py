@@ -80,7 +80,12 @@ class RatelimitMixin(ApplicationManagerProtocol):
             else:
                 tokens -= 1.0
             state["tokens"] = tokens
-            state["last_refill"] = now
+            # High-water mark: this bucket is SHARED across workers and each
+            # one stamps it with its own wall clock. A worker whose clock lags
+            # a peer's stamp must never rewind it -- the next request would
+            # re-accrue the same elapsed time and mint free tokens. Mirrors
+            # the core token-bucket backends (Valkey Lua / DatabaseStorage).
+            state["last_refill"] = max(now, last_refill)
             state["max_tokens"] = max_tokens
             state["refill_rate"] = refill_rate
 
@@ -162,13 +167,16 @@ class RatelimitMixin(ApplicationManagerProtocol):
 
         bucket = self._rate_limits[application_id]
 
-        elapsed_ms = now - bucket["last_refill"]
+        # A backwards wall-clock step must not subtract tokens or rewind the
+        # stamp: clamping the elapsed time keeps the refill non-negative and
+        # the high-water stamp stops the next call re-accruing the same time.
+        elapsed_ms = max(0, now - bucket["last_refill"])
         elapsed_sec = elapsed_ms / 1000.0
         bucket["tokens"] = min(
             bucket["max_tokens"],
             bucket["tokens"] + elapsed_sec * bucket["refill_rate"],
         )
-        bucket["last_refill"] = now
+        bucket["last_refill"] = max(now, bucket["last_refill"])
 
         if bucket["tokens"] < 1:
             retry_after = max(1, int((1 - bucket["tokens"]) / bucket["refill_rate"]))
