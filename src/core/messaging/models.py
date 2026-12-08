@@ -187,6 +187,12 @@ class UserMessageSettings:
     compact_messages_enabled: bool = True
 
 
+# Both settings objects live in the shared service cache, so a hit written by
+# a sibling worker has to come back as the dataclass its callers read
+# attributes from, not as the raw JSON dict.
+register_reconstructable_type(ContentFilter, UserMessageSettings)
+
+
 @dataclass
 class PinnedMessage:
     """Pinned message record."""
