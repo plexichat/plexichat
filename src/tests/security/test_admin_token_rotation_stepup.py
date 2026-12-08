@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -181,6 +182,62 @@ class TestTokenRotationStepUp:
             _resp, exc, _rotate = _call_rotate(SECRET)
         assert exc is not None
         assert SECRET not in str(exc.detail)
+
+    def test_successful_step_up_refunds_the_account_budget(self):
+        # A correct confirmation proves possession of the credential, so the
+        # slot it consumed must be refunded -- otherwise an operator doing
+        # several distinct confirmations in one session gets throttled out.
+        with _gate() as (_db, _budget, _verify), patch(
+            "src.core.database.reset_rate_limit"
+        ) as reset:
+            _response, exc, rotate = _call_rotate(SECRET)
+        assert exc is None
+        rotate.assert_called_once()
+        reset.assert_called_once_with(f"admin_login_account:{ADMIN_ID}")
+
+    def test_failed_step_up_does_not_refund_the_account_budget(self):
+        # Wrong guesses must stay counted: refunding them would defeat the
+        # account-scoped guessing budget entirely.
+        with _gate(password_result=(False, None, "Incorrect current password")) as (
+            _db,
+            _budget,
+            _verify,
+        ), patch("src.core.database.reset_rate_limit") as reset:
+            _response, exc, rotate = _call_rotate(SECRET)
+        assert exc is not None and exc.status_code == 401
+        rotate.assert_not_called()
+        reset.assert_not_called()
+
+    def test_budget_refund_failure_does_not_block_the_mutation(self):
+        # The refund is best effort: a briefly unavailable counter store must
+        # not turn a correctly confirmed rotation into a failure.
+        with _gate() as (_db, _budget, _verify), patch(
+            "src.core.database.reset_rate_limit",
+            side_effect=RuntimeError("counter store down"),
+        ):
+            _response, exc, rotate = _call_rotate(SECRET)
+        assert exc is None
+        rotate.assert_called_once()
+
+
+class TestStepUpConfirmationShape:
+    """Only a non-empty string can be a password confirmation."""
+
+    @pytest.mark.parametrize("confirmation", ["", 0, 1, b"secret", ["secret"], {}])
+    def test_non_string_or_empty_confirmation_is_refused_before_verifying(
+        self, confirmation
+    ):
+        from src.api.routes.admin import security as security_routes
+
+        with _gate() as (_db, budget, verify):
+            with pytest.raises(HTTPException) as exc:
+                security_routes._require_admin_reauth(ADMIN_ID, confirmation)
+        assert exc.value.status_code == 401
+        assert (
+            exc.value.detail["error"]["message"] == "Step-up authentication required"
+        )
+        budget.assert_not_called()
+        verify.assert_not_called()
 
 
 def _build_create_request() -> Request:

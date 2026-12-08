@@ -382,6 +382,93 @@ class TestAdminApprovalExpiry:
         assert exc.value.status_code == 400
 
 
+class TestRequireAdminPermission:
+    """The combined authentication + scope gate every admin route funnels through."""
+
+    def test_unauthenticated_is_rejected_before_touching_the_database(self):
+        from src.api.routes.admin import utils as admin_utils
+
+        request = _build_request("/roles")
+        with (
+            patch.object(
+                admin_utils,
+                "get_admin_from_token",
+                side_effect=HTTPException(status_code=401, detail="no token"),
+            ),
+            patch("src.api.get_db") as get_db,
+        ):
+            with pytest.raises(HTTPException) as exc:
+                admin_utils.require_admin_permission(request, "admin.roles")
+        assert exc.value.status_code == 401
+        # Authentication fails before the scope lookup, so no DB handle is read.
+        get_db.assert_not_called()
+
+    def test_missing_scope_is_a_uniform_403(self):
+        from src.api.routes.admin import utils as admin_utils
+
+        request = _build_request("/roles")
+        with (
+            patch.object(admin_utils, "get_admin_from_token", return_value=7),
+            patch("src.api.get_db", return_value=object()),
+            patch(
+                "src.core.admin.permissions.check_admin_permission",
+                return_value=False,
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                admin_utils.require_admin_permission(request, "admin.roles")
+        assert exc.value.status_code == 403
+        assert exc.value.detail == {
+            "error": {"code": 403, "message": "Insufficient permissions"}
+        }
+
+    def test_database_unavailable_is_500(self):
+        from src.api.routes.admin import utils as admin_utils
+
+        request = _build_request("/roles")
+        with (
+            patch.object(admin_utils, "get_admin_from_token", return_value=7),
+            patch("src.api.get_db", return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                admin_utils.require_admin_permission(request, "admin.roles")
+        assert exc.value.status_code == 500
+
+    def test_granted_scope_returns_the_admin_id_for_exactly_that_scope(self):
+        from src.api.routes.admin import utils as admin_utils
+
+        request = _build_request("/roles")
+        db = object()
+        with (
+            patch.object(admin_utils, "get_admin_from_token", return_value=7),
+            patch("src.api.get_db", return_value=db),
+            patch(
+                "src.core.admin.permissions.check_admin_permission",
+                return_value=True,
+            ) as check,
+        ):
+            assert admin_utils.require_admin_permission(request, "admin.roles") == 7
+        check.assert_called_once_with(7, "admin.roles", db)
+
+    def test_sibling_scope_does_not_satisfy_the_gate(self):
+        # Holding admin.read (or any other admin.* leaf) must not pass the
+        # admin.roles gate: authorization is per requested scope, not per family.
+        from src.api.routes.admin import utils as admin_utils
+
+        request = _build_request("/roles")
+        with (
+            patch.object(admin_utils, "get_admin_from_token", return_value=7),
+            patch("src.api.get_db", return_value=object()),
+            patch(
+                "src.core.admin.permissions.check_admin_permission",
+                side_effect=lambda _id, scope, _db: scope == "admin.read",
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                admin_utils.require_admin_permission(request, "admin.roles")
+        assert exc.value.status_code == 403
+
+
 class TestSelfTestHardening:
     """[S1] Self-test signals alone never grant admin access."""
 
