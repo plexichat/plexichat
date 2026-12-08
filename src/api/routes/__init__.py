@@ -20,6 +20,20 @@ def __getattr__(name: str):
         from .features import feature_expansion_router
 
         return feature_expansion_router
+    if name == "stash_router":
+        # The compat surface: ``create_api_router`` imports the routers inside
+        # the function now, so the module-level alias callers (and the package
+        # test that proves the registered router is the stash one) resolve it
+        # here, once, and cache the identity.
+        from .suite.stash import router as stash_router
+
+        globals()[name] = stash_router
+        return stash_router
+    if name == "sum_router":
+        from .suite.sum import router as sum_router
+
+        globals()[name] = sum_router
+        return sum_router
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
