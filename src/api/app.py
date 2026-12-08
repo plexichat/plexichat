@@ -21,21 +21,63 @@ from .routes.docs import get_docs_config
 from .routes.docs.openapi import render_redoc_page, render_swagger_ui_page
 
 
-class _BodyTooLarge(Exception):
-    """Raised by the MaxBodySize inner receive wrapper when the cap is hit."""
+class _BodyTooLarge(HTTPException):
+    """Raised by the MaxBodySize inner receive wrapper when the cap is hit.
+
+    Subclasses ``HTTPException`` so FastAPI's body-parsing layer re-raises it
+    instead of collapsing it into its generic 400 "error parsing the body":
+    when the wrapped ``receive`` trips inside ``request.form()`` or
+    ``request.json()``, ``HTTPException`` is the only exception that layer
+    preserves. The canonical 413 envelope is restored by
+    :func:`_body_too_large_response` on the middleware read path and by the
+    ``_BodyTooLarge`` exception handler on the route read path.
+    """
 
     def __init__(self, cap: int):
-        super().__init__(f"request body exceeded {cap} bytes")
+        super().__init__(
+            status_code=413,
+            detail={
+                "error": {
+                    "code": 413,
+                    "message": "Request body too large",
+                    "max_bytes": cap,
+                }
+            },
+        )
         self.cap = cap
 
 
-# Register a JSON 413 mapping so any code path that escapes the
-# middleware (downstream body reader, async generator, etc.) still
-# surfaces a clean 413 rather than a 500.
-# The exception handler is wired up via FastAPI below once
-# ``app`` exists. This module-level sentinel is here so the
-# import-order is deterministic for unit tests.
-_BODY_TOO_LARGE_HANDLER_REGISTERED = False
+def _body_too_large_response(cap: int) -> APIJSONResponse:
+    """The single 413 envelope for every path the streaming body cap aborts."""
+    return APIJSONResponse(
+        content={
+            "error": {
+                "code": 413,
+                "message": "Request body too large",
+                "max_bytes": cap,
+            }
+        },
+        status_code=413,
+    )
+
+
+def _only_body_too_large(exc: BaseException) -> bool:
+    """Whether *exc* is ``_BodyTooLarge``, possibly wrapped in groups.
+
+    ``BaseHTTPMiddleware`` runs the downstream app in an anyio task group, so
+    an exception raised from the wrapped ``receive`` reaches ``dispatch`` as
+    one or more nested ``ExceptionGroup``s, never as the bare exception. A
+    group that also carries an unrelated failure is not an oversized body and
+    must surface as the error it is. Groups are recognised by their
+    ``exceptions`` tuple: the runtime is Python 3.14 but the repo's ruff target
+    does not declare it, so naming ``BaseExceptionGroup`` trips F821.
+    """
+    if isinstance(exc, _BodyTooLarge):
+        return True
+    children = getattr(exc, "exceptions", None)
+    if isinstance(children, tuple) and children:
+        return all(_only_body_too_large(child) for child in children)
+    return False
 
 
 async def _start_async_valkey() -> None:
@@ -504,30 +546,37 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             original_receive = request.receive
 
             bytes_seen = {"n": 0}
+            cap_tripped = {"hit": False}
 
             async def _bounded_receive():
                 msg = await original_receive()
                 if msg.get("type") == "http.request":
                     chunk_len = len(msg.get("body", b"") or b"")
                     if bytes_seen["n"] + chunk_len > effective_cap:
+                        cap_tripped["hit"] = True
                         raise _BodyTooLarge(effective_cap)
                     bytes_seen["n"] += chunk_len
                 return msg
 
             object.__setattr__(request, "_receive", _bounded_receive)
             try:
-                return await call_next(request)
+                response = await call_next(request)
             except _BodyTooLarge:
-                return APIJSONResponse(
-                    content={
-                        "error": {
-                            "code": 413,
-                            "message": "Request body too large",
-                            "max_bytes": effective_cap,
-                        }
-                    },
-                    status_code=413,
-                )
+                return _body_too_large_response(effective_cap)
+            except Exception as exc:
+                # BaseHTTPMiddleware wraps downstream errors in task-group
+                # ExceptionGroups, so the bare except above never sees the
+                # cap trip from an inner reader (JSONDepthGuard, form parser).
+                if _only_body_too_large(exc):
+                    return _body_too_large_response(effective_cap)
+                raise
+            if cap_tripped["hit"]:
+                # A downstream parser swallowed the abort and answered anyway
+                # (FastAPI maps any non-HTTPException from body parsing to a
+                # generic 400). The body was truncated at the cap, so that
+                # answer can never be trusted: report the cap instead.
+                return _body_too_large_response(effective_cap)
+            return response
 
     # SECURITY: reject pathologically nested JSON *before* any decoder runs.
     # Registered BEFORE MaxBodySizeMiddleware, so executed AFTER it: the raw
@@ -710,6 +759,16 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     app.add_middleware(RequestStateMiddleware)
 
     setup_exception_handlers(app)
+
+    # The streaming body cap raises ``_BodyTooLarge`` from inside the wrapped
+    # receive. When that happens while FastAPI parses a form or JSON body, the
+    # exception travels through the router; map it back to the canonical 413
+    # envelope instead of the generic HTTPException detail shape.
+    @app.exception_handler(_BodyTooLarge)
+    async def _body_too_large_handler(
+        _request: Request, exc: _BodyTooLarge
+    ) -> APIJSONResponse:
+        return _body_too_large_response(exc.cap)
 
     # Quota failures must surface as an actionable 413 everywhere, including
     # upload routes (avatars/emoji/stickers/sounds) that only catch their own
