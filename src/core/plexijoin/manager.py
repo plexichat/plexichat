@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -190,6 +191,72 @@ def _pinned_target(
         return pinned_request_target(url, hostname, resolved_ip)
     except ValueError as exc:
         raise RemoteURLBlockedError(f"remote_url blocked: {exc}") from exc
+
+
+# One connection-pooled AsyncClient per event loop, shared by every outbound
+# federation call. Each call used to build (and tear down) its own client:
+# constructing an ``httpx.AsyncClient`` alone builds an SSL context and loads
+# the CA bundle (~30 ms in the reference environment), and every request then
+# paid a fresh TCP + TLS handshake to the peer only to discard the warm
+# connection. ``AsyncClient`` is safe for concurrent use on its loop, so reuse
+# it. The pool is bound to the loop that created it (asyncio primitives are not
+# thread-safe), so the cache is keyed by the running loop and
+# ``_get_http_client`` never hands a caller a client from another loop.
+_PLEXIJOIN_HTTP_CLIENT: Any = None
+_PLEXIJOIN_HTTP_CLIENT_LOOP: Any = None
+_PLEXIJOIN_HTTP_CLIENT_LOCK = threading.Lock()
+_PLEXIJOIN_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
+
+
+def get_plexijoin_transport_stats() -> Dict[str, int]:
+    """Counters for the shared PlexiJoin transport client (monitoring/tests)."""
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        return dict(_PLEXIJOIN_TRANSPORT_STATS)
+
+
+def _reset_plexijoin_http_client() -> None:
+    """Drop the cached client. Tests use this when swapping in a fake httpx."""
+    global _PLEXIJOIN_HTTP_CLIENT, _PLEXIJOIN_HTTP_CLIENT_LOOP
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_HTTP_CLIENT = None
+        _PLEXIJOIN_HTTP_CLIENT_LOOP = None
+
+
+def _get_http_client() -> Any:
+    """Return the pooled federation client bound to the running event loop."""
+    import asyncio
+
+    import httpx
+
+    global _PLEXIJOIN_HTTP_CLIENT, _PLEXIJOIN_HTTP_CLIENT_LOOP
+    loop = asyncio.get_running_loop()
+    client = _PLEXIJOIN_HTTP_CLIENT
+    if (
+        client is not None
+        and _PLEXIJOIN_HTTP_CLIENT_LOOP is loop
+        and not client.is_closed
+    ):
+        return client
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        if (
+            _PLEXIJOIN_HTTP_CLIENT is None
+            or _PLEXIJOIN_HTTP_CLIENT_LOOP is not loop
+            or _PLEXIJOIN_HTTP_CLIENT.is_closed
+        ):
+            _PLEXIJOIN_HTTP_CLIENT = httpx.AsyncClient(
+                timeout=10.0,
+                trust_env=False,
+                verify=_tls_verify(),
+                follow_redirects=False,
+            )
+            _PLEXIJOIN_HTTP_CLIENT_LOOP = loop
+            _PLEXIJOIN_TRANSPORT_STATS["client_constructions"] += 1
+        return _PLEXIJOIN_HTTP_CLIENT
+
+
+def _count_http_send() -> None:
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_TRANSPORT_STATS["sends"] += 1
 
 
 class PlexiJoinManager:
@@ -564,8 +631,6 @@ class PlexiJoinManager:
         The stored remote_url is SSRF-validated (https + public IP) before
         any outbound request is made.
         """
-        import httpx
-
         connection = self.get_connection(connection_id)
         if not connection:
             return {"success": False, "error": "Connection not found"}
@@ -581,28 +646,24 @@ class PlexiJoinManager:
             return {"success": False, "error": str(e)}
 
         try:
-            async with httpx.AsyncClient(
-                timeout=10.0,
-                trust_env=False,
-                verify=_tls_verify(),
-                follow_redirects=False,
-            ) as client:
-                # Connect to the address the validator approved, not the
-                # hostname: a rebinding remote must not be able to answer with
-                # a different (internal) address for the actual request.
-                response = await client.get(
-                    request_url, headers=pin_headers, extensions=extensions
-                )
-                is_reachable = response.status_code == 200
+            client = _get_http_client()
+            # Connect to the address the validator approved, not the
+            # hostname: a rebinding remote must not be able to answer with
+            # a different (internal) address for the actual request.
+            response = await client.get(
+                request_url, headers=pin_headers, extensions=extensions
+            )
+            _count_http_send()
+            is_reachable = response.status_code == 200
 
-                if is_reachable and connection["status"] in ("pending", "broken"):
-                    self.activate_connection(connection_id)
+            if is_reachable and connection["status"] in ("pending", "broken"):
+                self.activate_connection(connection_id)
 
-                return {
-                    "success": is_reachable,
-                    "status_code": response.status_code,
-                    "remote_status": response.json() if is_reachable else None,
-                }
+            return {
+                "success": is_reachable,
+                "status_code": response.status_code,
+                "remote_status": response.json() if is_reachable else None,
+            }
         except Exception as e:
             if connection["status"] == "active":
                 self.db.execute(
@@ -1015,8 +1076,6 @@ class PlexiJoinManager:
         Returns ``{"success": True, "status_code": ...}`` on a 2xx response,
         ``{"success": False, "error": ...}`` otherwise.
         """
-        import httpx
-
         hostname, resolved_ip = resolve_remote_target(remote_url)
         request_url, pin_headers, extensions = _pinned_target(
             remote_url.rstrip("/") + path, hostname, resolved_ip
@@ -1045,18 +1104,14 @@ class PlexiJoinManager:
             shared_key, body, timestamp, nonce
         )
         try:
-            async with httpx.AsyncClient(
-                timeout=10.0,
-                trust_env=False,
-                verify=_tls_verify(),
-                follow_redirects=False,
-            ) as client:
-                response = await client.post(
-                    request_url,
-                    content=body,
-                    headers=headers,
-                    extensions=extensions,
-                )
+            client = _get_http_client()
+            response = await client.post(
+                request_url,
+                content=body,
+                headers=headers,
+                extensions=extensions,
+            )
+            _count_http_send()
             ok = 200 <= response.status_code < 300
             return {
                 "success": ok,
