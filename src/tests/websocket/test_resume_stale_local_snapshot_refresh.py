@@ -172,3 +172,54 @@ def test_resume_uses_fresh_shared_record_when_local_copy_timed_out(monkeypatch):
     assert resumed is not None
     assert resumed.shared_version == 3  # v2 read back, then published as v3
     assert [event.get("t") for event in mgr.get_replay_events(SID, 4)] == ["BASE"]
+
+
+def test_merge_dedupes_local_frames_already_in_shared_snapshot(monkeypatch):
+    """Overlapping local frames are not appended twice to the replay buffer.
+
+    The shared snapshot is authoritative up to its high-water mark. A local
+    copy can hold frames at or below that mark (recorded before a sibling's
+    write won) plus genuinely newer ones; only the newer ones may be appended,
+    or RESUME would replay the same sequence number twice.
+    """
+    client = _CasClient()
+    mgr = _wire(monkeypatch, client)
+    _seed(
+        client,
+        mgr,
+        version=1,
+        sequence=3,
+        events=[
+            {"s": 1, "t": "BASE"},
+            {"s": 2, "t": "BASE"},
+            {"s": 3, "t": "BASE"},
+        ],
+    )
+
+    local = mgr.get_session(SID)
+    assert local is not None
+    local.add_replay_event({"s": 4, "t": "LOCAL-DUP"})
+    local.add_replay_event({"s": 5, "t": "LOCAL-NEW"})
+    local.sequence = 5
+
+    sibling = mgr._load_shared_session(SID)  # hydrates v1
+    assert sibling is not None
+    sibling.add_replay_event({"s": 4, "t": "SIBLING"})
+    sibling.sequence = 4
+    mgr._persist_session(sibling)  # ... and publishes v2
+    assert sibling.shared_version == 2
+
+    conn = _connection(mgr)
+    mgr.add_connection(conn)
+    resumed = mgr.resume_session(conn, SID, 0)
+    assert resumed is not None
+
+    events = mgr.get_replay_events(SID, 0)
+    sequences = [event["s"] for event in events]
+    assert sequences == [1, 2, 3, 4, 5]
+    assert len(sequences) == len(set(sequences))
+    # The shared copy wins for the overlapping sequence; the newer local
+    # frame is preserved.
+    by_sequence = {event["s"]: event["t"] for event in events}
+    assert by_sequence[4] == "SIBLING"
+    assert by_sequence[5] == "LOCAL-NEW"

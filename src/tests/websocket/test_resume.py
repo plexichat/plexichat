@@ -57,6 +57,51 @@ class TestResumeHandler:
         assert conn2.is_authenticated is True
 
     @pytest.mark.asyncio
+    async def test_resume_response_shape_matches_replay_ceiling(
+        self, opcode_handler, session_manager, mock_websocket
+    ):
+        """RESUMED is ``{t, s, d}`` with the session high-water mark.
+
+        The ``s`` the client receives is the same mark that bounds the replay
+        window, so a frame at or below it is never sent live *and* replayed.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        session = session_manager.create_session(conn1, user_id=12345, intents=513)
+        for seq in (1, 2):
+            session_manager.record_event(
+                session.session_id,
+                {"op": 0, "t": "TEST", "s": seq, "d": {"seq": seq}},
+            )
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {
+                "token": "test_token",
+                "session_id": session.session_id,
+                "seq": 0,
+            },
+        )
+
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data == {"t": "RESUMED", "s": 2, "d": {}}
+        assert close_code is None
+        assert conn2.resume_replay_ceiling == 2
+        assert conn2.sequence == 2
+
+    @pytest.mark.asyncio
     async def test_resume_invalid_session_id(self, opcode_handler, connection):
         """Test resume with invalid session ID."""
         resume_payload = {
