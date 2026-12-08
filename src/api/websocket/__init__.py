@@ -453,14 +453,33 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     # fanned out after a newer revision of the same resource was applied on
     # this node. Security revocations are exempt (see the helper above), and
     # envelopes without a usable stamp keep legacy mixed-version behaviour.
+    #
+    # The guard is applied PER RECIPIENT: this worker receives every event on
+    # the shared bus, including events for users with no socket here, so a
+    # single resource-wide watermark would let one recipient's newer delivery
+    # drop another recipient's older (but never-seen) one. ``filter_stale``
+    # returns only the recipients that are not stale for their own stream.
     order_key = _cross_worker_order_key(event_type, event_data)
-    if order_key is not None and _cross_worker_dedupe.is_stale(
-        order_key, payload.get("ts")
-    ):
-        logger.debug(
-            "Cross-worker: dropping stale delivery %s for %s", event_id, order_key
-        )
-        return
+    if order_key is not None:
+        filter_stale = getattr(_cross_worker_dedupe, "filter_stale", None)
+        if callable(filter_stale):
+            fresh_recipients = filter_stale(order_key, payload.get("ts"), user_ids)
+            if len(fresh_recipients) != len(user_ids):
+                logger.debug(
+                    "Cross-worker: dropping stale delivery %s for %s (%d/%d recipients)",
+                    event_id,
+                    order_key,
+                    len(user_ids) - len(fresh_recipients),
+                    len(user_ids),
+                )
+                if not fresh_recipients:
+                    return
+                user_ids = fresh_recipients
+        elif _cross_worker_dedupe.is_stale(order_key, payload.get("ts")):
+            logger.debug(
+                "Cross-worker: dropping stale delivery %s for %s", event_id, order_key
+            )
+            return
 
     # The publisher carries the authoritative routing scope in its own
     # envelope field because ``d`` is not required to duplicate it. Pass it

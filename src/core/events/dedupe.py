@@ -47,6 +47,27 @@ MAX_COUNTER = (1 << 32) - 1
 #: ``bool`` subclasses ``int``; values outside this range are legacy/unordered.
 MAX_ORDER_VALUE = (1 << 63) - 1
 
+#: Watermark token used by the legacy resource-wide :meth:`CrossWorkerDedupe.
+#: is_stale` entry point. Per-recipient deliveries use the recipient id itself,
+#: so this token can never collide with a real audience member.
+_LEGACY_ORDER_TOKEN = object()
+
+
+def _order_recipient_token(recipient: object) -> object:
+    """Stable, bounded identity token for one audience member.
+
+    Envelope audiences are schema-checked scalars (``str``/``int``), but keep
+    this total: a malformed value must not raise on the receive path, and an
+    unbounded string must not become part of a retained watermark key. All
+    unidentifiable values share ``None`` so their ordering is still guarded
+    collectively.
+    """
+    if type(recipient) is int:
+        return recipient
+    if isinstance(recipient, str):
+        return recipient[:64]
+    return None
+
 
 class CrossWorkerDedupe:
     """Thread-safe, bounded, TTL-expiring dedupe set of event ids.
@@ -118,6 +139,29 @@ class CrossWorkerDedupe:
             self._store(key)
             return False
 
+    @staticmethod
+    def _is_ordered_version(version: object) -> bool:
+        """Whether ``version`` can participate in monotonic ordering."""
+        if isinstance(version, bool) or not isinstance(version, int):
+            return False
+        return 0 <= version <= MAX_ORDER_VALUE
+
+    def _record_stale_drop_locked(self) -> None:
+        """Bump the stale-drop counter with a hard ceiling. Lock held."""
+        if self._stale_drops >= self._max_counter:
+            self._stale_drops_saturated = True
+        else:
+            self._stale_drops += 1
+
+    def _record_watermark_locked(self, key: str, token: object, version: int) -> None:
+        """Store one watermark entry and enforce the hard size bound. Lock held."""
+        entry = (key, token)
+        if entry in self._watermarks:
+            del self._watermarks[entry]
+        self._watermarks[entry] = version
+        while len(self._watermarks) > self._max_entries:
+            self._watermarks.popitem(last=False)
+
     def is_stale(self, key: str, version: object) -> bool:
         """True when ``version`` predates the newest delivery for ``key``.
 
@@ -128,6 +172,11 @@ class CrossWorkerDedupe:
         re-add) must not overwrite newer state on this node, so the receiver
         drops it before fan-out.
 
+        This is the legacy resource-wide entry point: it compares against the
+        newest delivery for ``key`` across every recipient and records its own
+        watermark under a dedicated token. The gateway receive path uses
+        :meth:`filter_stale` instead, which tracks ordering per recipient.
+
         Missing, non-integer, boolean or out-of-range versions are treated as
         unordered legacy envelopes and are allowed through (duplicate-by-id
         suppression still applies). That keeps mixed-version workers working
@@ -135,29 +184,64 @@ class CrossWorkerDedupe:
         The watermark registry is FIFO-bounded by ``max_entries``, so it cannot
         become an unbounded retained-resource map.
         """
-        if not key or isinstance(version, bool) or not isinstance(version, int):
+        if not key or not self._is_ordered_version(version):
             return False
-        if version < 0 or version > MAX_ORDER_VALUE:
-            return False
+        assert isinstance(version, int)
         with self._lock:
-            previous = self._watermarks.get(key)
-            if previous is not None and version < previous:
-                if self._stale_drops >= self._max_counter:
-                    self._stale_drops_saturated = True
-                else:
-                    self._stale_drops += 1
+            newest = None
+            for (stored_key, _token), stored_version in self._watermarks.items():
+                if stored_key == key and (newest is None or stored_version > newest):
+                    newest = stored_version
+            if newest is not None and version < newest:
+                self._record_stale_drop_locked()
                 return True
-            if key in self._watermarks:
-                del self._watermarks[key]
-            self._watermarks[key] = version
-            while len(self._watermarks) > self._max_entries:
-                self._watermarks.popitem(last=False)
+            self._record_watermark_locked(key, _LEGACY_ORDER_TOKEN, version)
             return False
 
-    def watermark(self, key: str) -> Optional[int]:
-        """Current monotonic watermark for ``key`` (tests/observability)."""
+    def filter_stale(self, key: str, version: object, recipients: object) -> list:
+        """Drop only the recipients that already received a newer ``version``.
+
+        The ordering guard used to keep ONE watermark per resource for the
+        whole worker. Every cross-worker event is broadcast to all workers,
+        so that watermark advanced even for recipients with no connection
+        here -- and a later, legitimately older delivery for a *different*
+        recipient was then dropped as stale even though that recipient had
+        never seen the newer event (delayed/queued publication, or wall-clock
+        skew between workers). Keep the watermark per ``(resource, recipient)``
+        so an event can only be ordered away for a principal that actually
+        received something newer. The registry stays hard-bounded by
+        ``max_entries``; eviction only forgets ordering history, which is the
+        pre-existing best-effort contract.
+
+        Returns the recipients that are not stale, in their original order.
+        Missing, non-integer, boolean or out-of-range versions are unordered
+        legacy envelopes and keep every recipient.
+        """
+        recipient_list = list(recipients) if recipients is not None else []
+        if not key or not self._is_ordered_version(version):
+            return recipient_list
+        assert isinstance(version, int)
+        kept: list = []
         with self._lock:
-            return self._watermarks.get(key)
+            for recipient in recipient_list:
+                token = _order_recipient_token(recipient)
+                entry = (key, token)
+                previous = self._watermarks.get(entry)
+                if previous is not None and version < previous:
+                    self._record_stale_drop_locked()
+                    continue
+                self._record_watermark_locked(key, token, version)
+                kept.append(recipient)
+        return kept
+
+    def watermark(self, key: str) -> Optional[int]:
+        """Newest monotonic watermark for ``key`` across all recipients."""
+        with self._lock:
+            newest = None
+            for (stored_key, _token), version in self._watermarks.items():
+                if stored_key == key and (newest is None or version > newest):
+                    newest = version
+            return newest
 
     def _key(self, event_id: str) -> str:
         """Epoch-scoped storage key for ``event_id``. Lock held by callers."""
