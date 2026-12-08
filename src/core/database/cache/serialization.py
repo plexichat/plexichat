@@ -8,7 +8,9 @@ for the cache module.
 import json
 import hashlib
 import dataclasses
+import types
 import typing
+import collections.abc
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple
 
@@ -282,6 +284,24 @@ def ensure_serializable(obj: Any) -> Any:
 # dataclasses (never by user input).
 _enum_fields_cache: Dict[type, Dict[str, type]] = {}
 
+# Both the enum map and the reconstruction plan are derived from the same
+# resolved annotations. Keep one hint cache so a class's hints are resolved at
+# most once no matter how many consumers ask for them.
+_resolved_hints_cache: Dict[type, Dict[str, Any]] = {}
+
+
+def _resolved_hints_for_type(cls: type) -> Dict[str, Any]:
+    """Return ``get_type_hints(cls)`` memoized per class (``{}`` on failure)."""
+    cached = _resolved_hints_cache.get(cls)
+    if cached is not None:
+        return cached
+    try:
+        hints = typing.get_type_hints(cls)
+    except Exception:
+        hints = {}
+    _resolved_hints_cache[cls] = hints
+    return hints
+
 
 def _enum_fields_for_type(cls: type) -> Dict[str, type]:
     """Return ``{field_name: enum_class}`` for a dataclass, computed once.
@@ -297,24 +317,23 @@ def _enum_fields_for_type(cls: type) -> Dict[str, type]:
         return cached
 
     enum_fields: Dict[str, type] = {}
-    try:
-        hints = typing.get_type_hints(cls)
-        for field in dataclasses.fields(cls):
-            ftype = hints.get(field.name)
-            # Unwrap Optional[Enum]/Union[..., None]
-            for candidate in typing.get_args(ftype) or (ftype,):
-                if isinstance(candidate, type) and issubclass(candidate, Enum):
-                    enum_fields[field.name] = candidate
-                    break
-    except Exception:
-        enum_fields = {}
+    hints = _resolved_hints_for_type(cls)
+    for field in dataclasses.fields(cls):
+        ftype = hints.get(field.name)
+        # Unwrap Optional[Enum]/Union[..., None]
+        for candidate in typing.get_args(ftype) or (ftype,):
+            if isinstance(candidate, type) and issubclass(candidate, Enum):
+                enum_fields[field.name] = candidate
+                break
     _enum_fields_cache[cls] = enum_fields
     return enum_fields
 
 
 def reset_type_hints_cache_internal() -> None:
-    """Test helper: drop memoized enum-field metadata."""
+    """Test helper: drop memoized type metadata (enum fields, hints, plans)."""
     _enum_fields_cache.clear()
+    _resolved_hints_cache.clear()
+    _reconstruction_plans.clear()
 
 
 def _coerce_dataclass_enum_fields(cls: type, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -348,27 +367,163 @@ def _coerce_dataclass_enum_fields(cls: type, params: Dict[str, Any]) -> Dict[str
     return params
 
 
+# ---------------------------------------------------------------------------
+# Reconstruction plan
+#
+# ``reconstruct_object`` runs on every cache hit. For a cached dataclass it
+# used to walk EVERY field and every element of every container recursively,
+# calling back into itself just to hand scalars straight back. A resolved type
+# hint already tells us which fields can hold a tagged object at all:
+#
+#   * a scalar/Enum field can never contain one -> pass the value through
+#     (Enum fields are coerced separately);
+#   * a mapping/sequence whose value/item type is scalar can only hold leaves
+#     -> the container itself is copied (the fresh-container contract) with no
+#     per-element call;
+#   * anything else (nested dataclass, ``Any``, unparameterised/unknown
+#     container) keeps the full recursive walk.
+#
+# The plan is derived once per class from the same trusted, process-local
+# annotation metadata the enum cache already uses, and is bounded by the
+# finite set of cached model types. A hint that cannot be resolved degrades
+# to the recursive strategy (never to a skip), so an exotic class keeps the
+# old behaviour.
+_PASS = 0
+_COPY_DICT = 1
+_COPY_LIST = 2
+_RECURSE = 3
+
+_SCALAR_HINTS = (str, int, bool, float, bytes, type(None))
+_CONTAINER_TYPES = (dict, list)
+
+_reconstruction_plans: Dict[type, Tuple[Tuple[str, int], ...]] = {}
+
+
+def _is_scalar_hint(hint: Any) -> bool:
+    if hint in _SCALAR_HINTS:
+        return True
+    return isinstance(hint, type) and issubclass(hint, Enum)
+
+
+def _unwrap_optional(hint: Any) -> Any:
+    """Unwrap ``Optional[X]`` / ``X | None`` to ``X`` (only union hints)."""
+    origin = typing.get_origin(hint)
+    if origin is typing.Union or origin is types.UnionType:
+        args = [arg for arg in typing.get_args(hint) if arg is not type(None)]
+        if len(args) == 1:
+            return args[0]
+    return hint
+
+
+def _field_strategy(hint: Any) -> int:
+    """Classify one dataclass field annotation (conservative on unknowns)."""
+    hint = _unwrap_optional(hint)
+    origin = typing.get_origin(hint)
+    args = typing.get_args(hint)
+    if origin is dict or origin is collections.abc.Mapping:
+        value_hint = _unwrap_optional(args[1]) if len(args) == 2 else None
+        if value_hint is not None and _is_scalar_hint(value_hint):
+            return _COPY_DICT
+        return _RECURSE
+    if origin in (list, set, frozenset, tuple):
+        item_hint = _unwrap_optional(args[0]) if args else None
+        if item_hint is not None and _is_scalar_hint(item_hint):
+            return _COPY_LIST
+        return _RECURSE
+    if _is_scalar_hint(hint):
+        return _PASS
+    return _RECURSE
+
+
+def _reconstruction_plan(cls: type) -> Tuple[Tuple[str, int], ...]:
+    """Return the actionable ``(field, strategy)`` entries for ``cls`` once.
+
+    Only fields that need work are kept: ``_PASS`` fields are left in the
+    copied parameter dict untouched, so the hot loop stays proportional to the
+    fields that actually hold containers instead of the full field list.
+    """
+    plan = _reconstruction_plans.get(cls)
+    if plan is not None:
+        return plan
+    hints = _resolved_hints_for_type(cls)
+    entries = []
+    for field in dataclasses.fields(cls):
+        # A field with no resolved hint keeps the recursive walk: an unknown
+        # annotation must never be treated as a scalar.
+        hint = hints.get(field.name)
+        strategy = _RECURSE if hint is None else _field_strategy(hint)
+        if strategy != _PASS:
+            entries.append((field.name, strategy))
+    plan = tuple(entries)
+    _reconstruction_plans[cls] = plan
+    return plan
+
+
+def _apply_reconstruction_plan(cls: type, params: Dict[str, Any]) -> None:
+    """Reconstruct only the container fields of ``params`` in place."""
+    for name, strategy in _reconstruction_plan(cls):
+        value = params.get(name)
+        if value is None:
+            continue
+        if strategy == _RECURSE:
+            if isinstance(value, (dict, list)):
+                params[name] = reconstruct_object(value)
+        elif strategy == _COPY_DICT:
+            # The annotation says every value is a leaf; copy the mapping so
+            # callers still get a fresh container but skip a call per entry.
+            # A value that does not match the hint keeps the generic walk.
+            params[name] = (
+                value.copy() if isinstance(value, dict) else reconstruct_object(value)
+            )
+        elif strategy == _COPY_LIST:
+            params[name] = (
+                value.copy() if isinstance(value, list) else reconstruct_object(value)
+            )
+
+
+def _may_hold_containers(values: Any) -> bool:
+    """Whether any value may be a dict/list (subclasses included).
+
+    ``set(map(type, ...))`` collapses a whole container to its handful of
+    DISTINCT types in C, so ``issubclass`` runs once per type instead of one
+    ``isinstance`` per element -- the per-element walk was the dominant cost
+    of a cache hit on a permission map.
+    """
+    kinds = set(map(type, values))
+    return any(issubclass(kind, _CONTAINER_TYPES) for kind in kinds)
+
+
 def reconstruct_object(data: Any) -> Any:
     """Recursively reconstruct objects from dictionaries using __type__ hints."""
     if isinstance(data, list):
+        # A list whose items can never be containers needs no recursion; the
+        # copy keeps the fresh-container contract.
+        if not _may_hold_containers(data):
+            return list(data)
         return [reconstruct_object(item) for item in data]
 
     if isinstance(data, dict):
         if "__type__" in data:
             type_name = data["__type__"]
-            cls = get_type_from_name(type_name)
+            # Hot path: register_reconstructable_type primes the registry, so
+            # a plain lookup resolves an already-registered type without the
+            # allowlist check + resolver call pair on every cache hit. Fall
+            # back to the resolver only for an allowlisted name whose class
+            # has not been imported/registered yet (lazy import path).
+            cls = _TYPE_REGISTRY.get(type_name)
+            if cls is None and type_name in _ALLOWED_TYPES:
+                cls = get_type_from_name(type_name)
 
-            # One comprehension builds the typed object's parameters: the old
-            # path paid ``dict(data)`` + ``pop`` and then rebuilt a SECOND dict
-            # for the reconstructed values on every cache hit. Filtering
-            # ``__type__`` inline preserves key order and values while halving
-            # the dict rebuilds for cached Message/Channel/User/... objects.
             if not cls:
                 return {k: v for k, v in data.items() if k != "__type__"}
 
-            reconstructed_params = {
-                k: reconstruct_object(v) for k, v in data.items() if k != "__type__"
-            }
+            # One copy builds the typed object's parameters: filtering
+            # ``__type__`` through a comprehension and then rebuilding a SECOND
+            # dict for the reconstructed values doubled the dict builds on
+            # every cache hit. Copy once and replace only the values that need
+            # it.
+            reconstructed_params = data.copy()
+            del reconstructed_params["__type__"]
 
             try:
                 if issubclass(cls, Enum):
@@ -377,14 +532,23 @@ def reconstruct_object(data: Any) -> Any:
                         return cls(next(iter(reconstructed_params.values())))
                     return cls(*reconstructed_params.values())
                 if dataclasses.is_dataclass(cls):
+                    _apply_reconstruction_plan(cls, reconstructed_params)
                     reconstructed_params = _coerce_dataclass_enum_fields(
                         cls, reconstructed_params
                     )
+                else:
+                    for key, value in reconstructed_params.items():
+                        if isinstance(value, (dict, list)):
+                            reconstructed_params[key] = reconstruct_object(value)
                 return cls(**reconstructed_params)
             except Exception as e:
                 logger.debug(f"Failed to reconstruct {type_name}: {e}")
                 return reconstructed_params
-        else:
-            return {k: reconstruct_object(v) for k, v in data.items()}
+
+        # Untagged mapping (permission maps, JSON blobs): recurse only when a
+        # value may hold a tagged object.
+        if not _may_hold_containers(data.values()):
+            return data.copy()
+        return {k: reconstruct_object(v) for k, v in data.items()}
 
     return data
