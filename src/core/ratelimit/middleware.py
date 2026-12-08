@@ -307,6 +307,21 @@ ROUTE_PATTERNS = [
 ]
 
 
+# Canonical, prefix-relative paths produced by the two tables above. The
+# manager boundary re-canonicalizes routes the ASGI middleware already
+# normalized (e.g. "POST /channels/{id}/messages"), so these strings come
+# back through ``extract_route_info``. They must be recognized as canonical
+# BEFORE the unknown-path fallback: that fallback bounds the keyspace by
+# hashing anything past ``MAX_DISTINCT_UNKNOWN_ROUTES`` into shared overflow
+# buckets, and a canonical route hashed there silently loses its strict
+# per-route config (falling back to the looser generic default) and shares a
+# bucket with unrelated routes. Derived from the same tables, so it cannot
+# drift from the routes they emit.
+CANONICAL_ROUTE_PATHS = frozenset(
+    value.split(" ", 1)[1] for value in COMMON_ROUTES.values()
+) | frozenset(template.split(" ", 1)[1] for _, template in ROUTE_PATTERNS)
+
+
 def extract_route_info(path: str, method: str) -> tuple:
     """
     Extract route pattern and resource ID from request path.
@@ -335,6 +350,13 @@ def extract_route_info(path: str, method: str) -> tuple:
     api_prefix = _resolve_api_prefix()
     if api_prefix != _DEFAULT_API_PREFIX and path.startswith(api_prefix):
         path = _DEFAULT_API_PREFIX + path[len(api_prefix) :]
+
+    # Already-canonical route (the manager re-canonicalizes what the ASGI
+    # middleware normalized): return it unchanged instead of running it
+    # through the bounded unknown-route registry, which may have no room
+    # left and would hash it into an overflow bucket.
+    if path in CANONICAL_ROUTE_PATHS:
+        return f"{method} {path}", None, None
 
     # 1. Try fast lookup
     if path in COMMON_ROUTES:
