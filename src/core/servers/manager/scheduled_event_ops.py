@@ -697,43 +697,63 @@ class ScheduledEventManager:
         now = self._get_timestamp()
 
         instance_ids: List[int] = []
-        for i, dt in enumerate(rule):
-            if i == 0:
-                continue
-            if len(instance_ids) >= count:
-                break
+        # PERF: every fan-out INSERT used to autocommit on its own (SQLite runs
+        # with isolation_level=None), so generating the maximum 50 instances
+        # paid 50 fsync/commit boundaries for one logical operation. Hold the
+        # whole fan-out in ONE transaction: either every capped instance is
+        # created or none is, instead of a mid-loop failure leaving a partial
+        # recurrence behind. DB doubles without transaction control keep the
+        # legacy autocommit path.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            for i, dt in enumerate(rule):
+                if i == 0:
+                    continue
+                if len(instance_ids) >= count:
+                    break
 
-            start_ms = int(dt.timestamp() * 1000)
-            end_ms = start_ms + duration
+                start_ms = int(dt.timestamp() * 1000)
+                end_ms = start_ms + duration
 
-            instance_id = self._generate_id()
+                instance_id = self._generate_id()
 
-            self._db.execute(
-                """INSERT INTO srv_scheduled_events 
-                   (id, server_id, creator_id, name, description, event_type, channel_id,
-                    location, start_time, end_time, timezone, status, image_url, 
-                    parent_event_id, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    instance_id,
-                    event.server_id,
-                    event.creator_id,
-                    event.name,
-                    event.description,
-                    event.event_type.value,
-                    event.channel_id,
-                    event.location,
-                    start_ms,
-                    end_ms,
-                    event.timezone,
-                    ScheduledEventStatus.SCHEDULED.value,
-                    event.image_url,
-                    event_id,
-                    now,
-                    now,
-                ),
-            )
-            instance_ids.append(instance_id)
+                self._db.execute(
+                    """INSERT INTO srv_scheduled_events 
+                       (id, server_id, creator_id, name, description, event_type, channel_id,
+                        location, start_time, end_time, timezone, status, image_url, 
+                        parent_event_id, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        instance_id,
+                        event.server_id,
+                        event.creator_id,
+                        event.name,
+                        event.description,
+                        event.event_type.value,
+                        event.channel_id,
+                        event.location,
+                        start_ms,
+                        end_ms,
+                        event.timezone,
+                        ScheduledEventStatus.SCHEDULED.value,
+                        event.image_url,
+                        event_id,
+                        now,
+                        now,
+                    ),
+                )
+                instance_ids.append(instance_id)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         # Bounded batch read: the old loop called get_event() once per inserted
         # instance (a SELECT plus a member lookup), so the read count grew
