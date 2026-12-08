@@ -370,7 +370,11 @@ def test_get_server_ids_is_one_id_only_query_with_same_clamp():
     sql, params = db.queries[0]
     assert "SELECT s.id" in sql
     assert "FROM srv_servers s" in sql
-    assert "EXISTS" in sql and "srv_members" in sql
+    assert "srv_members" in sql
+    # Membership drives the page through the uncorrelated IN subquery over
+    # idx_srv_members_user; the correlated EXISTS form scanned the whole
+    # server catalogue before sorting and applying the LIMIT.
+    assert "s.id IN (" in sql
     # No count hydration and no full-row projection on the id-only path.
     assert "COUNT" not in sql
     assert "srv_channels" not in sql and "srv_roles" not in sql
