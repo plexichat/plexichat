@@ -1828,6 +1828,7 @@
     "src/tests/reports/test_message_report_attachment_atomicity.py": 0,
     "src/tests/reports/test_operations.py": 1,
     "src/tests/reports/test_report_list_keyset_benchmark.py": 1,
+    "src/tests/reports/test_report_list_keyset_pagination.py": 1,
     "src/tests/reports/test_report_reporter_strict_int.py": 0,
     "src/tests/reports/test_report_target_strict_int.py": 1,
     "src/tests/reports/test_schema_column_order.py": 1,
