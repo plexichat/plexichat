@@ -9,6 +9,7 @@ from typing import Optional, Tuple
 from .models import ScanStatus
 from .exceptions import MediaError
 from .security import MalwareScanner
+from ._like import like_contains
 
 logger = logging.getLogger(__name__)
 
@@ -173,8 +174,9 @@ class _ScanningMixin:
             # Search msg_attachments for references to this file via metadata or URL
             attachments = self._db.fetch_all(
                 """SELECT id, message_id, metadata FROM msg_attachments
-                   WHERE deleted = 0 AND (url LIKE ? OR metadata LIKE ?)""",
-                (f"%{stored_name}%", f"%{file_id}%"),
+                   WHERE deleted = 0 AND (url LIKE ? ESCAPE '\\'
+                                          OR metadata LIKE ? ESCAPE '\\')""",
+                (like_contains(stored_name), like_contains(file_id)),
             )
 
             affected_message_ids = set()

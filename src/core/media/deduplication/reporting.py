@@ -10,6 +10,7 @@ import utils.logger as logger
 
 from .constants import HashReport, ReportStatus
 from .paging import clamp_page_limit
+from .._like import like_suffix
 
 
 class ReportingMixin:
@@ -58,8 +59,9 @@ class ReportingMixin:
         if hash_value == "URL_REPORT" and attachment_url:
             filename = os.path.basename(attachment_url.split("?")[0])
             row = self._db.fetch_one(
-                "SELECT hash_value, phash_value FROM media_file_hashes WHERE storage_path LIKE ?",
-                (f"%{filename}",),
+                "SELECT hash_value, phash_value FROM media_file_hashes "
+                "WHERE storage_path LIKE ? ESCAPE '\\'",
+                (like_suffix(filename),),
             )
             if row:
                 hash_value = row["hash_value"] or hash_value

@@ -11,6 +11,7 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
 from .models import MediaFile
 from .exceptions import MediaError, PermissionDeniedError
 from ._file_meta_cache import FileMeta, FileMetaCache
+from ._like import like_contains, like_suffix
 from src.utils.encryption import decrypt_data
 
 # This module logs through a plain ``logging.getLogger(__name__)`` logger, not
@@ -349,14 +350,14 @@ class _FilesMixin:
         attachment_count = self._db.fetch_one(
             "SELECT COUNT(*) AS count FROM msg_attachments WHERE deleted = 0 "
             "AND ((checksum IS NOT NULL AND checksum = ?) OR "
-            "filename = ? OR url LIKE ? OR "
+            "filename = ? OR url LIKE ? ESCAPE '\\' OR "
             "metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR "
             "metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR "
             "metadata LIKE ? OR metadata LIKE ?)",
             (
                 checksum or "",
                 file.filename,
-                f"%{file.filename}",
+                like_suffix(file.filename),
                 f'%"media_file_id": {file_token}%',
                 f'%"media_file_id": "{file_token}"%',
                 f'%"media_file_id":{file_token}%',
@@ -404,8 +405,8 @@ class _FilesMixin:
             if file.filename in str(encrypted_url):
                 return False
         avatar_count = self._db.fetch_one(
-            "SELECT COUNT(*) AS count FROM auth_users WHERE avatar_url LIKE ?",
-            (f"%{file.filename}",),
+            "SELECT COUNT(*) AS count FROM auth_users WHERE avatar_url LIKE ? ESCAPE '\\'",
+            (like_suffix(file.filename),),
         )
         if (
             avatar_count
@@ -418,8 +419,9 @@ class _FilesMixin:
         ):
             return False
         icon_count = self._db.fetch_one(
-            "SELECT COUNT(*) AS count FROM srv_servers WHERE icon_url LIKE ? AND deleted = 0",
-            (f"%{file.filename}",),
+            "SELECT COUNT(*) AS count FROM srv_servers "
+            "WHERE icon_url LIKE ? ESCAPE '\\' AND deleted = 0",
+            (like_suffix(file.filename),),
         )
         if (
             icon_count
@@ -462,8 +464,9 @@ class _FilesMixin:
             return False
         artifact_count = self._db.fetch_one(
             "SELECT COUNT(*) AS count FROM artifacts "
-            "WHERE COALESCE(payload, '') LIKE ? OR COALESCE(payload, '') LIKE ?",
-            (f"%{file_token}%", f"%{file.filename}%"),
+            "WHERE COALESCE(payload, '') LIKE ? ESCAPE '\\' "
+            "OR COALESCE(payload, '') LIKE ? ESCAPE '\\'",
+            (like_contains(file_token), like_contains(file.filename)),
         )
         if (
             artifact_count
@@ -1083,7 +1086,7 @@ class _FilesMixin:
                    JOIN msg_attachments a ON m.id = a.message_id
                    WHERE (
                        a.filename = ?
-                       OR a.url LIKE '%' || ?
+                       OR a.url LIKE ? ESCAPE '\\'
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
@@ -1093,7 +1096,7 @@ class _FilesMixin:
                    ) AND a.deleted = 0 AND m.deleted = 0 AND m.author_id = ?""",
                 (
                     search_filename,
-                    search_filename,
+                    like_suffix(search_filename),
                     f'"media_file_id": {file_id_token}',
                     f'"media_file_id": "{file_id_token}"',
                     f'"media_file_id":"{file_id_token}"',
@@ -1135,8 +1138,8 @@ class _FilesMixin:
         # abused the same way by flows that store external URLs. Only a local,
         # path-only reference that names the exact file may confer access.
         avatar_rows = self._db.fetch_all(
-            "SELECT id, avatar_url FROM auth_users WHERE avatar_url LIKE '%' || ?",
-            (search_filename,),
+            "SELECT id, avatar_url FROM auth_users WHERE avatar_url LIKE ? ESCAPE '\\'",
+            (like_suffix(search_filename),),
         )
         for row in avatar_rows or ():
             avatar_url = row["avatar_url"] if isinstance(row, dict) else row[1]
@@ -1158,8 +1161,8 @@ class _FilesMixin:
         icon_rows = self._db.fetch_all(
             "SELECT s.icon_url, s.owner_id FROM srv_servers s JOIN srv_members m "
             "ON s.id = m.server_id "
-            "WHERE s.icon_url LIKE '%' || ? AND m.user_id = ? AND s.deleted = 0",
-            (search_filename, user_id),
+            "WHERE s.icon_url LIKE ? ESCAPE '\\' AND m.user_id = ? AND s.deleted = 0",
+            (like_suffix(search_filename), user_id),
         )
         for row in icon_rows or ():
             icon_url = row["icon_url"] if isinstance(row, dict) else row[0]
