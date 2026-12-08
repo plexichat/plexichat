@@ -1,6 +1,8 @@
 import os
+import random
 import threading
-from typing import Optional, Union
+import time
+from typing import Any, Optional, Union
 
 import utils.logger as logger
 
@@ -29,6 +31,38 @@ _default_client: Optional[ValkeyClient] = None
 # reconnects or hand out a client that was already retired.
 _client_lock = threading.RLock()
 
+# A broker failover can outlast the single reconnect attempt made when a broken
+# client is retired. Without a retry the worker stays on its process-local
+# fallback tier for the rest of its life, even after the broker returns. But
+# retrying on every access would stampede the broker (each attempt can block
+# for the connect timeout), so a failed attempt arms a jittered exponential
+# cooldown on the replacement client.
+_RECONNECT_BASE_DELAY_S = 1.0
+_RECONNECT_MAX_DELAY_S = 30.0
+
+
+def _reconnect_delay(attempt: int, rng: Any = None) -> float:
+    """Cooldown before reconnect attempt ``attempt`` (1-based), with jitter.
+
+    The ceiling doubles per failure up to ``_RECONNECT_MAX_DELAY_S``. The draw
+    stays in the upper half of the ceiling so an immediate follow-up access can
+    never retry inside the window the backoff exists to create, while the
+    random part still decorrelates workers reconnecting after one outage.
+    """
+    generator = rng if rng is not None else random
+    ceiling = min(
+        _RECONNECT_MAX_DELAY_S,
+        _RECONNECT_BASE_DELAY_S * (2 ** min(max(int(attempt), 1) - 1, 16)),
+    )
+    return float(generator.uniform(ceiling / 2.0, ceiling))
+
+
+def _arm_reconnect_cooldown(client: Any, attempt: int) -> None:
+    """Mark ``client`` broken and schedule its next reconnect after backoff."""
+    client._broken = True
+    client._reconnect_attempts = attempt
+    client._reconnect_not_before = time.monotonic() + _reconnect_delay(attempt)
+
 
 def setup() -> Optional[ValkeyClient]:
     global _default_client
@@ -41,6 +75,10 @@ def setup() -> Optional[ValkeyClient]:
             return client
         except ValkeyConnectionError as e:
             logger.warning(f"GLIDE setup failed, continuing without GLIDE: {e}")
+            # Keep the retry path armed: a broker that is briefly unavailable
+            # at boot must not disable the shared tier for the whole process
+            # lifetime. The cooldown keeps later accesses from stampeding it.
+            _arm_reconnect_cooldown(client, 1)
             return None
     return None
 
@@ -89,9 +127,11 @@ def reset_client(client: Optional[ValkeyClient] = None) -> Optional[ValkeyClient
     ``_client_lock`` and identity-checked: if a sibling thread already
     replaced ``client``, its fresh instance wins instead of being clobbered.
 
-    Reconnection is best effort. If the broker is still down the fresh client
-    is left disconnected, so guarded operations fail closed rather than
-    reporting a healthy shared tier.
+    Reconnection is best effort and bounded. A failed attempt leaves the fresh
+    client disconnected but arms a jittered exponential cooldown, so the next
+    access retries after the backoff instead of either giving up forever or
+    hammering a broker that is still failing over. Guarded operations fail
+    closed in the meantime rather than reporting a healthy shared tier.
     """
     global _default_client
     with _client_lock:
@@ -101,9 +141,16 @@ def reset_client(client: Optional[ValkeyClient] = None) -> Optional[ValkeyClient
             return current
         if current is None:
             return None
+        if getattr(current, "_reconnect_not_before", 0.0) > time.monotonic():
+            # The last reconnect failed. Every worker calls get_client() on
+            # every cache access: retrying here would stampede the broker
+            # (each attempt can block for the connect timeout). Wait out the
+            # backoff window; the retry happens once it has elapsed.
+            return current
         invalidate = getattr(current, "invalidate_handles", None)
         if callable(invalidate):
             invalidate()
+        reconnect_attempt = getattr(current, "_reconnect_attempts", 0) + 1
         fresh = ValkeyClient()
         # The retired client still owns the tracked cross-worker channels;
         # hand them to the replacement so its reconnect hook can restore them
@@ -124,14 +171,34 @@ def reset_client(client: Optional[ValkeyClient] = None) -> Optional[ValkeyClient
 
     # Broker I/O stays outside the lock: a slow/hung reconnect must not stop
     # other workers from obtaining the (disconnected) client.
+    failed = False
     if fresh.enabled:
         try:
             fresh.connect()
         except Exception as e:
+            failed = True
             logger.warning(
                 f"Valkey reconnect after broker failure failed, "
                 f"continuing disconnected: {e}"
             )
+        else:
+            # connect() can return while the pub/sub restore has already marked
+            # the client broken again; that is still a failed attempt.
+            if getattr(fresh, "_broken", False) or not getattr(
+                fresh, "_connected", False
+            ):
+                failed = True
+
+    if failed:
+        # Arm the cooldown on the replacement so the next access retries with
+        # backoff instead of either staying disconnected forever or
+        # reconnecting on every call.
+        with _client_lock:
+            if _default_client is fresh:
+                _arm_reconnect_cooldown(fresh, reconnect_attempt)
+    else:
+        fresh._reconnect_attempts = 0
+        fresh._reconnect_not_before = 0.0
     return fresh
 
 
@@ -185,6 +252,10 @@ def _ensure_worker_local_client() -> Optional[ValkeyClient]:
             logger.warning(
                 f"Valkey worker re-init failed, continuing disconnected: {e}"
             )
+            # Same bounded-retry contract as reset_client: do not let a broker
+            # that is still failing over leave this worker disconnected for
+            # good, but do not reconnect on every access either.
+            _arm_reconnect_cooldown(fresh, 1)
     return fresh
 
 
