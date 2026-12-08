@@ -7,21 +7,21 @@ Use the self-test module to validate that the Plexichat server is running correc
 Verify the following:
 
 *   The server is running and reachable at the configured base URL.
-*   The `requests` library is installed. The runner at `plexichat/src/core/selftest/runner.py:42` raises `RuntimeError` if `requests` is unavailable.
+*   The `requests` library is installed. The runner at `plexichat/src/core/selftest/runner.py:81` raises `RuntimeError` if `requests` is unavailable.
 
 ## Architecture
 
 The self-test system is built around a shared context and a set of composable services:
 
 *   `SelfTestContext` at `plexichat/src/core/selftest/context.py:11` holds all mutable state, including auth tokens, resource IDs, results, and service references. Each service receives this context and operates on it through `self.ctx`.
-*   `SelfTestRunner` at `plexichat/src/core/selftest/runner.py:42` orchestrates the full lifecycle: route discovery, setup, WebSocket validation, endpoint execution, and cleanup.
+*   `SelfTestRunner` at `plexichat/src/core/selftest/runner.py:69` orchestrates the full lifecycle: route discovery, setup, WebSocket validation, endpoint execution, and cleanup.
 *   `ArtifactJournal` at `plexichat/src/core/selftest/artifact_journal.py` tracks privileged artifacts so a subsequent run can reconcile resources left by a crashed run.
 
 The runner executes phases in this order:
 
 1.  Discover routes through `RouteDiscovery` at `plexichat/src/core/selftest/services/discovery.py:15`.
 2.  Clean up stale data and create test resources through `CleanupService` and `SetupService`.
-3.  Validate the gateway, artifacts, PlexiSum, and rate limiting.
+3.  Validate the gateway, artifacts, PlexiSum, static client, documentation server, and rate limiting.
 4.  Run the endpoint suite sequentially for mutating methods and in parallel for `GET` requests.
 5.  Run standalone flows, deferred destructive tests, bot integration, and `DELETE` coverage.
 6.  Clean up test data and generate the report.
@@ -61,7 +61,7 @@ runner = SelfTestRunner(base_url="http://localhost:8000", standalone_mode=True)
 success = runner.run_all()
 ```
 
-The `standalone_mode` parameter controls whether the runner executes destructive endpoints and standalone flows. When you set `standalone_mode=False`, the runner skips endpoints that invalidate sessions or delete shared state. See `plexichat/src/core/selftest/runner.py:45` for the full parameter list.
+The `standalone_mode` parameter controls whether the runner executes destructive endpoints and standalone flows. When you set `standalone_mode=False`, the runner skips endpoints that invalidate sessions or delete shared state. See `plexichat/src/core/selftest/runner.py:72` for the full parameter list.
 
 ## Configure the self-test
 
