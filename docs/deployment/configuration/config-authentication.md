@@ -55,10 +55,11 @@ authentication:
 * When `age_gate_enabled` is `true`, registration requires age
   verification. Use `boolean` for a confirmation checkbox or `dob` to
   require a date of birth.
-* Keep `email_validation.strict` enabled for production. The validator
-  checks against 200+ valid TLDs.
-* Leave `allow_custom_tlds` disabled unless you use internal custom TLDs.
-  If you need them, list them in `valid_tlds`.
+* `email_validation.strict`, `allow_custom_tlds` and `valid_tlds` are
+  declared in the defaults but no committed code reads them. Addresses are
+  checked by `validate_email` in `src/core/auth/passwords.py`, which requires
+  a syntactic address with a domain and a 2+ letter TLD; do not rely on these
+  keys for production hardening.
 
 Reserved usernames that cannot be registered include `admin`,
 `administrator`, `system`, `bot`, `api`, `root`, `null`, and `undefined`.
@@ -141,9 +142,11 @@ authentication:
   chain verification fails.
 * `rotate_on_broken_chain` (default `false`) renames a broken file to
   `<path>.broken-<timestamp>` and starts a fresh chain.
-* `reminder_days_before_purge` (default `[7, 1]`) controls when reminders
-  are sent.
-* `hard_freeze` (default `true`) freezes the account immediately on request.
+* `reminder_days_before_purge` (default `[7, 1]`) is declared but no
+  committed code sends reminders.
+* `hard_freeze` (default `true`) is declared but not read: scheduling a
+  deletion always freezes the account immediately
+  (`DeletionMixin.schedule_account_deletion`).
 * `anonymize_content` (default `true`) replaces messages with
   `[This message was sent by a deleted user]` instead of deleting them.
 
@@ -174,8 +177,9 @@ Options:
   `https://api.plexichat.com`. It must exactly match the browser origin.
 * `challenge_ttl_seconds` (300) - Lifetime of registration and
   authentication challenges.
-* `cleanup_interval_hours` (24) - How often expired challenges are cleaned
-  up by the Account Reaper.
+* `cleanup_interval_hours` (24) - Declared default, but not read: the
+  Account Reaper cleans expired challenges on its own
+  `authentication.account_deletion.reaper.interval_hours` schedule.
 
 Passkeys require HTTPS in production and a modern browser with WebAuthn
 support. Set `rp_id` and `origin` with environment variables
@@ -207,8 +211,8 @@ authentication:
   many distinct IPs within `failed_login_window_minutes` before lockout.
   This prevents a single host from denying service to a known username.
 * `failed_login_window_minutes` (15) - Window for counting distinct IPs.
-* `token_cache_ttl` (30) - Seconds to cache verified tokens before
-  re-verification.
+* `token_cache_ttl` (30) - Declared default, but not read: `_verify_token`
+  caches verdicts for a fixed 10 seconds.
 * `token_verify_rate_limit` (100) - Token verifications per minute.
 * `token_binding` (false) - When `true`, binds tokens to both the client
   IP and the User-Agent. Keep disabled for users with rotating IPs or
@@ -244,8 +248,9 @@ authentication:
   `email` section.
 * `max_bots_per_user` (5) limits bot accounts. Bot tokens use
   `authentication.bots.token_bytes: 48`.
-* `require_secure_source` (true) accepts session tokens only from secure
-  sources. Keep enabled for production.
+* `require_secure_source` (true) refuses to start when the only available
+  key-encryption-key source is the machine-local fallback file (environment,
+  HSM and TPM sources satisfy it). Keep enabled for production.
 * `media_key` is the media encryption key. Set it with
   `PLEXICHAT_MEDIA_KEY`. If unset, the key is derived from the signing key.
 * `reset_password.client_url` (empty) is the web client origin, for example

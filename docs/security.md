@@ -185,8 +185,9 @@ sessions:
   trusted_extend_threshold_hours: 168
 ```
 
-The behaviour below is implemented by
-`src/core/auth/managers/session/lifecycle.py`:
+The behaviour below is implemented by the
+`src/core/auth/managers/session/` package (`lifecycle.py` for creation,
+rotation and revocation; `verification.py` for token verification):
 
 * A session row stores only `token_hash`, never the plaintext secret. Trust is
   looked up server-side from `auth_devices.trusted` by the session's device id,
@@ -205,9 +206,10 @@ The behaviour below is implemented by
   duration.
 * Verified verdicts are memoised for a short window (the `_verify_token`
   decorator uses a 10-second TTL). The cache is skipped entirely for malformed
-  input, for `wst.` tickets, and whenever `token_binding` or
-  `token_verify_rate_limit` is enabled, so those controls cannot be bypassed by
-  a cached verdict. Revocation invalidates the `token_verify:` namespace.
+  input and for `wst.` tickets; IP/User-Agent binding is folded into the cache
+  key and the verification rate limit is enforced before the cache lookup, so
+  neither control can be bypassed by a cached verdict. Revocation invalidates
+  the `token_verify:` namespace.
 * Refresh rotates the secret, records the pre-rotation token in a replay guard
   and revokes the session when that token is presented again. It also applies
   the absolute ceiling and re-checks binding context before changing state.
@@ -378,7 +380,8 @@ rate_limiting:
   Requiring failures from two distinct IPs stops one host from locking out a
   known username.
 * `token_verify_rate_limit: 100` applies a per-IP, 60-second budget to token
-  verification in `lifecycle.py` (`check_rate_limit`).
+  verification in the session verifier
+  (`src/core/auth/managers/session/verification.py`, `check_rate_limit`).
 * `token_binding: true` binds a session to the client IP and User-Agent via
   blind indexes compared with `hmac.compare_digest`. Binding is mandatory when
   enabled: missing or corrupt binding material is rejected, not allowed

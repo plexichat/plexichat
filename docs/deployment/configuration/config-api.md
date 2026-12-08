@@ -166,8 +166,8 @@ TLS is configured under the top-level `tls` key, not under `api.ssl`.
 tls:
   enabled: false
   auto_generate_self_signed: false
-  cert_path: /root/.plexichat/certs/server.crt
-  key_path: /root/.plexichat/certs/server.key
+  cert_path: $XDG_CONFIG_HOME/plexichat/certs/server.crt
+  key_path: $XDG_CONFIG_HOME/plexichat/certs/server.key
   hostname: localhost
   cert_days: 365
 ```
