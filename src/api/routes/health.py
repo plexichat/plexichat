@@ -19,6 +19,23 @@ router = APIRouter(tags=["Health"])
 # is user-controlled and nothing is read from config or storage.
 _READY_BODY = b'{"status":"ready"}'
 
+#: Probe paths, relative to the API prefix, that infrastructure polls
+#: continuously. They are deliberately kept out of the API rate limiter
+#: (see ``create_app``): the limiter fails closed with 429 when its store is
+#: unavailable and its global bucket is shared by the whole fleet, so a busy
+#: or degraded deployment would otherwise evict healthy workers from rotation
+#: exactly when they are needed. Only ``/ready`` is listed: it is a constant
+#: response with a documented no-dependency contract. The deeper ``/health``
+#: is diagnostic, not a rotation gate, and assembles real metrics per request,
+#: so it stays under the limiter's protection.
+_PROBE_SUFFIXES = ("/ready",)
+
+
+def probe_paths(api_prefix: str) -> list[str]:
+    """Absolute paths of the probes that must bypass API rate limiting."""
+    prefix = (api_prefix or "/api/v1").rstrip("/")
+    return [f"{prefix}{suffix}" for suffix in _PROBE_SUFFIXES]
+
 
 @router.get(
     "/ready",

@@ -436,7 +436,16 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
         from src.core import ratelimit
 
         if ratelimit.is_setup():
-            RateLimitMiddleware = create_rate_limit_middleware()
+            # Probes are infrastructure traffic, not API clients. The limiter
+            # fails closed (429) when its store is unavailable and its global
+            # bucket is shared across the fleet, so limiting /ready would take
+            # healthy workers out of rotation under load or during exactly the
+            # outage the probe exists to report. See health.probe_paths.
+            from .routes.health import probe_paths
+
+            RateLimitMiddleware = create_rate_limit_middleware(
+                exclude_paths=probe_paths(config.api_prefix)
+            )
             app.add_middleware(RateLimitMiddleware)
 
     app.add_middleware(AuthenticationMiddleware)
