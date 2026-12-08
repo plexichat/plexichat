@@ -44,6 +44,9 @@ def test_single_pass_matches_layered_guards(ctype, payload, expected):
 
 def test_serve_payload_scans_head_once():
     """A benign payload is normalised once, not once per individual guard."""
+    # The per-payload scan memo may already hold this exact PNG from an
+    # earlier test; start cold so the scan itself is what is counted.
+    upload_guard.clear_scan_memo()
     real_head = upload_guard._head
     calls = []
 
