@@ -117,7 +117,15 @@ def _blocked_between(viewer_id: int, target_id: int) -> bool:
     lookup = getattr(relationships, "get_all_blocked_ids", None)
     if callable(lookup):
         try:
-            return int(target_id) in {int(uid) for uid in lookup(viewer_id)}
+            blocked = lookup(viewer_id)
+            # The relationship object is duck-typed (a module or a minimal
+            # stand-in), so the return shape is not statically known. Anything
+            # that is not one of the collection types cannot be scanned, and
+            # an unscannable block set must fail closed rather than read as
+            # "not blocked".
+            if not isinstance(blocked, (set, frozenset, list, tuple)):
+                raise TypeError("block set is not iterable")
+            return int(target_id) in {int(uid) for uid in blocked}
         except Exception as e:
             logger.debug(f"Block-set lookup failed for {viewer_id}: {e}")
             return True

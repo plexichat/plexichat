@@ -146,7 +146,12 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
             )
             if not survivor:
                 raise RuntimeError("Failed to seed the admin user")
-            admin_id = survivor.get("id") if isinstance(survivor, dict) else survivor[0]
+            resolved_id = (
+                survivor.get("id") if isinstance(survivor, dict) else survivor[0]
+            )
+            if resolved_id is None:
+                raise RuntimeError("Failed to seed the admin user")
+            admin_id = int(resolved_id)
 
         # Idempotent and safe from every worker: keeps the built-in account
         # tied to the system roles even if the winning worker died between its

@@ -161,11 +161,14 @@ supplychain:config_drift:
   rules:
     - if: '$RUN_LIVE_SMOKE != "1"'
   # The check parses the committed config, and the slim image carries no
-  # third-party packages: without PyYAML the job died on
-  # ``ModuleNotFoundError: No module named 'yaml'`` before checking anything,
-  # and the config snapshot pulls in utils.logger, which needs zstandard.
+  # third-party packages. The import chain is config snapshot -> utils.config ->
+  # utils.logger (zstandard) -> utils.licensing (pydantic), so each missing one
+  # is listed here with its pinned version rather than discovered one run at a
+  # time: without PyYAML the job died on ``No module named 'yaml'`` before
+  # checking anything.
   before_script:
-    - pip install --no-cache-dir "pyyaml==6.0.3" "zstandard==0.25.0"
+    - >-
+      pip install --no-cache-dir "pyyaml==6.0.3" "zstandard==0.25.0" "pydantic==2.13.4"
   script:
     - python .ci/tooling/check_config_drift.py
   allow_failure: false
