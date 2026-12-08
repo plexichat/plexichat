@@ -123,19 +123,19 @@ Core application logic.
     *   ClamAV at `clamav:3310`
 *   **Dependencies:** `db` (`service_healthy`), `valkey` (`service_healthy`), `rustfs-init` (`service_completed_successfully`), `clamav` (`service_healthy`).
 *   **Ports (single-replica mode):** `8000:8000` (TCP) and `30000-30100:30000-30100/udp` for WebRTC. When you scale with `docker compose up --scale backend=N`, remove both `ports` mappings and rely on the client Nginx proxy, which load-balances to `backend:8000` with `ip_hash` sticky sessions.
-*   **Health check:** `curl -sf http://localhost:8000/api/v1/ready` every 15 seconds, timeout 5 seconds, 3 retries, start period 10 seconds. This is a pure liveness probe that returns `{"status": "ready"}` as soon as the HTTP server is bound. The same probe is defined in the Dockerfile `HEALTHCHECK`. Use `GET /health` or `GET /api/v1/health` for the deeper check that includes EventManager metrics and cross-worker listener status.
+*   **Health check:** `curl -sf http://localhost:8000/api/v1/ready` every 20 seconds, timeout 10 seconds, 5 retries, start period 20 seconds. This is a pure liveness probe that returns `{"status": "ready"}` as soon as the HTTP server is bound. The same probe is defined in the Dockerfile `HEALTHCHECK`. Use `GET /health` or `GET /api/v1/health` for the deeper check that includes EventManager metrics and cross-worker listener status.
 
 ### 8. Client (Nginx)
 
 Frontend and reverse proxy.
 
-*   **Image:** `${CI_REGISTRY_IMAGE:-gitlab.plexichat.com/plexichat/plexichat-client}/nginx:${CLIENT_VERSION:?CLIENT_VERSION must be set to a pinned release tag/digest}` built from `plexichat-client/Dockerfile` (`nginx:stable-alpine` with `curl`, Vite build staged from `node:20-alpine`).
+*   **Image:** `${CI_REGISTRY_IMAGE:-gitlab.plexichat.com/plexichat/plexichat-client}/nginx:${CLIENT_VERSION:?CLIENT_VERSION must be set to a pinned release tag/digest}` built from `plexichat-client/Dockerfile` (`nginx:stable-alpine` with `curl`, Vite build staged from `node:22-alpine`).
 *   **Services:** Serves the Vite-built static app, reverse-proxies `/api/`, `/docs`, `/openapi.json`, `/redoc`, `/admin`, and `/gateway` to the backend upstream (`backend:8000` with `ip_hash`), terminates TLS, and redirects HTTP to HTTPS.
 *   **Upstream behavior:** `client_max_body_size 10m` matches the backend body limit so uploads are not rejected at the proxy.
 *   **Dependencies:** `backend` (`service_started`) and `cert-init` (`service_completed_successfully`).
 *   **Volumes:** `certs:/etc/nginx/certs` and `./docker/runtime/client-config.js:/usr/share/nginx/html/config.js:ro`.
 *   **Ports:** `80:80` and `443:443`.
-*   **Health check:** No Docker health check is defined for this service. Verify it with `curl http://localhost/` or `curl -k https://localhost/`.
+*   **Health check:** Defined by the client image, not by Compose: `curl -kfsS -o /dev/null https://127.0.0.1/health` every 30 seconds, timeout 5 seconds, 3 retries, start period 20 seconds. Verify it manually with `curl http://localhost/` or `curl -k https://localhost/`.
 *   **Network:** Default bridge network. Reaches the backend as `http://backend:8000`.
 
 ### 9. Backup (Restic)
@@ -150,9 +150,9 @@ Automated encrypted and deduplicated backups.
 *   **Health check:** `/scripts/healthcheck.sh` every 5 minutes, timeout 10 seconds, 3 retries, start period 2 minutes. The script verifies supercronic is running and a recent successful backup exists.
 *   **CLI:**
     ```bash
-    docker exec backup /scripts/backup.sh list
-    docker exec backup /scripts/backup.sh restore-db
-    docker exec backup /scripts/backup.sh restore <snapshot>
+    docker compose exec backup /scripts/backup.sh list
+    docker compose exec backup /scripts/backup.sh restore-db
+    docker compose exec backup /scripts/backup.sh restore <snapshot>
     ```
 
 ### 10. Optional profile-gated services
