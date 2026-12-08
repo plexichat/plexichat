@@ -18,6 +18,7 @@ behaviour; the typing and DM-recipient filters already do exactly that.
 """
 
 import asyncio
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -70,6 +71,15 @@ def _clear_presence_target_cache():
 def _wire(monkeypatch, relationships):
     monkeypatch.setattr(api, "get_relationships", lambda: relationships)
     monkeypatch.setattr(api, "get_servers", lambda: _Servers())
+    # ``_dispatch_offline_presence`` imports ``src.api`` when it runs. If an
+    # earlier module left a stub under that name in sys.modules, that import
+    # resolves to the stub rather than the object patched above, so bind the
+    # same stubs there too; the assertion then tests the gate, not the import
+    # identity.
+    live = sys.modules.get("src.api")
+    if live is not None and live is not api:
+        monkeypatch.setattr(live, "get_relationships", lambda: relationships)
+        monkeypatch.setattr(live, "get_servers", lambda: _Servers())
 
 
 @pytest.mark.presence

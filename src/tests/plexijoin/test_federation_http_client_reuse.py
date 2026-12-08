@@ -68,8 +68,13 @@ def pooled(monkeypatch):
     )
     monkeypatch.setattr(pj_manager, "_tls_verify", lambda: True)
     pj_manager._reset_plexijoin_http_client()
+    # The construction/send counters are module-global: without a reset an
+    # earlier test's launches leak into this test's expected delta once the
+    # files share a worker in a different order.
+    pj_manager._reset_plexijoin_transport_stats()
     yield
     pj_manager._reset_plexijoin_http_client()
+    pj_manager._reset_plexijoin_transport_stats()
 
 
 def _send():
