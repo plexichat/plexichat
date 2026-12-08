@@ -101,7 +101,7 @@ class _Manager(EvaluationMixin, ExemptionMixin):
         self._rules = rules
         self._compiled_rules = CompiledRuleCache()
 
-    def _get_server_rules(self, server_id, enabled_only=False):
+    def _get_server_rules(self, server_id, enabled_only=False, rule_scope="all"):
         return list(self._rules)
 
 

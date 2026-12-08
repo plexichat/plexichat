@@ -6,7 +6,6 @@ from src.core.base import SnowflakeID
 from ..models import (
     Rule,
     RuleMatch,
-    RuleType,
     ActionType,
     CheckResult,
     AICheckResult,
@@ -71,13 +70,13 @@ class EvaluationMixin(AutoModProtocol):
             logger.debug(f"User {user_id} is exempt from AutoMod in server {server_id}")
             return CheckResult(passed=True, violations=[], actions_to_take=[])
 
-        rules = self._get_server_rules(server_id, enabled_only=True)
+        # Scope is applied while selecting rows (see _get_server_rules), so
+        # each pass maps only the rules it will actually run instead of the
+        # whole server rule set twice per message.
+        rules = self._get_server_rules(
+            server_id, enabled_only=True, rule_scope=rule_scope
+        )
         rules.sort(key=lambda r: r.priority, reverse=True)
-
-        if rule_scope == "fast":
-            rules = [r for r in rules if r.rule_type != RuleType.AI_MODERATION]
-        elif rule_scope == "ai":
-            rules = [r for r in rules if r.rule_type == RuleType.AI_MODERATION]
 
         logger.debug(
             f"Checking {len(rules)} rules (scope={rule_scope}) for server {server_id}"

@@ -32,9 +32,14 @@ class AutoModProtocol:
         return cast(AutoModProtocol, super())._generate_id()
 
     def _get_server_rules(
-        self, server_id: SnowflakeID, enabled_only: bool = False
+        self,
+        server_id: SnowflakeID,
+        enabled_only: bool = False,
+        rule_scope: str = "all",
     ) -> List[Rule]:
-        return cast(AutoModProtocol, super())._get_server_rules(server_id, enabled_only)
+        return cast(AutoModProtocol, super())._get_server_rules(
+            server_id, enabled_only, rule_scope
+        )
 
     def _get_user_role_ids(
         self, server_id: SnowflakeID, user_id: SnowflakeID
