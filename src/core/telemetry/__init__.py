@@ -192,6 +192,25 @@ _templates_registered = False
 _seen_endpoints: set = set()
 _cardinality_rejections = 0
 
+# ``_seen_endpoints`` is process-local, but the rows it protects live in the
+# one shared telemetry table. With N workers each process kept its own set, so
+# ``telemetry.max_distinct_endpoints`` was effectively N x the configured cap
+# and the admin GROUP BY cardinality grew with the replica count. New keys are
+# therefore checked against the stored rows too. The verdict "the fleet is
+# full" is cached for a short window: without it a hostile flush of fresh
+# endpoint strings could force one COUNT per entry on the unauthenticated sink.
+_SHARED_CAP_RECHECK_SECONDS = 5.0
+_shared_cap_full_until = 0.0
+
+# Cheap indexed probe first; the COUNT(DISTINCT endpoint) (served by
+# ``idx_telemetry_endpoint``) runs only for a key that is not stored yet.
+_KNOWN_ENDPOINT_SQL = (
+    "SELECT 1 AS known FROM telemetry_response_times WHERE endpoint = ? LIMIT 1"
+)
+_DISTINCT_ENDPOINT_COUNT_SQL = (
+    "SELECT COUNT(DISTINCT endpoint) AS c FROM telemetry_response_times"
+)
+
 
 # ---------------------------------------------------------------------------
 # Bounded memoization of the pure endpoint-key computation.
@@ -369,6 +388,58 @@ def get_cardinality_stats() -> Dict[str, Any]:
     }
 
 
+def _row_field(row: Any, key: str, index: int, default: Any) -> Any:
+    """Read one column from a dict-like or tuple-like DB row."""
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[index]
+    except (TypeError, IndexError, KeyError):
+        return default
+
+
+def _shared_endpoint_allowed(db: Any, endpoint: str, max_distinct: int) -> bool:
+    """Whether the FLEET still has room for ``endpoint`` as a metric key.
+
+    The distinct-endpoint cap bounds the cardinality of the one shared
+    telemetry table, not of a single process. Each worker used to decide it
+    from its own ``_seen_endpoints`` set, so ``--scale backend=N`` multiplied
+    the configured cap by N. Decide against the stored rows instead:
+
+    * a key that is already stored adds no new GROUP BY key, so it is allowed
+      at any count (one indexed existence probe);
+    * a genuinely new key pays one bounded ``COUNT(DISTINCT endpoint)`` and is
+      admitted only while the fleet is below ``max_distinct``.
+
+    A read error keeps the previous local-only behaviour (allow): the insert
+    that follows surfaces a real database failure, and dropping the sample
+    here would be a loss the old check never caused.
+    """
+    global _shared_cap_full_until
+
+    now = time.monotonic()
+    if now < _shared_cap_full_until:
+        return False
+    try:
+        if db.fetch_one(_KNOWN_ENDPOINT_SQL, (endpoint,)) is not None:
+            return True
+        row = db.fetch_one(_DISTINCT_ENDPOINT_COUNT_SQL)
+    except Exception:
+        return True
+    try:
+        distinct = int(_row_field(row, "c", 0, 0))
+    except (TypeError, ValueError):
+        return True
+    if distinct >= max_distinct:
+        # Cache the full verdict for a short window so fresh (hostile)
+        # endpoint strings cannot each force the COUNT.
+        _shared_cap_full_until = now + _SHARED_CAP_RECHECK_SECONDS
+        return False
+    return True
+
+
 def _normalize_endpoint_uncached(endpoint: str) -> str:
     if not endpoint:
         return endpoint
@@ -499,13 +570,14 @@ def submit_response_times(
             if _templates_registered and not _matches_registered_template(normalized):
                 normalized = OVERFLOW_BUCKET
                 _cardinality_rejections += 1
-            elif (
-                normalized not in _seen_endpoints
-                and len(_seen_endpoints) >= max_distinct
+            elif normalized not in _seen_endpoints and not _shared_endpoint_allowed(
+                db, normalized, max_distinct
             ):
                 normalized = OVERFLOW_BUCKET
                 _cardinality_rejections += 1
-            else:
+            elif len(_seen_endpoints) < max_distinct:
+                # Fast path only: the shared check above is authoritative for
+                # new keys, and the local set stays hard-bounded.
                 _seen_endpoints.add(normalized)
 
             # Missing timestamp defaults to server-now (documented) instead
