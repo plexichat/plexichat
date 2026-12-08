@@ -506,8 +506,16 @@ def cached(
             """
             if not check_local:
                 return "miss", None
-            with _flight_lock:
-                meta = _swr_meta.get(cache_key) if stale_while_revalidate else None
+            if stale_while_revalidate:
+                # Only SWR bookkeeping needs the process-wide flight lock.
+                # Taking it unconditionally serialised every warm L1 hit on
+                # every route behind writers that hold it for a whole L1 store
+                # (or a pattern-invalidation scan), even though non-SWR routes
+                # never read or write ``_swr_meta``.
+                with _flight_lock:
+                    meta = _swr_meta.get(cache_key)
+            else:
+                meta = None
             value = mem_cache_get(cache_key)
             if value is None:
                 if meta is not None:
