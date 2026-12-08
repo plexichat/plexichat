@@ -113,11 +113,8 @@ To revise a vote, call `change_vote` instead of voting again:
 results = polls.change_vote(user_id=user_id, poll_id=poll.id, option_ids=[option2_id])
 ```
 
-To remove a vote entirely:
-
-```python
-removed = polls.remove_vote(user_id=user_id, poll_id=poll.id)
-```
+To remove a vote entirely, call `remove_vote(user_id, poll_id)` on the poll
+manager (`PollManager`); the `polls` package does not re-export it.
 
 ## Get results
 
