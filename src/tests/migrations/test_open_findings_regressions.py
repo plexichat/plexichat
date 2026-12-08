@@ -133,6 +133,38 @@ class TestClonerCorrectness:
         source.close()
         target.close()
 
+    def test_clone_commits_the_verified_copy(self):
+        """A successful clone must be durable, not left in an open transaction.
+
+        clone_table() opens an explicit transaction and verifies the copied
+        row count inside it. If it never commits, every later consumer of the
+        Database (including the migrate-db CLI, which closes it) rolls the
+        copy back -- the clone reports success while the data is gone. An
+        independent connection can only see committed rows, so it is the
+        authoritative observer here.
+        """
+        import sqlite3
+
+        from src.core.migrations.cloner import DataCloner
+
+        source = _temp_sqlite_db()
+        target = _temp_sqlite_db()
+        source.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        target.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        source.execute("INSERT INTO items (id, label) VALUES (1, 'a')")
+        source.execute("INSERT INTO items (id, label) VALUES (2, 'b')")
+        cloner = DataCloner(source, target)  # pyright: ignore[reportArgumentType]
+        result = cloner.clone_table("items")
+        assert result["rows"] == 2
+
+        observer = sqlite3.connect(target.config["path"])
+        try:
+            assert observer.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2
+        finally:
+            observer.close()
+            source.close()
+            target.close()
+
     def test_verify_counts_catches_content_drift(self):
         from src.core.migrations.cloner import DataCloner
 

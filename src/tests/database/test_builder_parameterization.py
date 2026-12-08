@@ -46,6 +46,9 @@ class _FakeDB:
     def execute_many(self, query, rows):
         self.executed.append((query, rows))
 
+    def commit(self):
+        pass
+
     def rollback(self):
         pass
 
