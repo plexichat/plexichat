@@ -345,7 +345,11 @@ def register_attachment_route(app: FastAPI) -> None:
                 if token and token.startswith("Bearer "):
                     token = token[7:]
                 else:
-                    token = request.cookies.get("plexichat_token")
+                    from src.api.routes.auth.cookies import (
+                        get_session_token_from_cookies,
+                    )
+
+                    token = get_session_token_from_cookies(request.cookies)
 
                 if token:
                     # Forward the same IP/User-Agent binding context the auth
@@ -503,7 +507,11 @@ def register_attachment_route(app: FastAPI) -> None:
 
                 # Fallback to cookie-based auth for <img> tags and direct browser access
                 if not token:
-                    token = request.cookies.get("plexichat_token")
+                    from src.api.routes.auth.cookies import (
+                        get_session_token_from_cookies,
+                    )
+
+                    token = get_session_token_from_cookies(request.cookies)
 
                 if not token:
                     raise HTTPException(

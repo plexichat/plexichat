@@ -489,7 +489,11 @@ class AuthenticationMiddleware:
                         csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
                         if csrf_ok and not self._origin_allowed(request):
                             csrf_ok = False
-                cookie_token = request.cookies.get("plexichat_token")
+                from src.api.routes.auth.cookies import (
+                    get_session_token_from_cookies,
+                )
+
+                cookie_token = get_session_token_from_cookies(request.cookies)
                 if cookie_token:
                     mutating = self._csrf_mutating(scope)
                     if mutating and not csrf_ok:
@@ -682,13 +686,14 @@ class AuthenticationMiddleware:
         send: Send, token_value: str, expires_at_ms: Optional[int] = None
     ) -> Send:
         from src.api.routes.auth.cookies import (
-            SESSION_COOKIE_NAME,
             session_cookie_max_age,
+            session_cookie_name,
+            session_cookie_names,
             session_cookie_secure,
         )
 
         parts = [
-            f"{SESSION_COOKIE_NAME}={token_value}",
+            f"{session_cookie_name()}={token_value}",
             f"Max-Age={session_cookie_max_age(expires_at_ms)}",
             "Path=/",
             "HttpOnly",
@@ -697,7 +702,9 @@ class AuthenticationMiddleware:
         if session_cookie_secure():
             parts.append("Secure")
         cookie_header = "; ".join(parts)
-        cookie_name = f"{SESSION_COOKIE_NAME}=".encode()
+        # A route may set or clear either the host-locked or the legacy name;
+        # detect both so this re-issue never shadows it.
+        cookie_names = tuple(f"{name}=".encode() for name in session_cookie_names())
 
         async def wrapped_send(message) -> None:
             if message["type"] == "http.response.start":
@@ -710,7 +717,9 @@ class AuthenticationMiddleware:
                 # last Set-Cookie — so every later request 401'd until sign-in.
                 already_issued = any(
                     key.lower() == b"set-cookie"
-                    and value.lstrip().startswith(cookie_name)
+                    and any(
+                        value.lstrip().startswith(name) for name in cookie_names
+                    )
                     for key, value in (message.get("headers") or [])
                 )
                 if 200 <= status < 400 and not already_issued:

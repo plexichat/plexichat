@@ -75,7 +75,8 @@ Authorization: Bot <bot-token>          # bot credential
 
 Obtain a session token through the [Authentication](authentication.md) flows
 (`POST /api/v1/auth/login`, `/auth/register`, 2FA, OAuth, passkeys). Browsers
-normally receive an HttpOnly `plexichat_token` cookie instead of a body token;
+normally receive an HttpOnly `__Host-plexichat_token` cookie (legacy
+`plexichat_token` when `Secure` is disabled) instead of a body token;
 non-browser clients opt in with `X-Plexichat-Token-Mode: bearer` so the auth
 response includes `token`. Cookie-authenticated state changes additionally
 require `X-Plexichat-Request: 1` and an allowed `Origin`/`Referer`; bearer and

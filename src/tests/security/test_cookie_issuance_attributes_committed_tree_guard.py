@@ -194,11 +194,69 @@ def test_session_cookie_issuance_carries_all_attributes(commit_sha: str) -> None
     assert _is_value(kwargs["key"], "plexichat_token") or (
         isinstance(kwargs["key"], ast.Name)
         and kwargs["key"].id == "SESSION_COOKIE_NAME"
-    ), "the credential cookie name must be unchanged"
+    ) or (
+        isinstance(kwargs["key"], ast.Call)
+        and isinstance(kwargs["key"].func, ast.Name)
+        and kwargs["key"].func.id == "session_cookie_name"
+        and not kwargs["key"].args
+        and not kwargs["key"].keywords
+    ), "the credential cookie name must come from the session cookie helper"
     assert _is_value(kwargs["path"], "/"), "session cookie must be scoped to /"
     # Max-Age must be present: a session cookie without an explicit lifetime
     # is either dropped at browser close or outlives the server-side session.
     assert kwargs["max_age"] is not None
+
+
+def test_session_cookie_wire_name_is_host_prefixed_when_secure(
+    commit_sha: str,
+) -> None:
+    """The credential cookie must be host-locked with the ``__Host-`` prefix.
+
+    Browsers reject a ``__Host-`` cookie that carries ``Domain``, is not
+    ``Secure`` or is not ``Path=/`` -- so the prefix makes the jar itself
+    refuse a cookie planted by a sibling/parent domain (cookie tossing /
+    session fixation).  The prefix is only legal on a Secure cookie, so the
+    plain-HTTP dev opt-out must fall back to the legacy name.
+    """
+    source = _make_blob_reader(commit_sha)(COOKIES_MODULE)
+    tree = ast.parse(source, filename=COOKIES_MODULE)
+
+    prefix_assignments = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id == "SESSION_COOKIE_HOST_PREFIX"
+            for target in node.targets
+        )
+    ]
+    assert len(prefix_assignments) == 1, "expected one SESSION_COOKIE_HOST_PREFIX"
+    assert _is_value(prefix_assignments[0].value, "__Host-"), (
+        "the host prefix must be the browser-enforced __Host- value"
+    )
+
+    helper_source = ast.get_source_segment(
+        source, _function(tree, "session_cookie_name")
+    ) or ""
+    assert "if session_cookie_secure():" in helper_source, (
+        "__Host- is illegal without Secure; the prefix must follow the flag"
+    )
+    assert "SESSION_COOKIE_HOST_PREFIX" in helper_source
+    assert "SESSION_COOKIE_NAME" in helper_source
+
+    # Reads must prefer the host-locked name over a Domain-scoped legacy one,
+    # and both variants must be cleared on logout.
+    read_source = ast.get_source_segment(
+        source, _function(tree, "get_session_token_from_cookies")
+    ) or ""
+    assert "session_cookie_names()" in read_source
+    clear_calls = [
+        call
+        for call in ast.walk(_function(tree, "clear_session_cookie"))
+        if isinstance(call, ast.Call) and _method_name(call) == "delete_cookie"
+    ]
+    assert len(clear_calls) == 2, "logout must clear both cookie-name variants"
 
 
 def test_oauth_state_cookie_issuance_carries_all_attributes(commit_sha: str) -> None:

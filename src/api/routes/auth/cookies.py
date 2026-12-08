@@ -29,8 +29,12 @@ try:
 except ImportError:  # pragma: no cover - config always available in practice
     config = None
 
-# Name already read by src/api/app.py for signed media URLs.
+# Base name of the session credential cookie.  The wire name adds the
+# ``__Host-`` prefix whenever the cookie is Secure; see
+# :func:`session_cookie_name`.  The unprefixed name is still accepted on
+# input (and cleared) so sessions minted before the prefix switch survive.
 SESSION_COOKIE_NAME = "plexichat_token"
+SESSION_COOKIE_HOST_PREFIX = "__Host-"
 
 
 def _auth_config() -> dict:
@@ -101,6 +105,41 @@ def session_cookie_secure() -> bool:
         return True
 
 
+def session_cookie_name() -> str:
+    """Wire name of the session cookie for the current configuration.
+
+    RFC 6265bis cookie prefixes: a ``__Host-`` cookie is only accepted by
+    the browser when it is ``Secure``, host-only (no ``Domain``) and
+    ``Path=/`` -- exactly the attributes :func:`set_session_cookie` already
+    uses.  The prefix is a hard boundary the cookie jar enforces itself: a
+    sibling or parent domain cannot plant (or overwrite) a cookie with that
+    name, which closes cookie-tossing/session-fixation attacks that a plain
+    host-only cookie name is exposed to.
+
+    The prefix is dropped when an operator explicitly opts out of
+    ``Secure`` for plain-HTTP development: browsers reject ``__Host-``
+    cookies that are not Secure, so keeping it there would silently discard
+    the session cookie altogether.
+    """
+    if session_cookie_secure():
+        return f"{SESSION_COOKIE_HOST_PREFIX}{SESSION_COOKIE_NAME}"
+    return SESSION_COOKIE_NAME
+
+
+def session_cookie_names() -> tuple[str, ...]:
+    """Every name the session credential may be stored under.
+
+    The host-locked ``__Host-`` variant comes first: a request must never
+    let a Domain-scoped legacy cookie shadow the trusted credential.  Both
+    names are always returned -- a cookie minted before the prefix switch
+    (or while Secure was disabled) must stay readable and clearable.
+    """
+    return (
+        f"{SESSION_COOKIE_HOST_PREFIX}{SESSION_COOKIE_NAME}",
+        SESSION_COOKIE_NAME,
+    )
+
+
 # M9: explicit non-browser opt-in for receiving the raw session token in
 # the JSON body. Browsers (the default) get the token ONLY via the
 # HttpOnly cookie; JS-readable bodies never carry it, so XSS cannot steal
@@ -150,7 +189,7 @@ def set_session_cookie(
     configured default.
     """
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(),
         value=token,
         max_age=max_age if max_age is not None else session_cookie_max_age(),
         httponly=True,
@@ -161,7 +200,15 @@ def set_session_cookie(
 
 
 def clear_session_cookie(response: Response) -> None:
-    """Remove the session cookie (logout / invalidation)."""
+    """Remove every stored variant of the session cookie.
+
+    Both the legacy unprefixed name and the ``__Host-`` variant are cleared:
+    a jar can hold either after a configuration change.  The legacy clear
+    follows the current configuration (like its issuance), while the
+    ``__Host-`` clear always carries ``Secure`` -- that variant can only
+    have been created over HTTPS, and a non-Secure deletion may not remove
+    it from the browser's secure cookie store.
+    """
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         path="/",
@@ -169,20 +216,38 @@ def clear_session_cookie(response: Response) -> None:
         secure=session_cookie_secure(),
         samesite="lax",
     )
+    response.delete_cookie(
+        key=f"{SESSION_COOKIE_HOST_PREFIX}{SESSION_COOKIE_NAME}",
+        path="/",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+    )
 
 
 def get_session_token_from_cookies(cookies: Optional[dict]) -> Optional[str]:
-    """Extract the raw session token from a request cookie jar."""
+    """Extract the raw session token from a request cookie jar.
+
+    The host-locked ``__Host-`` cookie wins over the legacy unprefixed name
+    so a Domain-scoped cookie planted by a sibling subdomain can never
+    shadow the real credential.
+    """
     if not cookies:
         return None
-    token = cookies.get(SESSION_COOKIE_NAME)
-    return token if isinstance(token, str) and token else None
+    for name in session_cookie_names():
+        token = cookies.get(name)
+        if isinstance(token, str) and token:
+            return token
+    return None
 
 
 __all__ = [
+    "SESSION_COOKIE_HOST_PREFIX",
     "SESSION_COOKIE_NAME",
     "TOKEN_IN_BODY_HEADER",
     "session_cookie_max_age",
+    "session_cookie_name",
+    "session_cookie_names",
     "session_expiry_seconds",
     "session_cookie_secure",
     "set_session_cookie",

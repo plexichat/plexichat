@@ -10,7 +10,7 @@ The behavior documented here is grounded in the committed implementation: `src/a
 
 Every `/media` route resolves the caller with the `get_current_user` dependency. Send an `Authorization: Bearer <token>` header on each request. See [Authentication](authentication.md) for token types and acquisition.
 
-There is no media-specific OAuth scope. OAuth clients request scopes from the catalog in [OAuth scopes](../oauth-scopes.md); `identify` covers a user's username, avatar, and banner. Attachment downloads are the exception: they also accept a signed URL, a `plexichat_token` cookie (for `<img>` tags), or an internal service request, as described in [Download an attachment](#download-an-attachment).
+There is no media-specific OAuth scope. OAuth clients request scopes from the catalog in [OAuth scopes](../oauth-scopes.md); `identify` covers a user's username, avatar, and banner. Attachment downloads are the exception: they also accept a signed URL, the session cookie (for `<img>` tags), or an internal service request, as described in [Download an attachment](#download-an-attachment).
 
 Server icon writes require the `server.manage` permission (or server ownership); see [Permissions](../end-user/permissions.md) and the [Avatars](avatars.md) page.
 
@@ -237,7 +237,7 @@ Serve an uploaded attachment. Files are always streamed through the server, so l
 **Authentication** — access is granted when any of these applies:
 
 1. A valid `Authorization: Bearer <token>` header.
-2. A valid `plexichat_token` cookie (used by `<img>` and other browser tags).
+2. A valid session cookie -- `__Host-plexichat_token`, or the legacy `plexichat_token` when `Secure` is disabled (used by `<img>` and other browser tags).
 3. A valid signed URL (`fid`, `exp`, and `sig`, optionally `uid`). A `uid`-bound URL is still subject to the per-file access check unless the caller is an admin or internal service; intentionally public assets carry no `uid`.
 4. An internal service request.
 
@@ -269,7 +269,7 @@ curl "http://localhost:8000/api/v1/media/attachments/9f3a1c7b5e2d4a80.jpg" \
   -H "Authorization: Bearer YOUR_TOKEN"
 
 # Range request with a cookie-authenticated browser client
-curl -H "Cookie: plexichat_token=YOUR_SESSION_COOKIE" \
+curl -H "Cookie: __Host-plexichat_token=YOUR_SESSION_COOKIE" \
      -H "Range: bytes=0-1023" \
      "http://localhost:8000/api/v1/media/attachments/9f3a1c7b5e2d4a80.jpg"
 ```
