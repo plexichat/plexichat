@@ -15,6 +15,35 @@ import utils.version as version
 
 VERSION = "1.0.0a242"
 
+#: Grace between announcing shutdown and closing gateway sockets. Readiness
+#: already answers 503 when the signal arrives, so this is also the window a
+#: load balancer gets to observe the drain before the sockets go away.
+DRAIN_GRACE_SECONDS = 2.0
+
+
+def _build_uvicorn_server(uvi_config: Any, owner: "PlexichatServer") -> Any:
+    """Create uvicorn's server with drain-aware signal handling.
+
+    uvicorn installs its own SIGINT/SIGTERM handlers for the whole duration of
+    ``serve()`` (``capture_signals``), replacing anything registered around
+    ``Server.run()``. Drain logic registered there only ran after uvicorn
+    re-raised the captured signal -- i.e. after the socket was already closed
+    and clients disconnected. It has to live on the server's own
+    ``handle_exit`` instead.
+    """
+    import uvicorn
+
+    class _DrainAwareServer(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            # First signal: keep serving while the gateway drains, then let
+            # the drain coroutine set ``should_exit``. A second signal (or no
+            # running loop) falls back to uvicorn's immediate/forced shutdown.
+            if not self.should_exit and owner.request_drain():
+                return
+            super().handle_exit(sig, frame)
+
+    return _DrainAwareServer(uvi_config)
+
 
 class PlexichatServer:
     """Main server class with lifecycle management."""
@@ -117,6 +146,60 @@ class PlexichatServer:
                 logger.info("Notified clients of restart")
         except Exception as e:
             logger.debug(f"Could not notify clients: {e}")
+
+    def request_drain(self) -> bool:
+        """Mark draining and schedule the graceful gateway shutdown.
+
+        Called from the serving loop's signal handler (see
+        :func:`_build_uvicorn_server`). Returns True when the drain was
+        scheduled -- the caller must then NOT let uvicorn start tearing
+        connections down yet. Returns False when a drain is already in
+        progress (second signal) or no loop is available, so the caller falls
+        back to uvicorn's shutdown semantics.
+        """
+        if self.shutdown_event.is_set():
+            return False
+        self.shutdown_event.set()
+        try:
+            from src.server.drain import mark_draining
+
+            mark_draining()
+        except Exception:
+            pass
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None or not loop.is_running():
+            return False
+        asyncio.run_coroutine_threadsafe(self._drain_and_stop(), loop)
+        return True
+
+    async def _drain_and_stop(self, grace_seconds: float = DRAIN_GRACE_SECONDS) -> None:
+        """Close gateway clients gracefully, then let uvicorn shut down.
+
+        Runs on the serving loop after the first SIGINT/SIGTERM. Keeping
+        ``should_exit`` unset until this finishes lets the gateway deliver its
+        SERVER_STATUS notice and close sockets with SERVER_SHUTDOWN (4017),
+        flushing pending frames, instead of uvicorn tearing them down with its
+        generic 1012 close.
+        """
+        try:
+            await self.notify_clients_shutdown()
+        except Exception as e:
+            logger.debug(f"Could not notify clients during drain: {e}")
+        try:
+            if grace_seconds > 0:
+                await asyncio.sleep(grace_seconds)
+            from src.api import websocket
+
+            if websocket.is_setup():
+                await websocket.close_all_connections(notify_first=False)
+        except Exception as e:
+            logger.debug(f"Could not close gateway connections during drain: {e}")
+        finally:
+            if self.server is not None:
+                self.server.should_exit = True
 
     def cleanup(self) -> None:
         logger.info("Cleaning up resources...")
@@ -241,7 +324,7 @@ class PlexichatServer:
             **ssl_config,
         )
 
-        self.server = uvicorn.Server(uvi_config)
+        self.server = _build_uvicorn_server(uvi_config, self)
         if self.server is None:
             raise RuntimeError("Failed to create uvicorn server instance.")
 
