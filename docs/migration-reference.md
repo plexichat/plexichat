@@ -2,7 +2,7 @@
 
 Plexichat keeps table definitions in domain schema modules and applies an ordered set of numbered migrations on top of them. This page documents the migration set and the migration machinery that is actually committed at `HEAD`. Paths are relative to the backend repository root (`plexichat/`), and every source path named here is a link you can follow.
 
-> **Source of truth.** The authoritative material is the migration modules in `src/core/migrations/migrations/`, the orchestration code in [`manager.py`](../src/core/migrations/manager.py), [`runner.py`](../src/core/migrations/runner.py), [`tracker.py`](../src/core/migrations/tracker.py) and [`validator.py`](../src/core/migrations/validator.py), and the SQLite-to-PostgreSQL conversion in [`src/core/database/core/maintenance.py`](../src/core/database/core/maintenance.py). Two prose files in those directories lag behind the code: [`src/core/migrations/migrations/README.md`](../src/core/migrations/migrations/README.md) describes only `000`/`001` and calls `002`–`004` deleted, and [`src/core/migrations/README.md`](../src/core/migrations/README.md) still discusses a version `037` that does not exist in the tree. The committed `.py` files below are the authority.
+> **Source of truth.** The authoritative material is the migration modules in `src/core/migrations/migrations/`, the orchestration code in [`manager.py`](../src/core/migrations/manager.py), [`runner.py`](../src/core/migrations/runner.py), [`tracker.py`](../src/core/migrations/tracker.py) and [`validator.py`](../src/core/migrations/validator.py), and the SQLite-to-PostgreSQL conversion in [`src/core/database/core/maintenance.py`](../src/core/database/core/maintenance.py). The committed `.py` files below are the authority: if a prose description and the code disagree, trust the code.
 
 ## 1. How migrations are discovered and applied
 
@@ -85,7 +85,7 @@ PostgreSQL only. The approval flow stores a JSON array of admin IDs in `admin_ap
 
 ### `006`–`019`, `022`, `027`, `030` — Index migrations
 
-Versions `006` through `015` add composite indexes. They all use `CREATE INDEX IF NOT EXISTS`, so they are idempotent on both SQLite and PostgreSQL, and their `down(db)` functions drop only the indexes the migration created. The index sets are:
+The versions in this group add composite indexes. They all use `CREATE INDEX IF NOT EXISTS`, so they are idempotent on both SQLite and PostgreSQL, and their `down(db)` functions drop only the indexes the migration created. The index sets are:
 
 | Version | Indexes (name on table) |
 | --- | --- |

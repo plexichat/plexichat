@@ -180,7 +180,7 @@ docker compose exec backend python main.py migrate-db --dry-run
 - Each migration has a recorded checksum; a changed file blocks the run unless a valid emergency override token (`EMERGENCY_MIGRATION_OVERRIDE`, minted by `POST /api/v1/admin/migrations/emergency-override`) is consumed. Do not delete rows from `migrations_history` to skip a version.
 - Irreversible migrations honour `database.migrations.irreversible_migration_delay_days` (default `7`) via an uptime gate. There is no `migrations.minimum_uptime_hours` key.
 - Destructive rollback of migration `000` is refused unless `MIGRATIONS_ALLOW_DESTRUCTIVE_ROLLBACK=1` and should only be used on disposable databases.
-- A "gap in applied migration versions" warning is informational: version `037` is an intentional no-op used by self-tests.
+- A "gap in applied migration versions" warning is informational. A gap between *pending* versions is an error unless the missing version is already applied; `031_custom_status_bridge.py` is a no-op that keeps the pruned custom-status sequence contiguous.
 - Moving from SQLite to PostgreSQL is a separate procedure: see [Migrate a SQLite database to PostgreSQL](../deployment/postgres-migration.md) and `src/core/migrations/README.md` (`python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db`).
 
 ## Automatic maintenance sweeps
