@@ -96,7 +96,14 @@ class QueryParser:
                 exact_phrases.append(phrase)
             return ""
 
-        remaining = self._phrase_regex.sub(_collect_phrase, query)
+        # Both normalization regexes require a literal sentinel character: a
+        # phrase can only match when the query contains a quote, and a filter
+        # can only match when it contains a colon. Ordinary text queries have
+        # neither, so the two full regex scans are skipped for them; when a
+        # sentinel is present the scans run exactly as before.
+        remaining = query
+        if '"' in remaining:
+            remaining = self._phrase_regex.sub(_collect_phrase, remaining)
 
         def _collect_filter(match):
             negated = match.group(1) == "-"
@@ -116,7 +123,8 @@ class QueryParser:
                     )
             return ""
 
-        remaining = self._filter_regex.sub(_collect_filter, remaining)
+        if ":" in remaining:
+            remaining = self._filter_regex.sub(_collect_filter, remaining)
 
         # Normalize each token once. The previous comprehension called the
         # pure ``str.strip()`` twice on the same immutable token (once as the
