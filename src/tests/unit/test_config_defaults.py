@@ -1,5 +1,7 @@
 """Regression tests for branding-sensitive configuration defaults."""
 
+import json
+import os
 from pathlib import Path
 
 
@@ -64,3 +66,76 @@ def test_main_source_uses_uppercase_env_vars_and_lowercase_home_dir():
     assert "Plexichat_SYSTEM_KEY" not in main_source
     assert "Plexichat_MESSAGE_KEY" not in main_source
     assert ".Plexichat" not in main_source
+
+
+def test_default_config_matches_its_own_schema():
+    from src.config_defaults import get_default_config
+    from src.config_schema import build_schema, validate
+
+    defaults = get_default_config()
+
+    assert validate(defaults, build_schema(defaults)).ok
+
+
+def test_default_config_is_independent_per_call():
+    from src.config_defaults import get_default_config
+
+    first = get_default_config()
+    second = get_default_config()
+    first["api"]["cors_origins"].append("https://mutated.example")
+    first["database"]["postgres"]["host"] = "mutated"
+    first["media"]["allowed_types"]["image"].append("image/mutated")
+
+    assert "https://mutated.example" not in second["api"]["cors_origins"]
+    assert second["database"]["postgres"]["host"] != "mutated"
+    assert "image/mutated" not in second["media"]["allowed_types"]["image"]
+
+
+def test_default_config_is_json_serializable():
+    from src.config_defaults import get_default_config
+
+    # Plain data only (no Path objects): generated configs are written as
+    # YAML/JSON and shipped through the config API.
+    assert json.loads(json.dumps(get_default_config()))
+
+
+def test_pinned_version_applies_to_every_version_field():
+    from src.config_defaults import get_default_config
+
+    defaults = get_default_config(version="9.9.9")
+
+    assert defaults["application"]["version"] == "9.9.9"
+    assert defaults["api"]["version"] == "9.9.9"
+    assert defaults["versioning"]["min_supported_version"] == "9.9.9"
+
+
+def test_directory_defaults_are_absolute_and_pass_the_source_tree_guard(
+    monkeypatch, tmp_path
+):
+    from src.config_defaults import get_default_config
+    from src.runtime_paths import harden_loaded_config
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in (
+        "PLEXICHAT_DATA_DIR",
+        "PLEXICHAT_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    defaults = get_default_config()
+    expected = {
+        "media": ("data_dir", "logs_dir", "media_dir", "temp_dir", "local_path"),
+        "database": ("path",),
+        "tls": ("cert_path", "key_path"),
+    }
+    for section, keys in expected.items():
+        for key in keys:
+            assert os.path.isabs(defaults[section][key]), f"{section}.{key}"
+    # Resolving them is a no-op and none points into the checkout.
+    harden_loaded_config(defaults)

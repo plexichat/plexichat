@@ -408,9 +408,9 @@ def _apply_search_env_overrides() -> None:
             search_config["backend"] = be
             search_changed = True
         else:
-            import utils.logger as _slog
-
-            _slog.warning(f"Invalid SEARCH_BACKEND value: {backend_env}")
+            # Queued, not logged: this runs before ``setup_logging`` and
+            # ``utils.logger`` raises until it is configured (see _note).
+            _note("warning", f"Invalid SEARCH_BACKEND value: {backend_env}")
     enabled = os.getenv("SEARCH_ENABLED")
     if enabled is not None:
         search_config["enabled"] = _as_bool(enabled)
