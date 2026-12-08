@@ -2,6 +2,7 @@
 Mixin providing the core _serve_page method for rendering documentation pages.
 """
 
+import html as html_module
 from pathlib import Path
 from typing import Optional
 
@@ -107,7 +108,7 @@ class ServingMixin:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{title} - {conf.title}</title>
+    <title>{html_module.escape(title, quote=False)} - {html_module.escape(conf.title, quote=False)}</title>
     <style>{build_brand_styles(conf)}</style>
 </head>
 <body class="plexi-docs-page">
