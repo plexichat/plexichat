@@ -57,10 +57,16 @@ class MinimalBodyMixin(DataGeneratorBase):
                 body = {"status": "online"}
 
             # A reminder has to point at a real message the caller can read;
-            # a placeholder snowflake is rejected as unreadable.
+            # a placeholder snowflake is rejected as unreadable. Creation also
+            # needs a due instant: the request model refuses a body carrying
+            # neither ``preset`` nor ``due_at`` before any lookup happens, and
+            # schema-driven generation leaves both unset because both are
+            # optional. Pin the documented preset so the real create path runs.
             if path.rstrip("/").endswith("/features/reminders") and method == "POST":
                 if self.ctx.test_message_id:
                     body["message_id"] = str(self.ctx.test_message_id)
+                if not body.get("preset") and not body.get("due_at"):
+                    body["preset"] = "one_hour"
 
             # Thread message posts require non-empty content; schema-driven
             # generation can omit it (optional in the model), so supply it
