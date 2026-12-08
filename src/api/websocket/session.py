@@ -676,6 +676,10 @@ MAX_SHARED_SESSION_NODES = 200_000
 MAX_SHARED_SESSION_KEYS = 2_000
 MAX_SHARED_SESSION_ITEMS = 20_000
 MAX_SHARED_SESSION_KEY_CHARS = 256
+# The owning connection id is a random server-generated token
+# (``secrets.token_hex(16)`` -> 32 chars). Bound it generously before it is
+# installed on a hydrated session; anything longer is corrupt/poisoned.
+MAX_SHARED_CONNECTION_ID_CHARS = 128
 # A single value may be as large as the whole snapshot budget. Capping it at
 # the per-replay-event ceiling made the decoder reject the entire session for
 # one oversized replay frame, defeating the per-event filter that
@@ -900,6 +904,12 @@ class SessionManager:
         return {
             "session_id": session.session_id,
             "user_id": session.user_id,
+            # The socket that currently owns the session. A sibling resuming
+            # this session needs it to MOVE that socket's counted slot (and
+            # drop its registry member) instead of treating the resume as a
+            # brand-new connection. Random server-side token, never a
+            # credential; the reader validates its shape before use.
+            "connection_id": session.connection_id,
             "sequence": session.sequence,
             "intents": session.intents,
             "created_at_epoch": session.created_at_epoch,
@@ -1179,6 +1189,22 @@ class SessionManager:
             user_id = int(payload["user_id"])
             if user_id <= 0:
                 return None
+            # The owning connection id is peer-written and optional (legacy
+            # snapshots predate it). A present but malformed value is corrupt:
+            # fail closed rather than resume with a bogus owner.
+            raw_connection_id = payload.get("connection_id")
+            connection_id: Optional[str] = None
+            if raw_connection_id is not None:
+                if (
+                    not isinstance(raw_connection_id, str)
+                    or not 1 <= len(raw_connection_id) <= MAX_SHARED_CONNECTION_ID_CHARS
+                ):
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid connection id"
+                    )
+                    return None
+                connection_id = raw_connection_id
             # Fail closed on an invalid intent mask instead of applying it to
             # the resumed connection (which would silently blackhole events).
             raw_intents = payload.get("intents", 0)
@@ -1216,6 +1242,7 @@ class SessionManager:
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
+                connection_id=connection_id,
                 replay_events=payload.get("replay_events") or [],
                 shared_version=raw_version,
             )
@@ -1288,8 +1315,13 @@ class SessionManager:
             ):
                 shared.add_replay_event(event)
         shared.sequence = max(shared.sequence, local.sequence)
-        # Keep the local socket link: RESUME still has to move/close it.
-        shared.connection_id = local.connection_id
+        # Keep the local socket link only while that socket is still live
+        # HERE: RESUME still has to move/close it. A stale local id must not
+        # overwrite the fresher owner recorded by a sibling's resume -- that
+        # would make the next resume chase a dead connection and leave the
+        # sibling's counted slot behind.
+        if local.connection_id and local.connection_id in self._connections:
+            shared.connection_id = local.connection_id
         shared.last_activity = max(shared.last_activity, local.last_activity)
         shared.last_activity_epoch = max(
             shared.last_activity_epoch, local.last_activity_epoch
@@ -1812,6 +1844,51 @@ class SessionManager:
 
         return True
 
+    def _shared_connection_is_live(self, user_id: int, connection_id: str) -> bool:
+        """Whether ``connection_id`` still holds a counted slot in the registry.
+
+        A RESUME moving a session onto another worker must be admitted at the
+        per-user cap exactly like the same-worker move (``old_conn_id in
+        self._connections``). The shared session snapshot names the previous
+        socket, but that socket may live on a sibling: its bounded lease and
+        ``<worker>:<conn>`` registry member are the shared proof that it is
+        still counted. Best effort -- any broker problem reports "not live" so
+        the caller keeps the conservative cap check.
+        """
+        if not valkey_available():
+            return False
+        client = get_valkey_client()
+        if not client:
+            return False
+        try:
+            info = cast(
+                Dict[Any, Any], client.hgetall(connection_info_key(connection_id))
+            )
+        except Exception:
+            return False
+        raw_expiry = info.get("expires_at") or info.get(b"expires_at")
+        raw_owner = info.get("worker") or info.get(b"worker")
+        if raw_expiry is None or raw_owner is None:
+            return False
+        try:
+            if int(raw_expiry) <= _now_ms():
+                return False
+        except (TypeError, ValueError):
+            return False
+        owner = raw_owner
+        if isinstance(owner, bytes):
+            owner = owner.decode("utf-8", "replace")
+        try:
+            return bool(
+                client.sismember(
+                    connection_registry_key(user_id), f"{owner}:{connection_id}"
+                )
+            )
+        except Exception:
+            # A minimal client without SISMEMBER cannot prove the member
+            # exists; fall back to the conservative cap check.
+            return False
+
     def resume_session(
         self,
         connection: Connection,
@@ -1844,6 +1921,9 @@ class SessionManager:
         # whose previous socket is still tracked locally only MOVES the slot:
         # resume_session() disconnects that old socket and discards it from the
         # user's set below, so the count does not grow and the resume is safe.
+        # The same holds when the previous socket lives on a SIBLING worker:
+        # the shared snapshot names it and its registry member is dropped
+        # below, so the slot moves instead of multiplying.
         # A session whose old socket is already gone, however, allocates a
         # brand-new counted connection. Without this check a client could churn
         # IDENTIFY/disconnect to accumulate resumable sessions, then resume them
@@ -1852,6 +1932,14 @@ class SessionManager:
         # or Valkey) count read without deadlocking on this lock.
         old_conn_id = session.connection_id
         old_conn_is_live = bool(old_conn_id and old_conn_id in self._connections)
+        if not old_conn_is_live and old_conn_id:
+            # The previous socket may live on a sibling worker. Its slot is
+            # still counted in the shared registry, and this resume MOVES it
+            # (the member is dropped below), so it must not be treated as a
+            # brand-new connection that grows past the cap.
+            old_conn_is_live = self._shared_connection_is_live(
+                session.user_id, old_conn_id
+            )
         if not old_conn_is_live and not self.can_user_connect(session.user_id):
             logger.warning(
                 f"User {session.user_id} exceeded max connections; resume rejected"
