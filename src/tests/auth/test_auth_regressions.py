@@ -244,5 +244,8 @@ class TestResetEmailLink:
         result = auth_manager.request_password_reset(test_user.email)
 
         assert result is True
-        assert "/reset-password?token=" in sent["body"]
+        # Fragment, not query: the token must never be part of a URL that is
+        # sent to the web server or its logs.
+        assert "/reset-password#token=" in sent["body"]
+        assert "/reset-password?token=" not in sent["body"]
         assert sent["email"] == test_user.email

@@ -89,8 +89,24 @@ def test_reset_link_uses_configured_origin(db, auth_manager):
     with _config_get(SAFE):
         assert auth_manager.request_password_reset(email) is True
     assert len(sender.bodies) == 1
-    assert f"{SAFE}/reset-password?token=" in sender.bodies[0]
-    assert "user:pass" not in sender.bodies[0]
+    body = sender.bodies[0]
+    # The credential is delivered in the URL fragment: a fragment is never
+    # sent to the web server, so it cannot reach access/proxy logs, Referer
+    # headers or shared caches. The shipped client reads location.hash only.
+    assert f"{SAFE}/reset-password#token=" in body
+    assert f"{SAFE}/reset-password?token=" not in body
+    assert "user:pass" not in body
+
+
+def test_reset_link_without_client_url_keeps_fragment(db, auth_manager):
+    email = _user(auth_manager, "n53rel")
+    sender = _CapturingSender()
+    _get_auth_manager().get_instance().email_sender = sender
+    with _config_get(""):
+        assert auth_manager.request_password_reset(email) is True
+    assert len(sender.bodies) == 1
+    assert "/reset-password#token=" in sender.bodies[0]
+    assert "/reset-password?token=" not in sender.bodies[0]
 
 
 @pytest.mark.parametrize("url", BAD)

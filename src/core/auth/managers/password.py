@@ -474,10 +474,14 @@ class PasswordMixin(AuthManagerProtocol):
             if supports_txn and getattr(self._db, "in_transaction", False):
                 self._db.rollback()
             raise
-        # L8: deliver a deep link (the client pre-fills ?token=) instead of a
-        # bare token that users would otherwise paste into a form - pasted
-        # URLs/tokens linger in history and referrers. The token stays in the
-        # email as a fallback for clients that cannot open links.
+        # L8: deliver a deep link instead of a bare token that users would
+        # otherwise paste into a form. The credential goes in the URL FRAGMENT
+        # (#token=...), never the query string: a fragment is not sent to the
+        # web server, so the reset token cannot land in access/proxy logs,
+        # Referer headers or shared caches, and the shipped client reads it
+        # from location.hash only (the legacy ?token= query variant was
+        # deliberately dropped there for exactly that reason). The token stays
+        # in the email as a fallback for clients that cannot open links.
         import utils.config as config_util
 
         reset_cfg = {}
@@ -491,9 +495,9 @@ class PasswordMixin(AuthManagerProtocol):
         reset_path = str(reset_cfg.get("path") or "/reset-password").lstrip("/")
         client_url = _validated_reset_client_url(reset_cfg)
         reset_url = (
-            f"{client_url}/{reset_path}?token={token}"
+            f"{client_url}/{reset_path}#token={token}"
             if client_url
-            else f"/{reset_path}?token={token}"
+            else f"/{reset_path}#token={token}"
         )
         self.email_sender.send(
             email,
