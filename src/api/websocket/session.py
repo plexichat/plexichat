@@ -1331,16 +1331,19 @@ class SessionManager:
             # members so one large registration burst cannot bloat every node.
             self._bound_connection_registry(client, user_id)
 
-            # 2. Add to user's global connection set
-            client.sadd(
-                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
-            )
-            client.expire(connection_registry_key(user_id), 86400)  # 24h safety TTL
-
-            # 3. Register worker location for this connection plus a bounded
-            #    lease. HEARTBEAT handling refreshes the lease; a crashed
-            #    worker stops doing so and its ghost member is pruned from the
-            #    global set by the next sibling-worker count.
+            # 2. Register worker location for this connection plus a bounded
+            #    lease BEFORE publishing the registry member. HEARTBEAT
+            #    handling refreshes the lease; a crashed worker stops doing so
+            #    and its ghost member is pruned from the global set by the
+            #    next sibling-worker count.
+            #    Ordering matters: a sibling's count/prune inspects
+            #    ``gateway:connections:<uid>`` members against this info hash.
+            #    Publishing the member first exposed a window where a live
+            #    connection had no lease yet, so the sibling SREM'd it as an
+            #    orphan -- permanently, since only registration (never a
+            #    heartbeat) re-adds the member. The lease is therefore written
+            #    and given its TTL first; a crash in between leaves only an
+            #    unreferenced hash that expires on its own.
             info_key = f"conn:{connection_id}:info"
             client.hset(info_key, "worker", self._worker_id)
             client.hset(info_key, "user_id", str(user_id))
@@ -1350,6 +1353,12 @@ class SessionManager:
                 str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
             )
             client.expire(info_key, 3600)  # 1h safety TTL
+
+            # 3. Add to user's global connection set
+            client.sadd(
+                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
+            )
+            client.expire(connection_registry_key(user_id), 86400)  # 24h safety TTL
         except Exception as e:
             logger.debug(f"Valkey session registration failed: {e}")
 
