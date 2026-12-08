@@ -308,6 +308,11 @@ CREATE INDEX IF NOT EXISTS idx_msg_status_user ON msg_message_status(user_id);
 CREATE INDEX IF NOT EXISTS idx_msg_status_message_timestamp ON msg_message_status(message_id, timestamp);
 
 CREATE INDEX IF NOT EXISTS idx_msg_pinned_conv ON msg_pinned(conversation_id);
+-- Message-history hydration, the single-message pin probe and unpin all filter
+-- msg_pinned by message_id alone. UNIQUE(conversation_id, message_id) cannot
+-- serve that predicate (conversation_id is not bound), so without this index
+-- every message page scanned the whole pin table.
+CREATE INDEX IF NOT EXISTS idx_msg_pinned_message ON msg_pinned(message_id);
 
 CREATE INDEX IF NOT EXISTS idx_msg_attachments_message ON msg_attachments(message_id);
 
