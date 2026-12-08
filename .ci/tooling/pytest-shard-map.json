@@ -2143,6 +2143,7 @@
     "src/tests/security/test_cors_methods_headers_config_merge_hardening.py": 1,
     "src/tests/security/test_cors_origin_allowlist_string_type_confusion.py": 1,
     "src/tests/security/test_cors_origins_config_merge_hardening.py": 0,
+    "src/tests/security/test_cors_preflight_response_policy.py": 1,
     "src/tests/security/test_credential_response_cache_control.py": 1,
     "src/tests/security/test_credential_strength_final_guard.py": 1,
     "src/tests/security/test_cross_worker_tuning_audit_detail_redaction_sec144.py": 0,
