@@ -759,6 +759,33 @@ def _validate_id_token_claims(
         )
 
 
+def _normalized_positive_int_external_id(value: Any) -> Optional[str]:
+    """Normalize a provider user id that must be a positive integer.
+
+    GitHub and GitLab user ids are positive integers (the GitLab OIDC
+    ``sub`` is the string form of the same id). Accept only that shape --
+    an ``int`` > 0 or a decimal string of one, normalized -- and return
+    ``None`` for anything else (missing/None, zero, negative, boolean,
+    float, or non-numeric), so callers leave ``external_id`` as ``None``
+    and the fail-closed missing-identity gate rejects the login. Never
+    ``str(value)`` unguarded: ``str(None)``/``str(True)`` manufacture the
+    shared literal identities ``"None"``/``"True"`` that would link every
+    such response to the first local account created under them.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return str(value)
+    if (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdigit()
+        and int(value) > 0
+    ):
+        return str(int(value))
+    return None
+
+
 def _assert_id_token_subject_binding(external_id: Any, id_token_sub: Any) -> None:
     """Bind the signed ID-token ``sub`` to the identity used for linking.
 
@@ -1384,20 +1411,7 @@ async def oauth_callback(
             # user ids are positive integers; accept only that shape (or a
             # decimal string of one) and leave ``external_id`` as None
             # otherwise, so the fail-closed check below rejects the login.
-            github_id = user_info.get("id")
-            if isinstance(github_id, bool):
-                external_id = None
-            elif isinstance(github_id, int) and github_id > 0:
-                external_id = str(github_id)
-            elif (
-                isinstance(github_id, str)
-                and github_id.isascii()
-                and github_id.isdigit()
-                and int(github_id) > 0
-            ):
-                external_id = str(int(github_id))
-            else:
-                external_id = None
+            external_id = _normalized_positive_int_external_id(user_info.get("id"))
             email = user_info.get("email") if user_info.get("verified") else None
             username_hint = user_info.get("login")
             if not email:
@@ -1443,23 +1457,45 @@ async def oauth_callback(
                 )
                 if oidc_resp.status_code == 200:
                     oidc_info = oidc_resp.json()
-                    if oidc_info.get("sub"):
-                        external_id = str(oidc_info["sub"])
+                    # SECURITY: same guard as GitHub -- GitLab's OIDC
+                    # ``sub`` is the string form of its positive-integer
+                    # user id, so ``str(sub)`` on a malformed value would
+                    # manufacture shared identities ("None", "True", ...)
+                    # linking distinct accounts together. Leave
+                    # ``external_id`` as None for any non-positive-integer
+                    # shape; the REST fallback below (same bearer token,
+                    # same user) or the fail-closed gate then decides.
+                    external_id = _normalized_positive_int_external_id(
+                        oidc_info.get("sub")
+                    )
                     username_hint = oidc_info.get("nickname") or oidc_info.get("name")
                     if oidc_info.get("email_verified") and oidc_info.get("email"):
                         email = oidc_info["email"]
             except Exception as e:
                 logger.warning(f"Failed to verify GitLab email via OIDC userinfo: {e}")
 
-            if not external_id and user_info.get("id"):
-                external_id = str(user_info["id"])
-                username_hint = username_hint or user_info.get("username")
-                if (
-                    not email
-                    and user_info.get("email")
-                    and user_info.get("confirmed_at")
-                ):
-                    email = user_info["email"]
+            if not external_id:
+                # SECURITY: ``str(user_info["id"])`` unguarded manufactures
+                # shared identities from malformed ids ("None" for the
+                # string "None", "True" for boolean True, "-7"/"1.5" for
+                # negative/float values) that pass the missing-identity
+                # gate and link distinct GitLab accounts to the first
+                # local account created under them. Accept only a
+                # positive-integer id (or decimal string of one); the
+                # username/email-from-REST assignments stay gated on a
+                # valid fallback id being supplied, as before.
+                rest_external_id = _normalized_positive_int_external_id(
+                    user_info.get("id")
+                )
+                if rest_external_id is not None:
+                    external_id = rest_external_id
+                    username_hint = username_hint or user_info.get("username")
+                    if (
+                        not email
+                        and user_info.get("email")
+                        and user_info.get("confirmed_at")
+                    ):
+                        email = user_info["email"]
 
             if not email:
                 raise HTTPException(
