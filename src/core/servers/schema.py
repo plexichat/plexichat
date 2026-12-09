@@ -208,6 +208,11 @@ CREATE TABLE IF NOT EXISTS srv_invites (
 CREATE INDEX IF NOT EXISTS idx_srv_invites_code ON srv_invites(code);
 CREATE INDEX IF NOT EXISTS idx_srv_invites_server ON srv_invites(server_id);
 CREATE INDEX IF NOT EXISTS idx_srv_invites_channel ON srv_invites(channel_id);
+-- The server invite list filters by (server_id, revoked) and pages
+-- newest-first by created_at; the single-column server index finds the rows
+-- but forces a temporary sort B-tree on every page.
+CREATE INDEX IF NOT EXISTS idx_srv_invites_server_revoked_created
+    ON srv_invites(server_id, revoked, created_at);
 
 -- Bans table
 CREATE TABLE IF NOT EXISTS srv_bans (
