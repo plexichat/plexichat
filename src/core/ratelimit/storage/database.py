@@ -20,6 +20,18 @@ def _is_lock_error(exc: Exception) -> bool:
     return "database is locked" in msg or "database table is locked" in msg
 
 
+def _escape_like_literal(text: str) -> str:
+    """Escape LIKE metacharacters so ``text`` is matched literally.
+
+    The escape character is declared explicitly (``ESCAPE '\\'``) in the
+    prefix queries below; without this, a prefix containing ``%``/``_``
+    (e.g. a route or user-derived namespace) acts as a wildcard and
+    ``delete_by_prefix("%")`` wipes every bucket. Pair with the trailing
+    ``%`` the callers append, which stays a real wildcard.
+    """
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 # --- Bounded decode of the peer-writable shared bucket row ----------------
 # ``ratelimit_buckets.data`` is the distributed bucket document: every worker
 # using this backend reads and rewrites the SAME row in the shared database.
@@ -367,14 +379,16 @@ class DatabaseStorage(RateLimitStorage):
     def get_keys_by_prefix(self, prefix: str) -> List[str]:
         """Get keys by prefix."""
         rows = self._db.fetch_all(
-            "SELECT key FROM ratelimit_buckets WHERE key LIKE ?", (f"{prefix}%",)
+            "SELECT key FROM ratelimit_buckets WHERE key LIKE ? ESCAPE '\\'",
+            (f"{_escape_like_literal(prefix)}%",),
         )
         return [row["key"] for row in rows]
 
     def delete_by_prefix(self, prefix: str) -> int:
         """Delete keys by prefix."""
         cursor = self._db.execute(
-            "DELETE FROM ratelimit_buckets WHERE key LIKE ?", (f"{prefix}%",)
+            "DELETE FROM ratelimit_buckets WHERE key LIKE ? ESCAPE '\\'",
+            (f"{_escape_like_literal(prefix)}%",),
         )
         return cursor.rowcount
 
