@@ -528,6 +528,11 @@ async def join_thread(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate joining would add the owner --
+    # not the bot -- as a thread member. Mirror the membership and
+    # send guards in this module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -570,6 +575,11 @@ async def leave_thread(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate leaving would delete the
+    # owner's thread membership. Mirror the leave-server guard and
+    # the membership/send guards in this module before any lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
