@@ -582,7 +582,16 @@ class TwoFactorMixin(AuthManagerProtocol):
             # Atomic compare-and-set consumption: two concurrent requests
             # cannot both burn the same backup code, because the update only
             # succeeds when the stored list still matches what we verified.
-            remaining_hashes = backup_hashes[:index] + backup_hashes[index + 1 :]
+            # Remove every copy of the matched digest, not just the matched
+            # slot: a duplicated digest (e.g. minted before generation
+            # deduplication, or by a legacy writer) would otherwise survive
+            # in the list and let the same single-use code be redeemed again.
+            matched_hash = backup_hashes[index]
+            remaining_hashes = [
+                entry
+                for entry_index, entry in enumerate(backup_hashes)
+                if entry_index != index and entry != matched_hash
+            ]
             cursor = self._db.execute(
                 "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
                 (

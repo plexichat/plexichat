@@ -264,7 +264,24 @@ class OTPMixin(SessionMixin, PasswordMixin):
             )
         from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
 
-        backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
+        # Backup codes are single-use: a duplicated code would hash to two
+        # identical digests, and consuming one copy would leave the other
+        # redeemable. Mint distinct codes only (bounded retries fail closed
+        # rather than looping on a broken RNG).
+        backup_codes: list[str] = []
+        _seen_backup_codes: set[str] = set()
+        _backup_code_attempts = 0
+        while len(backup_codes) < 10:
+            _backup_code_attempts += 1
+            if _backup_code_attempts > 1000:
+                return AdminLoginResult(
+                    success=False, error="OTP unavailable"
+                )
+            _candidate = secrets.token_hex(4).upper()
+            if _candidate in _seen_backup_codes:
+                continue
+            _seen_backup_codes.add(_candidate)
+            backup_codes.append(_candidate)
         hashed_codes = _hash_backup_codes(backup_codes)
         # Enabling OTP and installing its recovery codes is ONE credential
         # transition, bound to the exact secret snapshot verified above: a
@@ -430,7 +447,13 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 if constant_time_compare(candidate_sha256, hashed_str) or _verify_pwd(
                     normalized.lower(), hashed_str
                 ):
-                    hashed_list.pop(i)
+                    # Burn every copy of the matched digest: a duplicated
+                    # stored digest would otherwise survive one consumption
+                    # and let the same single-use code be redeemed again.
+                    matched_hash = hashed_list[i]
+                    hashed_list = [
+                        entry for entry in hashed_list if entry != matched_hash
+                    ]
                     cursor = db.execute(
                         "UPDATE admin_users SET backup_codes_hash = ?, last_login = ? "
                         "WHERE id = ? AND backup_codes_hash = ?",
@@ -478,7 +501,10 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 if hit and matched == -1:
                     matched = i
             if matched != -1:
-                codes.pop(matched)
+                # Burn every copy of the matched plaintext code (see the
+                # hashed branch above): duplicates must not stay redeemable.
+                matched_code = codes[matched]
+                codes = [entry for entry in codes if entry != matched_code]
                 hashed_remaining = [
                     hashlib.sha256(c.lower().encode()).hexdigest()
                     for c in codes

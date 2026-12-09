@@ -267,10 +267,12 @@ class OTPSetupMixin:
                 hashed_list = []
             if verified_backup_index >= len(hashed_list):
                 return False, "Invalid OTP or backup code"
-            remaining = (
-                hashed_list[:verified_backup_index]
-                + hashed_list[verified_backup_index + 1 :]
-            )
+            # Burn every copy of the matched digest, not just the matched
+            # slot, so a duplicated stored digest cannot be redeemed twice.
+            matched_hash = hashed_list[verified_backup_index]
+            remaining = [
+                entry for entry in hashed_list if entry != matched_hash
+            ]
             cursor = self._db.execute(
                 "UPDATE admin_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
                 (json.dumps(remaining), admin_id, backup_codes_hashed),
@@ -281,7 +283,9 @@ class OTPSetupMixin:
             codes = [item for item in str(backup_codes_plaintext).split(",") if item]
             if verified_backup_index >= len(codes):
                 return False, "Invalid OTP or backup code"
-            codes.pop(verified_backup_index)
+            # Burn every copy of the matched plaintext code (see above).
+            matched_code = codes[verified_backup_index]
+            codes = [entry for entry in codes if entry != matched_code]
             cursor = self._db.execute(
                 "UPDATE admin_users SET backup_codes = ?, backup_codes_hash = NULL "
                 "WHERE id = ? AND backup_codes = ?",
@@ -374,7 +378,22 @@ class OTPSetupMixin:
 
         from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
 
-        backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
+        # Backup codes are single-use: a duplicated code would hash to two
+        # identical digests, and consuming one copy would leave the other
+        # redeemable. Mint distinct codes only (bounded retries fail closed
+        # rather than looping on a broken RNG).
+        backup_codes: List[str] = []
+        _seen_backup_codes = set()
+        _backup_code_attempts = 0
+        while len(backup_codes) < 10:
+            _backup_code_attempts += 1
+            if _backup_code_attempts > 1000:
+                return False, [], "OTP unavailable"
+            _candidate = secrets.token_hex(4).upper()
+            if _candidate in _seen_backup_codes:
+                continue
+            _seen_backup_codes.add(_candidate)
+            backup_codes.append(_candidate)
         hashed_codes = _hash_backup_codes(backup_codes)
         password_hash = (
             row.get("password_hash")

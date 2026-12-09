@@ -604,12 +604,28 @@ def generate_backup_codes(count: Optional[int] = None) -> List[str]:
     half_length = code_length // 2
 
     codes = []
-    for _ in range(count):
+    seen_codes = set()
+    attempts = 0
+    # Backup codes are single-use credentials: a duplicated code hashes to
+    # two identical stored digests, and consuming the matched slot alone
+    # would leave the second copy redeemable, quietly making one code
+    # usable twice. Mint distinct codes only. The attempt bound fails
+    # closed (raise) instead of looping forever on a broken RNG or an
+    # unrepresentable count/length configuration.
+    while len(codes) < count:
+        attempts += 1
+        if attempts > max(1000, count * 100):
+            raise ValueError(
+                "could not generate the requested number of distinct backup codes"
+            )
         # Generate random bytes and convert to hex
         random_bytes = os.urandom(half_length)
         code = random_bytes.hex().upper()
         # Format as XXXX-XXXX (length notification: each code is code_length chars plus dash)
         formatted = f"{code[:half_length]}-{code[half_length:]}"
+        if formatted in seen_codes:
+            continue
+        seen_codes.add(formatted)
         codes.append(formatted)
 
     return codes
