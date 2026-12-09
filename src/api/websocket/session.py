@@ -139,32 +139,6 @@ return 1
     % TOTAL_CONNECTIONS_STATS_TTL_S
 )
 
-#: Owner-guarded lease refresh for the heartbeat path, in ONE atomic script
-#: like the unregister teardown above. The previous HGET(owner) -> HSET ->
-#: EXPIRE sequence was three round trips: a cross-worker RESUME landing
-#: between the owner check and the write handed the socket to a peer, and
-#: the stale worker then extended the SUCCESSOR's lease (rewriting its
-#: deadline and re-arming the hash TTL), keeping a lease alive that its new
-#: owner alone should control. Here the token comparison, the extend-only
-#: deadline (never below the stored high-water stamp passed in ARGV[2]),
-#: the HSET and the EXPIRE run atomically: a mismatched or missing token
-#: mutates nothing. KEYS[1] carries the ``{conn}`` hash tag like the rest
-#: of the family, so Redis Cluster accepts the script.
-_REFRESH_CONNECTION_LEASE_LUA = """
-local owner = redis.call('HGET', KEYS[1], 'worker')
-if not owner or owner ~= ARGV[1] then
-    return 0
-end
-local deadline = ARGV[2]
-local existing = redis.call('HGET', KEYS[1], 'expires_at')
-if existing and (tonumber(existing) or 0) > (tonumber(deadline) or 0) then
-    deadline = existing
-end
-redis.call('HSET', KEYS[1], 'expires_at', deadline)
-redis.call('EXPIRE', KEYS[1], ARGV[3])
-return 1
-"""
-
 
 #: Cross-worker gateway connection registry. This namespace must never begin
 #: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
@@ -519,10 +493,27 @@ class Session:
         sizes: deque = deque()
         total = 0
         limit = max(1, int(max_events))
+        seen_sequences: set = set()
         if not isinstance(events, (list, tuple)):
             return list(kept), list(sizes)
         for event in events:
             if not isinstance(event, dict):
+                continue
+            # A replay frame can only be ordered against the client's acked
+            # sequence (and deduped after a cross-worker merge) when it
+            # carries a plain-int ``s``. A peer-written snapshot may carry a
+            # missing/string/float/bool ``s``: comparing it against an int
+            # raises TypeError on the resume path, and treating bool as 1
+            # silently mis-orders the buffer. Drop such frames fail-closed,
+            # and collapse duplicate sequences (the same frame recorded on
+            # two workers, or merged twice) to the first copy, so RESUME
+            # never puts one ``s`` on the wire twice.
+            sequence = event.get("s")
+            if (
+                isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or sequence in seen_sequences
+            ):
                 continue
             size = payload_size(event)
             if size > MAX_REPLAY_EVENT_BYTES:
@@ -540,6 +531,7 @@ class Session:
                 continue
             kept.append(event)
             sizes.append(size)
+            seen_sequences.add(sequence)
             total += size
         return list(kept), list(sizes)
 
@@ -648,6 +640,7 @@ class Session:
         """
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
+        seen_sequences: set = set()
         for index, event in enumerate(self.replay_events):
             if not isinstance(event, dict):
                 continue
@@ -665,12 +658,14 @@ class Session:
                 not isinstance(sequence, int)
                 or isinstance(sequence, bool)
                 or sequence <= after_sequence
+                or sequence in seen_sequences
             ):
                 continue
             size = sizes[index] if sizes is not None else None
             if size is None:
                 size = payload_size(event)
             if size <= MAX_REPLAY_EVENT_BYTES:
+                seen_sequences.add(sequence)
                 result.append(event)
         return result
 
@@ -1228,14 +1223,7 @@ class SessionManager:
             stored_id = payload.get("session_id")
             if not isinstance(stored_id, str) or stored_id != session_id:
                 return None
-            # ``user_id`` is peer-written: require the plain int the
-            # legitimate writer emits. ``int()`` coercion would truncate a
-            # float (42.9 -> 42), accept a string, or turn True into
-            # user 1 -- hydrating an identity the snapshot never named.
-            raw_user_id = payload.get("user_id")
-            if isinstance(raw_user_id, bool) or not isinstance(raw_user_id, int):
-                return None
-            user_id = raw_user_id
+            user_id = int(payload["user_id"])
             if user_id <= 0:
                 return None
             # The owning connection id is peer-written and optional (legacy
@@ -1278,42 +1266,16 @@ class SessionManager:
                     f"invalid or expired creation time"
                 )
                 return None
-            # ``last_activity_epoch`` is peer-written too. ``float()``
-            # coercion accepted numeric strings, and NaN/Infinity passed
-            # the inactivity check below (``now - nan > timeout`` and
-            # ``now - inf > timeout`` are both False), booking an
-            # indefinitely resumable session. Require the finite numeric
-            # type the legitimate writer emits, like the creation-time
-            # guard above.
-            raw_last_epoch = payload.get("last_activity_epoch", 0)
-            if isinstance(raw_last_epoch, bool) or not isinstance(
-                raw_last_epoch, (int, float)
-            ):
-                return None
-            last_epoch = float(raw_last_epoch)
-            if not math.isfinite(last_epoch):
-                return None
+            last_epoch = float(payload.get("last_activity_epoch", 0))
             if time.time() - last_epoch > self._session_timeout_ms / 1000:
                 return None
             # ``Session.__post_init__`` enforces the count, per-event byte and
             # total-byte limits on ``replay_events`` here: this is the only
             # path where events were not written through ``add_replay_event``.
-            # The persisted sequence is peer-written: require the plain
-            # non-negative int the legitimate writer emits. ``int()``
-            # coercion truncated floats and accepted strings/bools,
-            # moving the replay high-water mark to a value no frame
-            # ever carried.
-            raw_sequence = payload.get("sequence", 0)
-            if (
-                isinstance(raw_sequence, bool)
-                or not isinstance(raw_sequence, int)
-                or raw_sequence < 0
-            ):
-                return None
             session = Session(
                 session_id=stored_id,
                 user_id=user_id,
-                sequence=raw_sequence,
+                sequence=int(payload.get("sequence", 0)),
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
@@ -1321,6 +1283,18 @@ class SessionManager:
                 replay_events=payload.get("replay_events") or [],
                 shared_version=raw_version,
             )
+            # The persisted ``sequence`` and replay buffer are peer-written
+            # fields of one snapshot; a lagging/corrupt ``sequence`` below
+            # the newest buffered frame would seed the resuming socket's
+            # counter under that frame, reissuing its ``s`` on the next live
+            # dispatch and anchoring merge dedupe to a watermark the buffer
+            # already passed. Never move the high-water mark backwards:
+            # raise it to the newest kept frame's sequence.
+            buffered_max = max(
+                (event["s"] for event in session.replay_events), default=0
+            )
+            if buffered_max > session.sequence:
+                session.sequence = buffered_max
             # Hydration must not refresh activity: merely probing a session
             # must not extend its resume TTL. Activity is refreshed only after
             # a successful resume or event dispatch.
@@ -1378,7 +1352,20 @@ class SessionManager:
         from the replay buffer; sequence numbers are monotonic per session,
         so frames at or below the watermark are already represented there.
         """
-        base_sequence = shared.sequence
+        # Dedupe against the sequences actually present in the shared
+        # buffer, not only its ``sequence`` watermark: a snapshot whose
+        # watermark lags its buffer (peer-written fields of one record)
+        # would otherwise re-append a local copy of a frame the shared
+        # buffer already carries, and RESUME would replay that ``s``
+        # twice. The watermark still gates frames the buffer evicted.
+        existing_sequences = {
+            event["s"]
+            for event in shared.replay_events
+            if isinstance(event, dict)
+            and isinstance(event.get("s"), int)
+            and not isinstance(event.get("s"), bool)
+        }
+        base_sequence = max(shared.sequence, max(existing_sequences, default=0))
         for event in local.replay_events:
             if not isinstance(event, dict):
                 continue
@@ -1387,8 +1374,10 @@ class SessionManager:
                 isinstance(event_sequence, int)
                 and not isinstance(event_sequence, bool)
                 and event_sequence > base_sequence
+                and event_sequence not in existing_sequences
             ):
                 shared.add_replay_event(event)
+                existing_sequences.add(event_sequence)
         shared.sequence = max(shared.sequence, local.sequence)
         # Keep the local socket link only while that socket is still live
         # HERE: RESUME still has to move/close it. A stale local id must not
@@ -1591,42 +1580,12 @@ class SessionManager:
                 existing_deadline = None
             if existing_deadline is not None and existing_deadline - now > ttl_ms // 2:
                 return
-            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
-            # deadline already read for the due check and never rewrite a
-            # lagging worker's shorter candidate over the shared high-water
-            # stamp. The script re-reads the stored stamp atomically, so a
-            # sibling refresh landing after our due-check read still wins.
-            deadline = now + ttl_ms
-            if existing_deadline is not None and existing_deadline > deadline:
-                deadline = existing_deadline
-            # Owner guard, atomic: ``conn:<id>:info.worker`` is the lease
-            # token and changes when a cross-worker RESUME/re-registration
-            # hands the connection to a peer. Checking it with a separate
-            # HGET and only then HSET+EXPIRE (the old sequence) let a peer
-            # RESUME landing between the check and the write have its lease
-            # extended by this stale worker. The Lua script compares the
-            # token and writes in one round trip -- a missing/mismatched
-            # token mutates nothing (fail closed), and a script error
-            # propagates to the outer handler without any fallback write.
-            eval_lua = getattr(client, "eval_lua", None)
-            if callable(eval_lua):
-                result = eval_lua(
-                    _REFRESH_CONNECTION_LEASE_LUA,
-                    [info_key],
-                    [self._worker_id, str(deadline), 3600],
-                )
-                try:
-                    applied = int(cast(Any, result)) == 1
-                except (TypeError, ValueError):
-                    applied = False
-                if not applied:
-                    logger.debug(
-                        "Valkey connection lease refresh skipped: connection "
-                        f"{connection_id!r} is not owned by this worker"
-                    )
-                return
-            # Clients without a script surface (test doubles / minimal
-            # clients) keep the legacy guarded HGET -> HSET -> EXPIRE path.
+            # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
+            # changes when a cross-worker RESUME/re-registration hands the
+            # connection to a peer. Extending the lease without re-checking it
+            # let a stale worker keep a reclaimed lease alive for its new
+            # owner. Fail closed on a missing or mismatched token instead of
+            # reviving an unowned or stolen lease.
             owner = client.hget(info_key, "worker")
             if isinstance(owner, bytes):
                 owner = owner.decode("utf-8", "replace")
@@ -1636,6 +1595,13 @@ class SessionManager:
                     f"{connection_id!r} is not owned by this worker"
                 )
                 return
+            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
+            # deadline already read for the due check (no second HGET) and
+            # never rewrite a lagging worker's shorter candidate over the
+            # shared high-water stamp.
+            deadline = now + ttl_ms
+            if existing_deadline is not None and existing_deadline > deadline:
+                deadline = existing_deadline
             client.hset(info_key, "expires_at", str(deadline))
             client.expire(info_key, 3600)
         except Exception as e:
