@@ -5,6 +5,7 @@ Provides CacheError exception and in-memory cache dictionary
 used as fallback when Valkey is unavailable.
 """
 
+import functools
 import itertools
 import sys
 import threading
@@ -313,35 +314,96 @@ def _literal_glob_prefix(pattern: str) -> Tuple[str, bool]:
     return pattern, False
 
 
+@functools.lru_cache(maxsize=512)
+def _glob_matcher(normalized_pattern: str):
+    """Compiled ``fnmatch.translate`` matcher for one (normalized) pattern.
+
+    Invalidation namespaces repeat on every write (the same few patterns per
+    message send), so caching the translation+compile removes that fixed
+    cost from every call after the first.
+    """
+    import fnmatch
+    import re
+
+    return re.compile(fnmatch.translate(normalized_pattern)).match
+
+
+def _matching_mem_keys_locked(pattern: str) -> List[Any]:
+    """Keys matching ``pattern`` in ONE pass. Caller holds ``_mem_cache_lock``.
+
+    The old code scanned the whole tier up to twice per invalidation: a
+    ``normcase``+``startswith`` precheck pass, then ``fnmatch.fnmatch`` (per-key
+    normcase, translate-cache lookup and regex match) over *every* key. Here
+    keys failing the literal-prefix test are dropped in the single pass and
+    never reach the regex, the glob is only compiled once a candidate
+    actually exists (the common no-match invalidation pays no compile at
+    all), and on POSIX (identity ``normcase``) the per-key normcase call
+    disappears too. The matched set is identical to ``fnmatch.fnmatch`` on
+    every platform: on a case-folding ``normcase`` both pattern and keys are
+    still normalized before matching.
+    """
+    import os
+
+    pattern_str = str(pattern)
+    literal, has_metachars = _literal_glob_prefix(pattern_str)
+    # POSIX normcase is the identity; the ntpath one lowercases and maps
+    # ``/`` to ``\\``. Probe once instead of assuming the platform.
+    identity_normcase = os.path.normcase("AaZz09") == "AaZz09"
+    if not has_metachars and identity_normcase:
+        # No metacharacters: fnmatch matches only the exact string, O(1).
+        return [literal] if literal in _mem_cache else []
+
+    normcase = os.path.normcase
+    if identity_normcase:
+        prefix = literal
+        normalized_pattern = pattern_str
+    else:
+        prefix = normcase(literal)
+        normalized_pattern = normcase(pattern_str)
+
+    # Literal suffix after the last ``*``/``?`` (truncated past any ``[...]``
+    # group, whose contents are alternation, not literal text): every match
+    # must end with it. This is what makes leading-wildcard patterns such as
+    # ``*:TokenInfo:<uid>`` cheap -- the suffix rejects nearly every key in C
+    # instead of regex-matching all of them.
+    suffix_source = normalized_pattern
+    last_star = max(suffix_source.rfind("*"), suffix_source.rfind("?"))
+    tail = suffix_source[last_star + 1 :] if last_star >= 0 else ""
+    if "[" in tail:
+        tail = tail.rsplit("]", 1)[-1] if "]" in tail else ""
+    suffix = tail
+
+    candidates: List[Tuple[Any, str]] = []
+    for key in _mem_cache:
+        text = key if isinstance(key, str) else str(key)
+        if not identity_normcase:
+            text = normcase(text)
+        # A glob can only match a key carrying its literal prefix; patterns
+        # starting with a wildcard have an empty prefix and match-test all.
+        if prefix and not text.startswith(prefix):
+            continue
+        if suffix and not text.endswith(suffix):
+            continue
+        candidates.append((key, text))
+    if not candidates:
+        return []
+    matcher = _glob_matcher(normalized_pattern)
+    return [key for key, text in candidates if matcher(text)]
+
+
 def mem_cache_clear_pattern(pattern: str) -> int:
     """Clear in-memory cache entries matching a pattern.
 
     The message-send hot path invalidates several empty namespaces per write
-    while the cache fills with long-lived ``msg:obj:{id}`` entries. A plain
-    ``fnmatch`` pass over *every* key made each send O(total cached messages),
-    so steady sends degraded as a conversation grew. A glob can only match a
-    key carrying its literal prefix, so reject the common no-match case before
-    paying for the regex compile+match, and use an O(1) exact lookup when the
-    pattern has no metacharacters at all. The matched set is unchanged.
+    while the cache fills with long-lived ``msg:obj:{id}`` entries, so this
+    must stay a single prefix-filtered pass (see
+    :func:`_matching_mem_keys_locked`) rather than a full ``fnmatch`` scan
+    per key. The matched set is unchanged.
     """
     global _mem_cache_total_bytes
-    import fnmatch
-    import os
 
-    literal, has_metachars = _literal_glob_prefix(str(pattern))
     with _mem_cache_lock:
-        if not has_metachars:
-            # fnmatch with no metacharacters matches only the exact string.
-            if literal not in _mem_cache:
-                return 0
-            keys = [literal]
-        else:
-            # Mirror fnmatch's case normalization so the precheck can never
-            # reject a key the full scan would have matched (e.g. on Windows).
-            prefix = os.path.normcase(literal)
-            if not any(os.path.normcase(str(k)).startswith(prefix) for k in _mem_cache):
-                return 0
-            keys = [k for k in _mem_cache if fnmatch.fnmatch(str(k), pattern)]
+        keys = _matching_mem_keys_locked(pattern)
         for k in keys:
             _mem_cache.pop(k, None)
             _mem_cache_total_bytes -= _mem_cache_sizes.pop(k, 0)
@@ -352,7 +414,5 @@ def mem_cache_clear_pattern(pattern: str) -> int:
 
 def mem_cache_matching_keys(pattern: str) -> List[str]:
     """Return in-memory cache keys matching a glob ``pattern``."""
-    import fnmatch
-
     with _mem_cache_lock:
-        return [k for k in list(_mem_cache.keys()) if fnmatch.fnmatch(str(k), pattern)]
+        return _matching_mem_keys_locked(pattern)
