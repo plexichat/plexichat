@@ -209,7 +209,7 @@ def is_self_test_request(request: Any) -> bool:
 
     # 2. Internal secret must exist
     secret = get_internal_secret()
-    if not secret:
+    if not secret or not isinstance(secret, str):
         return False
 
     # 3. X-Plexichat-Internal-Secret header must match via constant-time comparison
@@ -217,12 +217,19 @@ def is_self_test_request(request: Any) -> bool:
     if not hasattr(headers, "get"):
         return False
     provided = headers.get("X-Plexichat-Internal-Secret")
-    if not provided:
+    if not provided or not isinstance(provided, str):
         return False
 
     import hmac
 
-    return hmac.compare_digest(provided, secret)
+    # SECURITY: compare UTF-8 encodings -- hmac.compare_digest raises
+    # TypeError on non-ASCII str, and HTTP header values decode as latin-1,
+    # so a crafted non-ASCII internal-secret header would escape as a 500
+    # instead of failing closed (not a self-test request). The static-client
+    # twin of this check already fails closed on that error.
+    return hmac.compare_digest(
+        provided.encode("utf-8"), secret.encode("utf-8")
+    )
 
 
 def get_database() -> Optional[Any]:
