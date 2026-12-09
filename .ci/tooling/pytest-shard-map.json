@@ -3393,6 +3393,7 @@
     "src/tests/unit/test_reaction_read_cache.py": 0,
     "src/tests/unit/test_real_hashing.py": 0,
     "src/tests/unit/test_referrer_policy_weakening_hardening.py": 1,
+    "src/tests/unit/test_registry_isolation_guard.py": 1,
     "src/tests/unit/test_render_generation_bounds.py": 0,
     "src/tests/unit/test_render_generation_sweep_amortization.py": 0,
     "src/tests/unit/test_report_listing_user_batch.py": 0,

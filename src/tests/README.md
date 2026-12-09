@@ -384,7 +384,10 @@ contention on every merge request: `test:timing_under_load` (GitLab) and
 `server-timing-under-load` (GitHub Actions) start busy-loop burners that
 oversubscribe the box and then run the suites above. A wait whose budget is
 generous on an idle machine but too tight on a loaded one fails there, instead
-of flaking intermittently later.
+of flaking intermittently later. The job also runs the suites that assert a
+real elapsed-time budget -- a cache fill, a batch flush, a dispatcher hop --
+and `src/tests/unit/test_ci_timing_gate.py` pins both that selection and the
+burner/`-n0` shape, so a refactor cannot quietly shrink the gate.
 
 ### Coverage Reporting
 
