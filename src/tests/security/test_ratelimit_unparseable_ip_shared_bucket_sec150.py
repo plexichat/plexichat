@@ -30,7 +30,7 @@ def test_rotated_junk_ip_sources_share_one_token_verify_bucket():
 def test_parseable_sources_keep_distinct_canonical_buckets():
     """Folding junk must not merge legitimate, distinct hosts."""
     assert canonical_rate_limit_ip("192.0.2.10") == "192.0.2.10"
-    assert canonical_rate_limit_ip("2001:db8::1") == "2001:db8::1"
+    assert canonical_rate_limit_ip("2001:db8::1") == "2001:db8::"
     assert canonical_rate_limit_ip("192.0.2.10") != canonical_rate_limit_ip(
         "192.0.2.11"
     )

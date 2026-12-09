@@ -65,14 +65,17 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
         # both spellings of the same peer share a failure budget too.
         if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
             return str(parsed.ipv4_mapped)
-        canonical = str(parsed)
-        # An IPv6 zone/scope id names a local interface, not a distinct host.
-        # Keeping it would let one source rotate the failure-budget key (or
-        # inflate COUNT(DISTINCT ip_index) to lock out an arbitrary account),
-        # so strip it just like the rate-limit principal canonicalizer does.
-        if isinstance(parsed, ipaddress.IPv6Address) and "%" in canonical:
-            canonical = canonical.split("%", 1)[0]
-        return canonical
+        if isinstance(parsed, ipaddress.IPv6Address):
+            # Fold to the /64 prefix, mirroring the rate-limit principals:
+            # privacy-extension hosts rotate interface identifiers, and any
+            # holder of a delegated /64 may source from arbitrary identifiers
+            # inside it, so a per-source failure budget keyed on the full
+            # address reset on every rotation. The fold also drops any
+            # zone/scope id, which names a local interface, not a host.
+            return str(
+                ipaddress.IPv6Address(int(parsed) & (((1 << 64) - 1) << 64))
+            )
+        return str(parsed)
     except ValueError:
         # Fail closed: unparseable text is not an authoritative source
         # address. Returning it verbatim let one caller rotate junk XFF

@@ -19,8 +19,8 @@ pytestmark = pytest.mark.unit
 
 def test_canonicalization_output_is_unchanged():
     assert _canonical_source_ip("::ffff:198.51.100.7") == "198.51.100.7"
-    assert _canonical_source_ip("2001:0db8::1") == "2001:db8::1"
-    assert _canonical_source_ip("fe80::1%eth0") == "fe80::1"
+    assert _canonical_source_ip("2001:0db8::1") == "2001:db8::"
+    assert _canonical_source_ip("fe80::1%eth0") == "fe80::"
     assert _canonical_source_ip(" 192.0.2.9 ") == "192.0.2.9"
     assert _canonical_source_ip("not-an-ip") == INVALID_IP_PRINCIPAL
     assert _canonical_source_ip(None) is None
@@ -31,7 +31,7 @@ def test_repeated_derivation_reuses_the_hoisted_value():
     ip = "2001:0db8::1"
     first = _canonical_source_ip(ip)
     second = _canonical_source_ip(ip)
-    assert first == second == "2001:db8::1"
+    assert first == second == "2001:db8::"
     info = _canonical_source_ip.cache_info()
     assert info.misses == 1
     assert info.hits == 1

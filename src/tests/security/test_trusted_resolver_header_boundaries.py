@@ -153,7 +153,7 @@ ZONE_SPELLINGS = (
 
 
 def test_zone_id_stripped_in_limiter_principal():
-    assert {normalise_ip_address(s) for s in ZONE_SPELLINGS} == {"fe80::1"}
+    assert {normalise_ip_address(s) for s in ZONE_SPELLINGS} == {"fe80::"}
     # IPv4-mapped form is folded before any zone handling; still one principal.
     assert normalise_ip_address("::ffff:198.51.100.7%eth0") == "198.51.100.7"
     # Pre-existing bounds/control-char behaviour is unchanged.
@@ -173,7 +173,7 @@ def test_zone_id_from_trusted_xff_shares_one_key(monkeypatch):
     assert len(set(raws)) > 1
     assert any("%" in r for r in raws)
     # ... but the limiter key canonicalizes every spelling to one principal.
-    assert {normalise_ip_address(r) for r in raws} == {"fe80::1"}
+    assert {normalise_ip_address(r) for r in raws} == {"fe80::"}
 
 
 def test_zone_rotation_cannot_grow_limiter_keyspace():
@@ -201,10 +201,10 @@ def test_zone_bearing_socket_peer_shares_one_key(monkeypatch):
     raws = [get_client_ip(_scope(s, [])) for s in ZONE_SPELLINGS]
 
     assert len(set(raws)) > 1  # resolver preserves the infrastructure value
-    assert {normalise_ip_address(r) for r in raws} == {"fe80::1"}
+    assert {normalise_ip_address(r) for r in raws} == {"fe80::"}
 
 
 def test_auth_failure_budget_strips_zone_id():
     """Same root cause in the login failure-budget key (fed by the resolver)."""
-    assert {_canonical_source_ip(s) for s in ZONE_SPELLINGS} == {"fe80::1"}
+    assert {_canonical_source_ip(s) for s in ZONE_SPELLINGS} == {"fe80::"}
     assert _canonical_source_ip("::ffff:198.51.100.7%eth0") == "198.51.100.7"

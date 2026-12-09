@@ -49,7 +49,7 @@ def test_ipv6_case_and_zero_compression_share_one_bucket(monkeypatch):
     ):
         _check_rate_limit(spelling)
     assert len(set(keys)) == 1
-    assert keys[0] == "admin_login:2001:db8::1"
+    assert keys[0] == "admin_login:2001:db8::"
 
 
 def test_blank_and_missing_ip_use_one_shared_sentinel(monkeypatch):

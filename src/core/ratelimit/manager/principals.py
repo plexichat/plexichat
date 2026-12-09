@@ -33,6 +33,9 @@ MAX_PRINCIPAL_ID = (1 << 63) - 1
 # input cannot grow the keyspace because every such request lands here.
 INVALID_IP_PRINCIPAL = "invalid-ip"
 
+# Mask keeping only the top 64 bits (the /64 prefix) of an IPv6 address.
+_IPV6_SLASH64_MASK = ((1 << 64) - 1) << 64
+
 
 def normalise_principal_id(value: object) -> Optional[int]:
     """Return a canonical non-negative principal id, or ``None`` if invalid.
@@ -80,10 +83,12 @@ def normalise_ip_address(value: object) -> Optional[str]:
     :data:`INVALID_IP_PRINCIPAL` rather than producing a caller-chosen bucket,
     so rotating a malformed source cannot mint a fresh brute-force budget.
     Parseable addresses are canonicalized so every textual spelling of one
-    host shares a single rate-limit bucket. Unparseable values collapse onto
-    the same shared sentinel: a raw string is NOT an authoritative IP
-    principal, and returning it verbatim would let a caller mint a fresh
-    bucket for every malformed spelling it sends.
+    host shares a single rate-limit bucket, and non-mapped IPv6 addresses
+    fold to their /64 prefix so rotating interface identifiers within one
+    delegated /64 cannot mint a fresh budget per identifier. Unparseable
+    values collapse onto the same shared sentinel: a raw string is NOT an
+    authoritative IP principal, and returning it verbatim would let a caller
+    mint a fresh bucket for every malformed spelling it sends.
     """
     if not isinstance(value, str):
         return None
@@ -113,18 +118,19 @@ def normalise_ip_address(value: object) -> Optional[str]:
     # share one budget.
     if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
         return str(parsed.ipv4_mapped)
-    canonical = str(parsed)
-    # An IPv6 zone/scope id (``fe80::1%eth0``) names a *local interface*, not a
-    # distinct host: it is meaningful only on the machine that observed the
-    # packet and carries no identity information on the wire. A client behind a
-    # trusted proxy can rotate it in X-Forwarded-For, and the ASGI socket peer
-    # may carry one too. Leaving it in the principal would hand one source an
-    # unbounded supply of fresh buckets. Strip it so every spelling of a scoped
-    # address shares one budget. Safe because scoped/link-local addresses are
-    # never internet-routable.
-    if isinstance(parsed, ipaddress.IPv6Address) and "%" in canonical:
-        canonical = canonical.split("%", 1)[0]
-    return canonical
+    if isinstance(parsed, ipaddress.IPv6Address):
+        # Fold an IPv6 principal to its /64 prefix. The low 64 bits are the
+        # interface identifier: privacy-extension hosts rotate it freely and
+        # any holder of a delegated /64 may source traffic from arbitrary
+        # identifiers inside it, so keying a per-IP budget (login, register,
+        # password-reset, 2FA, token guessing) on the full address handed
+        # every rotation a fresh budget and defeated those caps outright.
+        # The /64 is also what an ISP delegates to one subscriber/site, so
+        # sharing one budget across it mirrors the sharing IPv4 NAT already
+        # imposes. Folding by integer mask also drops any zone/scope id
+        # (``fe80::1%eth0``): a scope names a local interface, not a host.
+        return str(ipaddress.IPv6Address(int(parsed) & _IPV6_SLASH64_MASK))
+    return str(parsed)
 
 
 def normalise_principal(

@@ -28,7 +28,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.security]
 # (canonical principal, equivalent caller-controlled spellings)
 _SPELLINGS = (
     (
-        "2001:db8::1",
+        "2001:db8::",
         (
             "2001:db8::1",
             "2001:0DB8:0000:0000:0000:0000:0000:0001",
@@ -40,7 +40,7 @@ _SPELLINGS = (
         "192.0.2.10",
         ("192.0.2.10", "::ffff:192.0.2.10", " 192.0.2.10 "),
     ),
-    ("fe80::1", ("fe80::1", "FE80::1", "fe80::1%eth0")),
+    ("fe80::", ("fe80::1", "FE80::1", "fe80::1%eth0")),
 )
 
 # Missing/blank and hostile unparseable text must all land in ONE bucket.

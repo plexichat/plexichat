@@ -21,7 +21,7 @@ MIRRORS = (
 # (canonical principal, equivalent caller-controlled spellings)
 _SPELLINGS = (
     (
-        "2001:db8::1",
+        "2001:db8::",
         (
             "2001:db8::1",
             "2001:0DB8:0000:0000:0000:0000:0000:0001",
@@ -37,7 +37,7 @@ _SPELLINGS = (
         ),
     ),
     (
-        "fe80::1",
+        "fe80::",
         (
             "fe80::1",
             "FE80::1",

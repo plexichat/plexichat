@@ -107,7 +107,7 @@ def test_equivalent_spellings_share_one_budget() -> None:
 
 def test_ipv6_case_and_zero_compression_share_one_budget() -> None:
     spellings = ["2001:0DB8:0000::0001", "2001:db8::1", " 2001:db8:0:0::1 "]
-    assert {canonical_rate_limit_ip(s) for s in spellings} == {"2001:db8::1"}
+    assert {canonical_rate_limit_ip(s) for s in spellings} == {"2001:db8::"}
 
     db = _DB()
     manager = _manager(db, cap=1)
@@ -123,7 +123,7 @@ def test_ipv6_case_and_zero_compression_share_one_budget() -> None:
         )
         is None
     )
-    assert db.count_for("2001:db8::1") == 1
+    assert db.count_for("2001:db8::") == 1
 
 
 def test_junk_spellings_collapse_to_shared_unknown_bucket() -> None:
