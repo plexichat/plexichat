@@ -1376,7 +1376,28 @@ async def oauth_callback(
             username_hint = user_info.get("name")
             email_verified = True  # Google email_verified checked above
         elif provider == "github":
-            external_id = str(user_info.get("id"))
+            # SECURITY: never ``str(user_info.get("id"))`` unguarded -- a
+            # missing/None id becomes the literal "None", a truthy external
+            # identity shared by every such response, so ``oauth_login``'s
+            # (provider, external_id) lookup would link distinct GitHub
+            # accounts to the first account created under "None". GitHub
+            # user ids are positive integers; accept only that shape (or a
+            # decimal string of one) and leave ``external_id`` as None
+            # otherwise, so the fail-closed check below rejects the login.
+            github_id = user_info.get("id")
+            if isinstance(github_id, bool):
+                external_id = None
+            elif isinstance(github_id, int) and github_id > 0:
+                external_id = str(github_id)
+            elif (
+                isinstance(github_id, str)
+                and github_id.isascii()
+                and github_id.isdigit()
+                and int(github_id) > 0
+            ):
+                external_id = str(int(github_id))
+            else:
+                external_id = None
             email = user_info.get("email") if user_info.get("verified") else None
             username_hint = user_info.get("login")
             if not email:
