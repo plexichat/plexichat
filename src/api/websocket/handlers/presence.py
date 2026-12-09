@@ -345,6 +345,99 @@ class _PresenceStatusMemo:
             }
 
 
+class _PresenceBroadcastMemo:
+    """Bounded memo of the last PRESENCE_UPDATE payload broadcast per user.
+
+    The status memo above collapses the DB write for a re-asserted status,
+    but every frame still paid the full fan-out: audience resolution
+    (``_get_presence_targets``), the LIVE re-authorization lookups
+    (``get_friend_ids`` + ``get_all_shared_member_ids``), the cross-node
+    publish and the per-recipient dispatch -- even when the broadcast
+    payload was byte-identical to the one sent moments earlier. A client
+    re-asserting its presence on reconnect or a periodic sync therefore
+    cost one full broadcast per frame.
+
+    ``claim`` is leading-edge: the first frame for a payload broadcasts
+    immediately (and records the claim); an identical payload re-claimed
+    inside the window is suppressed. Any payload change (status, custom
+    text/emoji/expiry) misses and broadcasts immediately, so real
+    transitions are never delayed. The window matches the status-write
+    memo (1s): after it expires the next identical frame broadcasts again,
+    so a recipient who reconnected in between still converges on the next
+    re-assert. LRU-bounded like the other memos in this module.
+    """
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_PRESENCE_STATUS_ENTRIES,
+        ttl_seconds: float = _PRESENCE_STATUS_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        # user_id -> (monotonic time of the broadcast claim, payload fingerprint)
+        self._entries: "OrderedDict[int, Tuple[float, tuple]]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def claim(self, user_id: int, fingerprint: tuple) -> bool:
+        """Return True when this payload should be broadcast now.
+
+        Records the claim when returning True so an identical payload
+        claimed again inside the window returns False. An unparseable user
+        id never suppresses a broadcast.
+        """
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError, OverflowError):
+            return True
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(uid)
+            if entry is not None:
+                if (now - entry[0]) >= self._ttl:
+                    del self._entries[uid]
+                elif entry[1] == fingerprint:
+                    self._hits += 1
+                    self._entries.move_to_end(uid)
+                    return False
+            self._misses += 1
+            self._entries[uid] = (now, fingerprint)
+            self._entries.move_to_end(uid)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+
 def _exclude_blocked_recipients(actor_id: int, recipients: List[int]) -> List[int]:
     """Drop recipients who have a block relationship with ``actor_id``.
 
@@ -527,6 +620,7 @@ class PresenceHandler:
         """
         self._presence: Optional["PresenceManager"] = presence_module
         self._status_memo = _PresenceStatusMemo()
+        self._broadcast_memo = _PresenceBroadcastMemo()
 
     async def handle_presence_update(
         self,
@@ -859,6 +953,21 @@ class PresenceHandler:
     ) -> None:
         """Dispatch presence update to friends and server members."""
         try:
+            # Batch identical re-asserts: when the exact payload already
+            # broadcast for this user inside the memo window, recipients
+            # already hold this state, so skip the audience resolution,
+            # live re-authorization and cross-node publish entirely. The
+            # first frame of any payload (and any change) still goes out
+            # immediately via the full path below.
+            fingerprint = (
+                str(status),
+                custom_status,
+                custom_emoji,
+                custom_status_expires_at,
+            )
+            if not self._broadcast_memo.claim(user_id, fingerprint):
+                return
+
             from src.api.routes.presence import (
                 _get_presence_targets,
                 _build_presence_event_data,
