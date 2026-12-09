@@ -531,6 +531,7 @@ class PubSubMixin(ValkeyClientBase):
             with self._subscription_lock:
                 self._listening = False
             logger.error(f"GLIDE RESUBSCRIBE failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"RESUBSCRIBE failed: {e}")
         with self._subscription_lock:
             self._listening = True

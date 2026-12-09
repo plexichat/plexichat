@@ -34,7 +34,11 @@ class _StubClient:
         self.subscribe_calls += 1
         if self.fail_next:
             self.fail_next -= 1
-            raise RuntimeError("broker unavailable")
+            # Transient (non-connection-classified) failure: the retryable
+            # handshake race the backoff schedule exists for. A
+            # connection-classified error invalidates the handle instead
+            # (see test_valkey_pubsub_resubscribe_broker_error.py).
+            raise RuntimeError("transient handshake failure")
         self.subscriptions.update(channels)
 
     def unsubscribe(self, channels=None, timeout_ms=0):
