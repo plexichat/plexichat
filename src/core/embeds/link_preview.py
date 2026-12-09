@@ -631,7 +631,11 @@ class LinkPreviewService:
         return hostname, resolved_ip, url
 
     def _validate_redirect(
-        self, redirect_url: str, original_hostname: str
+        self,
+        redirect_url: str,
+        original_hostname: str,
+        *,
+        current_scheme: Optional[str] = None,
     ) -> Tuple[str, str]:
         """
         Validate redirect URL for security.
@@ -642,9 +646,22 @@ class LinkPreviewService:
             Tuple of (hostname, resolved_ip)
         """
         parsed = urlparse(redirect_url)
+        redirect_scheme = (parsed.scheme or "").lower()
 
-        if parsed.scheme.lower() not in self._config["allowed_schemes"]:
+        if redirect_scheme not in [
+            str(scheme).lower() for scheme in self._config["allowed_schemes"]
+        ]:
             raise ValueError(f"Redirect to blocked scheme: {parsed.scheme}")
+
+        # SECURITY: never follow an https -> http downgrade. The initial
+        # URL was fetched over TLS precisely so the origin (and the bytes it
+        # serves) are authenticated; a downgrade hop hands the rest of the
+        # chain to any on-path attacker, who can then spoof the stored
+        # preview metadata and image URLs. http -> https upgrades and
+        # same-scheme redirects remain allowed; once a hop upgrades to
+        # https, a later hop back to http is refused the same way.
+        if (current_scheme or "").lower() == "https" and redirect_scheme == "http":
+            raise ValueError("Redirect downgrades https to http")
 
         # Validate the redirect destination
         return self._url_validator.validate_url_for_request(redirect_url)
@@ -767,7 +784,9 @@ class LinkPreviewService:
                         # Validate redirect destination (SSRF protection)
                         try:
                             current_hostname, current_ip = self._validate_redirect(
-                                redirect_url, current_hostname
+                                redirect_url,
+                                current_hostname,
+                                current_scheme=parsed.scheme,
                             )
                         except ValueError as e:
                             raise ValueError(f"Blocked redirect: {e}")

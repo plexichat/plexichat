@@ -457,3 +457,86 @@ class TestFetchWithRedirectsIPv6:
         )
         assert call["url"] == "https://93.184.216.34:8443/a"
         assert call["headers"]["Host"] == "example.com:8443"
+
+
+class _RedirectResponse:
+    """Minimal httpx.Response stand-in for a redirect hop."""
+
+    def __init__(self, location):
+        self.status_code = 302
+        self.headers = {"location": location}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _RedirectingClient:
+    """Answers the first request with a redirect, later ones with 200 HTML."""
+
+    def __init__(self, location):
+        self._location = location
+        self.calls = []
+
+    def stream(self, method, url, headers=None, follow_redirects=None, extensions=None):
+        self.calls.append(url)
+        if len(self.calls) == 1:
+            return _RedirectResponse(self._location)
+        return _FakeResponse()
+
+
+class TestRedirectSchemeDowngrade:
+    """An https hop must never be followed by a plaintext http hop.
+
+    The preview is fetched over TLS so the origin is authenticated; following
+    an https -> http redirect would hand the remainder of the chain to any
+    on-path attacker, who could then spoof the stored preview metadata.
+    """
+
+    @pytest.fixture
+    def service(self):
+        from src.core.embeds.link_preview import LinkPreviewService
+
+        db = Mock()
+        db.fetch_one.return_value = None
+        return LinkPreviewService(db)
+
+    def test_https_to_http_redirect_rejected_before_second_hop(self, service):
+        client = _RedirectingClient("http://example.com/plain")
+        service._http_client = client
+        with pytest.raises(ValueError, match="downgrades https to http"):
+            service._fetch_with_redirects(
+                "https://example.com/start", "example.com", "93.184.216.34"
+            )
+        # The plaintext hop is never contacted.
+        assert len(client.calls) == 1
+
+    def test_validate_redirect_rejects_downgrade_directly(self, service):
+        with pytest.raises(ValueError, match="downgrades https to http"):
+            service._validate_redirect(
+                "http://example.com/plain",
+                "example.com",
+                current_scheme="https",
+            )
+
+    @pytest.mark.parametrize(
+        ("start_url", "location"),
+        [
+            ("https://example.com/start", "https://example.com/secure"),
+            ("http://example.com/start", "https://example.com/secure"),
+            ("http://example.com/start", "http://example.com/plain"),
+        ],
+    )
+    def test_non_downgrade_redirects_still_followed(
+        self, service, start_url, location
+    ):
+        client = _RedirectingClient(location)
+        service._http_client = client
+        content, final_url, content_type = service._fetch_with_redirects(
+            start_url, "example.com", "93.184.216.34"
+        )
+        assert content_type.startswith("text/html")
+        assert final_url == location
+        assert len(client.calls) == 2
