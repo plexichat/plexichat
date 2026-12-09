@@ -139,6 +139,32 @@ return 1
     % TOTAL_CONNECTIONS_STATS_TTL_S
 )
 
+#: Owner-guarded lease refresh for the heartbeat path, in ONE atomic script
+#: like the unregister teardown above. The previous HGET(owner) -> HSET ->
+#: EXPIRE sequence was three round trips: a cross-worker RESUME landing
+#: between the owner check and the write handed the socket to a peer, and
+#: the stale worker then extended the SUCCESSOR's lease (rewriting its
+#: deadline and re-arming the hash TTL), keeping a lease alive that its new
+#: owner alone should control. Here the token comparison, the extend-only
+#: deadline (never below the stored high-water stamp passed in ARGV[2]),
+#: the HSET and the EXPIRE run atomically: a mismatched or missing token
+#: mutates nothing. KEYS[1] carries the ``{conn}`` hash tag like the rest
+#: of the family, so Redis Cluster accepts the script.
+_REFRESH_CONNECTION_LEASE_LUA = """
+local owner = redis.call('HGET', KEYS[1], 'worker')
+if not owner or owner ~= ARGV[1] then
+    return 0
+end
+local deadline = ARGV[2]
+local existing = redis.call('HGET', KEYS[1], 'expires_at')
+if existing and (tonumber(existing) or 0) > (tonumber(deadline) or 0) then
+    deadline = existing
+end
+redis.call('HSET', KEYS[1], 'expires_at', deadline)
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1
+"""
+
 
 #: Cross-worker gateway connection registry. This namespace must never begin
 #: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
@@ -1532,12 +1558,42 @@ class SessionManager:
                 existing_deadline = None
             if existing_deadline is not None and existing_deadline - now > ttl_ms // 2:
                 return
-            # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
-            # changes when a cross-worker RESUME/re-registration hands the
-            # connection to a peer. Extending the lease without re-checking it
-            # let a stale worker keep a reclaimed lease alive for its new
-            # owner. Fail closed on a missing or mismatched token instead of
-            # reviving an unowned or stolen lease.
+            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
+            # deadline already read for the due check and never rewrite a
+            # lagging worker's shorter candidate over the shared high-water
+            # stamp. The script re-reads the stored stamp atomically, so a
+            # sibling refresh landing after our due-check read still wins.
+            deadline = now + ttl_ms
+            if existing_deadline is not None and existing_deadline > deadline:
+                deadline = existing_deadline
+            # Owner guard, atomic: ``conn:<id>:info.worker`` is the lease
+            # token and changes when a cross-worker RESUME/re-registration
+            # hands the connection to a peer. Checking it with a separate
+            # HGET and only then HSET+EXPIRE (the old sequence) let a peer
+            # RESUME landing between the check and the write have its lease
+            # extended by this stale worker. The Lua script compares the
+            # token and writes in one round trip -- a missing/mismatched
+            # token mutates nothing (fail closed), and a script error
+            # propagates to the outer handler without any fallback write.
+            eval_lua = getattr(client, "eval_lua", None)
+            if callable(eval_lua):
+                result = eval_lua(
+                    _REFRESH_CONNECTION_LEASE_LUA,
+                    [info_key],
+                    [self._worker_id, str(deadline), 3600],
+                )
+                try:
+                    applied = int(cast(Any, result)) == 1
+                except (TypeError, ValueError):
+                    applied = False
+                if not applied:
+                    logger.debug(
+                        "Valkey connection lease refresh skipped: connection "
+                        f"{connection_id!r} is not owned by this worker"
+                    )
+                return
+            # Clients without a script surface (test doubles / minimal
+            # clients) keep the legacy guarded HGET -> HSET -> EXPIRE path.
             owner = client.hget(info_key, "worker")
             if isinstance(owner, bytes):
                 owner = owner.decode("utf-8", "replace")
@@ -1547,13 +1603,6 @@ class SessionManager:
                     f"{connection_id!r} is not owned by this worker"
                 )
                 return
-            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
-            # deadline already read for the due check (no second HGET) and
-            # never rewrite a lagging worker's shorter candidate over the
-            # shared high-water stamp.
-            deadline = now + ttl_ms
-            if existing_deadline is not None and existing_deadline > deadline:
-                deadline = existing_deadline
             client.hset(info_key, "expires_at", str(deadline))
             client.expire(info_key, 3600)
         except Exception as e:
