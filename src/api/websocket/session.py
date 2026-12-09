@@ -623,7 +623,23 @@ class Session:
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
         for index, event in enumerate(self.replay_events):
-            if not isinstance(event, dict) or event.get("s", 0) <= after_sequence:
+            if not isinstance(event, dict):
+                continue
+            # ``s`` is compared against the client's sequence, so a frame
+            # whose sequence is not a plain int can never be ordered safely:
+            # cross-worker hydration restores replay frames from a shared
+            # snapshot written by a peer, and a string/float/bool ``s`` would
+            # raise TypeError here (or silently mis-order) and tear down the
+            # resuming connection instead of replaying the well-formed
+            # frames around it. Every sibling consumer of ``s`` on the resume
+            # path already type-guards it (``_merge_shared_session``, the
+            # dispatcher replay ceiling); drop the frame fail-closed here.
+            sequence = event.get("s", 0)
+            if (
+                not isinstance(sequence, int)
+                or isinstance(sequence, bool)
+                or sequence <= after_sequence
+            ):
                 continue
             size = sizes[index] if sizes is not None else None
             if size is None:
