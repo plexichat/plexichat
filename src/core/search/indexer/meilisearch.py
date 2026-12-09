@@ -352,6 +352,40 @@ class MeilisearchIndexer(BaseIndexer):
         """Update an indexed message."""
         return self.index_message(message)
 
+    def remove_messages_batch(self, message_ids: List[int]) -> int:
+        """Remove many messages with one ``delete-batch`` request per chunk.
+
+        Stale-purge previously fell back to one HTTP DELETE per id for this
+        backend (1000 stale rows = 1000 round trips). Meilisearch accepts a
+        list of document ids on ``DELETE .../documents/delete-batch``;
+        ids are stored as strings, so chunk that form in ``batch_size``
+        pieces. A failed chunk retries per-message so a partial failure
+        cannot leave stale documents indexed.
+        """
+        ids = [str(mid) for mid in dict.fromkeys(message_ids or []) if mid is not None]
+        if not ids:
+            return 0
+        chunk_size = self._batch_chunk_size()
+        removed = 0
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            try:
+                self._request(
+                    "DELETE",
+                    f"/indexes/{self._message_index}/documents/delete-batch",
+                    chunk,
+                )
+                removed += len(chunk)
+            except Exception as e:
+                logger.warning(
+                    f"Meilisearch batch removal failed ({e}); "
+                    "falling back to per-message removal"
+                )
+                for mid in chunk:
+                    if self.remove_message(mid):
+                        removed += 1
+        return removed
+
     def search_messages(
         self,
         query: str,
