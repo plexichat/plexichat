@@ -203,7 +203,7 @@ class TestSrvInvitesLiveCountIndexes:
             baseline.close(); indexed.close()
 
     @pytest.mark.parametrize("query,params,index", COUNT_CASES)
-    def test_real_schema_counts_are_covering(self):
+    def test_real_schema_counts_are_covering(self, query, params, index):
         from src.core.database.core.schema_splitter import split_sql_statements
         from src.core.servers.schema import SCHEMA
 
