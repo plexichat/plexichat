@@ -249,7 +249,7 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "database/test_cache_cross_worker_flight.py": (
         3,
         "yield between background-task gathers so the scheduled refreshes run, "
-        "and poll a 5 ms tick for the sync SWR claim to finish",
+        "and poll a 5 ms tick for the sync SWR refresh to finish",
     ),
     "database/test_cache_request_local_coalescing.py": (
         1,

@@ -94,7 +94,10 @@ class _FakeBackend:
     def acquire_lock(self, key, timeout=None, lock_timeout=None):
         assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
         assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
-        assert self._sync_claim.acquire(timeout=3)
+        # Every follower waits on the leader here, so the bound only has to be
+        # longer than the leader's compute; 3s lost threads on a loaded runner
+        # and silently shrank the claim count.
+        assert self._sync_claim.acquire(timeout=10)
         self.claim_count += 1
         return "stoken"
 
@@ -164,7 +167,7 @@ def test_sync_fleet_wide_miss_computes_once_and_reuses(monkeypatch):
     assert started.wait(timeout=3)
     gate.set()
     for t in threads:
-        t.join(timeout=3)
+        t.join(timeout=10)
 
     assert len(calls) == 1
     assert backend.claim_count == 6
