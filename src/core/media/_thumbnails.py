@@ -13,9 +13,46 @@ from src.core import ratelimit
 
 logger = logging.getLogger(__name__)
 
+_THUMBNAIL_INSERT_SQL = """INSERT INTO media_thumbnails
+                       (id, media_file_id, size, width, height, storage_path, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)"""
+
 
 class _ThumbnailsMixin:
     """Thumbnail-related methods mixed into MediaManager."""
+
+    def _insert_thumbnail_rows(self, rows):
+        """Insert thumbnail rows as one batched statement; return inserted rows.
+
+        The fan-out used to autocommit one INSERT per size: N commits plus N
+        query-cache clears for bookkeeping rows that share one request. The
+        DB layer's ``execute_many`` folds the batch into a single commit and
+        a single cache clear. On any batch failure (or a DB object without
+        ``execute_many``) fall back to per-row inserts so one bad row keeps
+        the old partial-success semantics instead of losing the fan-out.
+        """
+        rows = list(rows)
+        if not rows:
+            return []
+        execute_many = getattr(self._db, "execute_many", None)
+        if execute_many is not None:
+            try:
+                execute_many(_THUMBNAIL_INSERT_SQL, rows)
+                return rows
+            except Exception as e:
+                logger.warning(
+                    f"Batched thumbnail insert failed ({e}); retrying per row"
+                )
+        inserted = []
+        for row in rows:
+            try:
+                self._db.execute(_THUMBNAIL_INSERT_SQL, row)
+                inserted.append(row)
+            except Exception as e:
+                logger.warning(
+                    f"Failed to store thumbnail size {row[2]}: {e}"
+                )
+        return inserted
 
     # ── sync generation (legacy paths) ─────────────────────────────────────────
 
@@ -26,31 +63,35 @@ class _ThumbnailsMixin:
         thumbnails: Dict[int, str] = {}
         try:
             results = self._image_processor.create_thumbnails(image_data, sizes)
+            # One request timestamp for the whole fan-out (see the
+            # background path); the sync path used to re-read the clock
+            # inside every worker.
+            now = self._get_timestamp()
 
             def _store_thumb(size, data_tuple):
                 thumb_data, width, height = data_tuple
                 thumb_path = f"thumbnails/{file_id}/{size}.jpg"
                 self._storage.store(thumb_data, thumb_path, "image/jpeg")
                 thumb_id = self._generate_id()
-                now = self._get_timestamp()
-                self._db.execute(
-                    """INSERT INTO media_thumbnails
-                       (id, media_file_id, size, width, height, storage_path, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (thumb_id, file_id, size, width, height, thumb_path, now),
-                )
-                return size, self._storage.get_url(thumb_path)
+                row = (thumb_id, file_id, size, width, height, thumb_path, now)
+                return size, thumb_path, row
 
             futures = [
                 self._executor.submit(_store_thumb, size, data)
                 for size, data in results.items()
             ]
+            stored = []
             for future in futures:
                 try:
-                    size, url = future.result()
-                    thumbnails[size] = url
+                    stored.append(future.result())
                 except Exception as fe:
                     logger.warning(f"Failed to store thumbnail size: {fe}")
+            # Files still store in parallel above; only the bookkeeping
+            # rows are folded into one batched insert (one commit).
+            inserted = set(self._insert_thumbnail_rows([row for _, _, row in stored]))
+            for size, thumb_path, row in stored:
+                if row in inserted:
+                    thumbnails[size] = self._storage.get_url(thumb_path)
         except Exception as e:
             logger.warning(f"Failed to generate thumbnails: {e}")
         return thumbnails
@@ -95,21 +136,22 @@ class _ThumbnailsMixin:
             # created_at is bookkeeping, not security state, so re-reading the
             # clock per row only scaled syscall cost.
             now = self._get_timestamp()
+            rows = []
             for size, (thumb_data, width, height) in results.items():
                 try:
                     thumb_path = f"thumbnails/{file_id}/{size}.jpg"
                     self._storage.store(thumb_data, thumb_path, "image/jpeg")
                     thumb_id = self._generate_id()
-                    self._db.execute(
-                        """INSERT INTO media_thumbnails
-                           (id, media_file_id, size, width, height, storage_path, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (thumb_id, file_id, size, width, height, thumb_path, now),
+                    rows.append(
+                        (thumb_id, file_id, size, width, height, thumb_path, now)
                     )
                 except Exception as e:
                     logger.warning(
                         f"Background thumbnail store failed for size {size}: {e}"
                     )
+            # One batched insert (one commit) for the whole fan-out instead
+            # of an autocommitted INSERT per size.
+            self._insert_thumbnail_rows(rows)
         except Exception as e:
             logger.warning(
                 f"Background thumbnail generation failed for file {file_id}: {e}"
