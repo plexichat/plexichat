@@ -146,6 +146,36 @@ def test_unknown_ip_folds_to_one_shared_bucket():
     assert a == b
 
 
+def test_ipv6_identifier_rotation_within_slash64_shares_one_budget():
+    """Rotating the IPv6 interface identifier must not mint a fresh budget.
+
+    The guess key previously used the identity canonicalizer
+    (``canonicalize_ip_address``), which keeps the full IPv6 address, so
+    privacy-extension identifiers inside one delegated /64 each got their
+    own redeem-guess budget. The budget principal folds non-mapped IPv6 to
+    its /64 network address, mirroring invite redemption and the shared
+    rate-limit principals.
+    """
+    rotated = (
+        "2001:db8:85a3::1",
+        "2001:db8:85a3::dead:beef",
+        "2001:db8:85a3:0:1319:8a2e:370:7348",
+        "2001:db8:85a3::1%eth0",
+    )
+    keys = {grants_route._download_ticket_redeem_guess_key(222, ip) for ip in rotated}
+    assert len(keys) == 1
+    assert "2001:db8:85a3::" in keys.pop()
+
+
+def test_ipv6_distinct_slash64_and_ipv4_hosts_stay_distinct():
+    """Folding to /64 must not merge different prefixes or IPv4 hosts."""
+    key = grants_route._download_ticket_redeem_guess_key
+    assert key(222, "2001:db8:85a3::1") != key(222, "2001:db8:85a4::1")
+    assert key(222, "203.0.113.7") != key(222, "203.0.113.8")
+    # IPv4 is unchanged: plain and IPv4-mapped forms still share one bucket.
+    assert key(222, "203.0.113.7") == key(222, "::ffff:203.0.113.7")
+
+
 @pytest.mark.asyncio
 async def test_exhausted_guess_budget_blocks_before_reaching_core(monkeypatch):
     """A spent budget must refuse before the core ticket validator runs."""

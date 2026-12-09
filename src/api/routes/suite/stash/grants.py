@@ -18,7 +18,7 @@ from src.api.schemas.stash import (
     StashGrantRequest,
     StashGrantResponse,
 )
-from src.core.auth.ip_canonical import canonicalize_ip_address
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 from src.core.database import check_rate_limit
 from src.utils.net import get_client_ip
 import utils.logger as logger
@@ -78,16 +78,21 @@ def _nonnegative_int(value, default: int) -> int:
 def _download_ticket_redeem_guess_key(user_id, ip_address: Optional[str]) -> str:
     """Authoritative per-source guess key: canonical IP first, user second.
 
-    The IP is resolved from the trusted-proxy-aware extractor and canonicalised
-    so every textual spelling of one host (IPv4-mapped IPv6, zone ids,
-    compressed forms) shares ONE bucket. The user id is a secondary component
-    so two accounts from the same host still share the host-level floor. The
-    guessed ticket is deliberately NOT part of the key: including it would give
-    every candidate its own fresh budget (no protection) and write the secret
-    into the rate-limit store. Unknown/missing IPs fall back to a single shared
-    bucket rather than becoming an unlimited path.
+    The IP is resolved from the trusted-proxy-aware extractor and folded
+    through the shared rate-limit principal, so every textual spelling of one
+    host (IPv4-mapped IPv6, zone ids, compressed forms) shares ONE bucket and
+    non-mapped IPv6 addresses fold to their /64 prefix: rotating interface
+    identifiers inside one delegated /64 must not mint a fresh guess budget
+    per identifier (the identity canonicalizer ``canonicalize_ip_address``
+    keeps the full address, which is correct for blind indexes and IP bans
+    but would defeat this per-source budget). The user id is a secondary
+    component so two accounts from the same host still share the host-level
+    floor. The guessed ticket is deliberately NOT part of the key: including
+    it would give every candidate its own fresh budget (no protection) and
+    write the secret into the rate-limit store. Unknown/missing IPs fall back
+    to a single shared bucket rather than becoming an unlimited path.
     """
-    canonical = canonicalize_ip_address(ip_address)
+    canonical = canonical_rate_limit_ip(ip_address)
     # An unparseable/hostile source string must not become a caller-chosen
     # bucket: fold it into the single shared "unknown" floor (fail closed).
     if not canonical:
