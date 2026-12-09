@@ -92,6 +92,20 @@ class TestWebhooks:
         with pytest.raises(WebhookSignatureError, match="Invalid webhook timestamp"):
             app_manager.verify_webhook_signature(body, "sig", "not_a_number")
 
+    def test_non_ascii_signature_rejected_not_type_error(self, app_manager, test_user):
+        """A non-ASCII signature must deny cleanly, not raise TypeError.
+
+        ``hmac.compare_digest`` rejects non-ASCII str operands; comparing the
+        raw header value used to escape as a 500 instead of the documented
+        WebhookSignatureError.
+        """
+        app_manager.create_application(owner_id=test_user.id, name="NonAscii App")
+        body = b'{"type": 1}'
+        timestamp = str(int(time.time()))
+
+        with pytest.raises(WebhookSignatureError, match="Invalid webhook signature"):
+            app_manager.verify_webhook_signature(body, "é" * 64, timestamp)
+
 
 class TestWebhookSecretPersistence:
     def test_unpersistable_secret_hard_fails_startup(self, monkeypatch):

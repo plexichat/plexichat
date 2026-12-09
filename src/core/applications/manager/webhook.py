@@ -69,7 +69,13 @@ class WebhookMixin(ApplicationManagerProtocol):
             raise WebhookSignatureError("Webhook signing secret is not configured")
         message = timestamp.encode() + body
         expected = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, signature):
+        # SECURITY: compare UTF-8 encodings -- hmac.compare_digest raises
+        # TypeError on non-ASCII str, which would let an unauthenticated
+        # non-ASCII signature escape as a 500 instead of the documented
+        # WebhookSignatureError denial.
+        if not hmac.compare_digest(
+            expected.encode("utf-8"), signature.encode("utf-8")
+        ):
             raise WebhookSignatureError("Invalid webhook signature")
         # Replay protection: only a signature that just verified reaches here.
         replay_key = (
