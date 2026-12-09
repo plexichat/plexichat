@@ -1440,6 +1440,16 @@ async def admin_unlock_user(request: Request, body: ForceLogoutRequest):
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.sessions")
+    # Unlocking clears account_locked and re-enables the account: it reverses
+    # the lock a higher-position admin placed (often precisely because the
+    # account was compromised or abusive). A stolen admin session plus the
+    # scope must not be enough to undo that security control, exactly as
+    # lock-user and force-logout already require the same fresh-password
+    # step-up. Require it before parsing the target or issuing any write;
+    # the shared ForceLogoutRequest body already carries the optional
+    # confirm_password field, so older clients receive the uniform 401
+    # step-up error rather than a 422.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     try:
         # SECURITY: strict snowflake gate on the caller-supplied target id
         # before ANY write; bare ``int()`` laundered bool/float/homoglyph ids
