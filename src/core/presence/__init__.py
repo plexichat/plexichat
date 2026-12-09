@@ -147,7 +147,7 @@ def clear_status(user_id: int) -> Presence:
 
 
 def sweep_all_offline() -> int:
-    """Mark every persisted presence row offline (startup crash recovery)."""
+    """Mark stale persisted presence rows offline (startup crash recovery)."""
     return _get_manager().sweep_all_offline()
 
 
