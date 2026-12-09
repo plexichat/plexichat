@@ -173,10 +173,6 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "yield to the loop so the fire-and-forget ACK broadcast runs",
     ),
-    "auth/test_api_token_verify_cache.py": (
-        1,
-        "let the short access-token verify cache TTL expire",
-    ),
     "automod/test_ai_check_backpressure.py": (
         1,
         "poll a backpressure predicate until it flips inside a stubbed caller",
@@ -249,9 +245,19 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "yield to the loop so a concurrent request coalesces onto the in-flight fill",
     ),
+    "artifacts/test_try_combine_offloads_event_loop.py": (
+        1,
+        "heartbeat stub yields to the loop so the combine offload is observable",
+    ),
+    "database/test_cache_cross_worker_flight.py": (
+        2,
+        "yield to the loop in the async drain helper, and once so a wrongly "
+        "scheduled refresh would run before asserting none did",
+    ),
     "database/test_cache_single_flight_swr.py": (
-        7,
-        "yield to the loop while concurrent loaders coalesce; poll until the leader registers",
+        3,
+        "yield to the loop in the async drain helper; serialized cold-loader "
+        "and per-credential loader delays so the coalescing is measurable",
     ),
     "media/test_video_metadata_dedup.py": (
         2,

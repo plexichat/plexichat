@@ -24,6 +24,7 @@ from src.core.database.cache.decorators import (
     reset_flight_state_internal,
 )
 from src.core.database.cache.serialization import generate_cache_key
+from src.tests._conftest.waiting import wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -235,13 +236,17 @@ async def test_swr_refresh_takes_cross_worker_claim(monkeypatch):
 
 
 def _wait_for_sync_refresh(timeout: float = 3.0) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    """Poll until no sync flight remains (the refresh thread has finished)."""
+
+    def _flights_drained() -> bool:
         with decorators._flight_lock:
-            if not decorators._sync_inflight:
-                return
-        time.sleep(0.005)
-    raise AssertionError("sync SWR refresh did not finish")
+            return not decorators._sync_inflight
+
+    wait_until(
+        _flights_drained,
+        timeout=timeout,
+        message="sync SWR refresh did not finish",
+    )
 
 
 def test_sync_swr_refresh_takes_cross_worker_claim(monkeypatch):

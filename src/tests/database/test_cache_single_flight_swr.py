@@ -30,6 +30,7 @@ from src.core.database.cache.decorators import (
     reset_flight_state_internal,
 )
 from src.core.database.cache.serialization import generate_cache_key
+from src.tests._conftest.waiting import wait_until, wait_until_async
 
 
 # ---------------------------------------------------------------------------
@@ -133,9 +134,10 @@ def test_single_flight_is_opt_in(offline):
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for t in threads:
         t.start()
-    deadline = time.time() + 3
-    while len(calls) < 8 and time.time() < deadline:
-        time.sleep(0.001)
+    wait_until(
+        lambda: len(calls) >= 8,
+        message="not every miss reached the loader before the gate opened",
+    )
     gate.set()
     for t in threads:
         t.join()
@@ -176,7 +178,14 @@ async def test_async_single_flight_coalesces_concurrent_misses(offline):
         return {"v": len(calls), "key": key}
 
     tasks = [asyncio.create_task(load("cred:alice")) for _ in range(24)]
-    await asyncio.sleep(0)  # let the leader register the in-flight future
+    # Poll until the leader's compute task has run the loader. The compute
+    # task is queued (call_soon, FIFO) behind every caller task's first step,
+    # so the loader having run proves each follower already joined the
+    # in-flight future -- unlike a single loop yield, which guessed at that.
+    await wait_until_async(
+        lambda: calls == ["cred:alice"] and len(decorators._async_inflight) == 1,
+        message="leader never registered its in-flight future",
+    )
     gate.set()
     results = await asyncio.gather(*tasks)
 
@@ -231,10 +240,30 @@ def test_sync_single_flight_coalesces_concurrent_misses(offline):
     )
 
 
-def test_single_flight_shares_exceptions(offline):
+def test_single_flight_shares_exceptions(offline, monkeypatch):
     calls = []
     started = threading.Event()
     release = threading.Event()
+
+    # Count followers entering the flight's done-wait: the leader computes
+    # inline and never waits, so the count reaching 5 proves every waiter
+    # joined the flight. That replaces guessing with a fixed delay that all
+    # waiters had piled in before the leader was allowed to fail.
+    joined = {"n": 0}
+    joined_lock = threading.Lock()
+
+    class _CountingEvent(threading.Event):
+        def wait(self, timeout=None):
+            with joined_lock:
+                joined["n"] += 1
+            return super().wait(timeout)
+
+    class _CountingFlight(decorators._SyncFlight):
+        def __init__(self):
+            super().__init__()
+            self.done = _CountingEvent()
+
+    monkeypatch.setattr(decorators, "_SyncFlight", _CountingFlight)
 
     @decorators.cached(ttl=60, l1_ttl=60, prefix="sf_error_probe", single_flight=True)
     def load():
@@ -257,7 +286,10 @@ def test_single_flight_shares_exceptions(offline):
     for t in threads:
         t.start()
     assert started.wait(timeout=3)
-    time.sleep(0.02)  # let every waiter join the in-flight before it fails
+    wait_until(
+        lambda: joined["n"] == 5,
+        message="waiters did not join the in-flight computation before it failed",
+    )
     release.set()
     for t in threads:
         t.join()
@@ -449,6 +481,15 @@ def test_pattern_invalidation_clears_stale_copy_and_blocks_refresh(backend):
     stale = load(1)  # serve stale, schedule a refresh (call #2, now blocked)
     assert stale == first
 
+    # Capture the refresh flight itself: invalidation drops it from the
+    # registry, but the refresh thread still completes through this object,
+    # and its ``done`` is only set after the (generation-guarded) store
+    # attempt -- so waiting on it proves the write-back attempt has finished.
+    refresh_flight = wait_until(
+        lambda: decorators._sync_inflight.get(key),
+        message="stale read did not schedule a refresh flight",
+    )
+
     # A mutation invalidates the namespace while the refresh is in flight.
     operations.invalidate_pattern("swr_inv_probe:*")
     assert key not in _mem_cache
@@ -456,7 +497,10 @@ def test_pattern_invalidation_clears_stale_copy_and_blocks_refresh(backend):
     assert key not in backend.store
 
     gate.set()  # let the stale refresh finish -- it must NOT write back
-    time.sleep(0.05)
+    wait_until(
+        lambda: refresh_flight.done.is_set(),
+        message="stale refresh never finished its write attempt",
+    )
     assert key not in _mem_cache, "invalidation was undone by a stale refresh"
     assert key not in backend.store
 
