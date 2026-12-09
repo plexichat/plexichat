@@ -4,6 +4,9 @@ Thumbnail generation (sync + background) mixed into MediaManager.
 """
 
 import logging
+import threading
+import time
+from collections import OrderedDict
 from typing import Dict
 
 from .models import MediaType
@@ -17,9 +20,65 @@ _THUMBNAIL_INSERT_SQL = """INSERT INTO media_thumbnails
                        (id, media_file_id, size, width, height, storage_path, created_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?)"""
 
+#: Thumbnail-listing cache bounds. Entries expire after the TTL (same 30s
+#: bound as the file-meta cache) so a peer node's inserts/deletes are
+#: observed within one TTL; same-node inserts invalidate immediately.
+_THUMBNAIL_LIST_CACHE_MAXSIZE = 256
+_THUMBNAIL_LIST_CACHE_TTL_SECONDS = 30.0
+_THUMBNAIL_CACHE_INIT_LOCK = threading.Lock()
+
 
 class _ThumbnailsMixin:
     """Thumbnail-related methods mixed into MediaManager."""
+
+    # ── thumbnail-listing cache ────────────────────────────────────────────────
+    # ``get_thumbnails`` used to run a SELECT (and per-row ``get_url``) on
+    # every call even though a file's thumbnail set only changes when this
+    # process inserts rows for it. Cache the resolved {size: url} dict per
+    # file_id in a bounded LRU with a TTL; the insert paths invalidate the
+    # affected file so fan-out completion is visible immediately. Callers
+    # always receive a copy, so mutating a result cannot poison the cache.
+
+    def _thumbnail_cache_state(self):
+        state = self.__dict__.get("_thumbnail_url_cache_state")
+        if state is None:
+            with _THUMBNAIL_CACHE_INIT_LOCK:
+                state = self.__dict__.get("_thumbnail_url_cache_state")
+                if state is None:
+                    clock = self.__dict__.get(
+                        "_thumbnail_url_cache_clock", time.monotonic
+                    )
+                    state = (OrderedDict(), threading.Lock(), clock)
+                    self.__dict__["_thumbnail_url_cache_state"] = state
+        return state
+
+    def _get_cached_thumbnail_urls(self, file_id: int):
+        cache, lock, clock = self._thumbnail_cache_state()
+        key = int(file_id)
+        with lock:
+            entry = cache.get(key)
+            if entry is None:
+                return None
+            expires, urls = entry
+            if expires <= clock():
+                del cache[key]
+                return None
+            cache.move_to_end(key)
+            return dict(urls)
+
+    def _cache_thumbnail_urls(self, file_id: int, urls: Dict[int, str]) -> None:
+        cache, lock, clock = self._thumbnail_cache_state()
+        key = int(file_id)
+        with lock:
+            cache[key] = (clock() + _THUMBNAIL_LIST_CACHE_TTL_SECONDS, dict(urls))
+            cache.move_to_end(key)
+            while len(cache) > _THUMBNAIL_LIST_CACHE_MAXSIZE:
+                cache.popitem(last=False)
+
+    def _invalidate_thumbnail_urls(self, file_id: int) -> None:
+        cache, lock, _clock = self._thumbnail_cache_state()
+        with lock:
+            cache.pop(int(file_id), None)
 
     def _insert_thumbnail_rows(self, rows):
         """Insert thumbnail rows as one batched statement; return inserted rows.
@@ -35,23 +94,27 @@ class _ThumbnailsMixin:
         if not rows:
             return []
         execute_many = getattr(self._db, "execute_many", None)
+        inserted = None
         if execute_many is not None:
             try:
                 execute_many(_THUMBNAIL_INSERT_SQL, rows)
-                return rows
+                inserted = rows
             except Exception as e:
                 logger.warning(
                     f"Batched thumbnail insert failed ({e}); retrying per row"
                 )
-        inserted = []
-        for row in rows:
-            try:
-                self._db.execute(_THUMBNAIL_INSERT_SQL, row)
-                inserted.append(row)
-            except Exception as e:
-                logger.warning(
-                    f"Failed to store thumbnail size {row[2]}: {e}"
-                )
+        if inserted is None:
+            inserted = []
+            for row in rows:
+                try:
+                    self._db.execute(_THUMBNAIL_INSERT_SQL, row)
+                    inserted.append(row)
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to store thumbnail size {row[2]}: {e}"
+                    )
+        for inserted_file_id in {row[1] for row in inserted}:
+            self._invalidate_thumbnail_urls(inserted_file_id)
         return inserted
 
     # ── sync generation (legacy paths) ─────────────────────────────────────────
@@ -160,10 +223,18 @@ class _ThumbnailsMixin:
     # ── public thumbnail access ────────────────────────────────────────────────
 
     def get_thumbnails(self, file_id: int) -> Dict[int, str]:
+        cached = self._get_cached_thumbnail_urls(file_id)
+        if cached is not None:
+            return cached
         rows = self._db.fetch_all(
-            "SELECT * FROM media_thumbnails WHERE media_file_id = ?", (file_id,)
+            "SELECT size, storage_path FROM media_thumbnails WHERE media_file_id = ?",
+            (file_id,),
         )
-        return {row["size"]: self._storage.get_url(row["storage_path"]) for row in rows}
+        urls = {
+            row["size"]: self._storage.get_url(row["storage_path"]) for row in rows
+        }
+        self._cache_thumbnail_urls(file_id, urls)
+        return urls
 
     def create_thumbnail(
         self,
@@ -188,8 +259,12 @@ class _ThumbnailsMixin:
                     f"Please try again in {int(rl_result.retry_after or 1)}s"
                 )
 
+        cached = self._get_cached_thumbnail_urls(file_id)
+        if cached is not None and size in cached:
+            return cached[size]
+
         existing = self._db.fetch_one(
-            "SELECT * FROM media_thumbnails WHERE media_file_id = ? AND size = ?",
+            "SELECT storage_path FROM media_thumbnails WHERE media_file_id = ? AND size = ?",
             (file_id, size),
         )
         if existing:
@@ -210,6 +285,7 @@ class _ThumbnailsMixin:
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (thumb_id, file_id, size, width, height, thumb_path, now),
             )
+            self._invalidate_thumbnail_urls(file_id)
             return self._storage.get_url(thumb_path)
         except Exception as e:
             logger.warning(f"Failed to create thumbnail: {e}")
