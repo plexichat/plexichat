@@ -105,7 +105,7 @@ These endpoints do not require authentication unless noted:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/v1/capabilities` | Per-feature availability state. Public: no token required. Returns `{feature: {state, message, details}}` for client banners. |
+| `GET` | `/api/v1/capabilities/artifacts` | Per-feature availability state. Requires a user token. Returns `{feature: {state, message, details}}` for client banners. (The public `GET /api/v1/capabilities` above returns runtime constants and feature hints instead.) |
 | `GET` | `/api/v1/admin/capabilities` | Same as above plus a top-level `summary` with counts and `by_state` grouping. Requires admin privileges. |
 
 ## Additional route groups

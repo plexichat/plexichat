@@ -898,7 +898,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v4
       with:
-        python-version: '3.11'
+        python-version: '3.14.8'
 
     - name: Install dependencies
       run: |
@@ -920,7 +920,7 @@ jobs:
 
 ```yaml
 test:
-  image: python:3.11
+  image: python:3.14.8
   before_script:
     - pip install --require-hashes -r requirements/dev.txt
   script:
@@ -1192,6 +1192,6 @@ security_assert  # Security assertion helpers
 
 ---
 
-**Last Updated**: 2024
-**Test Framework**: pytest 7.0+
-**Python Version**: 3.11+
+**Last Updated**: 2026
+**Test Framework**: pytest 9.1.1 (pinned in `requirements/dev.txt`)
+**Python Version**: 3.14.8 (see `docker/Dockerfile:1`)
