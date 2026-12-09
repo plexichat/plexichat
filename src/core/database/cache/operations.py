@@ -4,7 +4,9 @@ Direct cache operations for the cache module.
 Provides cache_get, cache_set, cache_delete, invalidate_pattern functions.
 """
 
+import fnmatch
 import json
+import threading
 from typing import Any, Optional
 
 import utils.logger as logger
@@ -69,6 +71,50 @@ _VALKEY_GLOB_CHARS = frozenset("*?[\\")
 # truncate it and could remove a *different* key sharing the first 512 chars.
 _MAX_CACHE_KEY_LEN = 512
 
+# --- Cross-worker provenance for the local tier -----------------------------
+# A sibling worker's invalidation deletes the shared copy and *its own* local
+# copy; it cannot touch this process's L1. ``cache_get`` used to fall through
+# to L1 on EVERY shared miss, so an entry this worker had written to (or read
+# from) Valkey kept being served here after a sibling invalidated it -- up to
+# the L1 TTL -- even though the healthy shared tier definitively said the key
+# was gone. Track which keys are known shared-backed (a successful
+# ``cache_set`` or a shared hit on this worker): for those, a definitive
+# shared miss is an invalidation by another worker (or shared expiry), so the
+# L1 copy is evicted and ``None`` returned. Keys with NO provenance record
+# (written only to L1 by direct ``mem_cache_set`` callers, or by a
+# ``cache_set`` whose shared write failed/was skipped) keep the legacy
+# fall-through: that write never reached the shared tier, so a shared miss
+# says nothing about it. The registry is FIFO-capped like the L1 tier;
+# evicting the oldest mark merely reverts that key to the legacy fall-through.
+_shared_backed_keys: dict = {}
+_shared_backed_lock = threading.Lock()
+_SHARED_BACKED_MAX_KEYS = 4096
+
+
+def _mark_shared_backed(key: str) -> None:
+    with _shared_backed_lock:
+        _shared_backed_keys.pop(key, None)
+        _shared_backed_keys[key] = None
+        while len(_shared_backed_keys) > _SHARED_BACKED_MAX_KEYS:
+            _shared_backed_keys.pop(next(iter(_shared_backed_keys)))
+
+
+def _clear_shared_backed(key: str) -> None:
+    with _shared_backed_lock:
+        _shared_backed_keys.pop(key, None)
+
+
+def _is_shared_backed(key: str) -> bool:
+    with _shared_backed_lock:
+        return key in _shared_backed_keys
+
+
+def _clear_shared_backed_pattern(pattern: str) -> None:
+    with _shared_backed_lock:
+        for key in [k for k in _shared_backed_keys if fnmatch.fnmatch(k, pattern)]:
+            _shared_backed_keys.pop(key, None)
+        _shared_backed_keys.pop(pattern, None)
+
 
 def _is_exact_key_pattern(pattern: str) -> bool:
     """True when ``pattern`` names at most one key (no glob syntax).
@@ -109,6 +155,7 @@ def cache_get(key: str) -> Optional[Any]:
     deeply nested document from another worker is a miss, not unbounded work.
     """
     stats = get_cache_stats()
+    shared_miss = False
     client = get_client()
     if client and is_available():
         try:
@@ -133,6 +180,7 @@ def cache_get(key: str) -> Optional[Any]:
                 bounded = validate_cached_value(decoded) if had_value else None
             if bounded is not None:
                 stats["hits"] += 1
+                _mark_shared_backed(key)
                 logger.debug(f"Cache GET HIT: {key}")
                 return reconstruct_object(bounded)
             if had_value:
@@ -144,13 +192,21 @@ def cache_get(key: str) -> Optional[Any]:
                 )
             else:
                 stats["misses"] += 1
+                shared_miss = True
                 logger.debug(f"Cache GET MISS: {key}")
                 # Fall through to the memory tier: a ``cache_set`` may have
                 # only reached memory (Valkey write failed or was skipped),
-                # so the L1 copy must still be served.
+                # so the L1 copy must still be served -- unless this key is
+                # known shared-backed (see ``_shared_backed_keys``), in which
+                # case a definitive shared miss means a sibling worker
+                # invalidated/expired it and the L1 copy is stale.
         except ValkeyOperationError as e:
             stats["errors"] += 1
             logger.warning(f"Cache GET failed for {key}: {e}")
+    if shared_miss and _is_shared_backed(key):
+        _clear_shared_backed(key)
+        mem_cache_delete(key)
+        return None
     return mem_cache_get(key)
 
 
@@ -169,13 +225,20 @@ def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
             stats = get_cache_stats()
             stats["errors"] += 1
             logger.warning(f"Cache SET failed for {key}: {e}")
-    if not stored:
-        # Always keep a local copy: this is the offline/fallback tier and the
-        # local L1 behind a healthy Valkey, so a subsequent cache_get serves
-        # from memory even if Valkey goes down right after the write.
-        mem_cache_set(key, value, cache_ttl)
-        return True
-    return stored
+    # Always keep a local copy: this is the offline/fallback tier and the
+    # local L1 behind a healthy Valkey, so a subsequent cache_get serves
+    # from memory even if Valkey goes down right after the write. This used
+    # to run only when the shared write had NOT stored, leaving any earlier
+    # L1 copy in place: a later broker outage then resurrected the superseded
+    # value from L1 instead of the one just written. A shared-backed write
+    # also records provenance (see ``_shared_backed_keys``); a local-only
+    # fallback write clears any earlier mark.
+    mem_cache_set(key, value, cache_ttl)
+    if stored:
+        _mark_shared_backed(key)
+    else:
+        _clear_shared_backed(key)
+    return True
 
 
 # A cold bulk hydration (``get_user_profiles_bulk``) used to write each
@@ -262,6 +325,7 @@ def cache_delete(key: str) -> bool:
     if not client or not is_available():
         # No shared tier to reconcile: local eviction stays unconditional.
         clear_flight_for_key(key)
+        _clear_shared_backed(key)
         return bool(mem_cache_delete(key))
 
     # Bump the generation and drop coalescing/SWR state before the delete so a
@@ -279,6 +343,7 @@ def cache_delete(key: str) -> bool:
         # retried and no subsequent read rehydrates an invalidated value.
         return False
 
+    _clear_shared_backed(key)
     mem_cache_delete(key)
     return True
 
@@ -316,6 +381,13 @@ def cache_get_many(keys):
                 for k in chunk:
                     v = bulk.get(k)
                     if v is None:
+                        # Definitive shared miss (same rule as cache_get): a
+                        # shared-backed key was invalidated/expired by a
+                        # sibling worker, so drop the stale L1 copy instead
+                        # of leaving it for a later single-key read to serve.
+                        if _is_shared_backed(k):
+                            _clear_shared_backed(k)
+                            mem_cache_delete(k)
                         continue
                     bounded = validate_cached_value(v)
                     if bounded is None:
@@ -325,6 +397,7 @@ def cache_get_many(keys):
                             f"Rejected oversized/malformed shared cache value for {k}"
                         )
                         continue
+                    _mark_shared_backed(k)
                     out[k] = reconstruct_object(bounded)
             return out
         except ValkeyOperationError as exc:
@@ -357,6 +430,7 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
     client = get_client()
     if not client or not is_available():
         # No shared tier to reconcile: local eviction stays unconditional.
+        _clear_shared_backed_pattern(pattern)
         return clear_local_and_bump(pattern)
 
     bump_generation_and_clear_flights(pattern)
@@ -382,6 +456,7 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
         # a subsequent miss cannot rehydrate an invalidated value (fail closed).
         return 0
 
+    _clear_shared_backed_pattern(pattern)
     mem_count = clear_local_pattern(pattern)
     logger.debug(
         f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"
