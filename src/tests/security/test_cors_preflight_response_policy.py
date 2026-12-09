@@ -15,6 +15,7 @@ silently regress again.
 """
 
 import pytest
+from starlette.middleware.cors import CORSMiddleware
 
 pytestmark = [pytest.mark.security, pytest.mark.api]
 
@@ -38,17 +39,25 @@ def _assert_canonical_policy(headers: dict) -> None:
     assert "permissions-policy" in headers
 
 
-def _allowed_origin() -> str:
-    from src.api.config import get_api_config
+def _allowed_origin(app) -> str:
+    """An origin the app itself enforces, not a fresh config read.
 
-    origin = next(iter(get_api_config().cors_origins), None)
-    if not origin:
-        pytest.skip("no CORS origins configured")
-    return origin
+    ``get_api_config()`` is a process-wide memo: a file that monkeypatches the
+    config leaves it holding a value this app was not built with, and the
+    preflight would then be judged against an origin the middleware never saw.
+    Read the allowlist the ``CORSMiddleware`` in this app was constructed with.
+    """
+    for middleware in app.user_middleware:
+        if middleware.cls is CORSMiddleware:
+            origins = middleware.kwargs.get("allow_origins") or ()
+            origin = next(iter(origins), None)
+            if origin and origin != "*":
+                return origin
+    pytest.skip("no explicit CORS origin configured")
 
 
 def test_allowed_preflight_carries_security_headers(test_client):
-    origin = _allowed_origin()
+    origin = _allowed_origin(test_client.app)
     response = test_client.options(
         "/api/v1/auth/login", headers={"Origin": origin, **_PREFLIGHT}
     )
@@ -73,7 +82,7 @@ def test_rejected_origin_preflight_carries_security_headers(test_client):
 
 
 def test_disallowed_method_preflight_carries_security_headers(test_client):
-    origin = _allowed_origin()
+    origin = _allowed_origin(test_client.app)
     response = test_client.options(
         "/api/v1/auth/login",
         headers={"Origin": origin, "Access-Control-Request-Method": "TRACE"},
