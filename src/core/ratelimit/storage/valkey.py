@@ -895,29 +895,33 @@ class ValkeyStorage(RateLimitStorage):
         self,
         key: str,
         mutate: Callable[[Dict[str, Any]], Any],
-        default: Any,
     ) -> Any:
         """Read-modify-write ``key`` under the distributed lock (blocking).
 
         Fail-closed counterpart of :meth:`_alocked_update`. The four public
-        mutators must NOT return ``default`` when the lock cannot be acquired:
-        that silently drops the read-modify-write, so an abuse counter (upload
-        bytes, sticker/friend-request quotas, ...) under-counts and multiplies
-        an attacker's budget by the number of contending workers. Refuse the
-        operation instead, letting callers fail closed.
+        mutators must NOT silently drop the read-modify-write when the
+        backend is unavailable or the lock cannot be acquired: returning a
+        caller-visible ``0``/``default`` there under-counts an abuse counter
+        (upload bytes, sticker/friend-request quotas, ...) and multiplies an
+        attacker's budget by the number of contending workers. Refuse the
+        operation instead (:class:`RateLimitStoreUnavailable`), letting
+        callers fail closed -- the same contract ``aupdate_bucket`` and the
+        token-bucket paths already honour on an outage.
 
         The lock name matches the async mutators, the public lock helpers and
         the token-bucket path (``extlock:<key>``), so every writer serialises
         on the same lock. Data itself stays under ``full_key``.
         A broker error during the read-modify-write is equally unsafe: the
-        authoritative bucket is unchanged, so returning ``default`` would
-        report a deduction that never happened. Raise
+        authoritative bucket is unchanged, so reporting a synthetic value
+        would claim a deduction that never happened. Raise
         :class:`RateLimitStoreUnavailable` in that case too, matching
         :meth:`update_bucket`.
         """
         client = get_client()
         if not client or not is_available():
-            return default
+            raise RateLimitStoreUnavailable(
+                f"rate-limit store unavailable for bucket {key!r}"
+            )
 
         full_key = self._get_key(key)
         lock_key = f"extlock:{key}"
@@ -959,7 +963,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = new_value
             return int(new_value)
 
-        return int(self._locked_update(key, _mutate, 0))
+        return int(self._locked_update(key, _mutate))
 
     def get_and_set(self, key: str, field: str, value: Any, default: Any = None) -> Any:
         """Atomically get current value and set new value."""
@@ -969,7 +973,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = value
             return previous
 
-        return self._locked_update(key, _mutate, default)
+        return self._locked_update(key, _mutate)
 
     def add_to_list(
         self, key: str, field: str, value: Any, max_size: int = 1000
@@ -993,7 +997,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = lst
             return len(lst)
 
-        return int(self._locked_update(key, _mutate, 0))
+        return int(self._locked_update(key, _mutate))
 
     def trim_list(self, key: str, field: str, min_value: Any) -> int:
         """Remove list items less than min_value."""
@@ -1007,7 +1011,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = lst
             return original_len - len(lst)
 
-        return int(self._locked_update(key, _mutate, 0))
+        return int(self._locked_update(key, _mutate))
 
     def acquire_lock(self, key: str, timeout: float = 1.0) -> Optional[str]:
         """Acquire a lock for atomic operations."""
@@ -1233,21 +1237,24 @@ class ValkeyStorage(RateLimitStorage):
         self,
         key: str,
         mutate: Callable[[Dict[str, Any]], Any],
-        default: Any,
     ) -> Any:
         """Read-modify-write ``key`` under the distributed lock (async).
 
         The lock is held across the whole get->mutate->set sequence, so two
         workers (or the blocking path) cannot lose each other's update.
-        Returns ``default`` only when the backend is unavailable. A broker
-        error during the read-modify-write, or an unacquirable distributed
-        lock, FAILS CLOSED (raises ``RateLimitStoreUnavailable``): the
-        authoritative bucket is unchanged, so reporting ``default`` would
-        claim a deduction that never happened.
+        An unavailable backend, a broker error during the
+        read-modify-write, or an unacquirable distributed lock FAILS CLOSED
+        (raises ``RateLimitStoreUnavailable``): the authoritative bucket is
+        unchanged, so reporting a synthetic ``0``/``default`` would claim a
+        deduction that never happened and turn a Valkey outage into an
+        unlimited abuse-counter path -- the same fail-open hole
+        ``aupdate_bucket`` already refuses.
         """
         client = get_client()
         if not client or not is_available():
-            return default
+            raise RateLimitStoreUnavailable(
+                f"rate-limit store unavailable for bucket {key!r}"
+            )
 
         full_key = self._get_key(key)
         token = await client.aacquire_lock(
@@ -1343,7 +1350,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = new_value
             return int(new_value)
 
-        return int(await self._alocked_update(key, _mutate, 0))
+        return int(await self._alocked_update(key, _mutate))
 
     async def aget_and_set(
         self, key: str, field: str, value: Any, default: Any = None
@@ -1353,7 +1360,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = value
             return previous
 
-        return await self._alocked_update(key, _mutate, default)
+        return await self._alocked_update(key, _mutate)
 
     async def aadd_to_list(
         self, key: str, field: str, value: Any, max_size: int = 1000
@@ -1372,7 +1379,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = lst
             return len(lst)
 
-        return int(await self._alocked_update(key, _mutate, 0))
+        return int(await self._alocked_update(key, _mutate))
 
     async def atrim_list(self, key: str, field: str, min_value: Any) -> int:
         def _mutate(bucket: Dict[str, Any]) -> int:
@@ -1384,7 +1391,7 @@ class ValkeyStorage(RateLimitStorage):
             bucket[field] = trimmed
             return original_len - len(trimmed)
 
-        return int(await self._alocked_update(key, _mutate, 0))
+        return int(await self._alocked_update(key, _mutate))
 
     async def aacquire_lock(self, key: str, timeout: float = 1.0) -> Optional[str]:
         client = get_client()
