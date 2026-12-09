@@ -887,18 +887,44 @@ class DSARManager:
 
         # Local fallback for rows holding an absolute filesystem path
         # (legacy rows written before export paths were backend-relative).
-        # The backend-relative delete above never matches those, and
-        # ``os.remove`` still can - the file must not survive just
-        # because its row predates the current layout.
+        # The backend-relative delete above never matches those.
+        #
+        # ``storage_path`` is untrusted (shared table) and this is the single
+        # choke point every scrub caller funnels through -- including the
+        # account-erasure reaper, whose only pre-check binds the object name
+        # to the request id and therefore passes any non-``dsar_<id>`` name.
+        # Confine the fallback to the configured export root (realpath via
+        # ``safe_join``, so ``..`` and symlink escapes fail closed) exactly
+        # like the download/cancel/expiry callers confine before scrubbing:
+        # a tampered row must never turn a scrub into deletion of an
+        # arbitrary host file. A refused path leaves ``removed`` False so
+        # callers that account for leftovers report it for an operator sweep.
         try:
             path = str(storage_path)
             if os.path.isabs(path) and os.path.exists(path):
-                os.remove(path)
-                removed = True
-                logger.info(
-                    f"DSAR: scrubbed export file (local fallback) "
-                    f"for request {request.get('id')} at {storage_path}"
+                default_local = str(
+                    Path.home() / ".plexichat" / "data" / "exports" / "dsar"
                 )
+                export_root = (
+                    Path(config.get("dsar", {}).get("local_path", default_local))
+                    .expanduser()
+                    .resolve()
+                )
+                try:
+                    confined_path = safe_join(str(export_root), path)
+                except (HardeningViolation, OSError, ValueError):
+                    logger.warning(
+                        f"DSAR: refusing to scrub export for request "
+                        f"{request.get('id')}: storage_path {path!r} escapes "
+                        f"the export root"
+                    )
+                else:
+                    os.remove(confined_path)
+                    removed = True
+                    logger.info(
+                        f"DSAR: scrubbed export file (local fallback) "
+                        f"for request {request.get('id')} at {storage_path}"
+                    )
         except Exception as e:
             logger.warning(
                 f"DSAR: local fallback delete failed for "
