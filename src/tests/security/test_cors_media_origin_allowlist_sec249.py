@@ -12,12 +12,21 @@ import types
 
 _REPO = pathlib.Path(__file__).resolve().parents[3]
 _pkg = sys.modules.get("src.api")
+_stubbed = False
 if _pkg is None or not getattr(_pkg, "__path__", None):
     _pkg = types.ModuleType("src.api")
     _pkg.__path__ = [str(_REPO / "src" / "api")]
     sys.modules["src.api"] = _pkg
+    _stubbed = True
 
 from src.api import media_serving  # noqa: E402
+
+# Pytest imports every collected module before any test runs, so a stub left
+# here would shadow the real package for the rest of the worker and every later
+# app build would fail to import its routes. The real module imported through
+# the stub stays cached, so the app still loads the same object.
+if _stubbed:
+    sys.modules.pop("src.api", None)
 
 
 def test_attacker_origin_never_gets_credentialed_cors():

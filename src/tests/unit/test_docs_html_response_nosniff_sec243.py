@@ -21,6 +21,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 # and fails at collection. Load the serving module with lightweight parent
 # packages that point at the real source tree; the module under test and its
 # docs helpers are the real files.
+_STUBBED: list[str] = []
 for _name, _path in (
     ("src", _ROOT / "src"),
     ("src.api", _ROOT / "src" / "api"),
@@ -35,8 +36,17 @@ for _name, _path in (
         _mod = types.ModuleType(_name)
         _mod.__path__ = [str(_path)]
         sys.modules[_name] = _mod
+        _STUBBED.append(_name)
 
 serving = importlib.import_module("src.api.routes.docs.router.serving")
+
+# Pytest imports every collected module before any test runs, so these stubs
+# would shadow the real packages for the rest of the worker (``create_api_router``
+# then fails to import its routes). Drop the parents only: the real serving
+# module imported through them stays cached, as the handler under test.
+for _name in reversed(_STUBBED):
+    sys.modules.pop(_name, None)
+_STUBBED.clear()
 ServingMixin = serving.ServingMixin
 _docs_html_response = serving._docs_html_response
 
