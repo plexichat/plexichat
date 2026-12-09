@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.database import invalidate_user_servers
 from src.core.security.hardening import parse_id
@@ -28,6 +29,12 @@ router = APIRouter()
 async def leave_server(
     server_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> SuccessResponse:
+    # A bot token's user_id is its human owner (the bot id lives in
+    # account_id), so without this gate a narrow-scope bot credential could
+    # remove the owner's membership from any server the owner belongs to --
+    # the same owner-identity confusion guarded on every sibling mutation
+    # in this router package.
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
