@@ -468,9 +468,30 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
         connection.set_disconnected()
         session_manager.remove_connection(connection_id)
 
-        # Clean up voice connection when WebSocket disconnects
+        # Clean up voice connection when WebSocket disconnects. Voice
+        # signaling is keyed per USER, not per socket, so only the LAST
+        # socket may tear it down: this socket was just unregistered above,
+        # and the shared-registry count still includes every other live
+        # socket (other tabs here, or a RESUME target on a sibling worker).
+        # Tearing voice down unconditionally let any one tab closing -- or a
+        # superseded socket finally dropping after a cross-worker RESUME --
+        # kill a call the user's remaining live socket is still in, the same
+        # asymmetry the offline-presence guard below already avoids. If the
+        # count cannot be proven, fail safe and leave voice alone; the
+        # stale-connection sweeper reclaims truly orphaned signaling.
         if disconnect_user_id:
-            await _cleanup_voice_connection(disconnect_user_id)
+            remaining_connections: Optional[int] = None
+            try:
+                remaining_connections = (
+                    session_manager.get_user_connection_count(disconnect_user_id)
+                )
+            except Exception as count_error:
+                logger.debug(
+                    f"Failed to count remaining connections for user "
+                    f"{disconnect_user_id}: {count_error}"
+                )
+            if remaining_connections == 0:
+                await _cleanup_voice_connection(disconnect_user_id)
             await _dispatch_offline_presence(
                 disconnect_user_id,
                 presence_module,

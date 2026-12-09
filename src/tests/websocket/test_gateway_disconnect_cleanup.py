@@ -45,9 +45,10 @@ class _FakeWebSocket:
 class _FakeSessionManager:
     heartbeat_interval_ms = 45000
 
-    def __init__(self) -> None:
+    def __init__(self, remaining: int = 0) -> None:
         self.added = []
         self.removed = []
+        self.remaining = remaining
 
     def generate_connection_id(self) -> str:
         return "conn-disconnect"
@@ -60,7 +61,7 @@ class _FakeSessionManager:
         return None
 
     def get_user_connection_count(self, user_id: int) -> int:
-        return 0
+        return self.remaining
 
 
 class _FakeDispatcher:
@@ -74,9 +75,9 @@ class _FakeDispatcher:
         return None
 
 
-async def _run_endpoint(monkeypatch, message_loop):
+async def _run_endpoint(monkeypatch, message_loop, *, remaining: int = 0):
     ws = _FakeWebSocket()
-    sessions = _FakeSessionManager()
+    sessions = _FakeSessionManager(remaining=remaining)
     dispatcher = _FakeDispatcher()
     voice_cleanups = []
     offline_dispatches = []
@@ -140,6 +141,26 @@ async def test_server_initiated_close_still_cleans_up(monkeypatch):
 
     assert voice == [9]
     assert [user_id for user_id, _ in offline] == [9]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_with_other_live_sockets_keeps_voice(monkeypatch):
+    """A superseded/other-tab socket dropping must not tear down voice.
+
+    Voice signaling is keyed per user, not per socket. When this socket is
+    unregistered but the (global) remaining count is still positive -- a
+    second tab here, or the RESUME target on a sibling worker -- the voice
+    cleanup must be skipped; the last socket out still runs it. The offline
+    path is still invoked (it applies its own remaining-count guard).
+    """
+
+    async def _message_loop(connection, handler, dispatcher):
+        connection.set_identified(11, "sess", 0)
+
+    voice, offline = await _run_endpoint(monkeypatch, _message_loop, remaining=1)
+
+    assert voice == []
+    assert [user_id for user_id, _ in offline] == [11]
 
 
 @pytest.mark.asyncio
