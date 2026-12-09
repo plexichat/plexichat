@@ -42,12 +42,37 @@ class RotationMixin(AuthManagerProtocol):
         is a credential-minting write, so it must apply the same expiry gates as
         :meth:`refresh_session` and the live verifier instead of laundering a
         dead bearer into a brand-new session with a fresh creation clock.
+
+        The owner's *live* account state gates the mint too, mirroring
+        :meth:`refresh_session`: a failed-login lockout sets
+        ``account_locked = 1`` and a deletion schedule sets a non-active
+        ``deletion_status`` WITHOUT revoking ``auth_sessions``, so the
+        session row alone cannot express a suspended/being-deleted owner.
+        Without this gate rotation handed that dead account a fresh, valid
+        credential with a reset creation clock.
         """
+        # Resolve the owner in the SAME authoritative SELECT as the session
+        # (no check->use TOCTOU), using a correlated subquery so the base
+        # ``FROM auth_sessions`` shape is preserved for existing
+        # drivers/doubles. COALESCE to 'missing' so a vanished owner row
+        # fails closed. Test doubles that do not project the extra column
+        # simply have no ``owner_state`` key and keep their historical
+        # result -- exactly as refresh_session treats them.
         row = self._db.fetch_one(
-            "SELECT * FROM auth_sessions WHERE id = ? AND user_id = ?",
+            "SELECT *, "
+            "COALESCE((SELECT CASE "
+            "WHEN account_locked = 1 THEN 'locked' "
+            "WHEN LOWER(COALESCE(deletion_status, 'active')) "
+            "NOT IN ('active', 'none', '') THEN 'inactive' "
+            "ELSE 'active' END FROM auth_users WHERE id = user_id), "
+            "'missing') AS owner_state "
+            "FROM auth_sessions WHERE id = ? AND user_id = ?",
             (old_session_id, user_id),
         )
         if not row or row.get("revoked"):
+            raise TokenInvalidError("Session no longer valid")
+        owner_state = row.get("owner_state")
+        if owner_state is not None and str(owner_state).lower() != "active":
             raise TokenInvalidError("Session no longer valid")
 
         now = self._get_timestamp()
