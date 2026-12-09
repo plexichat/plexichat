@@ -26,27 +26,26 @@ _routes_pkg.__path__ = [str(_SRC_API / "routes")]
 _routes_pkg.create_api_router = lambda *a, **k: object()
 _routes_pkg.create_docs_router = lambda *a, **k: object()
 _routes_pkg.is_docs_enabled = lambda *a, **k: False
-sys.modules.setdefault("src.api.routes", _routes_pkg)
 _servers_pkg = types.ModuleType("src.api.routes.servers")
 _servers_pkg.__path__ = [str(_SRC_API / "routes" / "servers")]
 _servers_pkg.router = None
-sys.modules.setdefault("src.api.routes.servers", _servers_pkg)
 
-from src.api.routes.servers import members  # noqa: E402
+# The stubs exist only so the isolated import below can skip the sibling
+# route __init__ modules. ``patch.dict`` restores the exact pre-import mapping
+# on exit: pytest imports every collected test module before any test runs, so
+# a fake left in sys.modules shadows the real ``src.api.routes`` package for
+# other tests that import ``create_api_router`` from it (a combined run with
+# test_security_d2_invariants failed with ``'object' object has no attribute
+# 'routes'``).
+_PKG_STUBS = {
+    "src.api.routes": _routes_pkg,
+    "src.api.routes.servers": _servers_pkg,
+}
+with patch.dict(sys.modules, _PKG_STUBS):
+    from src.api.routes.servers import members  # noqa: E402
+
 from src.core.database import invalidate_pattern  # noqa: E402
 from src.core.database.cache.base import mem_cache_clear_pattern  # noqa: E402
-
-# The two stub packages above existed only so the isolated imports above could
-# skip sibling route __init__ modules. Pytest imports every collected test
-# module before any test runs, so leaving them in sys.modules shadows the real
-# ``src.api.routes`` package for other tests that import ``create_api_router``
-# from it (a combined run with test_security_d2_invariants failed with
-# ``'object' object has no attribute 'routes'``). Drop the fakes now that the
-# isolated imports are done, mirroring the ``src.__dict__.pop("api", None)``
-# cleanup in the replay-sanitize and automod SSRF isolation tests.
-sys.modules.pop("src.api.routes.servers.members", None)
-sys.modules.pop("src.api.routes.servers", None)
-sys.modules.pop("src.api.routes", None)
 
 # ``import src.api`` (via members) already pulled in ``src.api.app`` while the
 # stub was installed, so its module-level handles still point at the stubs.

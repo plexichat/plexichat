@@ -3167,6 +3167,8 @@
     "src/tests/unit/test_chunked_temp_confine_wave.py": 0,
     "src/tests/unit/test_ci_job_images.py": 1,
     "src/tests/unit/test_ci_shard_and_gitignore.py": 1,
+    "src/tests/unit/test_ci_shuffled_gate_rules.py": 0,
+    "src/tests/unit/test_ci_timing_gate.py": 1,
     "src/tests/unit/test_cli_port_check.py": 1,
     "src/tests/unit/test_committed_blobs_reader.py": 1,
     "src/tests/unit/test_compression_param_bounds_wave.py": 0,

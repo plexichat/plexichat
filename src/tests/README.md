@@ -309,7 +309,11 @@ on every merge request rather than by luck. The shuffled job runs four files
 at a time on the merge path and in a single process on `master`
 (`test:shuffled_order_serial`): a single process is the shape that can see one
 file's leaked state reach every later file, so that exhaustive run is what
-guards the branch a release is tagged from.
+guards the branch a release is tagged from. A branch that needs that shape
+before it reaches master can ask for it: start a pipeline with
+`PLEXICHAT_SHUFFLED_SERIAL=1` and the serial job runs there in place of the
+four-worker one. `src/tests/unit/test_ci_shuffled_gate_rules.py` pins both
+shapes' rules.
 
 ### Deterministic Timing
 
