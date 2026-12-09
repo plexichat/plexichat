@@ -254,6 +254,16 @@ class ConnectionHandler:
         data: Optional[Dict[str, Any]],
     ) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[int]]:
         """Handle resume opcode."""
+        # Mirror handle_identify(): RESUME is only valid on a fresh,
+        # unauthenticated socket. An already-READY connection resuming a
+        # different session would disconnect that session's live socket,
+        # rebind this connection to the other session (and overwrite its
+        # auth-session binding during token verification) without ever
+        # closing its own session -- two sessions claiming one socket.
+        # Refuse before any ticket is consumed.
+        if connection.state == ConnectionState.READY:
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
         if data is None:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 

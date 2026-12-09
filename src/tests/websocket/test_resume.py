@@ -57,6 +57,60 @@ class TestResumeHandler:
         assert conn2.is_authenticated is True
 
     @pytest.mark.asyncio
+    async def test_resume_on_identified_connection_is_rejected(
+        self,
+        opcode_handler,
+        session_manager,
+        authenticated_connection,
+        mock_websocket,
+    ):
+        """RESUME is only valid on a fresh, unauthenticated socket.
+
+        IDENTIFY already refuses a second authentication on a READY
+        connection (ALREADY_AUTHENTICATED); RESUME must mirror it. Without
+        the guard an identified socket could resume a *different* live
+        session of the same user: ``resume_session`` disconnects that
+        session's current socket, rebinds this connection to the other
+        session (sequence/intents/session_id) and overwrites its
+        ``auth_session_id`` binding -- hijacking the other tab/device's
+        session and its replay buffer while this connection's original
+        session keeps pointing at the same socket.
+        """
+        other_conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(other_conn)
+        other_session = session_manager.create_session(
+            other_conn, user_id=12345, intents=513
+        )
+        other_conn.set_identified(12345, other_session.session_id, 513)
+        original_session_id = authenticated_connection.session_id
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            authenticated_connection,
+            GatewayOpcode.RESUME,
+            {
+                "token": "test_token",
+                "session_id": other_session.session_id,
+                "seq": 0,
+            },
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        # Neither session changed hands, and the other live socket was not
+        # disconnected by the refused resume.
+        assert authenticated_connection.session_id == original_session_id
+        assert authenticated_connection.is_authenticated is True
+        assert other_conn.is_authenticated is True
+        resumed = session_manager.get_session(other_session.session_id)
+        assert resumed is not None
+        assert resumed.connection_id == other_conn.connection_id
+
+    @pytest.mark.asyncio
     async def test_resume_response_shape_matches_replay_ceiling(
         self, opcode_handler, session_manager, mock_websocket
     ):
