@@ -30,10 +30,10 @@ pre-commit==4.6.0
 virtualenv==21.14.13
 
 # filelock reaches the toolchain through cachecontrol, python-discovery and
-# virtualenv. 4.2.1 is the first release without CVE-2026-112907,
-# CVE-2026-112913 and CVE-2026-112940; the previous pin (3.32.3) was flagged
-# by the pip-audit hook on the next run after those advisories were published.
-filelock==4.2.1
+# virtualenv. 4.3.0 is the first release without the 30 advisories published
+# against 4.2.1 (CVE-2026-144333 .. CVE-2026-144405); 4.2.1 itself was the
+# first release without CVE-2026-112907, CVE-2026-112913 and CVE-2026-112940.
+filelock==4.3.0
 
 # ruff + ruff-format: the ``ruff`` and ``ruff-format`` hooks.
 ruff==0.15.12
