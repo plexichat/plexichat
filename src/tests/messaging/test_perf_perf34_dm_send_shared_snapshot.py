@@ -32,6 +32,21 @@ def wired_relationships(db):
         relationships._setup_complete = previous_setup
 
 
+def _spy_participant_probe(messaging_manager, monkeypatch):
+    """Count ``is_participant`` probes on the send path's participant svc."""
+    svc = messaging_manager._message_svc
+    participant_svc = svc._participant_svc
+    real_probe = participant_svc.is_participant
+    seen = {"probe": []}
+
+    def probe_spy(*args, **kwargs):
+        seen["probe"].append(args)
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(participant_svc, "is_participant", probe_spy)
+    return seen
+
+
 def _spy(messaging_manager, monkeypatch):
     svc = messaging_manager._message_svc
     conv_repo = svc._conversation_repo
@@ -98,3 +113,63 @@ class TestDmSendSharedSnapshot:
 
         assert len(seen["conv"]) == 1
         assert len(seen["pids"]) == 1
+
+    def test_dm_participant_send_skips_redundant_participant_probe(
+        self, messaging_manager, two_users, wired_relationships, monkeypatch
+    ):
+        # The DM gates already fetch the full participant set once; when the
+        # sender is in that set, the separate ``is_participant`` probe (its
+        # own conversation-row read plus participant-row exists check) is
+        # redundant on the happy path and must not be paid per message.
+        sender, recipient = two_users
+        dm = messaging_manager.create_dm(sender.id, recipient.id)
+        seen = _spy_participant_probe(messaging_manager, monkeypatch)
+
+        msg = messaging_manager.send_message(sender.id, dm.id, "hello")
+
+        assert msg is not None
+        assert len(seen["probe"]) == 0
+
+    def test_group_dm_participant_send_skips_redundant_participant_probe(
+        self, messaging_manager, wired_relationships, three_users, monkeypatch
+    ):
+        owner, member, other = three_users
+        group = messaging_manager.create_group(owner.id, "Group", [member.id, other.id])
+        seen = _spy_participant_probe(messaging_manager, monkeypatch)
+
+        msg = messaging_manager.send_message(member.id, group.id, "hello")
+
+        assert msg is not None
+        assert len(seen["probe"]) == 0
+
+    def test_dm_outsider_send_still_denied_via_participant_probe(
+        self, messaging_manager, wired_relationships, three_users, monkeypatch
+    ):
+        sender, recipient, outsider = three_users
+        dm = messaging_manager.create_dm(sender.id, recipient.id)
+        seen = _spy_participant_probe(messaging_manager, monkeypatch)
+
+        with pytest.raises(ConversationAccessDeniedError):
+            messaging_manager.send_message(outsider.id, dm.id, "intrusion")
+
+        # The snapshot alone does not attest membership for a non-member, so
+        # the authoritative probe still runs (and still denies) on this path.
+        assert len(seen["probe"]) == 1
+
+    def test_server_channel_send_still_uses_participant_probe(
+        self, messaging_manager, wired_relationships, server_with_channel, monkeypatch
+    ):
+        # Server channels are not DM-shaped: the snapshot resolves no
+        # participant set for them, so membership stays with the full
+        # ``is_participant`` probe (direct row or server membership).
+        owner, member1, member2, server, channel, server_manager, _tm = (
+            server_with_channel
+        )
+        seen = _spy_participant_probe(messaging_manager, monkeypatch)
+
+        msg = messaging_manager.send_message(
+            member1.id, channel.conversation_id, "hello server"
+        )
+
+        assert msg is not None
+        assert len(seen["probe"]) == 1
