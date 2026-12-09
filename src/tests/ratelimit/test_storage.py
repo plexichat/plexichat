@@ -192,8 +192,8 @@ class TestLocking:
     def test_acquire_and_release_lock(self, memory_storage):
         """Test acquiring and releasing a lock."""
         acquired = memory_storage.acquire_lock("test:lock")
-        assert acquired == "locked"
-        memory_storage.release_lock("test:lock")
+        assert acquired
+        memory_storage.release_lock("test:lock", acquired)
 
     def test_lock_blocks_concurrent_access(self, memory_storage):
         """Test lock blocks concurrent access."""
@@ -214,7 +214,7 @@ class TestLocking:
                 time.sleep(0.05)
                 with lock_protect:
                     concurrent_holders.pop()
-                memory_storage.release_lock("test:lock")
+                memory_storage.release_lock("test:lock", acquired)
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
         for t in threads:

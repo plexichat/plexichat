@@ -3,6 +3,7 @@ In-memory storage backend for rate limiting.
 Thread-safe implementation for single-instance deployments.
 """
 
+import secrets
 import threading
 import time
 from typing import Optional, List, Dict, Any, Callable
@@ -27,6 +28,12 @@ class MemoryStorage(RateLimitStorage):
         self._buckets: Dict[str, Dict[str, Any]] = {}
         self._ttls: Dict[str, float] = {}
         self._locks: Dict[str, threading.Lock] = {}
+        # Fencing tokens for locks handed out via acquire_lock, keyed by the
+        # same "lock:<key>" name used in _locks. threading.Lock has no owner
+        # concept and can be released by any thread, so without this registry
+        # release_lock(key, token) silently ignored the token: a wrong-token
+        # or stale double-release freed a successor's lock.
+        self._lock_owners: Dict[str, str] = {}
         self._global_lock = threading.RLock()
         self._cleanup_interval = cleanup_interval
         self._max_buckets = max_buckets
@@ -123,7 +130,13 @@ class MemoryStorage(RateLimitStorage):
         orphan_keys = [
             k
             for k in list(self._locks.keys())
-            if k not in self._buckets and k != keep_key
+            if k not in self._buckets
+            and k != keep_key
+            # A lock handed out via acquire_lock may be held while its key
+            # has no bucket; dropping its Lock object would let the next
+            # caller mint a different Lock for the same logical key and run
+            # concurrently with the holder.
+            and k not in self._lock_owners
         ]
         if not orphan_keys:
             return
@@ -320,19 +333,42 @@ class MemoryStorage(RateLimitStorage):
             return original_len - len(lst)
 
     def acquire_lock(self, key: str, timeout: float = 1.0) -> Optional[str]:
-        """Acquire a lock for external atomic operations."""
-        lock = self._get_lock(f"lock:{key}")
-        if lock.acquire(timeout=timeout):
-            return "locked"
-        return None
+        """Acquire a lock for external atomic operations.
+
+        Returns a unique fencing token per acquisition. The caller must
+        present it to :meth:`release_lock`; a release carrying any other
+        token (or none) is ignored so it cannot free a successor's lock.
+        """
+        lock_key = f"lock:{key}"
+        lock = self._get_lock(lock_key)
+        if not lock.acquire(timeout=timeout):
+            return None
+        token = secrets.token_hex(16)
+        with self._global_lock:
+            self._lock_owners[lock_key] = token
+        return token
 
     def release_lock(self, key: str, token: Optional[str] = None) -> None:
-        """Release a lock."""
-        lock = self._get_lock(f"lock:{key}")
-        try:
-            lock.release()
-        except RuntimeError:
-            pass
+        """Release a lock only while ``token`` is its recorded owner.
+
+        Owner-validation mirrors the Valkey backend's compare-and-delete:
+        a stale holder double-releasing, or a caller passing the default
+        ``token=None``, must never free a lock a successor now holds.
+        """
+        if not token:
+            return
+        lock_key = f"lock:{key}"
+        with self._global_lock:
+            if self._lock_owners.get(lock_key) != token:
+                return
+            del self._lock_owners[lock_key]
+            lock = self._locks.get(lock_key)
+            if lock is None:
+                return
+            try:
+                lock.release()
+            except RuntimeError:
+                pass
 
     def update_bucket(
         self,
