@@ -25,7 +25,10 @@ from src.core.webhooks.delivery import (
     WebhookDeliveryError,
 )
 from src.core.webhooks.retry import WebhookRetryQueue
-from src.core.webhooks.url_safety import validate_delivery_endpoint
+from src.core.webhooks.url_safety import (
+    resolve_redirect_target,
+    validate_delivery_endpoint,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +289,33 @@ class TestSSRFGate:
         with pytest.raises(WebhookDeliveryError, match="redirect target refused"):
             WebhookDeliverer(client=client).deliver(_record())
         assert len(client.calls) == 1, "the second POST must never be issued"
+
+    def test_https_to_http_redirect_downgrade_is_refused(self):
+        """A signed HTTPS delivery must never be re-POSTed over plaintext HTTP.
+
+        The SSRF gate permits public http targets, so without a scheme check
+        a 302 to ``http://...`` would send the payload and its
+        ``X-Plexichat-Signature`` headers in cleartext, where an on-path
+        observer could read or replay them inside the replay window. The
+        downgrade is refused at the redirect gate -- before any second POST
+        -- while an http -> https upgrade stays allowed.
+        """
+        with pytest.raises(ValueError, match="downgrade"):
+            resolve_redirect_target(
+                "https://example.com/hook", "http://second.example.com/hook"
+            )
+        target, hostname, _ip = resolve_redirect_target(
+            "http://example.com/hook", "https://second.example.com/hook"
+        )
+        assert target == "https://second.example.com/hook"
+        assert hostname == "second.example.com"
+
+        client = _Client(
+            [_Response(302, {"Location": "http://second.example.com/hook"})]
+        )
+        with pytest.raises(WebhookDeliveryError, match="redirect target refused"):
+            WebhookDeliverer(client=client).deliver(_record())
+        assert len(client.calls) == 1, "no plaintext downgrade POST may be issued"
 
     def test_safe_redirect_is_revalidated_and_pinned(self):
         client = _Client(
