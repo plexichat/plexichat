@@ -89,6 +89,41 @@ def _ensure_voice_sweeper_task() -> None:
         _voice_sweeper_task = asyncio.create_task(_voice_stale_connection_sweeper())
 
 
+async def _dispatch_voice_leave(
+    user_id: int, channel_id: Any, state: Any
+) -> None:
+    """Fan out the "user left voice" frame for an abrupt socket drop.
+
+    Reuses the opcode handler's dispatch helper so the audience is the
+    same channel-viewer set (with the block filter and the dispatcher's
+    live channel gate) an explicit VOICE_DISCONNECT would reach.
+    Best-effort: a dispatch failure never undoes the teardown above.
+    """
+    try:
+        from types import SimpleNamespace
+
+        from .handlers.voice import VoiceHandler
+
+        # Normalize to the fields the dispatch helper reads so a bare
+        # snapshot namespace (tests / older state shapes) cannot raise.
+        dispatch_state = SimpleNamespace(
+            channel_id=channel_id,
+            self_mute=bool(getattr(state, "self_mute", False)),
+            self_deaf=bool(getattr(state, "self_deaf", False)),
+            server_mute=bool(getattr(state, "server_mute", False)),
+            server_deaf=bool(getattr(state, "server_deaf", False)),
+        )
+        servers_module = _get_modules()[4]
+        await VoiceHandler(servers_module)._dispatch_voice_state_update(
+            user_id=user_id,
+            channel_id_for_recipients=channel_id,
+            event_channel_id=None,
+            voice_state=dispatch_state,
+        )
+    except Exception as e:
+        logger.debug(f"Voice leave dispatch for user {user_id}: {e}")
+
+
 async def _cleanup_voice_connection(user_id: int) -> None:
     """Clean up voice connection when WebSocket disconnects.
 
@@ -111,12 +146,14 @@ async def _cleanup_voice_connection(user_id: int) -> None:
 
         expected_channel_id: Any = None
         expected_joined_at: Any = None
+        expected_state: Any = None
         have_expected_state = False
         try:
             state = voice.get_voice_state(user_id)
             if state is not None:
                 expected_channel_id = state.channel_id
                 expected_joined_at = state.joined_at
+                expected_state = state
                 have_expected_state = True
         except Exception as e:
             logger.debug(f"Voice state snapshot for user {user_id}: {e}")
@@ -135,6 +172,18 @@ async def _cleanup_voice_connection(user_id: int) -> None:
                     and current.joined_at == expected_joined_at
                 ):
                     voice.leave_channel(user_id)
+                    # DB/signaling teardown is only half the cleanup:
+                    # peers still hold this user in their channel roster
+                    # until they receive the leave frame the explicit
+                    # VOICE_DISCONNECT handler sends. Fan the snapshot
+                    # out (null event channel = "left") so an abrupt
+                    # drop clears peer rosters too. Skipped when the
+                    # guard above refused the leave (raced rejoin): the
+                    # live membership is a different one and must not be
+                    # announced as departed.
+                    await _dispatch_voice_leave(
+                        user_id, expected_channel_id, expected_state
+                    )
             except Exception as e:
                 logger.debug(f"Voice channel leave for user {user_id}: {e}")
         logger.debug(f"Cleaned up voice connection for user {user_id}")

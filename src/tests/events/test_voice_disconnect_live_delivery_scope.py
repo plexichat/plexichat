@@ -43,10 +43,18 @@ class _Recorder:
 
 
 async def _dispatch_disconnect(monkeypatch):
+    # Real ``leave_channel`` returns a bool; the departed membership is
+    # only available from a ``get_voice_state`` snapshot taken before the
+    # leave. Mocking the old (never-real) state-shaped return hid the
+    # bug where the handler read ``channel_id`` off a bool and the leave
+    # frame never dispatched.
+    monkeypatch.setattr(voice_module, "leave_channel", lambda uid: True)
     monkeypatch.setattr(
         voice_module,
-        "leave_channel",
-        lambda uid: SimpleNamespace(channel_id=CID, self_mute=False, self_deaf=False),
+        "get_voice_state",
+        lambda uid: SimpleNamespace(
+            channel_id=CID, joined_at=111, self_mute=False, self_deaf=False
+        ),
     )
     monkeypatch.setattr(voice_module.signaling, "disconnect_voice_async", AsyncMock())
     monkeypatch.setattr(ws_module, "is_setup", lambda: True)

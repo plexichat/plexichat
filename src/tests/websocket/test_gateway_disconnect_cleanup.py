@@ -263,6 +263,70 @@ async def test_signaling_failure_still_leaves_db_voice_state(monkeypatch):
     assert holder["leaves"] == [7]
 
 
+def _install_leave_dispatch_recorder(monkeypatch):
+    """Record voice-leave fan-outs _cleanup_voice_connection triggers."""
+    from src.api.websocket.handlers.voice import VoiceHandler
+
+    dispatched = []
+
+    async def _record_dispatch(self, **kwargs):
+        dispatched.append(kwargs)
+
+    monkeypatch.setattr(
+        VoiceHandler, "_dispatch_voice_state_update", _record_dispatch
+    )
+    monkeypatch.setattr(
+        gateway_mod, "_get_modules", lambda: (None, None, None, None, object())
+    )
+    return dispatched
+
+
+@pytest.mark.asyncio
+async def test_last_socket_cleanup_dispatches_voice_leave(monkeypatch):
+    """Beyond the DB leave, peers must be told the user left.
+
+    The abrupt-disconnect path removed the row/signal state but never
+    fanned out the leave frame, so remaining members kept showing the
+    departed user in the channel roster.
+    """
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(
+            channel_id=55, joined_at=111, self_mute=True, self_deaf=False
+        ),
+    )
+    dispatched = _install_leave_dispatch_recorder(monkeypatch)
+
+    await gateway_mod._cleanup_voice_connection(7)
+
+    assert holder["leaves"] == [7]
+    assert len(dispatched) == 1
+    assert dispatched[0]["user_id"] == 7
+    assert dispatched[0]["channel_id_for_recipients"] == 55
+    # Null event channel is the wire convention for "left the channel".
+    assert dispatched[0]["event_channel_id"] is None
+    assert dispatched[0]["voice_state"].self_mute is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_leave_dispatch_when_rejoin_raced(monkeypatch):
+    """A raced rejoin kept its membership; no leave frame may claim it left."""
+    def _rejoin(holder):
+        holder["state"] = SimpleNamespace(channel_id=99, joined_at=222)
+
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(channel_id=55, joined_at=111),
+        on_disconnect=_rejoin,
+    )
+    dispatched = _install_leave_dispatch_recorder(monkeypatch)
+
+    await gateway_mod._cleanup_voice_connection(7)
+
+    assert holder["leaves"] == []
+    assert dispatched == []
+
+
 @pytest.mark.asyncio
 async def test_anonymous_disconnect_skips_cleanup(monkeypatch):
     async def _message_loop(connection, handler, dispatcher):

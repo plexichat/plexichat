@@ -322,15 +322,27 @@ class VoiceHandler:
                     f"Signaling teardown failed for user {connection.user_id}: {e}"
                 )
 
-            voice_state = voice.leave_channel(connection.user_id)
-            channel_id = getattr(voice_state, "channel_id", None)
+            # ``leave_channel`` returns a bool, not the departed
+            # ``VoiceState``: reading ``channel_id`` off its result (the
+            # old code) always yielded ``None``, so the leave frame below
+            # never dispatched and peers kept showing the departed user
+            # in the channel. Snapshot the membership being left BEFORE
+            # deleting it and fan that out instead.
+            try:
+                prior_state = voice.get_voice_state(connection.user_id)
+            except Exception as snapshot_error:
+                logger.debug(f"Voice leave snapshot failed: {snapshot_error}")
+                prior_state = None
+
+            voice.leave_channel(connection.user_id)
+            channel_id = getattr(prior_state, "channel_id", None)
 
             if channel_id:
                 await self._dispatch_voice_state_update(
                     user_id=connection.user_id,
                     channel_id_for_recipients=channel_id,
                     event_channel_id=None,
-                    voice_state=voice_state,
+                    voice_state=prior_state,
                 )
         except Exception as e:
             logger.warning(f"Voice disconnect failed: {e}")
