@@ -71,10 +71,38 @@ class BotMixin(AuthManagerProtocol):
         permissions: Optional[Dict[str, bool]] = None,
     ) -> Bot:
         owner_row = self._db.fetch_one(
-            "SELECT permissions FROM auth_users WHERE id = ?", (owner_id,)
+            "SELECT permissions, account_locked, deletion_status "
+            "FROM auth_users WHERE id = ?",
+            (owner_id,),
         )
         if not owner_row:
             raise UserNotFoundError("User not found")
+        # SECURITY: minting a bot is a credential-minting write (a fresh
+        # long-lived bearer secret), so the owner's LIVE account state must
+        # gate it exactly as it gates the credential in _verify_bot_token
+        # and as regenerate_bot_token already does for rotation. A lockout /
+        # status-disable sets ``account_locked = 1`` and a deletion schedule
+        # sets a non-active ``deletion_status`` without touching
+        # ``auth_bots``, so the permission row alone cannot express a
+        # suspended/being-deleted owner. Without this gate, creating a bot
+        # for a locked/deleting owner handed that dead account a fresh,
+        # valid bearer secret -- one that revives the moment a lockout
+        # lapses or a deletion is cancelled. Fail closed (missing keys on
+        # test doubles keep their historical result, as in
+        # regenerate_bot_token) and audit through the encrypted sink with a
+        # fixed reason; no username or permission map reaches the sink.
+        if bool(owner_row.get("account_locked")) or str(
+            owner_row.get("deletion_status") or "active"
+        ).lower() not in ("active", "none", ""):
+            self._log_audit(
+                AuditEventType.BOT_CREATED,
+                owner_id,
+                False,
+                details={"reason": "owner_inactive"},
+            )
+            raise PermissionDeniedError(
+                "Bot creation is not permitted for this account"
+            )
         owner_perms = permissions_from_json(owner_row["permissions"])
         if not has_permission(owner_perms, "bots.create"):
             # Minting a bot issues a long-lived credential that can act on
@@ -154,8 +182,22 @@ class BotMixin(AuthManagerProtocol):
             # credential. Re-derive the owner authority from the table under
             # the held transaction and fail closed.
             fresh_owner_row = self._db.fetch_one(
-                "SELECT permissions FROM auth_users WHERE id = ?", (owner_id,)
+                "SELECT permissions, account_locked, deletion_status "
+                "FROM auth_users WHERE id = ?",
+                (owner_id,),
             )
+            # Same live owner-state gate, re-derived under the held
+            # transaction: a lockout/deletion landing between the initial
+            # check and this insert must not still mint the credential.
+            if (
+                not fresh_owner_row
+                or bool(fresh_owner_row.get("account_locked"))
+                or str(fresh_owner_row.get("deletion_status") or "active").lower()
+                not in ("active", "none", "")
+            ):
+                raise PermissionDeniedError(
+                    "Bot creation is not permitted for this account"
+                )
             fresh_owner_perms = (
                 permissions_from_json(fresh_owner_row["permissions"])
                 if fresh_owner_row
