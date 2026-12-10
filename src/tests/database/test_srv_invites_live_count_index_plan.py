@@ -5,13 +5,16 @@ every invite mint (advisory quota checks and the atomic INSERT's guard
 subqueries share these predicates)::
 
     SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?))
+      WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg)
       + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) AS c
+      WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) AS c
     SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?))
+      WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg)
       + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) AS c
+      WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) AS c
+
+The derived tables carry an alias because PostgreSQL rejects a subquery in
+FROM without one (SQLite accepts it), and these statements run on both.
 
 The counts are segmented by expiry (the NULL run and the ``> now`` tail are
 the two ranges the 037 indexes seek) and each segment is capped at the quota

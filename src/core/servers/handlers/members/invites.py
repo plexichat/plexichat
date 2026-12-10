@@ -38,17 +38,20 @@ from ...manager.converters import _row_to_invite, hash_invite_code
 # invites. The returned count therefore saturates (at most ``2 * cap``)
 # and must only be compared against the same cap -- ``c >= cap`` iff the
 # true live count reaches the cap. Params: (scope, cap, scope, now, cap).
+# PostgreSQL rejects a derived table without an alias (``subquery in FROM must
+# have an alias``); SQLite accepts one. Name every segment subquery so the
+# same statement is legal on both backends.
 _COUNT_LIVE_INVITES_BY_INVITER = (
     "SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites "
-    "WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?)) "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg) "
     "+ (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites "
-    "WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) AS c"
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) AS c"
 )
 _COUNT_LIVE_INVITES_BY_SERVER = (
     "SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites "
-    "WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?)) "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg) "
     "+ (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites "
-    "WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) AS c"
+    "WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) AS c"
 )
 
 # One statement re-checks BOTH live-invite caps at the instant of the insert.
@@ -77,14 +80,14 @@ INSERT INTO srv_invites
 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 WHERE ( ? <= 0 OR
         ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-          WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?))
+          WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg)
          + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-          WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) < ? )
+          WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) < ? )
   AND ( ? <= 0 OR
         ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-          WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?))
+          WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg)
          + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-          WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) < ? )
+          WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) < ? )
 """
 
 _invite_creation_lock = threading.Lock()
