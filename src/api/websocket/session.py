@@ -1294,7 +1294,14 @@ class SessionManager:
             stored_id = payload.get("session_id")
             if not isinstance(stored_id, str) or stored_id != session_id:
                 return None
-            user_id = int(payload["user_id"])
+            # ``user_id`` is peer-written: require the plain int the
+            # legitimate writer emits. ``int()`` coercion would truncate a
+            # float (42.9 -> 42), accept a string, or turn True into
+            # user 1 -- hydrating an identity the snapshot never named.
+            raw_user_id = payload.get("user_id")
+            if isinstance(raw_user_id, bool) or not isinstance(raw_user_id, int):
+                return None
+            user_id = raw_user_id
             if user_id <= 0:
                 return None
             # The owning connection id is peer-written and optional (legacy
@@ -1369,16 +1376,42 @@ class SessionManager:
                     f"invalid or expired creation time"
                 )
                 return None
-            last_epoch = float(payload.get("last_activity_epoch", 0))
+            # ``last_activity_epoch`` is peer-written too. ``float()``
+            # coercion accepted numeric strings, and NaN/Infinity passed
+            # the inactivity check below (``now - nan > timeout`` and
+            # ``now - inf > timeout`` are both False), booking an
+            # indefinitely resumable session. Require the finite numeric
+            # type the legitimate writer emits, like the creation-time
+            # guard above.
+            raw_last_epoch = payload.get("last_activity_epoch", 0)
+            if isinstance(raw_last_epoch, bool) or not isinstance(
+                raw_last_epoch, (int, float)
+            ):
+                return None
+            last_epoch = float(raw_last_epoch)
+            if not math.isfinite(last_epoch):
+                return None
             if time.time() - last_epoch > self._session_timeout_ms / 1000:
                 return None
             # ``Session.__post_init__`` enforces the count, per-event byte and
             # total-byte limits on ``replay_events`` here: this is the only
             # path where events were not written through ``add_replay_event``.
+            # The persisted sequence is peer-written: require the plain
+            # non-negative int the legitimate writer emits. ``int()``
+            # coercion truncated floats and accepted strings/bools,
+            # moving the replay high-water mark to a value no frame
+            # ever carried.
+            raw_sequence = payload.get("sequence", 0)
+            if (
+                isinstance(raw_sequence, bool)
+                or not isinstance(raw_sequence, int)
+                or raw_sequence < 0
+            ):
+                return None
             session = Session(
                 session_id=stored_id,
                 user_id=user_id,
-                sequence=int(payload.get("sequence", 0)),
+                sequence=raw_sequence,
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
