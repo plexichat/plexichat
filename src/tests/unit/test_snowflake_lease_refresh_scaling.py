@@ -51,7 +51,13 @@ class LeaseClient(_StoreClient):
     def eval_lua(self, script, keys=None, args=None):
         self.eval_calls += 1
         key, token = keys[0], args[0]
-        return 1 if self.store.get(key) == token else 0
+        if self.store.get(key) != token:
+            return 0
+        # Be faithful to the scripts: the release script actually deletes,
+        # the refresh script only re-arms the TTL (no store mutation here).
+        if script == vni._RELEASE_LUA:
+            self.store.pop(key, None)
+        return 1
 
 
 @pytest.fixture(autouse=True)

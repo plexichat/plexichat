@@ -56,6 +56,47 @@ class TestNodeIdLeaseAtomicRelease:
         assert client.eval_scripts[0] == vni._RELEASE_LUA
         assert client.delete_calls == 0
 
+    def test_release_never_falls_back_to_get_delete_after_script(self):
+        """A script-surface client must never see a trailing GET+DELETE.
+
+        ``release()`` used to run the atomic script and THEN unconditionally
+        GET + DELETE when the stored value still equalled our token. For a
+        client whose ``eval_lua`` reports ownership without executing the
+        script (the lightweight doubles used across this suite), that
+        trailing pair is a plain check-then-delete: the lease can expire
+        and be reclaimed by a sibling between the GET and the DELETE, and
+        the unconditional DELETE frees the successor's claim -- the exact
+        race ``_RELEASE_LUA`` was added to close. When a script surface
+        exists, the atomic script IS the release: no GET, no DELETE.
+        """
+
+        class _NonExecutingEvalClient(_AtomicLeaseClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.get_calls = 0
+
+            def get(self, key):
+                self.get_calls += 1
+                return super().get(key)
+
+            def eval_lua(self, script, keys=None, args=None):
+                # Reports ownership like the real script, but does not
+                # mutate the store -- the shape that made the old trailing
+                # GET + DELETE reachable.
+                self.eval_scripts.append(script)
+                return 1 if self.store.get(keys[0]) == args[0] else 0
+
+        client = _NonExecutingEvalClient()
+        lease = vni.claim_node_id(client, start_refresh=False)
+
+        lease.release()
+
+        assert len(client.eval_scripts) == 1
+        assert client.eval_scripts[0] == vni._RELEASE_LUA
+        assert client.get_calls == 0
+        assert client.delete_calls == 0
+        assert lease._active is False
+
     def test_stale_releaser_does_not_delete_reclaimed_lease(self):
         client = _AtomicLeaseClient()
         lease = vni.claim_node_id(client, start_refresh=False)

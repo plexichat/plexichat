@@ -267,10 +267,22 @@ class NodeIdLease:
             # between GET and DELETE would be freed for its new owner. The
             # real Valkey client exposes eval_lua; lightweight clients fall
             # back to the best-effort GET + DELETE path.
+            #
+            # The fallback must run ONLY when there is no script surface.
+            # Running GET + DELETE after the script (as this code used to)
+            # reintroduced exactly the race _RELEASE_LUA exists to close:
+            # for any client whose eval_lua reports ownership without
+            # executing the script, the trailing GET could still read our
+            # token, the lease could expire and be reclaimed by a sibling
+            # in the gap, and the unconditional DELETE would then free the
+            # SUCCESSOR's claim. With an executing script the trailing
+            # check was dead code (the key is gone or not ours); without
+            # one it was the vulnerability. Mirror the lock primitive:
+            # script surface present -> the atomic script is the release.
             eval_lua = getattr(self.client, "eval_lua", None)
             if callable(eval_lua):
                 eval_lua(_RELEASE_LUA, [self.key], [self.token])
-            if self.client.get(self.key) == self.token:
+            elif self.client.get(self.key) == self.token:
                 self.client.delete(self.key)
         except Exception as exc:
             # Broker state is unknown: keep local ownership so the slot is

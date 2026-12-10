@@ -45,6 +45,16 @@ class _StubValkey:
 
     def eval_lua(self, script, keys=None, args=None):
         self.eval_keys.extend(keys or [])
+        # Execute the release script faithfully: release() must not fall
+        # back to a trailing GET + DELETE once a script surface exists, so
+        # the script's compare-and-delete is what removes the key here.
+        if script == vni._RELEASE_LUA and (keys or args):
+            key, token = keys[0], args[0]
+            if self.store.get(key) == token:
+                self.deleted.append(key)
+                self.store.pop(key, None)
+                return 1
+            return 0
         return 1
 
 
