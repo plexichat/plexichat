@@ -162,6 +162,13 @@ class TestRotationVerificationSerialization:
         real_fetch_one = type(manager._db).fetch_one
         real_execute = type(manager._db).execute
 
+        # An instance-level ``fetch_one`` left behind by an earlier test
+        # shadows the class attribute patched below: in the one-process gate
+        # the verifier took that leaked path, returned True and never reached
+        # the gate. Drop it so the class patch is the one the call resolves.
+        for attr in ("fetch_one", "execute"):
+            vars(manager._db).pop(attr, None)
+
         def gated_fetch(self, query, params=None, *args, **kwargs):
             row = real_fetch_one(self, query, params, *args, **kwargs)
             if "signing_key_public" in query and "SELECT" in query.upper():
