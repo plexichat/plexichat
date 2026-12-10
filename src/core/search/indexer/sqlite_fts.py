@@ -50,6 +50,22 @@ _FTS_MAX_OFFSET = 1_000_000
 # 3+ characters, which select a tiny slice of the dictionary.
 _FTS_MIN_PREFIX_TERM_CHARS = 3
 
+# Tokenization of every search query (messages, users and servers) blanks
+# the eight FTS5 special characters before phrase/term splitting. The
+# previous code ran one ``str.replace`` pass per character -- eight full
+# scans and eight intermediate strings of the (already length-capped)
+# query -- then two regex scans for quoted phrases, then stripped every
+# term twice. ``str.translate`` with this table performs the identical
+# character-for-character mapping (each special char -> one space) in a
+# single C-level pass. The two phrase patterns stay separate on purpose:
+# the collector requires a non-empty phrase (``+``) while the strip pass
+# also removes empty ``""`` spans (``*``), and the two pair quotes
+# differently around ``""``; merging them into one pass changed the
+# emitted MATCH expression for such inputs (caught by fuzzing).
+_FTS_SPECIAL_TABLE = str.maketrans("()*:-+^~", " " * 8)
+_FTS_PHRASE_RE = re.compile(r'"([^"]+)"')
+_FTS_PHRASE_STRIP_RE = re.compile(r'"[^"]*"')
+
 # Shared by the single-row and batched write paths. The batched path collapses
 # the per-message DELETE + INSERT pair into one executemany of each statement,
 # so keeping the SQL text in one place guarantees both paths write identical
@@ -774,17 +790,20 @@ class SQLiteFTS5Indexer(BaseIndexer):
         # queries untouched and avoids turning a search into an error.
         query = query.strip()[:_FTS_MAX_QUERY_CHARS]
 
-        special_chars = ["(", ")", "*", ":", "-", "+", "^", "~"]
-        clean_query = query
-        for char in special_chars:
-            clean_query = clean_query.replace(char, " ")
+        clean_query = query.translate(_FTS_SPECIAL_TABLE)
 
+        # A phrase can only match when the query contains a quote, so the
+        # two regex scans are skipped on the common quote-free path.
         phrases = []
-        for match in re.finditer(r'"([^"]+)"', clean_query):
-            phrases.append(match.group(1))
+        remaining = clean_query
+        if '"' in clean_query:
+            phrases = [match.group(1) for match in _FTS_PHRASE_RE.finditer(clean_query)]
+            remaining = _FTS_PHRASE_STRIP_RE.sub("", clean_query)
 
-        remaining = re.sub(r'"[^"]*"', "", clean_query)
-        terms = [t.strip() for t in remaining.split() if t.strip()]
+        # ``split()`` tokens contain no whitespace and are never empty, so
+        # the per-token ``strip()`` the old comprehension ran twice (once
+        # as predicate, once as value) was the identity on every token.
+        terms = remaining.split()
 
         all_tokens = []
         # ONE shared budget for quoted phrases and bare terms. Applying
