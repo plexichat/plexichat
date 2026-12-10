@@ -180,8 +180,8 @@ FOLDS: tuple[FoldSpec, ...] = (
                 # constant has (the atomic INSERT's guard copy is laid out
                 # over multiple lines and ends in ``< ?``, not ``AS c``).
                 fingerprint=(
-                    "AND expires_at IS NULL LIMIT ?)) + (SELECT COUNT(*) FROM "
-                    "(SELECT 1 FROM srv_invites WHERE inviter_id"
+                    "AND expires_at IS NULL LIMIT ?) seg) + (SELECT COUNT(*) "
+                    "FROM (SELECT 1 FROM srv_invites WHERE inviter_id"
                 ),
                 required=(
                     "WHERE inviter_id = ?",

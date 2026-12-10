@@ -545,6 +545,13 @@ DOCUMENTED_SAFE_INTERPOLATIONS: tuple[SafeInterpolation, ...] = (
         "Internal DB primary key from the media rows table, not user text.",
     ),
     SafeInterpolation(
+        "src/core/media/_thumbnails.py",
+        "_insert_thumbnail_rows",
+        "row[2]",
+        "Thumbnail size key from the rows this module built out of "
+        "DEFAULT_THUMBNAIL_SIZES, not user text.",
+    ),
+    SafeInterpolation(
         "src/core/migrations/manager.py",
         "_extract_dependencies",
         "file_path",
