@@ -115,11 +115,14 @@ class TokenMixin(AdminMixinBase):
             return
 
         # --- Unrevoke (valid only because the token is now revoked) ---
+        # Resurrecting a revoked secret is a step-up route like rotate, so it
+        # needs the acting admin's password in the body or it answers 401.
         logger.info(
             f"Testing POST /api/v1/admin/security/access-tokens/{rotated_token_id}/unrevoke..."
         )
         resp = session.post(
             f"{base}/api/v1/admin/security/access-tokens/{rotated_token_id}/unrevoke",
+            json={"confirm_password": self.ctx._test_password},
             timeout=5,
         )
         if not _record(
