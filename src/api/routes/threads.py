@@ -298,6 +298,13 @@ async def create_channel_thread(
     body: ThreadCreateRequest = Body(...),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ThreadResponse:
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's channels.view/messages.send and threads.create_* authority
+    # to create threads (as owner, and as the new thread's owner/member)
+    # in channels. Mirror the join/leave/member/state-management/send
+    # guards in this module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         cid = parse_id(channel_id, "channel_id")
