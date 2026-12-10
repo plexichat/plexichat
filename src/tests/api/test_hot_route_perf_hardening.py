@@ -398,3 +398,75 @@ def test_unsafe_server_icon_payload_is_never_cached(test_client, db):
     assert b"<script" not in resp.body
     assert sid not in _icon_payload_cache
     assert resp.headers["x-content-type-options"] == "nosniff"
+
+
+def test_icon_payload_cache_carries_file_meta_ttl_bound():
+    from src.core.media._file_meta_cache import DEFAULT_FILE_META_CACHE_TTL_SECONDS
+
+    assert _icon_payload_cache.stats()["ttl_seconds"] == (
+        DEFAULT_FILE_META_CACHE_TTL_SECONDS
+    )
+    assert DEFAULT_FILE_META_CACHE_TTL_SECONDS == 30.0
+
+
+@pytest.mark.asyncio
+async def test_peer_icon_replace_observed_within_one_ttl(
+    test_client, db, monkeypatch
+):
+    """A peer node's icon replace must not be masked forever by this
+    process-local payload cache: within the TTL the warm hit still serves
+    the old bytes (the accepted one-window bound), past it the icon is
+    re-resolved from the manager."""
+    sid = 770004
+    old_payload = b"\x89PNG\r\n\x1a\n" + b"o" * 64
+    new_payload = b"\x89PNG\r\n\x1a\n" + b"n" * 96
+    _insert_icon(db, sid, old_payload, checksum="cksum-old")
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(_icon_payload_cache, "_clock", lambda: clock["now"])
+    for cache in (
+        avatar_routes._icon_payload_cache,
+        avatar_routes._icon_checksum_cache,
+        avatar_routes._icon_absent_cache,
+    ):
+        cache.clear()
+    try:
+        avatars = api.get_avatars()
+        calls = {"n": 0}
+        original = avatars.get_server_icon_data
+
+        def counting(*a, **k):
+            calls["n"] += 1
+            return original(*a, **k)
+
+        req = _request(path=f"/api/v1/avatars/servers/{sid}")
+        with patch.object(avatars, "get_server_icon_data", counting):
+            cold = await avatar_routes.get_server_icon(sid, req)
+            assert cold.body == old_payload
+            assert calls["n"] == 1
+
+            # Peer worker replaces the icon row; this node's process-local
+            # payload cache is NOT evicted by the peer's invalidation.
+            db.execute(
+                "UPDATE server_icons SET icon_data = ?, checksum = ?, size = ?"
+                " WHERE server_id = ?",
+                (new_payload, "cksum-new", len(new_payload), sid),
+            )
+
+            clock["now"] += 1.0
+            warm = await avatar_routes.get_server_icon(sid, req)
+            assert warm.body == old_payload
+            assert calls["n"] == 1
+
+            clock["now"] += 31.0
+            refreshed = await avatar_routes.get_server_icon(sid, req)
+            assert refreshed.body == new_payload
+            assert refreshed.headers["etag"] == '"cksum-new"'
+            assert calls["n"] == 2
+    finally:
+        for cache in (
+            avatar_routes._icon_payload_cache,
+            avatar_routes._icon_checksum_cache,
+            avatar_routes._icon_absent_cache,
+        ):
+            cache.clear()

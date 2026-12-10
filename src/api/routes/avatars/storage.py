@@ -14,6 +14,7 @@ from collections import OrderedDict
 from typing import Any, Optional
 
 from src.api.lru_cache import LRUCache
+from src.core.media._file_meta_cache import DEFAULT_FILE_META_CACHE_TTL_SECONDS
 
 from .constants import _CHECKSUM_CACHE_TTL_SEC, _MAX_CHECKSUM_CACHE_ENTRIES
 
@@ -172,7 +173,18 @@ _default_svg_cache = _BoundedSvgCache()
 # ``_invalidate_server_icon_cache``), so the validated
 # ``(bytes, content_type, checksum)`` triple can be safely reused. This removes
 # the whole checksum + binary lookup round-trip from the warm request path.
-_icon_payload_cache = LRUCache(maxsize=256)
+#
+# The TTL is load-bearing, like the attachment metadata/body caches: this
+# cache is process-local, so an upload/delete committed on a peer worker
+# evicts only that worker's entry (plus the shared Valkey checksum). Without
+# a bound, this worker would keep serving the replaced/deleted icon's bytes
+# -- and re-prime the checksum cache with its stale ETag -- indefinitely for
+# a hot server the LRU never evicts. The same 30s window as
+# ``FileMetaCache`` bounds cross-node staleness; same-node invalidation is
+# still immediate.
+_icon_payload_cache = LRUCache(
+    maxsize=256, ttl_seconds=DEFAULT_FILE_META_CACHE_TTL_SECONDS
+)
 
 
 def _cache_set_checksum(cache: Any, key: int, checksum: str) -> None:
