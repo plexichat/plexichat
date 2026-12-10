@@ -838,7 +838,15 @@ class ApiTokenMixin(AuthManagerProtocol):
             return verdict
         if not isinstance(stored_token, str) or not isinstance(token, str):
             return verdict
-        if not hmac.compare_digest(token, stored_token):
+        # SECURITY: compare UTF-8 encodings -- hmac.compare_digest raises
+        # TypeError on non-ASCII str operands. The presented token arrives
+        # via the X-API-Access-Token header (decoded latin-1), and the blind
+        # index above lowercases/strips it, so a non-ASCII-padded variant of
+        # a real token (e.g. NBSP-wrapped) resolves to the stored row and
+        # then crashed here as a 500 instead of failing closed.
+        if not hmac.compare_digest(
+            token.encode("utf-8"), stored_token.encode("utf-8")
+        ):
             return verdict
 
         # Account-level revocation: a locked/disabled/deleted owner cannot
