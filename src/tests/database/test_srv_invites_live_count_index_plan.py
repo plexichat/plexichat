@@ -4,10 +4,19 @@ Migration 036 indexed the invite list. The two live-count queries that gate
 every invite mint (advisory quota checks and the atomic INSERT's guard
 subqueries share these predicates)::
 
-    SELECT COUNT(*) AS c FROM srv_invites
-    WHERE inviter_id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?)
-    SELECT COUNT(*) AS c FROM srv_invites
-    WHERE server_id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?)
+    SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
+      WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?))
+      + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
+      WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) AS c
+    SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
+      WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?))
+      + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
+      WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?))) AS c
+
+The counts are segmented by expiry (the NULL run and the ``> now`` tail are
+the two ranges the 037 indexes seek) and each segment is capped at the quota
+being checked: callers only compare against that cap, so the result
+saturates at ``2 * cap`` instead of counting every live invite.
 
 The inviter count had no index (full scan per mint, over a table that grows
 without bound because expired-but-unrevoked rows are never reaped); the
@@ -53,10 +62,23 @@ BASELINE_INDEX_DDL = (
     "ON srv_invites(server_id, revoked, created_at)",
 )
 
+# A cap far above any seeded count keeps the parity assertions exact-count
+# checks; the saturation behaviour at a real (small) cap is covered by
+# test_capped_count_threshold_matches_uncapped below.
+_UNCAPPED = 1_000_000_000
+
 COUNT_CASES = [
-    (_COUNT_LIVE_INVITES_BY_INVITER, (7, NOW), INVITER_INDEX),
-    (_COUNT_LIVE_INVITES_BY_SERVER, (7, NOW), SERVER_INDEX),
+    (_COUNT_LIVE_INVITES_BY_INVITER, (7, _UNCAPPED, 7, NOW, _UNCAPPED), INVITER_INDEX),
+    (_COUNT_LIVE_INVITES_BY_SERVER, (7, _UNCAPPED, 7, NOW, _UNCAPPED), SERVER_INDEX),
 ]
+
+# The pre-segmentation predicate, kept as the reference oracle for the
+# threshold-equivalence test.
+_UNCAPPED_COUNT_BY_INVITER = (
+    "SELECT COUNT(*) AS c FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 "
+    "AND (expires_at IS NULL OR expires_at > ?)"
+)
 
 
 def _load_migration():
@@ -201,6 +223,24 @@ class TestSrvInvitesLiveCountIndexes:
             assert before > 0, "parity check needs live rows to be meaningful"
         finally:
             baseline.close(); indexed.close()
+
+    def test_capped_count_threshold_matches_uncapped(self, indexed_db):
+        # The segmented count saturates per segment at the cap, so at any
+        # real cap its ``>= cap`` verdict must match the uncapped oracle's,
+        # and below the cap it must still return the exact count.
+        _seed(indexed_db)
+        exact = indexed_db.execute(
+            _UNCAPPED_COUNT_BY_INVITER, (7, NOW)
+        ).fetchone()[0]
+        assert exact > 10, "threshold check needs live rows to be meaningful"
+        for cap in (1, 3, 10, exact, exact + 1, _UNCAPPED):
+            capped = indexed_db.execute(
+                _COUNT_LIVE_INVITES_BY_INVITER, (7, cap, 7, NOW, cap)
+            ).fetchone()[0]
+            assert capped <= 2 * cap
+            assert (capped >= cap) == (exact >= cap), f"cap={cap}"
+            if exact < cap:
+                assert capped == exact, f"cap={cap}"
 
     @pytest.mark.parametrize("query,params,index", COUNT_CASES)
     def test_real_schema_counts_are_covering(self, query, params, index):

@@ -174,11 +174,23 @@ FOLDS: tuple[FoldSpec, ...] = (
                 bind_marker="invite_id, code_hash, channel.server_id, channel_id, user_id,",
             ),
             QuerySpec(
-                fingerprint="SELECT COUNT(*) AS c FROM srv_invites WHERE inviter_id",
-                required=("WHERE inviter_id = ?",),
+                # The advisory count is a segmented, cap-bounded sum (see
+                # _COUNT_LIVE_INVITES_BY_INVITER); this fingerprint spans the
+                # join between its two expiry segments, which only that
+                # constant has (the atomic INSERT's guard copy is laid out
+                # over multiple lines and ends in ``< ?``, not ``AS c``).
+                fingerprint=(
+                    "AND expires_at IS NULL LIMIT ?)) + (SELECT COUNT(*) FROM "
+                    "(SELECT 1 FROM srv_invites WHERE inviter_id"
+                ),
+                required=(
+                    "WHERE inviter_id = ?",
+                    "expires_at IS NULL",
+                    "expires_at > ?",
+                ),
                 scope_func=None,
                 bind_func="_enforce_invite_quota",
-                bind_marker="(user_id, now_ms)",
+                bind_marker="(user_id, max_per_user, user_id, now_ms, max_per_user)",
             ),
         ),
         fail_closed=(
