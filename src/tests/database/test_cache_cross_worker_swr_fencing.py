@@ -12,10 +12,14 @@ token-guarded release fencing when a claim is superseded mid-compute;
 a release whose backend call raises; generation fencing discarding a
 *computing* (not merely adopting) SWR refresh while still releasing its
 claim; and a failing SWR refresh leaving the stale copy servable for a
-successful retry.
+successful retry. The sync twins of every async scenario live here too,
+plus the falsy-adoption racing an invalidation, a sibling publishing
+while the refresh queued for its (empty-token) claim, and a raising
+release on the SWR path itself.
 """
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -67,11 +71,16 @@ class _TokenGuardBackend:
         self.deny_sync = False
         self.fail_release_async = False
         self.fail_release_sync = False
+        self.on_get = None  # one-shot hook run inside a shared read
         self._seq = 0
 
     # value tier ------------------------------------------------------------
     def get(self, key):
-        return self.store.get(key)
+        value = self.store.get(key)
+        hook, self.on_get = self.on_get, None
+        if hook is not None:
+            hook()
+        return value
 
     def get_json(self, key):
         return self.store.get(key)
@@ -524,3 +533,416 @@ async def test_failed_swr_refresh_releases_claim_and_stale_survives_for_retry(
     assert _mem_cache[key][1] == {"v": 3, "key": "user:28"}
     assert await load("user:28") == {"v": 3, "key": "user:28"}
     assert calls == ["user:28", "user:28", "user:28"]
+
+
+# ---------------------------------------------------------------------------
+# sync twins of the scenarios above (the sync state machine is separate code)
+# ---------------------------------------------------------------------------
+
+
+def test_sync_swr_refresh_falsy_claim_without_publication_computes(monkeypatch):
+    """Sync twin of the async refused-claim/no-publication refresh."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_deny_compute",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:29")
+    key = generate_cache_key(load.cache_key_prefix, "user:29")
+    warm_release = list(backend.release_attempts)
+
+    backend.store.pop(key, None)  # nobody published while this worker queued
+    backend.deny_sync = True
+    _force_stale(key, first)
+
+    assert load("user:29") == first
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:29", "user:29"]
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {}
+    assert backend.store[key] == {"v": 2, "key": "user:29"}
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert load("user:29") == {"v": 2, "key": "user:29"}
+    assert calls == ["user:29", "user:29"]
+
+
+def test_sync_superseded_holder_release_does_not_free_sibling_claim(monkeypatch):
+    """Sync twin: a stale holder's release must not free a re-acquired claim."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    key_holder = {}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_superseded",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        if len(calls) == 2:
+            # TTL lapsed; a sibling now holds the claim under its token.
+            claim_key = decorators._cross_worker_claim_key(key_holder["key"])
+            backend.holders[claim_key] = "tok-sibling"
+        return {"v": len(calls), "key": key}
+
+    first = load("user:30")
+    key = generate_cache_key(load.cache_key_prefix, "user:30")
+    key_holder["key"] = key
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+    assert load("user:30") == first
+    _wait_for_sync_refresh()
+    refresh_token = backend.issued_tokens[-1]
+
+    assert calls == ["user:30", "user:30"]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert refresh_token != "tok-sibling"
+    assert backend.holders == {claim_key: "tok-sibling"}, (
+        "stale holder freed the sibling's re-acquired claim"
+    )
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:30"}
+
+
+def test_sync_invalidation_discards_computing_swr_refresh_but_releases_claim(
+    monkeypatch,
+):
+    """Sync twin: generation fencing discards a computing refresh, frees claim."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_compute_race",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        if len(calls) > 1:
+            started.set()
+            gate.wait(timeout=3)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:31")
+    key = generate_cache_key(load.cache_key_prefix, "user:31")
+    claim_key = decorators._cross_worker_claim_key(key)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:31") == first  # stale served, refresh blocked
+    assert started.wait(timeout=3)
+    refresh_token = backend.issued_tokens[-1]
+
+    assert operations.cache_delete(key) is True  # mutation mid-refresh
+    gate.set()
+    # The invalidation already dropped the flight entry, so poll for the
+    # release itself: it runs in the finally after the fenced store attempt.
+    wait_until(
+        lambda: (claim_key, refresh_token) in backend.release_attempts,
+        timeout=3,
+        message="fenced sync refresh never released its claim",
+    )
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:31", "user:31"]
+    assert key not in _mem_cache, "fenced refresh resurrected an L1 copy"
+    assert key not in backend.store, "fenced refresh rewrote the shared tier"
+    assert key not in decorators._swr_meta
+    assert backend.holders == {}, "claim leaked on the fenced exit path"
+
+    assert load("user:31") == {"v": 3, "key": "user:31"}
+    assert calls == ["user:31", "user:31", "user:31"]
+
+
+def test_sync_failed_swr_refresh_releases_claim_and_stale_survives_for_retry(
+    monkeypatch,
+):
+    """Sync twin: a refresh compute error frees the claim, stale survives."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_swr_error",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        if len(calls) == 2:
+            raise RuntimeError("refresh compute failed")
+        return {"v": len(calls), "key": key}
+
+    first = load("user:32")
+    key = generate_cache_key(load.cache_key_prefix, "user:32")
+    claim_key = decorators._cross_worker_claim_key(key)
+    backend.store.pop(key, None)  # refresh must compute, not adopt the warm copy
+    _force_stale(key, first)
+
+    assert load("user:32") == first  # stale served
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:32", "user:32"]
+    assert backend.release_attempts[-1] == (claim_key, backend.issued_tokens[-1])
+    assert backend.holders == {}, "claim leaked after refresh error"
+    assert _mem_cache[key][1] == first  # stale copy survives for the retry
+    assert key not in backend.store  # failure is never published
+
+    # Still in its stale window: the next read serves stale and retries.
+    assert load("user:32") == first
+    _wait_for_sync_refresh()
+    assert calls == ["user:32", "user:32", "user:32"]
+    assert _mem_cache[key][1] == {"v": 3, "key": "user:32"}
+    assert load("user:32") == {"v": 3, "key": "user:32"}
+    assert calls == ["user:32", "user:32", "user:32"]
+
+
+# ---------------------------------------------------------------------------
+# SWR-path release failure; adoption racing invalidation; queued publication
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_swr_refresh_release_failure_keeps_refreshed_value(
+    monkeypatch,
+):
+    """A raising release on the refresh path must not lose the refresh.
+
+    The cold-path release-failure tests cover the request itself; on the
+    SWR path the release runs in a background task, so a raise there must
+    neither surface to the stale reader nor discard the computed value.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_swr_rel_fail",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:33")
+    key = generate_cache_key(load.cache_key_prefix, "user:33")
+    claim_key = decorators._cross_worker_claim_key(key)
+    backend.store.pop(key, None)  # refresh must compute, not adopt the warm copy
+    backend.fail_release_async = True
+    _force_stale(key, first)
+
+    assert await load("user:33") == first
+    await _drain_background_tasks()
+
+    assert calls == ["user:33", "user:33"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    # The fake's holder entry survives because the release raised before
+    # freeing it (the real claim expires by TTL); the value must stand.
+    assert backend.holders == {claim_key: refresh_token}
+    assert backend.store[key] == {"v": 2, "key": "user:33"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:33"}
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert await load("user:33") == {"v": 2, "key": "user:33"}
+    assert calls == ["user:33", "user:33"]
+    assert pending_background_tasks() == 0
+
+
+def test_sync_swr_refresh_release_failure_keeps_refreshed_value(monkeypatch):
+    """Sync twin: a raising release in the refresh thread loses nothing."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_swr_rel_fail",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:34")
+    key = generate_cache_key(load.cache_key_prefix, "user:34")
+    claim_key = decorators._cross_worker_claim_key(key)
+    backend.store.pop(key, None)  # refresh must compute, not adopt the warm copy
+    backend.fail_release_sync = True
+    _force_stale(key, first)
+
+    assert load("user:34") == first
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:34", "user:34"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {claim_key: refresh_token}
+    assert backend.store[key] == {"v": 2, "key": "user:34"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:34"}
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert load("user:34") == {"v": 2, "key": "user:34"}
+    assert calls == ["user:34", "user:34"]
+
+
+@pytest.mark.asyncio
+async def test_async_swr_falsy_adoption_racing_invalidation_is_fenced(
+    monkeypatch,
+):
+    """Generation fencing also applies to refused-claim SWR adoption.
+
+    The holder-path adoption race is covered in the flight module; here
+    the refresh never held a claim, so the fenced adoption must leave no
+    L1/shared resurrection and must never release a claim it did not take.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_adopt_race",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:35")
+    key = generate_cache_key(load.cache_key_prefix, "user:35")
+    warm_release = list(backend.release_attempts)
+
+    backend.store[key] = {"v": 99, "key": "user:35"}
+    backend.deny_async = True
+    _force_stale(key, first)
+
+    def invalidate_during_adoption_read():
+        # Runs between the shared read and the L1 mirror write.
+        invalidated.append(operations.cache_delete(key))
+
+    backend.on_get = invalidate_during_adoption_read
+
+    assert await load("user:35") == first  # stale served, adoption scheduled
+    await _drain_background_tasks()
+
+    assert invalidated == [True]
+    assert calls == ["user:35"], "fenced adoption recomputed"
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {}
+    assert key not in _mem_cache, "fenced adoption resurrected an L1 copy"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store
+
+    # Nothing was resurrected: the next read computes locally (claim still
+    # refused, nothing published) instead of serving the fenced adoption.
+    assert await load("user:35") == {"v": 2, "key": "user:35"}
+    assert calls == ["user:35", "user:35"]
+
+
+@pytest.mark.asyncio
+async def test_async_swr_empty_token_adopts_value_published_while_queued(
+    monkeypatch,
+):
+    """An empty-string token is refused; a queued-time publication is adopted.
+
+    The sibling publishes *during* the refused acquire (while this worker
+    was queued on the claim), not before the refresh was scheduled.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_empty_token",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:36")
+    key = generate_cache_key(load.cache_key_prefix, "user:36")
+    claim_key = decorators._cross_worker_claim_key(key)
+    warm_release = list(backend.release_attempts)
+    sibling = {"v": 99, "key": "user:36"}
+
+    async def empty_token_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        # The live holder published while this worker queued, then its
+        # claim lapsed into an empty token by the time we were answered.
+        backend.store[key] = sibling
+        backend.holders[claim_key] = "tok-sibling"
+        return ""
+
+    monkeypatch.setattr(backend, "aacquire_lock", empty_token_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert await load("user:36") == first
+    await _drain_background_tasks()
+
+    assert calls == ["user:36"], "empty-token refresh recomputed a publication"
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == sibling
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert await load("user:36") == sibling
+    assert calls == ["user:36"]
