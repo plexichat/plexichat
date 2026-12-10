@@ -268,7 +268,13 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
     single Lua EVAL (atomic on the server, equivalent to MULTI). Returns
     ``True`` only when every chunk was accepted; on any broker/serialization
     failure it returns ``False`` and never treats a partial batch as complete.
-    L1 mirroring stays with the caller, exactly as for :func:`cache_set`.
+    L1 mirroring stays with the caller (unlike :func:`cache_set`, which
+    mirrors itself), but each accepted chunk records shared-backed
+    provenance (see ``_shared_backed_keys``) so a caller-mirrored L1 copy is
+    evicted by a definitive shared miss after a sibling invalidation --
+    exactly the rule ``cache_set`` applies to its own writes. A failed chunk
+    records nothing: its keys never landed shared (the Lua script is atomic
+    per chunk), so caller fallback mirrors keep the legacy fall-through.
     """
     if isinstance(items, dict):
         pairs = list(items.items())
@@ -302,6 +308,11 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
             for key, wire in chunk:
                 args.extend((wire, cache_ttl))
             client.eval_lua(_SET_MANY_LUA, keys=keys, args=args)
+            # The chunk landed atomically on the shared tier: record
+            # provenance per chunk, so a multi-chunk batch that fails midway
+            # still marks exactly the keys that became shared-backed.
+            for key in keys:
+                _mark_shared_backed(key)
         return True
     except Exception as e:
         get_cache_stats()["errors"] += 1
