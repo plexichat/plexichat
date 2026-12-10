@@ -46,8 +46,8 @@ class _CountingDB:
 
     def fetch_all(self, sql, params=()):
         s = " ".join(sql.split())
-        if "SELECT id FROM stash_items WHERE deleted = 1" in s:
-            return [{"id": i} for i in self._item_ids]
+        if "FROM stash_items WHERE (deleted = 1" in s:
+            return [{"id": i, "updated_at": 1000} for i in self._item_ids]
         if "FROM stash_versions WHERE item_id" in s:
             return []
         if "COUNT(" in s and "GROUP BY" in s and "media_object_id" in s:
@@ -72,10 +72,12 @@ class _CountingDB:
 
     def fetch_one(self, sql, params=()):
         s = " ".join(sql.split())
-        if "SELECT owner_id, media_object_id FROM stash_items WHERE id" in s:
+        if "SELECT owner_id, media_object_id, deleted, updated_at" in s:
             return {
                 "owner_id": 10,
                 "media_object_id": self._media_by_item.get(params[0]),
+                "deleted": 1,
+                "updated_at": 1000,
             }
         if "COUNT(" in s and "FROM stash_items" in s:
             self.per_item_item_refs.append(tuple(params))
@@ -89,6 +91,10 @@ class _CountingDB:
         self.executes.append((" ".join(sql.split()), tuple(params)))
 
         class _Cur:
+            # The guarded claim/final-delete statements count their win from
+            # ``rowcount``; report one affected row like a real backend.
+            rowcount = 1
+
             def close(self_inner):
                 pass
 
