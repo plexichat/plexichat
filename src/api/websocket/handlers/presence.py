@@ -456,13 +456,15 @@ _MAX_TYPING_DISPATCH_ENTRIES = 4096
 
 
 class _TypingDispatchCoalescer:
-    """Bounded leading-edge coalescer for TYPING_START gateway fan-out.
+    """Bounded leading-edge coalescer for typing gateway fan-out.
 
-    ``claim(user_id, channel_id)`` returns True for the first frame of a
-    burst (the caller runs the full audience/start/dispatch path) and
-    False for identical repeats inside the window (recipients already
-    hold the typing indicator from the dispatched frame). An unparseable
-    id never suppresses a frame. LRU-bounded like the other memos here.
+    One instance coalesces TYPING_START bursts and a second, identical
+    one coalesces TYPING_STOP bursts. ``claim(user_id, channel_id)``
+    returns True for the first frame of a burst (the caller runs the
+    full audience/start-or-stop/dispatch path) and False for identical
+    repeats inside the window (recipients already hold the typing
+    indicator state from the dispatched frame). An unparseable id never
+    suppresses a frame. LRU-bounded like the other memos here.
     """
 
     __slots__ = (
@@ -728,6 +730,7 @@ class PresenceHandler:
         self._status_memo = _PresenceStatusMemo()
         self._broadcast_memo = _PresenceBroadcastMemo()
         self._typing_dispatch_coalescer = _TypingDispatchCoalescer()
+        self._typing_stop_coalescer = _TypingDispatchCoalescer()
 
     async def handle_presence_update(
         self,
@@ -931,6 +934,11 @@ class PresenceHandler:
         ):
             return None, None, None
 
+        # A claiming start re-arms the indicator recipients just had
+        # cleared, so it releases any stop claim: the next stop must
+        # dispatch immediately even inside the stop window.
+        self._typing_stop_coalescer.forget(connection.user_id, channel_id)
+
         # The channel-audience read and (on a cold username cache) the
         # sender's user read are independent: both are keyed only by ids
         # already authorized at the gateway boundary -- the authenticated
@@ -1038,6 +1046,18 @@ class PresenceHandler:
         # dispatch claim: the next start must dispatch immediately even
         # inside the coalescing window.
         self._typing_dispatch_coalescer.forget(connection.user_id, channel_id)
+
+        # Coalesce sub-second stop bursts symmetrically with starts:
+        # recipients already hold the cleared indicator from the stop
+        # that claimed this (user, channel) moments ago, so a repeat
+        # inside the window skips the stop_typing hop (Valkey
+        # SREM + DB DELETE), the audience/block resolution and the
+        # dispatch entirely. The claiming stop always runs the full
+        # path below; a claiming start forgets this claim (above).
+        if not self._typing_stop_coalescer.claim(
+            connection.user_id, channel_id
+        ):
+            return None, None, None
 
         # Clear typing in presence module
         if self._presence:
