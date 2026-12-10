@@ -22,7 +22,9 @@ _THUMBNAIL_INSERT_SQL = """INSERT INTO media_thumbnails
 
 #: Thumbnail-listing cache bounds. Entries expire after the TTL (same 30s
 #: bound as the file-meta cache) so a peer node's inserts/deletes are
-#: observed within one TTL; same-node inserts invalidate immediately.
+#: observed within one TTL; same-node inserts are patched into a warmed
+#: listing (or invalidate it) and same-node deletes invalidate it, so both
+#: are visible immediately.
 _THUMBNAIL_LIST_CACHE_MAXSIZE = 256
 _THUMBNAIL_LIST_CACHE_TTL_SECONDS = 30.0
 _THUMBNAIL_CACHE_INIT_LOCK = threading.Lock()
@@ -79,6 +81,34 @@ class _ThumbnailsMixin:
         cache, lock, _clock = self._thumbnail_cache_state()
         with lock:
             cache.pop(int(file_id), None)
+
+    def _record_thumbnail_url(self, file_id: int, size: int, url: str) -> bool:
+        """Merge one verified ``size -> url`` into a warmed listing, if any.
+
+        ``create_thumbnail`` resolves exactly one size (an existing row or
+        the row it just inserted), so when a live listing entry exists it
+        can be patched in place -- preserving its expiry -- instead of
+        being invalidated and forcing the next listing to re-run the
+        SELECT plus one ``get_url`` per row. Returns ``False`` when there
+        is no live entry: a single known size must never be installed as
+        a partial listing, so the caller invalidates (a no-op then) and
+        the next listing repopulates the cache from the DB.
+        """
+        cache, lock, clock = self._thumbnail_cache_state()
+        key = int(file_id)
+        with lock:
+            entry = cache.get(key)
+            if entry is None:
+                return False
+            expires, urls = entry
+            if expires <= clock():
+                del cache[key]
+                return False
+            patched = dict(urls)
+            patched[int(size)] = url
+            cache[key] = (expires, patched)
+            cache.move_to_end(key)
+            return True
 
     def _insert_thumbnail_rows(self, rows):
         """Insert thumbnail rows as one batched statement; return inserted rows.
@@ -268,7 +298,12 @@ class _ThumbnailsMixin:
             (file_id, size),
         )
         if existing:
-            return self._storage.get_url(existing["storage_path"])
+            url = self._storage.get_url(existing["storage_path"])
+            # Record the verified row so a warmed-but-stale listing (e.g. a
+            # peer node's insert) and later calls for this size are served
+            # from the cache instead of re-probing / re-querying.
+            self._record_thumbnail_url(file_id, size, url)
+            return url
 
         try:
             image_data = self._storage.retrieve(file.storage_path)
@@ -285,8 +320,10 @@ class _ThumbnailsMixin:
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (thumb_id, file_id, size, width, height, thumb_path, now),
             )
-            self._invalidate_thumbnail_urls(file_id)
-            return self._storage.get_url(thumb_path)
+            url = self._storage.get_url(thumb_path)
+            if not self._record_thumbnail_url(file_id, size, url):
+                self._invalidate_thumbnail_urls(file_id)
+            return url
         except Exception as e:
             logger.warning(f"Failed to create thumbnail: {e}")
             return None

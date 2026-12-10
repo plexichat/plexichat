@@ -59,7 +59,12 @@ class _StubDB:
             )
 
     def execute(self, query, params=(), auto_commit=True):
-        pass
+        # Mirror a single-row thumbnail INSERT so create_thumbnail's new-size
+        # path leaves faithful rows behind; other statements are no-ops.
+        if "INSERT INTO media_thumbnails" in query and len(params) == 7:
+            self.rows.setdefault(params[1], []).append(
+                {"size": params[2], "storage_path": params[5]}
+            )
 
 
 class _FakeFile:
@@ -125,6 +130,104 @@ def test_create_thumbnail_existing_size_served_from_cache():
 
     assert url == "/media/thumbnails/4242/128.jpg"
     assert manager._db.fetch_one_calls == 0, "cached size needs no existence query"
+
+
+class _GeneratingStorage(_StubStorage):
+    def retrieve(self, path):
+        return b"img"
+
+    def store(self, data, path, ctype):
+        pass
+
+
+class _FakeProcessor:
+    def create_thumbnail(self, image_data, size):
+        return (b"thumb", 8, 8)
+
+
+def _generating_manager(db):
+    manager = _make_manager(db)
+    manager._storage = _GeneratingStorage()
+    manager._image_processor = _FakeProcessor()
+    manager._generate_id = lambda: 999
+    manager._get_timestamp = lambda: 1700000000000
+    return manager
+
+
+@pytest.mark.media
+def test_create_thumbnail_new_size_patches_warmed_listing():
+    """A locally created size joins the warmed listing without a re-query.
+
+    Before the fix the insert path invalidated the entry, so the next
+    listing cost one SELECT plus one ``get_url`` per row again.
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _generating_manager(db)
+    manager.get_thumbnails(4242)  # warm with {64, 128}
+    queries_before = (db.fetch_all_calls, manager._storage.url_calls)
+
+    url = manager.create_thumbnail(4242, 256)
+
+    assert url == "/media/thumbnails/4242/256.jpg"
+    listing = manager.get_thumbnails(4242)
+    assert set(listing) == {64, 128, 256}
+    assert listing[256] == url
+    assert db.fetch_all_calls == queries_before[0], "listing patched, not re-queried"
+    # Only the create path's own url resolution is new; no per-row re-resolve.
+    assert manager._storage.url_calls == queries_before[1] + 1
+
+
+@pytest.mark.media
+def test_create_thumbnail_existing_row_patches_warmed_listing():
+    """A peer-inserted row found via the existence probe patches the listing.
+
+    Before the fix that probe result was returned but never recorded, so
+    every later listing re-queried (and the warmed entry stayed stale
+    until TTL expiry on the sizes it did hold).
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _make_manager(db)
+    manager.get_thumbnails(4242)  # warm with {64, 128}
+    db.rows[4242].append(
+        {"size": 256, "storage_path": "thumbnails/4242/256.jpg"}
+    )  # peer-node insert
+
+    url = manager.create_thumbnail(4242, 256)
+
+    assert url == "/media/thumbnails/4242/256.jpg"
+    assert db.fetch_one_calls == 1
+    fetch_all_before = db.fetch_all_calls
+    listing = manager.get_thumbnails(4242)
+    assert set(listing) == {64, 128, 256}
+    assert db.fetch_all_calls == fetch_all_before, "patched listing needs no SELECT"
+    # And the size is now served from the listing cache itself.
+    assert manager.create_thumbnail(4242, 256) == url
+    assert db.fetch_one_calls == 1
+
+
+@pytest.mark.media
+def test_soft_delete_invalidates_cached_thumbnail_listing():
+    """Same-node deletes must not serve the warmed listing for a full TTL."""
+    db = _StubDB()
+    manager = _make_manager(db)
+
+    class _OwnedFile(_FakeFile):
+        uploaded_by = 7
+        filename = "4242.jpg"
+        id = 4242
+        checksum = None
+
+    manager.get_file = lambda file_id: _OwnedFile()
+    assert set(manager.get_thumbnails(4242)) == set(SIZES)  # warm
+    fetch_all_before = db.fetch_all_calls
+
+    assert manager.delete_file(7, 4242) is True
+    db.rows[4242] = []  # rows gone (cascade) once the delete completes
+
+    assert manager.get_thumbnails(4242) == {}
+    assert db.fetch_all_calls == fetch_all_before + 1, "delete must invalidate"
 
 
 @pytest.mark.media

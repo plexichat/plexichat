@@ -317,6 +317,7 @@ class _FilesMixin:
             (now, file_id),
         )
         self._invalidate_file_meta(file_id=file_id, filename=file.filename)
+        self._invalidate_thumbnail_urls(file_id)
         logger.debug(f"File {file_id} deleted by user {user_id}")
         return True
 
@@ -612,6 +613,7 @@ class _FilesMixin:
             # cached identity metadata must not grant further access even if
             # the subsequent storage removal fails.
             self._invalidate_file_meta(file_id=file_id, filename=file.filename)
+            self._invalidate_thumbnail_urls(file_id)
         except MediaError:
             raise
         except Exception as exc:
@@ -763,6 +765,7 @@ class _FilesMixin:
                 )
                 self._db.execute("DELETE FROM media_files WHERE id = ?", (file_id,))
                 self._invalidate_file_meta(file_id=file_id)
+                self._invalidate_thumbnail_urls(file_id)
                 if checksum and self._dedup_manager is not None:
                     self._dedup_manager.decrement_reference(str(checksum))
 
