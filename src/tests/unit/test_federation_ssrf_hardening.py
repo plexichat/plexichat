@@ -169,6 +169,64 @@ def test_http_redirect_downgrade_is_rejected():
             )
 
 
+def test_https_downgrade_rejected_even_when_https_not_required():
+    # require_https=False permits an endpoint that only ever spoke HTTP; it
+    # must not licence an https -> http hop. Without the explicit per-hop
+    # refusal the SSRF gate happily approves the public http target and the
+    # shared-key-bearing connection is bounced onto plaintext.
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        with pytest.raises(FederationEndpointRejected, match="downgrades https to http"):
+            validate_redirect_chain(
+                "https://peer.example/start",
+                ["http://peer.example/next"],
+                require_https=False,
+            )
+
+
+def test_upgrade_then_downgrade_rejected_when_https_not_required():
+    # http -> https is an upgrade and stays allowed; a later hop back to
+    # http downgrades from the *current* https hop and is refused.
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        with pytest.raises(FederationEndpointRejected, match="downgrades https to http"):
+            validate_redirect_chain(
+                "http://peer.example/start",
+                ["https://peer.example/upgraded", "http://peer.example/next"],
+                require_https=False,
+            )
+
+
+def test_http_only_chain_still_allowed_when_https_not_required():
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        endpoint = validate_redirect_chain(
+            "http://peer.example/start",
+            ["/next", "http://peer.example/final"],
+            require_https=False,
+        )
+    assert endpoint.url == "http://peer.example/final"
+
+
+def test_http_to_https_upgrade_allowed_when_https_not_required():
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        endpoint = validate_redirect_chain(
+            "http://peer.example/start",
+            ["https://peer.example/final"],
+            require_https=False,
+        )
+    assert endpoint.url == "https://peer.example/final"
+
+
 def test_pinned_target_connects_to_approved_address_and_keeps_sni():
     with patch(
         "src.utils.security.socket.getaddrinfo",

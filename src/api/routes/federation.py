@@ -163,6 +163,23 @@ def validate_redirect_chain(
         if index >= MAX_REDIRECTS:
             raise FederationEndpointRejected(f"{field} exceeded the redirect limit")
         target = urljoin(endpoint.url, str(location or ""))
+        # SECURITY: never follow an https -> http downgrade, even when the
+        # caller opted out of ``require_https`` for an http-only endpoint.
+        # That opt-out permits endpoints that only ever spoke HTTP; it must
+        # not let an HTTPS hop -- the confidential transport carrying the
+        # federation shared key -- be bounced onto plaintext, where any
+        # on-path observer can read or replay it. Checking the *current*
+        # hop's scheme also refuses a later https -> http hop after an
+        # http -> https upgrade. This mirrors the downgrade refusals in the
+        # static-client, link-preview and webhook redirect followers; here
+        # it does not rely on the ``require_https=True`` default surviving
+        # every future caller.
+        if (urlparse(endpoint.url).scheme or "").lower() == "https" and (
+            urlparse(target).scheme or ""
+        ).lower() == "http":
+            raise FederationEndpointRejected(
+                f"{field} redirect downgrades https to http"
+            )
         if target in visited:
             raise FederationEndpointRejected(f"{field} redirect loop")
         visited.add(target)
