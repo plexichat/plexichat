@@ -429,6 +429,12 @@ async def update_thread(
     body: ThreadUpdateRequest = Body(...),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ThreadResponse:
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's threads.manage authority (can_manage_thread) to rename/reconfigure
+    # this thread. Mirror the join/leave/member/send guards in this
+    # module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -479,6 +485,12 @@ async def delete_thread(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's threads.manage authority (can_manage_thread) to delete
+    # this thread. Mirror the join/leave/member/send guards in this
+    # module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -740,6 +752,12 @@ async def archive_thread_ep(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's threads.manage authority (can_manage_thread) to archive
+    # this thread. Mirror the join/leave/member/send guards in this
+    # module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -772,6 +790,12 @@ async def unarchive_thread_ep(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's threads.manage authority (can_manage_thread) to unarchive
+    # this thread. Mirror the join/leave/member/send guards in this
+    # module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -804,6 +828,12 @@ async def lock_thread_ep(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's threads.manage authority (can_manage_thread) to lock
+    # this thread. Mirror the join/leave/member/send guards in this
+    # module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -836,6 +866,12 @@ async def unlock_thread_ep(
     thread_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's threads.manage authority (can_manage_thread) to unlock
+    # this thread. Mirror the join/leave/member/send guards in this
+    # module before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
