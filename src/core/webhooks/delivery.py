@@ -29,6 +29,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, cast
+from urllib.parse import urlparse
 
 import utils.logger as logger
 from src.core.webhooks.url_safety import (
@@ -506,6 +507,28 @@ class WebhookDeliverer:
         return str(location)
 
     @staticmethod
+    def _redirect_changes_host(base_url: str, target_url: str) -> bool:
+        """True when a redirect moves the delivery to a different host.
+
+        Host comparison only, normalised for case and a trailing root dot
+        (``EXAMPLE.com.`` is the same host as ``example.com``). A scheme or
+        port change on the same host is not a host change: the http->https
+        upgrade stays on the operator who owns the name, and the reverse
+        downgrade is refused earlier by ``resolve_redirect_target``.
+        """
+        return WebhookDeliverer._normalized_host(
+            base_url
+        ) != WebhookDeliverer._normalized_host(target_url)
+
+    @staticmethod
+    def _normalized_host(url: str) -> str:
+        try:
+            host = urlparse(url).hostname or ""
+        except ValueError:
+            return ""
+        return host.lower().rstrip(".")
+
+    @staticmethod
     def _build_target(
         url: str,
         hostname: str,
@@ -597,6 +620,11 @@ class WebhookDeliverer:
         )
 
         logical_url = endpoint_url  # hostname-bearing URL for redirect resolution
+        # Stored signing/custom headers are minted for the original endpoint
+        # host only. They stay forwardable while every hop stays on that
+        # host; the first cross-host hop withholds them for the rest of the
+        # chain (see the redirect handling below).
+        forward_stored_headers = True
         request_url, headers, extensions = self._build_target(
             endpoint_url, hostname, resolved_ip, effective
         )
@@ -656,11 +684,40 @@ class WebhookDeliverer:
             logger.debug(
                 f"Webhook redirect approved after SSRF re-check: hop {hop + 1}"
             )
+            # SECURITY (credential leakage on cross-host redirect): the
+            # SSRF gate validates the new host, but validation is not
+            # authorisation to hand it the original endpoint's credentials.
+            # Re-POSTing the stored headers verbatim would leak the
+            # ``X-Plexichat-Signature``/``X-Plexichat-Timestamp`` pair (replayable
+            # against the real receiver inside the replay window), any other
+            # stored custom header, and the idempotency key to an arbitrary
+            # host the endpoint operator chooses to bounce to -- the same
+            # class of leak the HTTPS->HTTP downgrade refusal prevents, over
+            # TLS to the wrong party instead of plaintext to anyone. Withhold
+            # every stored header (only the transport-owned Content-Type/Host
+            # from _build_target remain) once the host changes, and never
+            # restore them: a later hop back to the original host must not
+            # resurrect credentials after an intermediate host has entered
+            # the chain. Same-host hops -- including an http->https upgrade,
+            # which the downgrade refusal already guards in reverse -- keep
+            # the headers, so ordinary trailing-slash/scheme redirects to the
+            # endpoint's own host are unaffected.
+            if forward_stored_headers and self._redirect_changes_host(
+                logical_url, redirect_url
+            ):
+                forward_stored_headers = False
+                logger.debug(
+                    "Webhook redirect changed host; withholding stored "
+                    "signing headers from the new host"
+                )
             logical_url = redirect_url
             request_url, headers, extensions = self._build_target(
-                redirect_url, next_hostname, next_ip, effective
+                redirect_url,
+                next_hostname,
+                next_ip,
+                effective if forward_stored_headers else {},
             )
-            if event_id is not None:
+            if event_id is not None and forward_stored_headers:
                 headers[IDEMPOTENCY_HEADER] = str(event_id)
 
         # Redirect budget exhausted: report the last 3xx as a failed delivery.

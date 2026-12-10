@@ -317,6 +317,86 @@ class TestSSRFGate:
             WebhookDeliverer(client=client).deliver(_record())
         assert len(client.calls) == 1, "no plaintext downgrade POST may be issued"
 
+    def test_cross_host_redirect_strips_signing_headers(self):
+        """A cross-host redirect must not hand the new host our credentials.
+
+        SSRF validation proves the redirect target is public; it does not
+        authorise leaking the original endpoint's ``X-Plexichat-Signature``
+        pair (replayable against the real receiver), any other stored
+        header, or the idempotency key to an arbitrary host the endpoint
+        bounces to. Same-host hops keep them.
+        """
+        headers = {
+            "X-Plexichat-Signature": "sig",
+            "X-Plexichat-Timestamp": _fresh_ts(),
+            "X-Custom-Auth": "endpoint-secret",
+        }
+        record = _record(headers=headers)
+        record["id"] = 42
+        client = _Client(
+            [
+                _Response(302, {"Location": "https://second.example.com/hook"}),
+                _Response(200),
+            ]
+        )
+        assert WebhookDeliverer(client=client).deliver(record) == 200
+        first, second = client.calls
+        first_names = {k.lower() for k in first["headers"]}
+        assert "x-plexichat-signature" in first_names
+        assert "x-plexichat-event-id" in first_names
+        second_names = {k.lower() for k in second["headers"]}
+        for name in (
+            "x-plexichat-signature",
+            "x-plexichat-timestamp",
+            "x-plexichat-event-id",
+            "x-custom-auth",
+        ):
+            assert name not in second_names, name
+        # The validated redirect itself still happens, payload included.
+        assert second["headers"]["Host"] == "second.example.com"
+        assert second["headers"]["Content-Type"] == "application/json"
+        assert second["json"] == {"content": "hello"}
+
+    def test_same_host_redirect_keeps_signing_headers(self):
+        headers = {
+            "X-Plexichat-Signature": "sig",
+            "X-Plexichat-Timestamp": _fresh_ts(),
+        }
+        record = _record(headers=headers)
+        record["id"] = 43
+        client = _Client(
+            [
+                _Response(302, {"Location": "/next"}),
+                _Response(200),
+            ]
+        )
+        assert WebhookDeliverer(client=client).deliver(record) == 200
+        second = client.calls[1]["headers"]
+        assert second["X-Plexichat-Signature"] == "sig"
+        assert second["X-Plexichat-Timestamp"] == headers["X-Plexichat-Timestamp"]
+        assert second["X-Plexichat-Event-Id"] == "43"
+
+    def test_cross_host_strip_is_sticky_on_return_to_original_host(self):
+        """A hop back to the original host must not resurrect credentials."""
+        headers = {
+            "X-Plexichat-Signature": "sig",
+            "X-Plexichat-Timestamp": _fresh_ts(),
+        }
+        record = _record(headers=headers)
+        record["id"] = 44
+        client = _Client(
+            [
+                _Response(302, {"Location": "https://second.example.com/hook"}),
+                _Response(302, {"Location": "https://example.com/hook"}),
+                _Response(200),
+            ]
+        )
+        assert WebhookDeliverer(client=client).deliver(record) == 200
+        third_names = {k.lower() for k in client.calls[2]["headers"]}
+        assert "x-plexichat-signature" not in third_names
+        assert "x-plexichat-timestamp" not in third_names
+        assert "x-plexichat-event-id" not in third_names
+
     def test_safe_redirect_is_revalidated_and_pinned(self):
         client = _Client(
             [
