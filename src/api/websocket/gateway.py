@@ -90,11 +90,53 @@ def _ensure_voice_sweeper_task() -> None:
 
 
 async def _cleanup_voice_connection(user_id: int) -> None:
-    """Clean up voice connection when WebSocket disconnects."""
+    """Clean up voice connection when WebSocket disconnects.
+
+    Signaling teardown alone is incomplete: ``voice.join_channel`` also
+    wrote a ``voice_states`` row (channel membership, user-limit slot),
+    and only the explicit VOICE_DISCONNECT opcode removed it. An abrupt
+    socket drop -- tab crash/close, network loss, heartbeat timeout --
+    sent no such opcode, so the last-socket cleanup left a ghost row:
+    the user stayed listed in the channel and, worse, a same-channel
+    rejoin after RESUME raised ``UserAlreadyInChannelError`` because
+    ``join_channel`` saw the stale row and refused. Mirror the opcode
+    handler's two-step teardown here, guarded by the membership
+    snapshotted BEFORE signaling teardown (channel + ``joined_at``):
+    if the user rejoined elsewhere while the SFU leave was in flight,
+    the live row is a different membership and must survive.
+    """
     try:
+        from src.core import voice
         from src.core.voice import signaling
 
-        await signaling.disconnect_voice_async(user_id)
+        expected_channel_id: Any = None
+        expected_joined_at: Any = None
+        have_expected_state = False
+        try:
+            state = voice.get_voice_state(user_id)
+            if state is not None:
+                expected_channel_id = state.channel_id
+                expected_joined_at = state.joined_at
+                have_expected_state = True
+        except Exception as e:
+            logger.debug(f"Voice state snapshot for user {user_id}: {e}")
+
+        try:
+            await signaling.disconnect_voice_async(user_id)
+        except Exception as e:
+            logger.debug(f"Voice signaling cleanup for user {user_id}: {e}")
+
+        if have_expected_state:
+            try:
+                current = voice.get_voice_state(user_id)
+                if (
+                    current is not None
+                    and current.channel_id == expected_channel_id
+                    and current.joined_at == expected_joined_at
+                ):
+                    voice.leave_channel(user_id)
+            except Exception as e:
+                logger.debug(f"Voice channel leave for user {user_id}: {e}")
         logger.debug(f"Cleaned up voice connection for user {user_id}")
     except Exception as e:
         logger.debug(f"Voice cleanup for user {user_id}: {e}")

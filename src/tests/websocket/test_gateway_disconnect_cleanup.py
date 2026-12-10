@@ -163,6 +163,106 @@ async def test_disconnect_with_other_live_sockets_keeps_voice(monkeypatch):
     assert [user_id for user_id, _ in offline] == [11]
 
 
+def _install_fake_voice(monkeypatch, *, state, on_disconnect=None, disconnect_error=None):
+    """Patch the voice manager/signaling seams _cleanup_voice_connection uses."""
+    import src.core.voice as voice_module
+
+    holder = {"state": state, "signaling": [], "leaves": []}
+
+    def _get_voice_state(user_id):
+        return holder["state"]
+
+    def _leave_channel(user_id):
+        holder["leaves"].append(user_id)
+        holder["state"] = None
+        return True
+
+    async def _disconnect_voice_async(user_id):
+        holder["signaling"].append(user_id)
+        if on_disconnect is not None:
+            on_disconnect(holder)
+        if disconnect_error is not None:
+            raise disconnect_error
+        return True
+
+    monkeypatch.setattr(voice_module, "get_voice_state", _get_voice_state)
+    monkeypatch.setattr(voice_module, "leave_channel", _leave_channel)
+    monkeypatch.setattr(
+        voice_module.signaling, "disconnect_voice_async", _disconnect_voice_async
+    )
+    return holder
+
+
+@pytest.mark.asyncio
+async def test_last_socket_cleanup_leaves_db_voice_state(monkeypatch):
+    """Signaling teardown must also drop the voice_states row.
+
+    Socket-close teardown previously called only
+    ``disconnect_voice_async``. The row ``join_channel`` wrote survived:
+    the user stayed listed in the channel and a same-channel rejoin
+    after RESUME failed with UserAlreadyInChannelError.
+    """
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(channel_id=55, joined_at=111),
+    )
+
+    await gateway_mod._cleanup_voice_connection(7)
+
+    assert holder["signaling"] == [7]
+    assert holder["leaves"] == [7]
+    assert holder["state"] is None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_leave_when_rejoin_raced_teardown(monkeypatch):
+    """A membership created during the SFU leave must not be deleted.
+
+    The snapshot (channel + joined_at) taken before signaling teardown
+    no longer matches the live row, so the cleanup leaves it alone.
+    """
+    def _rejoin(holder):
+        holder["state"] = SimpleNamespace(channel_id=99, joined_at=222)
+
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(channel_id=55, joined_at=111),
+        on_disconnect=_rejoin,
+    )
+
+    await gateway_mod._cleanup_voice_connection(7)
+
+    assert holder["signaling"] == [7]
+    assert holder["leaves"] == []
+    assert holder["state"].channel_id == 99
+
+
+@pytest.mark.asyncio
+async def test_cleanup_without_db_voice_state_never_leaves(monkeypatch):
+    """No voice_states row -> signaling still cleans up, nothing to leave."""
+    holder = _install_fake_voice(monkeypatch, state=None)
+
+    await gateway_mod._cleanup_voice_connection(7)
+
+    assert holder["signaling"] == [7]
+    assert holder["leaves"] == []
+
+
+@pytest.mark.asyncio
+async def test_signaling_failure_still_leaves_db_voice_state(monkeypatch):
+    """A signaling failure must not strand the DB membership row either."""
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(channel_id=55, joined_at=111),
+        disconnect_error=RuntimeError("sfu down"),
+    )
+
+    await gateway_mod._cleanup_voice_connection(7)
+
+    assert holder["signaling"] == [7]
+    assert holder["leaves"] == [7]
+
+
 @pytest.mark.asyncio
 async def test_anonymous_disconnect_skips_cleanup(monkeypatch):
     async def _message_loop(connection, handler, dispatcher):
