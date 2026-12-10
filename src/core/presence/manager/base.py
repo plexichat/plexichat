@@ -181,18 +181,63 @@ class PresenceManagerBase(BaseManager):
         }
 
     def _dict_to_presence(self, data: Dict[str, Any]) -> Presence:
-        """Convert cached dict to Presence model."""
+        """Convert cached dict to Presence model.
+
+        The cached snapshot is peer-written: ``presence:{user_id}`` is
+        stored in the shared Valkey tier by whichever sibling worker
+        resolved the presence and read back here with no validation
+        beyond shape. The numeric identity/timestamp fields were passed
+        through verbatim, so a corrupt snapshot could hydrate a
+        string/float/bool ``user_id`` (a different identity than the one
+        named by the cache key -- the bulk path keys results by the
+        *requested* id), a non-finite or string ``expires_at`` that the
+        expiry gate in ``get_presence`` coerces with ``int()`` outside
+        its try block (crashing the read, or keeping an expired custom
+        status alive forever), and string/float ``last_seen`` /
+        channel ids that downstream arithmetic and comparisons cannot
+        order. The legitimate writers (``_presence_to_dict`` and
+        ``cache_presence``) emit plain ints, so require exactly those
+        types here and raise -- callers treat any raise as a cache miss
+        and recompute from the authoritative rows.
+        """
         custom_status = data.get("custom_status")
         activity = data.get("activity")
+        if custom_status is not None and not isinstance(custom_status, dict):
+            raise ValueError("cached custom_status is not an object")
+        if activity is not None and not isinstance(activity, dict):
+            raise ValueError("cached activity is not an object")
+
+        def _required_id(value: Any, field: str) -> int:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"cached presence {field} is not a plain id")
+            return value
+
+        def _optional_epoch(value: Any, field: str) -> Optional[int]:
+            # Absent/None stays absent (the writer emits None for "no
+            # expiry/channel"); anything present must be the plain
+            # non-negative int epoch-ms the writer emits.
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"cached presence {field} is not a plain epoch")
+            return value
+
+        def _epoch_or_zero(value: Any, field: str) -> int:
+            parsed = _optional_epoch(value, field)
+            return 0 if parsed is None else parsed
 
         return Presence(
-            user_id=data["user_id"],
+            user_id=_required_id(data["user_id"], "user_id"),
             status=UserStatus(data["status"]),
             custom_status=CustomStatus(
                 text=custom_status["text"],
                 emoji=custom_status["emoji"],
-                expires_at=custom_status["expires_at"],
-                created_at=custom_status.get("created_at", 0),
+                expires_at=_optional_epoch(
+                    custom_status["expires_at"], "custom_status.expires_at"
+                ),
+                created_at=_epoch_or_zero(
+                    custom_status.get("created_at", 0), "custom_status.created_at"
+                ),
             )
             if custom_status
             else None,
@@ -202,18 +247,32 @@ class PresenceManagerBase(BaseManager):
                 details=activity.get("details"),
                 url=activity.get("url"),
                 state=activity.get("state"),
-                start_timestamp=activity.get("start_timestamp"),
-                end_timestamp=activity.get("end_timestamp"),
+                start_timestamp=_optional_epoch(
+                    activity.get("start_timestamp"), "activity.start_timestamp"
+                ),
+                end_timestamp=_optional_epoch(
+                    activity.get("end_timestamp"), "activity.end_timestamp"
+                ),
                 large_image=activity.get("large_image"),
                 large_text=activity.get("large_text"),
                 small_image=activity.get("small_image"),
                 small_text=activity.get("small_text"),
-                created_at=activity.get("created_at", 0),
+                created_at=_epoch_or_zero(
+                    activity.get("created_at", 0), "activity.created_at"
+                ),
             )
             if activity
             else None,
-            last_seen=data.get("last_seen", 0),
-            updated_at=data.get("updated_at", 0),
-            current_channel_id=data.get("current_channel_id"),
-            current_server_id=data.get("current_server_id"),
+            last_seen=_epoch_or_zero(data.get("last_seen", 0), "last_seen"),
+            updated_at=_epoch_or_zero(data.get("updated_at", 0), "updated_at"),
+            current_channel_id=(
+                _required_id(data["current_channel_id"], "current_channel_id")
+                if data.get("current_channel_id") is not None
+                else None
+            ),
+            current_server_id=(
+                _required_id(data["current_server_id"], "current_server_id")
+                if data.get("current_server_id") is not None
+                else None
+            ),
         )
