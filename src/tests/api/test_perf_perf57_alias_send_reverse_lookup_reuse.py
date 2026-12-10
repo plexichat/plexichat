@@ -31,6 +31,7 @@ class _Message:
 class _Servers:
     def __init__(self, allow_send=True):
         self.allow_send = allow_send
+        self.alias_info = {"id": 10, "server_id": 5}
         self.by_conv_calls = []
         self.get_channel_calls = []
         self.permission_calls = 0
@@ -45,7 +46,7 @@ class _Servers:
 
     def get_channel_by_conversation(self, conversation_id):
         self.by_conv_calls.append(int(conversation_id))
-        return {"id": 10, "server_id": 5}
+        return self.alias_info
 
     def get_channel_conversation_id(self, channel_id):
         return 777
@@ -63,6 +64,14 @@ class _Servers:
     def check_channel_slowmode(self, user_id, channel_id, channel=None):
         self.slowmode_calls += 1
         return 0
+
+
+class _DmServers(_Servers):
+    """Genuine DM/group conversation: no backing server channel exists."""
+
+    def get_channel_by_conversation(self, conversation_id):
+        self.by_conv_calls.append(int(conversation_id))
+        return None
 
 
 class _Messaging:
@@ -149,4 +158,54 @@ async def test_cached_alias_mapping_does_not_weaken_denial():
     assert exc.value.status_code == 403
     assert servers.by_conv_calls == [alias]
     assert servers.permission_calls == 1
+    assert messaging.send_calls == []
+
+
+@pytest.mark.asyncio
+async def test_dm_send_reuses_negative_reverse_lookup():
+    # A genuine DM/group send runs the same chain as an alias send: the
+    # alias automod gate reverse-resolves the id, finds no backing channel,
+    # and the fail-closed send gate would reverse-resolve it again. The
+    # negative verdict is static within the request, so the second probe
+    # must be skipped; participation gating still runs in messaging.
+    router = MessagesCRUDRouter()
+    servers = _DmServers()
+    messaging = _Messaging()
+    automod = _Automod()
+    ctx = {}
+    dm_id = 555
+
+    router._enforce_alias_automod(
+        dm_id, "hello", 2, servers, messaging, automod, _channel_ctx=ctx
+    )
+    assert automod.checks == 0
+    assert servers.by_conv_calls == [dm_id]
+    assert ctx["alias_id"] == dm_id
+    assert ctx["alias_channel_info"] is None
+
+    msg, server_id = await router._send_message_with_fallback(
+        dm_id, 2, "hello", None, None, None, servers, messaging, ctx
+    )
+
+    assert msg is not None
+    assert server_id is None
+    # One reverse-resolution probe for the whole DM send, not two.
+    assert servers.by_conv_calls == [dm_id]
+    assert servers.permission_calls == 0
+    assert messaging.send_calls[0]["conversation_id"] == dm_id
+
+
+@pytest.mark.asyncio
+async def test_negative_alias_cache_keyed_to_addressed_id():
+    # A cached negative verdict for a different id must never satisfy this
+    # send's gate: the membership-agnostic probe still runs (fail closed).
+    router = MessagesCRUDRouter()
+    servers = _DmServers()
+    messaging = _Messaging()
+    ctx = {"alias_id": 999, "alias_channel_info": None}
+    dm_id = 555
+
+    router._require_alias_send_access(dm_id, 2, servers, ctx)
+
+    assert servers.by_conv_calls == [dm_id]
     assert messaging.send_calls == []

@@ -175,13 +175,20 @@ class MessagesCRUDBase:
         if _channel_ctx is not None:
             cached_key = _channel_ctx.get("alias_id")
         cached_info = None
+        have_cached_info = False
         if (
             _channel_ctx is not None
             and cached_key is not None
             and str(cached_key) == str(addressed_id)
+            and "alias_channel_info" in _channel_ctx
         ):
+            # A present key is a resolved verdict for this exact id — a dict
+            # for an alias, or None for a genuine DM/group (cached by the
+            # alias automod gate). Either way the static reverse lookup must
+            # not run twice in one request; the live checks below still run.
             cached_info = _channel_ctx.get("alias_channel_info")
-        if isinstance(cached_info, dict):
+            have_cached_info = True
+        if have_cached_info:
             info = cached_info
         else:
             try:
@@ -856,6 +863,15 @@ class MessagesCRUDBase:
         except Exception:
             raise _deny()
         if info is None:
+            if _channel_ctx is not None:
+                # Cache the negative verdict too: a genuine DM/group id has
+                # no backing channel, and the fail-closed send gate below
+                # would otherwise repeat this exact reverse-resolution probe
+                # on every DM send. The mapping is static within the request
+                # (same assumption as the positive reuse); participation
+                # gating in messaging is unchanged.
+                _channel_ctx["alias_id"] = int(addressed_id)
+                _channel_ctx["alias_channel_info"] = None
             return  # genuine DM/group conversation: no server automod
         channel_id = info.get("id") if isinstance(info, dict) else None
         server_id = info.get("server_id") if isinstance(info, dict) else None
