@@ -101,7 +101,12 @@ class TestAuthenticationBypass:
 
     @pytest.mark.asyncio
     async def test_resume_with_mismatched_user(
-        self, opcode_handler, connection, session_manager, mock_auth_module
+        self,
+        opcode_handler,
+        connection,
+        session_manager,
+        mock_auth_module,
+        mock_websocket,
     ):
         """Test resume fails when user ID doesn't match session."""
         from dataclasses import dataclass
@@ -111,7 +116,18 @@ class TestAuthenticationBypass:
             user_id: int
             permissions: dict
 
-        session = session_manager.create_session(connection, user_id=999, intents=513)
+        # create_session() marks its connection READY, and RESUME on a
+        # READY socket is refused outright (ALREADY_AUTHENTICATED). The
+        # session must originate on a separate socket from the fresh,
+        # unauthenticated one attempting the resume below.
+        origin_connection = Connection(
+            websocket=mock_websocket,
+            connection_id="origin_conn_mismatched_user",
+            heartbeat_interval_ms=45000,
+        )
+        session = session_manager.create_session(
+            origin_connection, user_id=999, intents=513
+        )
         mock_auth_module.verify_token.return_value = TokenInfo(
             user_id=12345, permissions={}
         )
@@ -127,6 +143,9 @@ class TestAuthenticationBypass:
             resume_payload,
         )
         assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data == {"d": False}
+        assert close_code is None
+        assert connection.state != ConnectionState.READY
 
 
 class TestOpcodeManipulation:
@@ -449,10 +468,21 @@ class TestMaliciousPayloads:
 
     @pytest.mark.asyncio
     async def test_extremely_large_sequence_number(
-        self, opcode_handler, connection, session_manager
+        self, opcode_handler, connection, session_manager, mock_websocket
     ):
         """Test extremely large sequence numbers are handled."""
-        session = session_manager.create_session(connection, user_id=1, intents=513)
+        # See test_resume_with_mismatched_user: the originating socket is
+        # READY after create_session(), so RESUME must come from the fresh
+        # unauthenticated ``connection``. The session owner matches the mock
+        # token (12345) so only the out-of-range seq can refuse the resume.
+        origin_connection = Connection(
+            websocket=mock_websocket,
+            connection_id="origin_conn_large_seq",
+            heartbeat_interval_ms=45000,
+        )
+        session = session_manager.create_session(
+            origin_connection, user_id=12345, intents=513
+        )
         resume_payload = {
             "token": "test_token",
             "session_id": session.session_id,
@@ -463,14 +493,25 @@ class TestMaliciousPayloads:
             GatewayOpcode.RESUME,
             resume_payload,
         )
-        assert response_op in [GatewayOpcode.DISPATCH, GatewayOpcode.INVALID_SESSION]
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data == {"d": False}
+        assert close_code is None
 
     @pytest.mark.asyncio
     async def test_negative_sequence_number(
-        self, opcode_handler, connection, session_manager
+        self, opcode_handler, connection, session_manager, mock_websocket
     ):
         """Test negative sequence numbers are handled."""
-        session = session_manager.create_session(connection, user_id=1, intents=513)
+        # Fresh-socket resume as in test_extremely_large_sequence_number;
+        # matching owner (12345) isolates the negative-seq refusal.
+        origin_connection = Connection(
+            websocket=mock_websocket,
+            connection_id="origin_conn_negative_seq",
+            heartbeat_interval_ms=45000,
+        )
+        session = session_manager.create_session(
+            origin_connection, user_id=12345, intents=513
+        )
         resume_payload = {
             "token": "test_token",
             "session_id": session.session_id,
@@ -481,7 +522,9 @@ class TestMaliciousPayloads:
             GatewayOpcode.RESUME,
             resume_payload,
         )
-        assert response_op in [GatewayOpcode.DISPATCH, GatewayOpcode.INVALID_SESSION]
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data == {"d": False}
+        assert close_code is None
 
     @pytest.mark.asyncio
     async def test_payload_with_recursive_structure(
