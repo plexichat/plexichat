@@ -58,6 +58,11 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     if not ip_address:
         return None
     text = ip_address.strip()
+    # A zone index (``fe80::1%eth0``) is a scoping suffix, not part of the
+    # address, and ``ipaddress`` rejects any value carrying one. Strip it
+    # before the parse so a zoned peer still gets its /64 fold instead of the
+    # shared invalid floor.
+    text = text.split("%", 1)[0]
     try:
         parsed = ipaddress.ip_address(text)
         # An IPv4 peer may surface as ::ffff:a.b.c.d from a dual-stack socket

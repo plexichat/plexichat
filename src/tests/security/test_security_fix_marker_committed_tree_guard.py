@@ -470,6 +470,9 @@ _N757_LIVE_GATE_FANOUT_CALL = (
     "                channel_exists_verdict=fanout_channel_exists,\n"
     "                presence_blocked=presence_blocked,\n"
     "                blocked_map=fanout_blocked,\n"
+    "                authz_bundle=authz_bundle,\n"
+    "                frame_type=frame_type,\n"
+    "                invite_channel=fanout_invite_channel,\n"
     "            ):\n"
     "                logger.debug(\n"
     '                    f"Dropping live {event.event_type.value} for connection "\n'
