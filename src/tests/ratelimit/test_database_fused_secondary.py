@@ -309,3 +309,87 @@ class TestDatabaseFusedConcurrency:
         assert state["tokens"] == 0.0
         assert state["hourly_count"] == 5
         assert state["daily_count"] == 5
+
+
+class _CountingAdapter(_SqliteDbAdapter):
+    """Count every statement the storage layer issues."""
+
+    def __init__(self):
+        super().__init__()
+        self.statements = 0
+        self.inserts = 0
+
+    def execute(self, sql, params=()):
+        self.statements += 1
+        return super().execute(sql, params)
+
+    def fetch_one(self, sql, params=()):
+        self.statements += 1
+        return super().fetch_one(sql, params)
+
+    def fetch_all(self, sql, params=()):
+        self.statements += 1
+        return super().fetch_all(sql, params)
+
+    def insert_or_ignore(self, table, columns, values):
+        self.statements += 1
+        self.inserts += 1
+        return super().insert_or_ignore(table, columns, values)
+
+
+class TestSteadyStateSkipsInsert:
+    """Existing rows must not pay a guaranteed-no-op INSERT OR IGNORE."""
+
+    def _fused(self, storage: DatabaseStorage, cfg: RateLimitConfig) -> Any:
+        return storage.eval_token_bucket_with_secondary(
+            "u:1",
+            cfg.effective_limit,
+            0.0,
+            1,
+            cfg.hourly_limit,
+            cfg.daily_limit,
+            _UNIX_NOW,
+            cfg.effective_limit,
+            apply_secondary=lambda s: apply_secondary_limits(s, cfg, 1, _UNIX_NOW),
+        )
+
+    def test_fused_steady_state_never_inserts(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        cfg = _config(requests=1000, hourly_limit=100, daily_limit=1000)
+        # First check on a fresh key still creates the full bucket.
+        allowed, remaining, _, applied = self._fused(storage, cfg)
+        assert allowed is True and applied is True
+        assert remaining == cfg.effective_limit - 1
+        assert adapter.inserts == 1
+
+        adapter.statements = 0
+        adapter.inserts = 0
+        for _ in range(20):
+            allowed, _, _, applied = self._fused(storage, cfg)
+            assert allowed is True and applied is True
+        # SELECT + CAS UPDATE per check (+ amortised cap prune only).
+        assert adapter.inserts == 0
+        assert adapter.statements <= 20 * 2 + 4
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        assert state["hourly_count"] == 21
+
+    def test_update_bucket_steady_state_never_inserts(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+
+        def bump(state: Dict[str, Any]) -> None:
+            state["hourly_count"] = int(state.get("hourly_count", 0)) + 1
+
+        storage.update_bucket("u:1", bump)
+        assert adapter.inserts == 1
+        adapter.statements = 0
+        adapter.inserts = 0
+        for _ in range(20):
+            storage.update_bucket("u:1", bump)
+        assert adapter.inserts == 0
+        assert adapter.statements <= 20 * 2 + 4
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        assert state["hourly_count"] == 21

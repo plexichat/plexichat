@@ -287,20 +287,28 @@ class DatabaseStorage(RateLimitStorage):
             now = time.time()
             expires_at = now + (ttl if ttl is not None else self.DEFAULT_BUCKET_TTL)
 
-            # Ensure the row exists first (idempotent); two racers then both
-            # CAS against the same row and only one wins each round.
-            self._db.insert_or_ignore(
-                "ratelimit_buckets",
-                ["key", "tokens", "last_update", "expires_at"],
-                (key, 0.0, now, expires_at),
-            )
+            # Steady state the row already exists, so the old unconditional
+            # insert-or-ignore was a guaranteed no-op statement on every
+            # check. Read first and only insert on a miss (idempotent; two
+            # racers then both CAS against the same row and only one wins
+            # each round, exactly as before).
             row = self._db.fetch_one(
                 "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
                 (key,),
             )
             if not row:
-                # Vanished between insert and select (cleanup race): retry.
-                continue
+                self._db.insert_or_ignore(
+                    "ratelimit_buckets",
+                    ["key", "tokens", "last_update", "expires_at"],
+                    (key, 0.0, now, expires_at),
+                )
+                row = self._db.fetch_one(
+                    "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
+                    (key,),
+                )
+                if not row:
+                    # Vanished between insert and select (cleanup race): retry.
+                    continue
 
             old_tokens = row["tokens"]
             old_last_update = row["last_update"]
@@ -758,20 +766,27 @@ class DatabaseStorage(RateLimitStorage):
             now = time.time()
             expires_at = now + ttl_seconds
 
-            # Ensure the row exists as a fresh FULL bucket (the token
-            # spend's insert, not update_bucket's zeroed one).
-            self._db.insert_or_ignore(
-                "ratelimit_buckets",
-                ["key", "tokens", "last_update", "expires_at"],
-                (key, float(capacity), float(now), float(expires_at)),
-            )
+            # Read first: in steady state the row exists and the old
+            # unconditional insert-or-ignore (fresh FULL bucket) was a
+            # guaranteed no-op statement on every fused check. Only insert
+            # on a miss, with the same full-bucket defaults as before.
             row = self._db.fetch_one(
                 "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
                 (key,),
             )
             if not row:
-                # Vanished between insert and select (cleanup race): retry.
-                continue
+                self._db.insert_or_ignore(
+                    "ratelimit_buckets",
+                    ["key", "tokens", "last_update", "expires_at"],
+                    (key, float(capacity), float(now), float(expires_at)),
+                )
+                row = self._db.fetch_one(
+                    "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
+                    (key,),
+                )
+                if not row:
+                    # Vanished between insert and select (cleanup race): retry.
+                    continue
 
             old_tokens = row["tokens"]
             old_last_update = row["last_update"]
