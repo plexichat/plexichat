@@ -438,6 +438,112 @@ class _PresenceBroadcastMemo:
             }
 
 
+# The typing *write* coalescer collapses redundant DB writes, but every
+# gateway TYPING_START frame still paid the full fan-out: the audience
+# threadpool hop (including the per-frame two-way block lookup on a warm
+# audience), the presence ``start_typing`` hop (Valkey SADD/EXPIRE on every
+# frame) and the cross-node dispatch -- even for identical repeats inside
+# one second (multi-tab same user, REST+WS dual fire, retries). The window
+# matches ``TypingWriteCoalescer`` (1s): ordinary client cadence (the
+# first-party client throttles resends to 3s, inside the 6s server typing
+# lease and the 7s recipient UI expiry) is never suppressed; only genuine
+# sub-second bursts collapse. Process-local and leading-edge like the
+# presence broadcast memo above: the first frame dispatches immediately
+# through the unchanged live-authorized path, and TYPING_STOP forgets the
+# claim so a stop->start always redispatches at once.
+_TYPING_DISPATCH_COALESCE_TTL_S = 1.0
+_MAX_TYPING_DISPATCH_ENTRIES = 4096
+
+
+class _TypingDispatchCoalescer:
+    """Bounded leading-edge coalescer for TYPING_START gateway fan-out.
+
+    ``claim(user_id, channel_id)`` returns True for the first frame of a
+    burst (the caller runs the full audience/start/dispatch path) and
+    False for identical repeats inside the window (recipients already
+    hold the typing indicator from the dispatched frame). An unparseable
+    id never suppresses a frame. LRU-bounded like the other memos here.
+    """
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_TYPING_DISPATCH_ENTRIES,
+        ttl_seconds: float = _TYPING_DISPATCH_COALESCE_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        # (user_id, channel_id) -> monotonic time of the dispatch claim
+        self._entries: "OrderedDict[Tuple[int, int], float]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def _key(self, user_id, channel_id) -> Optional[Tuple[int, int]]:
+        try:
+            return (int(user_id), int(channel_id))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def claim(self, user_id: int, channel_id: int) -> bool:
+        """Return True when this frame should run the full typing path."""
+        key = self._key(user_id, channel_id)
+        if key is None:
+            return True
+        now = self._clock()
+        with self._lock:
+            claimed_at = self._entries.get(key)
+            if claimed_at is not None:
+                if (now - claimed_at) >= self._ttl:
+                    del self._entries[key]
+                else:
+                    self._hits += 1
+                    self._entries.move_to_end(key)
+                    return False
+            self._misses += 1
+            self._entries[key] = now
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            return True
+
+    def forget(self, user_id: int, channel_id: int) -> int:
+        """Drop one claim (TYPING_STOP); return the number removed."""
+        key = self._key(user_id, channel_id)
+        if key is None:
+            return 0
+        with self._lock:
+            return 1 if self._entries.pop(key, None) is not None else 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+
 def _exclude_blocked_recipients(actor_id: int, recipients: List[int]) -> List[int]:
     """Drop recipients who have a block relationship with ``actor_id``.
 
@@ -621,6 +727,7 @@ class PresenceHandler:
         self._presence: Optional["PresenceManager"] = presence_module
         self._status_memo = _PresenceStatusMemo()
         self._broadcast_memo = _PresenceBroadcastMemo()
+        self._typing_dispatch_coalescer = _TypingDispatchCoalescer()
 
     async def handle_presence_update(
         self,
@@ -813,6 +920,17 @@ class PresenceHandler:
 
         assert connection.user_id is not None
 
+        # Coalesce sub-second bursts before any fan-out work: recipients
+        # already hold this typing indicator from the frame that claimed
+        # this (user, channel) moments ago, so a repeat inside the window
+        # skips the audience/block resolution, the start_typing hop and
+        # the dispatch entirely. The claiming frame always runs the full
+        # live-authorized path below.
+        if not self._typing_dispatch_coalescer.claim(
+            connection.user_id, channel_id
+        ):
+            return None, None, None
+
         # The channel-audience read and (on a cold username cache) the
         # sender's user read are independent: both are keyed only by ids
         # already authorized at the gateway boundary -- the authenticated
@@ -915,6 +1033,11 @@ class PresenceHandler:
             return None, None, None
 
         assert connection.user_id is not None
+
+        # A stop ends the indicator recipients hold, so it releases the
+        # dispatch claim: the next start must dispatch immediately even
+        # inside the coalescing window.
+        self._typing_dispatch_coalescer.forget(connection.user_id, channel_id)
 
         # Clear typing in presence module
         if self._presence:

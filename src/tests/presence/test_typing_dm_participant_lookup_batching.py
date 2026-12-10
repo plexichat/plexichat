@@ -106,7 +106,10 @@ async def test_dm_participant_rows_loaded_once_per_burst(monkeypatch):
 
     # Before the memo this was 8 (one full participant-row read per frame).
     assert messaging.lookups == 1, messaging.lookups
-    assert len(dispatched) == 8
+    # Identical sub-second repeats are coalesced to one dispatch (see
+    # test_typing_dispatch_coalescing); the memo itself is still exercised
+    # by the first frame.
+    assert len(dispatched) == 1
     assert all(ids == [OTHER] for _t, ids in dispatched)
 
 
@@ -134,7 +137,7 @@ async def test_dm_participant_rows_survive_a_clock_bucket_boundary(monkeypatch):
         await handler.handle_typing_start(_conn(ACTOR), {"channel_id": str(DM)})
 
     assert messaging.lookups == 1, messaging.lookups
-    assert len(dispatched) == 8
+    assert len(dispatched) == 1
 
 
 @pytest.mark.asyncio
@@ -149,4 +152,5 @@ async def test_dm_participant_memo_is_per_actor(monkeypatch):
         await handler.handle_typing_start(_conn(uid), {"channel_id": str(DM)})
 
     assert messaging.lookups == 2, messaging.lookups
-    assert len(dispatched) == 4
+    # One dispatch per distinct actor; each actor's repeat is coalesced.
+    assert len(dispatched) == 2
