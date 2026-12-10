@@ -174,7 +174,9 @@ async function revokeSelectedAccessToken() {
 
 async function unrevokeSelectedAccessToken() {
     if (!selectedAccessTokenId) return;
-    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/unrevoke`, {method:'POST'}); loadAccessTokenDetail(selectedAccessTokenId); loadSecurity(); } catch(e) { showToast('Failed', 'error'); }
+    const confirmPassword = prompt('Enter your password to unrevoke this token:');
+    if (!confirmPassword) return;
+    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/unrevoke`, {method:'POST', body:JSON.stringify({confirm_password:confirmPassword})}); loadAccessTokenDetail(selectedAccessTokenId); loadSecurity(); } catch(e) { showToast('Failed', 'error'); }
 }
 
 async function addAccessTokenScope() {

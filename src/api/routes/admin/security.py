@@ -19,6 +19,7 @@ from src.api.schemas.admin import (
     AccessTokenResponse,
     AccessTokenUpdateRequest,
     AccessTokenRotateRequest,
+    AccessTokenUnrevokeRequest,
     AccessTokenScopeCreateRequest,
     AccessTokenScopeResponse,
     AccessTokenDetailResponse,
@@ -900,12 +901,25 @@ async def revoke_access_token(request: Request, token_id: SnowflakeIDParam):
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def unrevoke_access_token(request: Request, token_id: SnowflakeIDParam):
+async def unrevoke_access_token(
+    request: Request,
+    token_id: SnowflakeIDParam,
+    body: AccessTokenUnrevokeRequest | None = None,
+):
     """
     Unrevoke a previously revoked API access token.
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.tokens")
+    # Unrevoking clears ``revoked`` and restores the exact bearer secret a
+    # prior revocation disabled -- often precisely because that secret had
+    # leaked. A stolen admin session plus the tokens scope must not be
+    # enough to resurrect it, exactly as unlock-user (the inverse of
+    # lock-user) and the secret-minting create/rotate routes already
+    # require a fresh-password step-up. Require it before any write; the
+    # optional body means older clients receive the uniform 401 step-up
+    # error rather than a 422.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     success = auth.unrevoke_api_access_token(token_id, admin_id)

@@ -86,6 +86,20 @@ class AccessTokenRotateRequest(BaseModel):
     confirm_password: Optional[str] = Field(None, max_length=200)
 
 
+class AccessTokenUnrevokeRequest(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    # Step-up re-authentication for resurrecting a revoked bearer secret:
+    # unrevoking restores the exact credential a prior revocation disabled
+    # (often because it leaked), so the route re-verifies the acting admin's
+    # current password first, like create/rotate and like unlock-user.
+    # Optional at the schema level so older clients that post no body still
+    # parse and receive a uniform 401 step-up error instead of a 422; the
+    # route enforces it server-side. Same 200-char ceiling as every other
+    # admin password field so it cannot push an unbounded value into the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
 class AccessTokenScopeCreateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
