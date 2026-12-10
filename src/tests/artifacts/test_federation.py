@@ -33,6 +33,34 @@ def test_verify_rejects_wrong_key_and_signature():
     assert verify_payload_signature("correct-key", body, None) is False
 
 
+def test_verify_payload_signature_non_ascii_fails_closed():
+    """Non-ASCII presented credential material returns False, never raises.
+
+    ``hmac.compare_digest`` raises TypeError on non-ASCII str operands and
+    the signed envelope encodes timestamp/nonce as ASCII, so a
+    peer-controlled non-ASCII signature/timestamp/nonce must fail closed
+    instead of escaping as a crash (same class as the TURN credential fix).
+    """
+    body = b"payload"
+    sig = _sign_payload("correct-key", body, "1700000000", "nonce-1")
+    assert (
+        verify_payload_signature(
+            "correct-key", body, "é" * 64, "1700000000", "nonce-1"
+        )
+        is False
+    )
+    assert (
+        verify_payload_signature("correct-key", body, sig, "éé", "nonce-1") is False
+    )
+    assert (
+        verify_payload_signature("correct-key", body, sig, "1700000000", "éé")
+        is False
+    )
+    # Non-string inputs likewise fail closed rather than raising.
+    assert verify_payload_signature("correct-key", body, 123) is False
+    assert verify_payload_signature(123, body, sig) is False
+
+
 class _FakePlexiJoin:
     def __init__(self):
         self.connections = {

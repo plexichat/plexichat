@@ -142,10 +142,24 @@ def verify_payload_signature(
     nonce: Optional[str] = None,
 ) -> bool:
     """Constant-time verification of a federation payload signature."""
-    if not shared_key or not signature:
+    if not isinstance(shared_key, str) or not shared_key:
         return False
+    if not isinstance(signature, str) or not signature:
+        return False
+    # SECURITY: fail closed on non-ASCII envelope fields instead of raising.
+    # ``hmac.compare_digest`` raises TypeError on non-ASCII str operands and
+    # ``_signature_material`` encodes timestamp/nonce as ASCII, so a
+    # peer-controlled non-ASCII signature/timestamp/nonce must be rejected
+    # here (mirrors the TURN credential fix) rather than escape as a crash.
+    for envelope_field in (timestamp, nonce):
+        if envelope_field is not None and (
+            not isinstance(envelope_field, str) or not envelope_field.isascii()
+        ):
+            return False
     expected = _sign_payload(shared_key, body, timestamp, nonce)
-    return _hmac.compare_digest(expected, signature)
+    return _hmac.compare_digest(
+        expected.encode("utf-8"), signature.encode("utf-8")
+    )
 
 
 class HttpFederationTransport:
