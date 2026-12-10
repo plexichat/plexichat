@@ -131,6 +131,7 @@ from src.tests._conftest.logger_isolation import (
 )
 from src.tests._conftest.registry_isolation import (
     _live_lease_guard as _live_lease_guard,
+    _ttl_cache_guard as _ttl_cache_guard,
 )
 from src.tests._conftest.hooks import (
     pytest_configure as pytest_configure,
