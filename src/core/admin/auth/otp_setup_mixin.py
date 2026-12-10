@@ -92,16 +92,55 @@ class OTPSetupMixin:
         username = row["username"] if isinstance(row, dict) else row[0]
         qr_uri = totp.provisioning_uri(name=username, issuer_name="Plexichat Admin")
         encrypted_secret = _encrypt(secret, context=f"admin_totp:{admin_id}")
-        self._db.execute(
+        # SECURITY: installing a new pending OTP secret is a credential
+        # generation authorized against the password-verified snapshot read
+        # above, so bind the write to that exact snapshot. Without the CAS a
+        # sibling worker that rotates the password (the compromise response
+        # to a stolen session), confirms setup, disables OTP, or installs a
+        # different pending secret between the verify and this write is
+        # silently overwritten: the account ends up disabled/must-setup on
+        # THIS caller's just-minted secret, handing the new second factor to
+        # whoever held only the stale snapshot. Mirror disable_otp /
+        # regenerate_backup_codes: re-assert password, both secret columns
+        # and the enabled/must-setup state, and fail closed (disclosing no
+        # secret, minting no challenge) on zero or unreportable rowcount.
+        if isinstance(row, dict):
+            snapshot_password_hash = row.get("password_hash") or ""
+            snapshot_totp_enabled = 1 if row.get("totp_enabled") else 0
+            snapshot_must_setup_otp = 1 if row.get("must_setup_otp") else 0
+            snapshot_secret = row.get("totp_secret") or ""
+            snapshot_encrypted_secret = row.get("totp_secret_encrypted") or ""
+        else:
+            snapshot_password_hash = (row[2] or "") if len(row) > 2 else ""
+            snapshot_totp_enabled = 1 if len(row) > 5 and row[5] else 0
+            snapshot_must_setup_otp = 1 if len(row) > 6 and row[6] else 0
+            snapshot_secret = (row[8] or "") if len(row) > 8 else ""
+            snapshot_encrypted_secret = (row[9] or "") if len(row) > 9 else ""
+        cursor = self._db.execute(
             """
             UPDATE admin_users
             SET totp_secret = NULL, totp_secret_encrypted = ?, totp_enabled = 0, must_setup_otp = 1,
                 backup_codes = NULL, backup_codes_hash = NULL,
                 otp_last_used_code = NULL, otp_last_used_at = NULL
-            WHERE id = ?
+            WHERE id = ? AND COALESCE(password_hash, '') = ?
+              AND COALESCE(totp_secret_encrypted, '') = ?
+              AND COALESCE(totp_secret, '') = ?
+              AND COALESCE(totp_enabled, 0) = ? AND COALESCE(must_setup_otp, 0) = ?
             """,
-            (encrypted_secret, admin_id),
+            (
+                encrypted_secret,
+                admin_id,
+                snapshot_password_hash,
+                snapshot_encrypted_secret,
+                snapshot_secret,
+                snapshot_totp_enabled,
+                snapshot_must_setup_otp,
+            ),
         )
+        if not _conditional_update_consumed(cursor):
+            return AdminLoginResult(
+                success=False, error="OTP setup changed concurrently; retry"
+            )
         return AdminLoginResult(
             success=True,
             user_id=admin_id,

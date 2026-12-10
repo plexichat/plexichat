@@ -32,6 +32,8 @@ class TestAdminAuthSecurity:
         from src.core.admin import auth as admin_auth
 
         mock_db = MagicMock()
+        # The install is a snapshot CAS: report exactly one matched row.
+        mock_db.execute.return_value.rowcount = 1
         mock_db.fetch_one.return_value = {
             "username": "admin",
             "email": "admin@example.com",
