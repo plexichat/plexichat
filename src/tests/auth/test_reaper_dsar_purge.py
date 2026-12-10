@@ -152,9 +152,27 @@ class TestReaperDsarPurge:
     def test_legacy_absolute_export_path_is_removed(
         self, dsar_env, tmp_path, monkeypatch
     ):
+        """Legacy absolute rows scrub via the confined local fallback.
+
+        bb257 confined that fallback to ``dsar.local_path`` (a tampered
+        row naming any other absolute path must not turn erasure into
+        arbitrary host-file deletion), so the artifact must live inside
+        the configured root -- as a real legacy export did. This test
+        predates bb257 and placed the file directly in ``tmp_path``
+        under the default home export root, where refusal is correct.
+        """
+        import utils.config as config
         from src.core.dsar import export_formats as ef
 
         db, user, reaper, _ = dsar_env
+        real_get = config.get
+
+        def _get(key, default=None):
+            if key == "dsar":
+                return {"local_path": str(tmp_path)}
+            return real_get(key, default)
+
+        monkeypatch.setattr(config, "get", _get)
         legacy = tmp_path / "legacy-dsar-export.json"
         legacy.write_text('{"subject": "erased"}')
         _insert_request(db, user.id, path=str(legacy), backend="local")
@@ -168,6 +186,48 @@ class TestReaperDsarPurge:
         reaper.purge_user(user.id, user.username)
 
         assert not os.path.exists(legacy)
+
+    def test_legacy_absolute_export_path_outside_root_is_unswept(
+        self, dsar_env, tmp_path, monkeypatch
+    ):
+        """An absolute path outside the export root is refused, not deleted.
+
+        Companion to the in-root legacy test: erasure still completes,
+        the outside file survives, and the path is recorded on the
+        PURGED event for an operator sweep (bb257 fail-closed rule).
+        """
+        import utils.config as config
+        from src.core.dsar import export_formats as ef
+
+        db, user, reaper, log_path = dsar_env
+        root = tmp_path / "exports" / "dsar"
+        root.mkdir(parents=True)
+        real_get = config.get
+
+        def _get(key, default=None):
+            if key == "dsar":
+                return {"local_path": str(root)}
+            return real_get(key, default)
+
+        monkeypatch.setattr(config, "get", _get)
+        victim = tmp_path / "victim.json"
+        victim.write_text('{"subject": "not-an-export"}')
+        _insert_request(db, user.id, path=str(victim), backend="local")
+
+        backend = RecordingBackend(result=False)
+        monkeypatch.setattr(
+            ef.ExportFormatGenerator, "_build_storage", lambda self: backend
+        )
+
+        reaper.purge_user(user.id, user.username)
+
+        assert victim.exists()
+        assert (
+            db.fetch_one("SELECT id FROM auth_users WHERE id = ?", (user.id,)) is None
+        )
+        metadata = _purged_metadata(log_path)
+        assert metadata["dsar_exports_unswept"] == 1
+        assert metadata["dsar_export_paths"] == [str(victim)]
 
     def test_other_users_requests_are_untouched(
         self, dsar_env, auth_manager, pii_gen, monkeypatch
