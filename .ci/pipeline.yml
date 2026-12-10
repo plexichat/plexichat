@@ -914,6 +914,14 @@ test:shuffled_order:
 # how a branch suspected of order dependence gets the exhaustive shape before
 # it reaches master, without paying its ~13 single-process minutes on every
 # push.
+#
+# A merge request whose *target* is master runs it too. That branch has the
+# release tag's merge request in front of it, and master runs the exhaustive
+# shape after it merges -- so a tree that is only order-dependent in one
+# process used to red master *after* the merge had already happened. Running
+# it on the request catches that while the merge can still be stopped. Other
+# merge requests do not run either shape: their source branch pipeline already
+# ran the four-worker gate.
 test:shuffled_order_serial:
   extends: .python_base
   stage: test
@@ -931,6 +939,7 @@ test:shuffled_order_serial:
   allow_failure: false
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master"
     - if: $CI_COMMIT_BRANCH && $PLEXICHAT_SHUFFLED_SERIAL == "1"
 
 # Wall-clock determinism gate. These suites wait on background effects -- a

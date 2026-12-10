@@ -7,6 +7,8 @@ to be master-only, so a branch could merge order dependence that only master
 would catch. A branch can now run the same exhaustive gate on demand by
 starting a pipeline with ``PLEXICHAT_SHUFFLED_SERIAL=1``, and when it does the
 four-worker job stands down so one pipeline does not pay for the suite twice.
+A merge request *into* master runs the serial shape as well, so the order
+dependence is caught before the merge rather than on master after it.
 
 GitLab decides a job by the first rule whose ``if`` matches, so these tests
 evaluate the jobs' rules the same way instead of asserting on their text.
@@ -101,6 +103,31 @@ def test_a_tag_pipeline_runs_neither_shape():
     env = {"CI_COMMIT_TAG": "v2.0.0"}
     assert not _runs(sharded, env)
     assert not _runs(serial, env), "the tag's branch pipeline already ran the gate"
+
+
+def test_the_release_merge_request_runs_the_exhaustive_gate():
+    """Master runs the one-process shape; the request into master must too.
+
+    Otherwise a tree that is only order-dependent in a single process goes red
+    on master after the merge, instead of on the request before it.
+    """
+    sharded, serial = _jobs()
+    env = {
+        "CI_PIPELINE_SOURCE": "merge_request_event",
+        "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "master",
+    }
+    assert _runs(serial, env)
+    assert not _runs(sharded, env), "the serial run already covers this suite"
+
+
+def test_other_merge_requests_do_not_rerun_the_gate():
+    sharded, serial = _jobs()
+    env = {
+        "CI_PIPELINE_SOURCE": "merge_request_event",
+        "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "dev",
+    }
+    assert not _runs(serial, env)
+    assert not _runs(sharded, env), "the source branch pipeline ran it already"
 
 
 def test_both_shapes_use_the_same_single_process_reproducible_order():
