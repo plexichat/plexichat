@@ -786,6 +786,34 @@ def _normalized_positive_int_external_id(value: Any) -> Optional[str]:
     return None
 
 
+def _normalized_opaque_string_external_id(value: Any) -> Optional[str]:
+    """Normalize a provider user id that must be an opaque string.
+
+    Google's ``sub`` and Microsoft Graph's ``id`` are opaque non-empty
+    strings. Accept only that shape -- a bounded ``str`` carrying no
+    whitespace or control characters and not a stringified missing-value
+    literal -- and return ``None`` for anything else (missing/None,
+    boolean, number, list/dict, empty/blank, or over-long), so callers
+    leave ``external_id`` as ``None`` and the fail-closed missing-identity
+    gate rejects the login. A non-string id is truthy, so it would
+    otherwise pass that gate: the ID-token subject binding only catches
+    it when a signed ID token is present (Google plain-OAuth flows have
+    none, and Microsoft is never bound), and ``oauth_login``'s TEXT
+    ``(provider, external_id)`` lookup would collapse distinct malformed
+    responses -- boolean ``True`` and integer ``1`` alike -- onto one
+    shared stored identity.
+    """
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > MAX_ID_TOKEN_CLAIM_LENGTH:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    if value.lower() in ("none", "true", "false", "null"):
+        return None
+    return value
+
+
 def _assert_id_token_subject_binding(external_id: Any, id_token_sub: Any) -> None:
     """Bind the signed ID-token ``sub`` to the identity used for linking.
 
@@ -1388,7 +1416,14 @@ async def oauth_callback(
         email_verified = False
 
         if provider == "google":
-            external_id = user_info.get("sub")
+            # SECURITY: same guard class as GitHub/GitLab -- Google's
+            # ``sub`` is an opaque string, so a malformed non-string value
+            # (``True``, ``123``, a list/dict) is truthy, passes the
+            # missing-identity gate, and reaches ``oauth_login`` whenever
+            # no signed ID token is present to bind against. Accept only a
+            # bounded opaque string; anything else stays ``None`` and the
+            # fail-closed check below rejects the login.
+            external_id = _normalized_opaque_string_external_id(user_info.get("sub"))
             if not user_info.get("email_verified"):
                 raise HTTPException(
                     status_code=400,
@@ -1509,7 +1544,15 @@ async def oauth_callback(
                 )
             email_verified = True  # OIDC email_verified or confirmed_at above
         elif provider == "microsoft":
-            external_id = user_info.get("id")
+            # SECURITY: same guard class as GitHub/GitLab -- Microsoft
+            # Graph's ``id`` is an opaque string and this branch is never
+            # ID-token-subject-bound, so a malformed non-string value
+            # (``True``, ``123``, a list/dict) is truthy, passes the
+            # missing-identity gate, and reaches ``oauth_login``, whose
+            # TEXT lookup collapses distinct malformed responses onto one
+            # shared stored identity. Accept only a bounded opaque
+            # string; anything else stays ``None`` and fails closed below.
+            external_id = _normalized_opaque_string_external_id(user_info.get("id"))
             username_hint = user_info.get("displayName")
             # SECURITY: Microsoft's /me endpoint returns mail/userPrincipalName
             # without any verification signal. Because oauth_login silently
