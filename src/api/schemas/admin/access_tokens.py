@@ -70,6 +70,16 @@ class AccessTokenUpdateRequest(BaseModel):
         pattern="^(none|monitor|enforce)$",
         description="IP scope enforcement mode",
     )
+    # Step-up re-authentication for a policy-weakening mutation: this
+    # route can set scope_mode back to "none" (disabling IP enforcement)
+    # or clear/extend expiry, so the route re-verifies the acting admin's
+    # current password first, like create/rotate/unrevoke. Optional at
+    # the schema level so older clients still parse the body and receive
+    # a uniform, actionable auth error (401) instead of a 422; the route
+    # requires it server-side. Same 200-char ceiling as every other
+    # admin password field so it cannot push an unbounded value into
+    # the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class AccessTokenRotateRequest(BaseModel):

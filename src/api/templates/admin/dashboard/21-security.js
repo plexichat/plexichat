@@ -148,18 +148,23 @@ async function refreshAccessTokenDetail() { if (selectedAccessTokenId) loadAcces
 
 async function saveAccessTokenSettings() {
     if (!selectedAccessTokenId) return;
+    const confirmPassword = prompt('Enter your password to update this token:');
+    if (!confirmPassword) return;
     const body = {
         name: document.getElementById('access-token-detail-name').value,
         description: document.getElementById('access-token-detail-description').value,
         expires_at: document.getElementById('access-token-detail-expires').value ? new Date(document.getElementById('access-token-detail-expires').value).toISOString() : null,
-        scope_mode: document.getElementById('access-token-detail-scope-mode').value
+        scope_mode: document.getElementById('access-token-detail-scope-mode').value,
+        confirm_password: confirmPassword
     };
     try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}`, {method:'PATCH', body:JSON.stringify(body)}); showToast('Saved', 'success'); loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
 }
 
 async function clearAccessTokenExpiry() {
     if (!selectedAccessTokenId) return;
-    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}`, {method:'PATCH', body:JSON.stringify({expires_at:null})}); loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
+    const confirmPassword = prompt('Enter your password to clear this token expiry:');
+    if (!confirmPassword) return;
+    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}`, {method:'PATCH', body:JSON.stringify({expires_at:null, confirm_password:confirmPassword})}); loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
 }
 
 async function rotateAccessToken() {

@@ -580,6 +580,15 @@ async def update_access_token(
     """Update metadata, expiry, or scope mode for a specific API access token."""
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.tokens")
+    # Updating a token can weaken its security policy with a single
+    # stolen-session call: scope_mode="none" disables IP-scope
+    # enforcement and clear_expiry/expires_at makes the bearer secret
+    # live forever (or far longer). That trivially bypasses the
+    # fresh-password step-up the secret-minting create/rotate routes
+    # and unrevoke already require, so require the same fail-closed
+    # step-up before any write. The confirm_password value itself is
+    # never logged (see the changed_fields filter below).
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
@@ -608,7 +617,13 @@ async def update_access_token(
         "security.token.update",
         "access_token",
         int(token_id),
-        {"changed_fields": [k for k, v in body.model_dump().items() if v is not None]},
+        {
+            "changed_fields": [
+                k
+                for k, v in body.model_dump().items()
+                if v is not None and k != "confirm_password"
+            ]
+        },
     )
     log_admin_mutation(
         request,
