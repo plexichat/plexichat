@@ -6,7 +6,7 @@ Plexichat is a real-time messaging platform with a REST API and a WebSocket gate
 
 * **Python 3.14.8** for a source install (the version pinned in `docker/Dockerfile`).
 * **Docker 20.10+** and **Docker Compose 2.0+**, with roughly 4 GB RAM and 10 GB free disk, for the container path.
-* **Node 20+** only if you build the web client yourself (see [Static client](features/static-client.md)).
+* **Node 22** only if you build the web client yourself (see [Static client](features/static-client.md)); the client repo's `Dockerfile` and CI use the Node 22 line.
 
 A local source install starts with SQLite and Valkey disabled. The Compose stack uses PostgreSQL 18, Valkey 9.1.1 and RustFS (S3-compatible object storage). See [Requirements](deployment/requirements.md).
 

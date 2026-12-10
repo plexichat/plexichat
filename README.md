@@ -76,7 +76,7 @@ Plexichat loads configuration in this order (later sources override earlier ones
 
 If you set `PLEXICHAT_CONFIG` (or pass `--config`), it points directly to the
 file you want to use and takes precedence over every search location (see
-`docker/docker-compose.yml:311`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
+`src/server/config_loader.py:569`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
 override the data/config base directories. See [configuration](docs/configuration.md)
 for full precedence and migration details.
 
@@ -114,7 +114,7 @@ Set `tls.enabled: true` and provide `tls.cert_path` and `tls.key_path`, or let t
 
 ### OAuth 2.0 with PKCE
 
-Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:936`):
+Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:963`):
 
 1. Call `GET /api/v1/auth/oauth/{provider}/login?redirect_uri=...&code_challenge=...&code_challenge_method=S256`.
 2. You must include a `code_challenge` (43–128 characters, `A-Za-z0-9-._~`). Requests without it return `400`.
