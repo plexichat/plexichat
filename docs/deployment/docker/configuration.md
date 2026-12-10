@@ -75,7 +75,7 @@ generator).
 Set immutable release tags for both first-party images and start the stack:
 
 ```bash
-BACKEND_VERSION=1.0.0a242 CLIENT_VERSION=1.0.0a147 docker compose up -d
+BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147 docker compose up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. Compose uses `:?` so an

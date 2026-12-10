@@ -37,7 +37,7 @@ The Compose file fails fast if any required password is empty (`plexichat/docker
 From the `plexichat/` directory, set pinned release tags and run:
 
 ```bash
-export BACKEND_VERSION=1.0.0a242 CLIENT_VERSION=1.0.0a147
+export BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147
 docker compose up -d
 ```
 
@@ -84,7 +84,7 @@ plexichat-db-1      postgres:18-alpine                 Up 2 minutes (healthy)
 plexichat-valkey-1  valkey/valkey:9.1.1-alpine          Up 2 minutes (healthy)
 plexichat-rustfs-1  rustfs/rustfs:1.0.0             Up 2 minutes (healthy)
 plexichat-clamav-1  clamav/clamav:1.5.4                 Up 2 minutes (healthy)
-plexichat-backend-1 gitlab.plexichat.com/plexichat/plexichat/backend:1.0.0a242 Up 1 minute (healthy) 0.0.0.0:8000->8000/tcp, 0.0.0.0:30000-30100->30000-30100/udp
+plexichat-backend-1 gitlab.plexichat.com/plexichat/plexichat/backend:1.0.0a245 Up 1 minute (healthy) 0.0.0.0:8000->8000/tcp, 0.0.0.0:30000-30100->30000-30100/udp
 plexichat-client-1  gitlab.plexichat.com/plexichat/plexichat-client/nginx:1.0.0a147 Up 1 minute (healthy) 0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp
 ```
 
