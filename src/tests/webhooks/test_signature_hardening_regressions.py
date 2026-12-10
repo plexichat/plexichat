@@ -15,6 +15,7 @@ from src.core.webhooks.manager.signature import (
     WEBHOOK_REPLAY_WINDOW_SECONDS,
     _is_canonical_timestamp_header,
 )
+from src.tests._conftest.waiting import wait_until
 
 pytestmark = [pytest.mark.unit, pytest.mark.security]
 
@@ -166,7 +167,11 @@ class TestRotationVerificationSerialization:
             if "signing_key_public" in query and "SELECT" in query.upper():
                 # Widen the fetch -> verify window and hold the verifier here.
                 fetch_entered.set()
-                assert release_fetch.wait(timeout=10), "verify fetch never released"
+                wait_until(
+                    release_fetch.is_set,
+                    timeout=60,
+                    message="verify fetch never released",
+                )
             return row
 
         def watching_execute(self, query, *args, **kwargs):
@@ -197,7 +202,19 @@ class TestRotationVerificationSerialization:
 
         verifier = threading.Thread(target=verify_worker)
         verifier.start()
-        assert fetch_entered.wait(timeout=10), "verification never fetched the key"
+        # Wait for either observable outcome, not just the one we expect: on a
+        # loaded runner the thread can be slow to reach the fetch, and a
+        # verifier that returned early (a cache-tier error, a rejected header)
+        # would otherwise be reported as "never fetched" and hide its reason.
+        wait_until(
+            lambda: fetch_entered.is_set() or verify_finished.is_set(),
+            timeout=60,
+            message="verification neither reached the key fetch nor returned",
+        )
+        assert fetch_entered.is_set(), (
+            "verification returned before fetching the key: "
+            f"{result.get('verify_error') or result.get('verified')!r}"
+        )
 
         rotator = threading.Thread(target=rotate_worker)
         rotator.start()
@@ -208,8 +225,8 @@ class TestRotationVerificationSerialization:
         )
 
         release_fetch.set()
-        assert verify_finished.wait(timeout=10)
-        assert rotator.join(timeout=10) is None
+        wait_until(verify_finished.is_set, timeout=60, message="verify never finished")
+        assert rotator.join(timeout=60) is None
         assert rotation_finished.is_set()
         assert "verify_error" not in result, result
         assert "rotate_error" not in result, result
