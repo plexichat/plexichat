@@ -142,9 +142,7 @@ def test_corrupt_expiry_is_a_purged_miss_not_a_crash(monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr(
-        presence_mod, "cache_delete", lambda key: deleted.append(key)
-    )
+    monkeypatch.setattr(presence_mod, "cache_delete", lambda key: deleted.append(key))
     monkeypatch.setattr(presence_mod, "valkey_available", lambda: False)
     cleaned = []
     manager._cleanup_expired_custom_status = lambda uid: cleaned.append(uid)
@@ -174,9 +172,7 @@ def test_expired_plain_int_expiry_still_evicts(monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr(
-        presence_mod, "cache_delete", lambda key: deleted.append(key)
-    )
+    monkeypatch.setattr(presence_mod, "cache_delete", lambda key: deleted.append(key))
     monkeypatch.setattr(presence_mod, "valkey_available", lambda: False)
     manager._cleanup_expired_custom_status = lambda uid: None
     monkeypatch.setattr(manager, "_get_timestamp", lambda: 1700000000000, raising=False)

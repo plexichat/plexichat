@@ -274,9 +274,7 @@ class OTPMixin(SessionMixin, PasswordMixin):
         while len(backup_codes) < 10:
             _backup_code_attempts += 1
             if _backup_code_attempts > 1000:
-                return AdminLoginResult(
-                    success=False, error="OTP unavailable"
-                )
+                return AdminLoginResult(success=False, error="OTP unavailable")
             _candidate = secrets.token_hex(4).upper()
             if _candidate in _seen_backup_codes:
                 continue

@@ -440,13 +440,16 @@ class TestConfigLoading:
         conf = {"enabled": False}
         assert _load_config(conf) is conf
 
-    def test_load_from_global(self):
+    def test_load_from_global(self, monkeypatch):
         """Without a supplied config, the global config must be read."""
         from src.core.artifacts.capabilities import _load_config
         from utils.config import _config_instance as _config_for_test
 
         loader = cast(Any, _config_for_test)
-
+        # ``get()`` re-reads the source document when the shared config epoch
+        # moved, which another file's reload can do at any point in a worker.
+        # Pin the snapshot so the injected section cannot be dropped mid-test.
+        monkeypatch.setattr(loader, "_maybe_refresh", lambda: None)
         loader.config["artifacts"] = {"enabled": False}
         loader._invalidate_cache()
         try:

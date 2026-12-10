@@ -130,9 +130,7 @@ class TURNCredentialGenerator:
         # credential is attacker-controlled, so a non-ASCII value must fail
         # closed (False) instead of escaping as a crash.
         expected = self._generate_credential(username)
-        return hmac.compare_digest(
-            credential.encode("utf-8"), expected.encode("utf-8")
-        )
+        return hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8"))
 
 
 class ICEServerBuilder:

@@ -9,7 +9,28 @@ Valkey until its TTL expires. A sibling worker starting right after this one
 exited then cannot claim the id it just released.
 """
 
+import pytest
+
 import src.core.database.valkey_node_id as vni
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_leases():
+    """Account only for the leases this test makes.
+
+    ``_live_leases`` is process-wide: any earlier test that boots the startup
+    coordination path registers a lease that outlives it, which used to make
+    ``release_all()`` report that tenant as one of this test's two releases.
+    """
+    with vni._refresh_lock:
+        saved = dict(vni._live_leases)
+        vni._live_leases.clear()
+    try:
+        yield
+    finally:
+        with vni._refresh_lock:
+            vni._live_leases.clear()
+            vni._live_leases.update(saved)
 
 
 class _LeaseClient:

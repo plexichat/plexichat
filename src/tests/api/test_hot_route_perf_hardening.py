@@ -410,9 +410,7 @@ def test_icon_payload_cache_carries_file_meta_ttl_bound():
 
 
 @pytest.mark.asyncio
-async def test_peer_icon_replace_observed_within_one_ttl(
-    test_client, db, monkeypatch
-):
+async def test_peer_icon_replace_observed_within_one_ttl(test_client, db, monkeypatch):
     """A peer node's icon replace must not be masked forever by this
     process-local payload cache: within the TTL the warm hit still serves
     the old bytes (the accepted one-window bound), past it the icon is

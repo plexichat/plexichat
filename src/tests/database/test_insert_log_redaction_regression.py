@@ -52,9 +52,10 @@ def test_insert_debug_log_redacts_sensitive_column_values():
         }
     )
 
-    with _debug_enabled(), patch(
-        "src.core.database.builder.insert.logger.debug"
-    ) as debug:
+    with (
+        _debug_enabled(),
+        patch("src.core.database.builder.insert.logger.debug") as debug,
+    ):
         query.execute()
 
     conn.commit.assert_called_once()
@@ -71,9 +72,10 @@ def test_insert_debug_log_redacts_email_in_otherwise_safe_column():
     """Email masking is key-independent and must apply to every column."""
     conn, query = _make_insert({"notes": "contact me at victim@example.com please"})
 
-    with _debug_enabled(), patch(
-        "src.core.database.builder.insert.logger.debug"
-    ) as debug:
+    with (
+        _debug_enabled(),
+        patch("src.core.database.builder.insert.logger.debug") as debug,
+    ):
         query.execute()
 
     logged = "\n".join(str(call) for call in debug.call_args_list)

@@ -163,7 +163,9 @@ async def test_disconnect_with_other_live_sockets_keeps_voice(monkeypatch):
     assert [user_id for user_id, _ in offline] == [11]
 
 
-def _install_fake_voice(monkeypatch, *, state, on_disconnect=None, disconnect_error=None):
+def _install_fake_voice(
+    monkeypatch, *, state, on_disconnect=None, disconnect_error=None
+):
     """Patch the voice manager/signaling seams _cleanup_voice_connection uses."""
     import src.core.voice as voice_module
 
@@ -221,6 +223,7 @@ async def test_cleanup_skips_leave_when_rejoin_raced_teardown(monkeypatch):
     The snapshot (channel + joined_at) taken before signaling teardown
     no longer matches the live row, so the cleanup leaves it alone.
     """
+
     def _rejoin(holder):
         holder["state"] = SimpleNamespace(channel_id=99, joined_at=222)
 
@@ -272,9 +275,7 @@ def _install_leave_dispatch_recorder(monkeypatch):
     async def _record_dispatch(self, **kwargs):
         dispatched.append(kwargs)
 
-    monkeypatch.setattr(
-        VoiceHandler, "_dispatch_voice_state_update", _record_dispatch
-    )
+    monkeypatch.setattr(VoiceHandler, "_dispatch_voice_state_update", _record_dispatch)
     monkeypatch.setattr(
         gateway_mod, "_get_modules", lambda: (None, None, None, None, object())
     )
@@ -311,6 +312,7 @@ async def test_last_socket_cleanup_dispatches_voice_leave(monkeypatch):
 @pytest.mark.asyncio
 async def test_cleanup_skips_leave_dispatch_when_rejoin_raced(monkeypatch):
     """A raced rejoin kept its membership; no leave frame may claim it left."""
+
     def _rejoin(holder):
         holder["state"] = SimpleNamespace(channel_id=99, joined_at=222)
 

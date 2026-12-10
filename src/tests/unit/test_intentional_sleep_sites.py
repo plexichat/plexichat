@@ -254,6 +254,15 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         "yield to the loop in the async drain helper, and once so a wrongly "
         "scheduled refresh would run before asserting none did",
     ),
+    "database/test_cache_cross_worker_swr_fencing.py": (
+        1,
+        "yield to the loop after the gather so refreshes scheduled during it "
+        "get a turn before the fencing assertion",
+    ),
+    "database/test_pool_close_no_resurrection.py": (
+        1,
+        "poll the pool's wait-queue depth in 10 ms ticks until the waiter is queued",
+    ),
     "database/test_cache_single_flight_swr.py": (
         3,
         "yield to the loop in the async drain helper; serialized cold-loader "

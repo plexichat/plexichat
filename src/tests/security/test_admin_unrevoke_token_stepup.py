@@ -52,9 +52,7 @@ def _call_unrevoke(body):
         patch.object(routes, "require_admin_permission", return_value=ADMIN_ID),
         patch.object(routes, "log_admin_mutation"),
         patch("src.utils.system_alerts.record_system_alert"),
-        patch(
-            "src.core.auth.unrevoke_api_access_token", return_value=True
-        ) as unrevoke,
+        patch("src.core.auth.unrevoke_api_access_token", return_value=True) as unrevoke,
     ):
         try:
             response = asyncio.run(

@@ -72,9 +72,7 @@ class _SharedProxyDB:
     def fetch_all(self, sql, params=()):
         assert "expires_at <" in sql
         (now,) = params
-        return [
-            dict(row) for row in self.rows.values() if row["expires_at"] < now
-        ]
+        return [dict(row) for row in self.rows.values() if row["expires_at"] < now]
 
     def fetch_one(self, sql, params=()):
         path, now = params

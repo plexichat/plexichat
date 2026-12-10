@@ -154,9 +154,7 @@ def test_ipv6_distinct_slash64_prefixes_and_ipv4_hosts_stay_distinct():
     assert normalise_ip_address("2001:db8:85a3::1") != normalise_ip_address(
         "2001:db8:85a4::1"
     )
-    assert normalise_ip_address("198.51.100.7") != normalise_ip_address(
-        "198.51.100.8"
-    )
+    assert normalise_ip_address("198.51.100.7") != normalise_ip_address("198.51.100.8")
     # The string-keyed limiter principal folds the same way.
     from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 

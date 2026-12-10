@@ -227,9 +227,7 @@ def is_self_test_request(request: Any) -> bool:
     # so a crafted non-ASCII internal-secret header would escape as a 500
     # instead of failing closed (not a self-test request). The static-client
     # twin of this check already fails closed on that error.
-    return hmac.compare_digest(
-        provided.encode("utf-8"), secret.encode("utf-8")
-    )
+    return hmac.compare_digest(provided.encode("utf-8"), secret.encode("utf-8"))
 
 
 def get_database() -> Optional[Any]:

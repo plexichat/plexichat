@@ -320,7 +320,7 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "src/core/plexijoin/manager.py",
         "test_connection",
         "pinned",
-        ("resolve_remote_target", "_pinned_target", "httpx.AsyncClient", "client.get"),
+        ("resolve_remote_target", "_pinned_target", "_get_http_client", "client.get"),
         "Stored remote_url is SSRF-validated and the request is pinned to the "
         "approved IP before the httpx GET.",
     ),
@@ -329,7 +329,7 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "src/core/plexijoin/manager.py",
         "_post_signed",
         "pinned",
-        ("resolve_remote_target", "_pinned_target", "httpx.AsyncClient", "client.post"),
+        ("resolve_remote_target", "_pinned_target", "_get_http_client", "client.post"),
         "Signed federation POST uses the same resolve + pin seam as the health "
         "check, so a rebinding peer cannot redirect delivery internally.",
     ),

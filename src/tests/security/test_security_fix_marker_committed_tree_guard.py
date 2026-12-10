@@ -453,6 +453,7 @@ _N757_LIVE_GATE_DEF = (
     "        event: Optional[Event] = None,\n"
     "        channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,\n"
     "        presence_blocked: Any = _PRESENCE_BLOCK_UNSET,\n"
+    "        blocked_map: Any = _BLOCKED_MAP_UNSET,\n"
     "    ) -> bool:\n"
     '        """Authoritative per-dispatch re-check for a LIVE connection.'
 )
@@ -465,6 +466,7 @@ _N757_LIVE_GATE_FANOUT_CALL = (
     "                event=event,\n"
     "                channel_exists_verdict=fanout_channel_exists,\n"
     "                presence_blocked=presence_blocked,\n"
+    "                blocked_map=fanout_blocked,\n"
     "            ):\n"
     "                logger.debug(\n"
     '                    f"Dropping live {event.event_type.value} for connection "\n'
@@ -2908,6 +2910,10 @@ PRIVATE_INDEX_NON_SECURITY_SHAS: frozenset[str] = frozenset(
         "6a6f8297",
         "47b03e2a",  # empty/docs-only, no security behavior
         "e7562b9b",  # empty/docs-only, no security behavior
+        # Tests only: makes the API-token cache and SEC-201 rotation-race
+        # fixtures deterministic (no src/ file touched), so there is no
+        # behaviour to pin.
+        "4eefc599",
     }
 )
 

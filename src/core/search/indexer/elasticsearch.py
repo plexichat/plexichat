@@ -396,6 +396,7 @@ class ElasticsearchIndexer(BaseIndexer):
         if self._http_client is not None:
             result = self._http_client.request("POST", "/_bulk", bulk_body)
             return result if isinstance(result, dict) else {}
+        result: Any = {}
         url = self._validate_http_url(f"{self._hosts[0]}/_bulk")
         with pinned_urlopen(
             url,
@@ -418,19 +419,23 @@ class ElasticsearchIndexer(BaseIndexer):
         those ids per-message so a partial failure cannot silently leave
         stale documents indexed.
         """
-        ids = [str(mid) for mid in dict.fromkeys(message_ids or []) if mid is not None]
+        ids = [int(mid) for mid in dict.fromkeys(message_ids or []) if mid is not None]
         if not ids:
             return 0
         chunk_size = self._batch_chunk_size()
         removed = 0
         for start in range(0, len(ids), chunk_size):
             chunk = ids[start : start + chunk_size]
-            failed: List[str] = []
+            failed: List[int] = []
             try:
-                result = self._bulk_delete_chunk(chunk)
+                result = self._bulk_delete_chunk([str(mid) for mid in chunk])
                 if result.get("errors"):
+                    # The bulk ids are this chunk's ids, stringified; turn the
+                    # reported failures back into the ids the per-message
+                    # fallback takes. A non-numeric id raises here and the
+                    # whole chunk retries per-message instead.
                     failed = [
-                        str(item.get("delete", {}).get("_id"))
+                        int(item.get("delete", {}).get("_id"))
                         for item in result.get("items", [])
                         if "error" in item.get("delete", {})
                     ]

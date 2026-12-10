@@ -929,9 +929,7 @@ class PresenceHandler:
         # skips the audience/block resolution, the start_typing hop and
         # the dispatch entirely. The claiming frame always runs the full
         # live-authorized path below.
-        if not self._typing_dispatch_coalescer.claim(
-            connection.user_id, channel_id
-        ):
+        if not self._typing_dispatch_coalescer.claim(connection.user_id, channel_id):
             return None, None, None
 
         # A claiming start re-arms the indicator recipients just had
@@ -1054,9 +1052,7 @@ class PresenceHandler:
         # SREM + DB DELETE), the audience/block resolution and the
         # dispatch entirely. The claiming stop always runs the full
         # path below; a claiming start forgets this claim (above).
-        if not self._typing_stop_coalescer.claim(
-            connection.user_id, channel_id
-        ):
+        if not self._typing_stop_coalescer.claim(connection.user_id, channel_id):
             return None, None, None
 
         # Clear typing in presence module

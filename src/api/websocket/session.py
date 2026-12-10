@@ -2217,9 +2217,7 @@ class SessionManager:
             if session.auth_session_id is None:
                 # Heal a legacy/bot-era unbound session to the presenter's
                 # verified binding; persisted below with the snapshot.
-                session.auth_session_id = getattr(
-                    connection, "auth_session_id", None
-                )
+                session.auth_session_id = getattr(connection, "auth_session_id", None)
             # The client may have received fewer events than this worker has
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.

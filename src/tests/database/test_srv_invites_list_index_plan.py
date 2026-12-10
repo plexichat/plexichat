@@ -71,10 +71,7 @@ CODE_PARAMS = ("code7",)
 
 
 def _load_migration():
-    path = (
-        Path(pkg.__file__).parent
-        / "036_srv_invites_server_revoked_created_index.py"
-    )
+    path = Path(pkg.__file__).parent / "036_srv_invites_server_revoked_created_index.py"
     spec = importlib.util.spec_from_file_location(
         "migration_036_srv_invites_server_revoked_created_index", path
     )
@@ -235,9 +232,7 @@ class TestSrvInvitesListIndex:
         assert "sqlite_autoindex_srv_invites_1" in plan, (
             f"expected the unique code index:\n{plan}"
         )
-        assert INDEX_NAME not in plan, (
-            f"new index stole the code lookup:\n{plan}"
-        )
+        assert INDEX_NAME not in plan, f"new index stole the code lookup:\n{plan}"
 
     @pytest.mark.parametrize(
         "query,params",

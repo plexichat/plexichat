@@ -161,7 +161,10 @@ async def test_microsoft_without_valid_id_never_reaches_oauth_login(id_value):
     oidc_info = {"email": EMAIL, "email_verified": True}
     with pytest.raises(HTTPException) as exc:
         await _run_callback(
-            "microsoft", _microsoft_userinfo(id_value), auth, extra_responses=[oidc_info]
+            "microsoft",
+            _microsoft_userinfo(id_value),
+            auth,
+            extra_responses=[oidc_info],
         )
     assert exc.value.status_code == 401
     assert "Could not identify user" in str(exc.value.detail)
@@ -220,7 +223,10 @@ async def test_microsoft_with_valid_id_reaches_oauth_login(id_value):
     oidc_info = {"email": EMAIL, "email_verified": True}
     with pytest.raises(HTTPException) as exc:
         await _run_callback(
-            "microsoft", _microsoft_userinfo(id_value), auth, extra_responses=[oidc_info]
+            "microsoft",
+            _microsoft_userinfo(id_value),
+            auth,
+            extra_responses=[oidc_info],
         )
     assert exc.value.status_code == 401
     assert auth.oauth_login.call_count == 1

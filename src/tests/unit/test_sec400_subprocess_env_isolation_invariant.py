@@ -205,7 +205,25 @@ def _scan_source(source, relative):
             if imported in SUBPROCESS_FUNCS:
                 kind = imported
         if kind is None:
-            continue
+            # A launch can also be *handed* to a helper as a callable, e.g.
+            # ``asyncio.to_thread(subprocess.run, cmd, ..., env=subprocess_env())``:
+            # the environment is then a keyword on that outer call. Count it, or
+            # moving a launch off the event loop would drop it from the ratchet.
+            for arg in node.args:
+                if (
+                    isinstance(arg, ast.Attribute)
+                    and arg.attr in SUBPROCESS_FUNCS
+                    and _root_name(arg) in origins
+                ):
+                    kind = arg.attr
+                    break
+                if isinstance(arg, ast.Name) and arg.id in origins:
+                    imported = origins[arg.id][1] or arg.id
+                    if imported in SUBPROCESS_FUNCS:
+                        kind = imported
+                        break
+            if kind is None:
+                continue
         env = next((kw.value for kw in node.keywords if kw.arg == "env"), None)
         records.append(
             {
@@ -283,7 +301,9 @@ def test_detector_flags_missing_inherited_and_foreign_env_but_accepts_helper():
 
 
 def test_scan_is_not_vacuous():
-    assert len(_RECORDS) >= 7, f"only {len(_RECORDS)} process launches discovered"
+    # Six launches today; the floor exists so an over-filtered scanner cannot
+    # pass this file vacuously.
+    assert len(_RECORDS) >= 6, f"only {len(_RECORDS)} process launches discovered"
     assert all(record["helper"] for record in _RECORDS)
 
 

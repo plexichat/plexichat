@@ -67,9 +67,7 @@ def _challenge(auth_manager, username):
     return result.challenge_token
 
 
-def test_complete_2fa_burns_every_copy_of_a_duplicated_backup_code(
-    auth_manager, db
-):
+def test_complete_2fa_burns_every_copy_of_a_duplicated_backup_code(auth_manager, db):
     username = "sec_dup_backup_replay"
     user = _make_user(auth_manager, username)
     mgr = auth_manager._get_manager()

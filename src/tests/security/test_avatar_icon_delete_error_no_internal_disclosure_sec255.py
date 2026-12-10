@@ -27,6 +27,7 @@ from fastapi import HTTPException
 
 _ROOT = Path(__file__).resolve().parents[3]
 
+_STUBBED: list[str] = []
 for _name, _path in (
     ("src", _ROOT / "src"),
     ("src.api", _ROOT / "src" / "api"),
@@ -38,9 +39,22 @@ for _name, _path in (
         _mod = types.ModuleType(_name)
         _mod.__path__ = [str(_path)]
         sys.modules[_name] = _mod
+        _STUBBED.append(_name)
 
 avatar_routes = importlib.import_module("src.api.routes.avatars.routes")
 api = sys.modules["src.api"]
+
+# Pytest imports every collected module before any test runs, so the stubs above
+# (and the routes module imported through them) would otherwise shadow the real
+# packages for every later test in this worker: ``from .avatars import router``
+# then fails with "cannot import name 'router' ... (unknown location)" in the
+# shared ``test_client`` fixture. Drop the stub packages only: the real
+# ``...avatars.routes`` module object imported through them stays cached so the
+# app and every later test keep patching the same object (a second import would
+# leave a handler bound to the first copy).
+for _name in reversed(_STUBBED):
+    sys.modules.pop(_name, None)
+_STUBBED.clear()
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 

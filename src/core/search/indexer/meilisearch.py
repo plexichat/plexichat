@@ -362,7 +362,7 @@ class MeilisearchIndexer(BaseIndexer):
         pieces. A failed chunk retries per-message so a partial failure
         cannot leave stale documents indexed.
         """
-        ids = [str(mid) for mid in dict.fromkeys(message_ids or []) if mid is not None]
+        ids = [int(mid) for mid in dict.fromkeys(message_ids or []) if mid is not None]
         if not ids:
             return 0
         chunk_size = self._batch_chunk_size()
@@ -373,7 +373,7 @@ class MeilisearchIndexer(BaseIndexer):
                 self._request(
                     "DELETE",
                     f"/indexes/{self._message_index}/documents/delete-batch",
-                    chunk,
+                    [str(mid) for mid in chunk],
                 )
                 removed += len(chunk)
             except Exception as e:

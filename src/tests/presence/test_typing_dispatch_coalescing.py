@@ -140,9 +140,7 @@ def test_typing_stop_releases_the_claim(monkeypatch):
 
     _start(handler, USER, CHANNEL)
     _start(handler, USER, CHANNEL)  # suppressed inside the window
-    asyncio.run(
-        handler.handle_typing_stop(_conn(USER), {"channel_id": str(CHANNEL)})
-    )
+    asyncio.run(handler.handle_typing_stop(_conn(USER), {"channel_id": str(CHANNEL)}))
     _start(handler, USER, CHANNEL)  # stop cleared the claim: dispatch again
 
     kinds = [t for t, _d, _ids in dispatched]

@@ -542,9 +542,7 @@ class TestResumeAuthSessionBinding:
     ):
         """Direct ``resume_session`` callers get the same binding check."""
         connection.auth_session_id = 111
-        session = session_manager.create_session(
-            connection, user_id=12345, intents=513
-        )
+        session = session_manager.create_session(connection, user_id=12345, intents=513)
         assert session.auth_session_id == 111
 
         intruder = Connection(

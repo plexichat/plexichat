@@ -388,7 +388,9 @@ async def test_async_release_failure_does_not_break_cached_result(monkeypatch):
     _wire(monkeypatch, backend)
     calls = []
 
-    @decorators.cached(ttl=60, prefix="cwfence_async_rel_fail", cross_worker_flight=True)
+    @decorators.cached(
+        ttl=60, prefix="cwfence_async_rel_fail", cross_worker_flight=True
+    )
     async def load(key):
         calls.append(key)
         return {"v": 1, "key": key}

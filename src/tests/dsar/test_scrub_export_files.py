@@ -68,9 +68,7 @@ def _set_export_root(monkeypatch, root):
         "media": {"storage_backend": "local"},
         "dsar": {"local_path": str(root)},
     }
-    monkeypatch.setattr(
-        config, "get", lambda key, default=None: cfg.get(key, default)
-    )
+    monkeypatch.setattr(config, "get", lambda key, default=None: cfg.get(key, default))
 
 
 class RecordingBackend:

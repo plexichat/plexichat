@@ -41,9 +41,7 @@ def canonical_rate_limit_ip(ip_address: Optional[str]) -> str:
         # shared sentinel so every such source shares one bounded bucket.
         return UNKNOWN_IP_PRINCIPAL
     if isinstance(parsed, ipaddress.IPv6Address) and not parsed.ipv4_mapped:
-        return str(
-            ipaddress.IPv6Address(int(parsed) & (((1 << 64) - 1) << 64))
-        )
+        return str(ipaddress.IPv6Address(int(parsed) & (((1 << 64) - 1) << 64)))
     return canonical
 
 

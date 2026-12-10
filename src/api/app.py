@@ -3,6 +3,7 @@ FastAPI application factory - Creates and configures the API application.
 """
 
 import sys
+from typing import cast
 
 from fastapi import FastAPI, Request, HTTPException, Response
 from fastapi.openapi.docs import get_swagger_ui_oauth2_redirect_html
@@ -726,9 +727,10 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             if scope["type"] != "http" or scope.get("method") != "OPTIONS":
                 await self.app(scope, receive, send)
                 return
+            header_pairs = cast("list[tuple[bytes, bytes]]", scope.get("headers") or [])
             names = {
                 name.lower()
-                for name, _value in scope.get("headers", ()) or ()
+                for name, _value in header_pairs
                 if isinstance(name, (bytes, bytearray))
             }
             if b"origin" not in names or b"access-control-request-method" not in names:

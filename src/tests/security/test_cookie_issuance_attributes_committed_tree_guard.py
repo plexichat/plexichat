@@ -191,15 +191,19 @@ def test_session_cookie_issuance_carries_all_attributes(commit_sha: str) -> None
     )
     kwargs = _kwargs(call)
     _assert_secure_issue_kwargs(kwargs)
-    assert _is_value(kwargs["key"], "plexichat_token") or (
-        isinstance(kwargs["key"], ast.Name)
-        and kwargs["key"].id == "SESSION_COOKIE_NAME"
-    ) or (
-        isinstance(kwargs["key"], ast.Call)
-        and isinstance(kwargs["key"].func, ast.Name)
-        and kwargs["key"].func.id == "session_cookie_name"
-        and not kwargs["key"].args
-        and not kwargs["key"].keywords
+    assert (
+        _is_value(kwargs["key"], "plexichat_token")
+        or (
+            isinstance(kwargs["key"], ast.Name)
+            and kwargs["key"].id == "SESSION_COOKIE_NAME"
+        )
+        or (
+            isinstance(kwargs["key"], ast.Call)
+            and isinstance(kwargs["key"].func, ast.Name)
+            and kwargs["key"].func.id == "session_cookie_name"
+            and not kwargs["key"].args
+            and not kwargs["key"].keywords
+        )
     ), "the credential cookie name must come from the session cookie helper"
     assert _is_value(kwargs["path"], "/"), "session cookie must be scoped to /"
     # Max-Age must be present: a session cookie without an explicit lifetime
@@ -226,8 +230,7 @@ def test_session_cookie_wire_name_is_host_prefixed_when_secure(
         for node in ast.walk(tree)
         if isinstance(node, ast.Assign)
         and any(
-            isinstance(target, ast.Name)
-            and target.id == "SESSION_COOKIE_HOST_PREFIX"
+            isinstance(target, ast.Name) and target.id == "SESSION_COOKIE_HOST_PREFIX"
             for target in node.targets
         )
     ]
@@ -236,9 +239,9 @@ def test_session_cookie_wire_name_is_host_prefixed_when_secure(
         "the host prefix must be the browser-enforced __Host- value"
     )
 
-    helper_source = ast.get_source_segment(
-        source, _function(tree, "session_cookie_name")
-    ) or ""
+    helper_source = (
+        ast.get_source_segment(source, _function(tree, "session_cookie_name")) or ""
+    )
     assert "if session_cookie_secure():" in helper_source, (
         "__Host- is illegal without Secure; the prefix must follow the flag"
     )
@@ -247,9 +250,12 @@ def test_session_cookie_wire_name_is_host_prefixed_when_secure(
 
     # Reads must prefer the host-locked name over a Domain-scoped legacy one,
     # and both variants must be cleared on logout.
-    read_source = ast.get_source_segment(
-        source, _function(tree, "get_session_token_from_cookies")
-    ) or ""
+    read_source = (
+        ast.get_source_segment(
+            source, _function(tree, "get_session_token_from_cookies")
+        )
+        or ""
+    )
     assert "session_cookie_names()" in read_source
     clear_calls = [
         call

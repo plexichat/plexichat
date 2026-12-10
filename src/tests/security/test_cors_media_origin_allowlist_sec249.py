@@ -9,15 +9,20 @@ from __future__ import annotations
 import pathlib
 import sys
 import types
+from unittest.mock import patch
 
 _REPO = pathlib.Path(__file__).resolve().parents[3]
 _pkg = sys.modules.get("src.api")
 if _pkg is None or not getattr(_pkg, "__path__", None):
     _pkg = types.ModuleType("src.api")
     _pkg.__path__ = [str(_REPO / "src" / "api")]
-    sys.modules["src.api"] = _pkg
 
-from src.api import media_serving  # noqa: E402
+# Pytest imports every collected module before any test runs, so a stub left
+# behind would shadow the real package for the rest of the worker and every
+# later app build would fail to import its routes. ``patch.dict`` restores the
+# mapping (including anything imported through the stub) when the import ends.
+with patch.dict(sys.modules, {"src.api": _pkg}):
+    from src.api import media_serving  # noqa: E402
 
 
 def test_attacker_origin_never_gets_credentialed_cors():

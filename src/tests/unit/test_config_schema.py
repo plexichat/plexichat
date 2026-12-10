@@ -40,6 +40,10 @@ def test_validate_allowed_extra_suppresses_unknown():
     assert result.unknown == []
 
 
-def test_is_production_from_document():
+def test_is_production_from_document(monkeypatch):
+    # ``is_production`` reports False inside CI by design, and the test job sets
+    # CI/GITLAB_CI; clear them so the document itself is what gets parsed.
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITLAB_CI", raising=False)
     assert is_production({"application": {"environment": "production"}}) is True
     assert is_production({"application": {"environment": "development"}}) is False

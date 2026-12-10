@@ -82,7 +82,9 @@ _UNCAPPED_COUNT_BY_INVITER = (
 
 
 def _load_migration():
-    paths = sorted(Path(pkg.__file__).parent.glob("037_srv_invites_live_count_indexes.py"))
+    paths = sorted(
+        Path(pkg.__file__).parent.glob("037_srv_invites_live_count_indexes.py")
+    )
     assert len(paths) == 1, f"expected exactly one 037 count migration, got {paths}"
     spec = importlib.util.spec_from_file_location(paths[0].stem, paths[0])
     assert spec is not None and spec.loader is not None
@@ -130,7 +132,9 @@ def indexed_db():
 
 
 def _plan(conn, query, params):
-    return "\n".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params))
+    return "\n".join(
+        row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params)
+    )
 
 
 def _seed(conn):
@@ -166,7 +170,10 @@ class TestSrvInvitesLiveCountIndexes:
         migration = _load_migration()
         covered = {(name, table, cols) for name, table, cols in migration.INDEXES}
         assert len(covered) == len(migration.INDEXES)
-        assert {name for name, _t, _c in migration.INDEXES} == {INVITER_INDEX, SERVER_INDEX}
+        assert {name for name, _t, _c in migration.INDEXES} == {
+            INVITER_INDEX,
+            SERVER_INDEX,
+        }
         for name, table, columns in migration.INDEXES:
             require_identifier(name, "index name")
             require_identifier(table, "table name")
@@ -186,7 +193,9 @@ class TestSrvInvitesLiveCountIndexes:
 
     def test_down_drops_only_migration_indexes(self, indexed_db):
         _load_migration().down(_Db(indexed_db))
-        remaining = {row[1] for row in indexed_db.execute("PRAGMA index_list('srv_invites')")}
+        remaining = {
+            row[1] for row in indexed_db.execute("PRAGMA index_list('srv_invites')")
+        }
         assert INVITER_INDEX not in remaining
         assert SERVER_INDEX not in remaining
         assert "idx_srv_invites_server_revoked_created" in remaining
@@ -197,7 +206,9 @@ class TestSrvInvitesLiveCountIndexes:
         _seed(indexed_db)
         plan = _plan(indexed_db, query, params)
         assert f"USING COVERING INDEX {index}" in plan, f"plan:\n{plan}"
-        assert "SCAN srv_invites" not in plan, f"count regressed to a full scan:\n{plan}"
+        assert "SCAN srv_invites" not in plan, (
+            f"count regressed to a full scan:\n{plan}"
+        )
 
     @pytest.mark.parametrize("query,params,index", COUNT_CASES)
     def test_baseline_plan_lacks_covering_index(self, query, params, index):
@@ -216,22 +227,22 @@ class TestSrvInvitesLiveCountIndexes:
         baseline = _make_db(with_indexes=False)
         indexed = _make_db(with_indexes=True)
         try:
-            _seed(baseline); _seed(indexed)
+            _seed(baseline)
+            _seed(indexed)
             before = baseline.execute(query, params).fetchone()[0]
             after = indexed.execute(query, params).fetchone()[0]
             assert before == after
             assert before > 0, "parity check needs live rows to be meaningful"
         finally:
-            baseline.close(); indexed.close()
+            baseline.close()
+            indexed.close()
 
     def test_capped_count_threshold_matches_uncapped(self, indexed_db):
         # The segmented count saturates per segment at the cap, so at any
         # real cap its ``>= cap`` verdict must match the uncapped oracle's,
         # and below the cap it must still return the exact count.
         _seed(indexed_db)
-        exact = indexed_db.execute(
-            _UNCAPPED_COUNT_BY_INVITER, (7, NOW)
-        ).fetchone()[0]
+        exact = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
         assert exact > 10, "threshold check needs live rows to be meaningful"
         for cap in (1, 3, 10, exact, exact + 1, _UNCAPPED):
             capped = indexed_db.execute(
@@ -253,6 +264,8 @@ class TestSrvInvitesLiveCountIndexes:
                 conn.execute(statement)
             _seed(conn)
             plan = _plan(conn, query, params)
-            assert f"USING COVERING INDEX {index}" in plan, f"fresh-install plan:\n{plan}"
+            assert f"USING COVERING INDEX {index}" in plan, (
+                f"fresh-install plan:\n{plan}"
+            )
         finally:
             conn.close()

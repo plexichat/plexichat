@@ -336,8 +336,7 @@ class ParticipantService(BaseService):
         # the private-thread audience gate below on every call, live.
         try:
             _conv = self._repo._fetch_one(
-                "SELECT deleted, conversation_type FROM msg_conversations "
-                "WHERE id = ?",
+                "SELECT deleted, conversation_type FROM msg_conversations WHERE id = ?",
                 (conversation_id,),
             )
         except Exception:

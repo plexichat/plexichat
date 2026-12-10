@@ -32,7 +32,11 @@ def _secure(monkeypatch, enabled: bool) -> None:
 
 
 def _set_cookie_headers(response: Response) -> list[str]:
-    return [value.decode("latin-1") for key, value in response.raw_headers if key == b"set-cookie"]
+    return [
+        value.decode("latin-1")
+        for key, value in response.raw_headers
+        if key == b"set-cookie"
+    ]
 
 
 def test_wire_name_uses_host_prefix_only_when_secure(monkeypatch):
@@ -94,12 +98,16 @@ def test_read_prefers_host_locked_cookie_over_legacy():
 
 
 def test_read_falls_back_to_legacy_cookie():
-    assert cookie_mod.get_session_token_from_cookies({LEGACY: "old-session"}) == "old-session"
+    assert (
+        cookie_mod.get_session_token_from_cookies({LEGACY: "old-session"})
+        == "old-session"
+    )
 
 
 def test_read_ignores_empty_and_non_string_values():
     assert (
-        cookie_mod.get_session_token_from_cookies({HOST_PREFIXED: "", LEGACY: "x"}) == "x"
+        cookie_mod.get_session_token_from_cookies({HOST_PREFIXED: "", LEGACY: "x"})
+        == "x"
     )
     assert cookie_mod.get_session_token_from_cookies({HOST_PREFIXED: 123}) is None
     assert cookie_mod.get_session_token_from_cookies(None) is None

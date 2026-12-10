@@ -131,10 +131,10 @@ class _Harness(TwoFactorMixin):
 def _patches():
     return [
         patch.object(totp_module, "generate_totp_secret", return_value="NEWSECRET"),
-        patch.object(totp_module, "generate_backup_codes", return_value=list(_NEW_CODES)),
         patch.object(
-            totp_module, "encrypt_totp_secret", return_value=_NEW_SECRET
+            totp_module, "generate_backup_codes", return_value=list(_NEW_CODES)
         ),
+        patch.object(totp_module, "encrypt_totp_secret", return_value=_NEW_SECRET),
         patch.object(totp_module, "generate_totp_uri", return_value="otpauth://x"),
     ]
 

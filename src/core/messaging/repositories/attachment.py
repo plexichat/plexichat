@@ -286,9 +286,7 @@ class AttachmentRepository(BaseRepository[Attachment]):
             if self._db.table_exists("media_file_deletion_tombstones"):
                 tombstones = self._db.fetch_all(
                     "SELECT media_file_id FROM media_file_deletion_tombstones "
-                    "WHERE ? LIKE '%' || "
-                    + _LIKE_ESCAPED_FILENAME
-                    + " ESCAPE '\\'",
+                    "WHERE ? LIKE '%' || " + _LIKE_ESCAPED_FILENAME + " ESCAPE '\\'",
                     (candidate_url,),
                 )
                 candidates.extend(int(row["media_file_id"]) for row in tombstones)

@@ -98,9 +98,7 @@ class _WindowDB:
         ok = previous is None or previous != code
         if "otp_last_used_at IS NULL OR otp_last_used_at <=" in sql:
             floor = (
-                params[-2]
-                if "COALESCE(totp_secret_encrypted" in sql
-                else params[-1]
+                params[-2] if "COALESCE(totp_secret_encrypted" in sql else params[-1]
             )
             ok = ok and (last_at is None or last_at <= floor)
         if "COALESCE(totp_secret_encrypted" in sql:

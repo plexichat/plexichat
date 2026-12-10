@@ -202,9 +202,7 @@ def test_http_to_https_upgrade_redirect_is_still_followed(monkeypatch, tmp_path)
 
     target = tmp_path / "dist.zip"
     with target.open("wb") as out:
-        written = _download_to_stream(
-            "http://cdn.example.com/dist.zip", out, timeout=5
-        )
+        written = _download_to_stream("http://cdn.example.com/dist.zip", out, timeout=5)
 
     assert written == len(b"payload")
     assert [c["url"] for c in pinned_calls] == [

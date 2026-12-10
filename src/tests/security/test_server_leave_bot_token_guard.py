@@ -89,9 +89,7 @@ def test_user_token_still_leaves(monkeypatch):
     servers.leave_server.return_value = None
     monkeypatch.setattr(api, "get_servers", lambda: servers)
     monkeypatch.setattr(misc_routes, "invalidate_user_servers", lambda uid: None)
-    monkeypatch.setattr(
-        misc_routes, "_invalidate_member_access_caches", lambda: None
-    )
+    monkeypatch.setattr(misc_routes, "_invalidate_member_access_caches", lambda: None)
 
     result = _call_leave(_USER)
 

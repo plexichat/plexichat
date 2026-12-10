@@ -96,9 +96,7 @@ def no_backend_lookup(monkeypatch):
     return _unexpected
 
 
-@pytest.mark.parametrize(
-    "name,backend,invoke", _CASES, ids=[c[0] for c in _CASES]
-)
+@pytest.mark.parametrize("name,backend,invoke", _CASES, ids=[c[0] for c in _CASES])
 def test_bot_token_refused_before_backend_lookup(
     name, backend, invoke, no_backend_lookup
 ):
@@ -155,9 +153,7 @@ def stubbed(monkeypatch):
     return stub
 
 
-@pytest.mark.parametrize(
-    "name,backend,invoke", _CASES, ids=[c[0] for c in _CASES]
-)
+@pytest.mark.parametrize("name,backend,invoke", _CASES, ids=[c[0] for c in _CASES])
 def test_bot_token_does_not_wield_owner_identity(name, backend, invoke, stubbed):
     with pytest.raises(HTTPException) as exc:
         _run(invoke(_BOT))
@@ -165,9 +161,7 @@ def test_bot_token_does_not_wield_owner_identity(name, backend, invoke, stubbed)
     assert stubbed.calls == []
 
 
-@pytest.mark.parametrize(
-    "name,backend,invoke", _CASES, ids=[c[0] for c in _CASES]
-)
+@pytest.mark.parametrize("name,backend,invoke", _CASES, ids=[c[0] for c in _CASES])
 def test_user_token_still_creates_as_itself(name, backend, invoke, stubbed):
     result = _run(invoke(_USER))
     assert len(stubbed.calls) == 1

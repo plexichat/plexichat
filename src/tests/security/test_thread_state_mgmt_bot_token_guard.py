@@ -65,19 +65,44 @@ def _run(coro):
 
 
 _CASES = [
-    ("update_thread", "update_thread", threads_routes.update_thread,
-     lambda tok: threads_routes.update_thread(
-         THREAD_ID, ThreadUpdateRequest(name="New"), current_user=tok)),
-    ("delete_thread", "delete_thread", threads_routes.delete_thread,
-     lambda tok: threads_routes.delete_thread(THREAD_ID, current_user=tok)),
-    ("archive_thread", "archive_thread", threads_routes.archive_thread_ep,
-     lambda tok: threads_routes.archive_thread_ep(THREAD_ID, current_user=tok)),
-    ("unarchive_thread", "unarchive_thread", threads_routes.unarchive_thread_ep,
-     lambda tok: threads_routes.unarchive_thread_ep(THREAD_ID, current_user=tok)),
-    ("lock_thread", "lock_thread", threads_routes.lock_thread_ep,
-     lambda tok: threads_routes.lock_thread_ep(THREAD_ID, current_user=tok)),
-    ("unlock_thread", "unlock_thread", threads_routes.unlock_thread_ep,
-     lambda tok: threads_routes.unlock_thread_ep(THREAD_ID, current_user=tok)),
+    (
+        "update_thread",
+        "update_thread",
+        threads_routes.update_thread,
+        lambda tok: threads_routes.update_thread(
+            THREAD_ID, ThreadUpdateRequest(name="New"), current_user=tok
+        ),
+    ),
+    (
+        "delete_thread",
+        "delete_thread",
+        threads_routes.delete_thread,
+        lambda tok: threads_routes.delete_thread(THREAD_ID, current_user=tok),
+    ),
+    (
+        "archive_thread",
+        "archive_thread",
+        threads_routes.archive_thread_ep,
+        lambda tok: threads_routes.archive_thread_ep(THREAD_ID, current_user=tok),
+    ),
+    (
+        "unarchive_thread",
+        "unarchive_thread",
+        threads_routes.unarchive_thread_ep,
+        lambda tok: threads_routes.unarchive_thread_ep(THREAD_ID, current_user=tok),
+    ),
+    (
+        "lock_thread",
+        "lock_thread",
+        threads_routes.lock_thread_ep,
+        lambda tok: threads_routes.lock_thread_ep(THREAD_ID, current_user=tok),
+    ),
+    (
+        "unlock_thread",
+        "unlock_thread",
+        threads_routes.unlock_thread_ep,
+        lambda tok: threads_routes.unlock_thread_ep(THREAD_ID, current_user=tok),
+    ),
 ]
 
 
@@ -92,8 +117,12 @@ def no_backend_lookup(monkeypatch):
     return _unexpected
 
 
-@pytest.mark.parametrize("name,backend,handler,invoke", _CASES, ids=[c[0] for c in _CASES])
-def test_bot_token_refused_before_backend_lookup(name, backend, handler, invoke, no_backend_lookup):
+@pytest.mark.parametrize(
+    "name,backend,handler,invoke", _CASES, ids=[c[0] for c in _CASES]
+)
+def test_bot_token_refused_before_backend_lookup(
+    name, backend, handler, invoke, no_backend_lookup
+):
     with pytest.raises(HTTPException) as exc:
         _run(invoke(_BOT))
     assert exc.value.status_code == 403
@@ -101,8 +130,12 @@ def test_bot_token_refused_before_backend_lookup(name, backend, handler, invoke,
     assert "user token" in exc.value.detail["error"]["message"].lower()
 
 
-@pytest.mark.parametrize("name,backend,handler,invoke", _CASES, ids=[c[0] for c in _CASES])
-def test_bot_token_does_not_wield_owner_identity(name, backend, handler, invoke, monkeypatch):
+@pytest.mark.parametrize(
+    "name,backend,handler,invoke", _CASES, ids=[c[0] for c in _CASES]
+)
+def test_bot_token_does_not_wield_owner_identity(
+    name, backend, handler, invoke, monkeypatch
+):
     threads_mod = Mock()
     monkeypatch.setattr(threads_routes, "_get_threads", lambda: threads_mod)
 
@@ -112,7 +145,9 @@ def test_bot_token_does_not_wield_owner_identity(name, backend, handler, invoke,
     getattr(threads_mod, backend).assert_not_called()
 
 
-@pytest.mark.parametrize("name,handler", [(c[0], c[2]) for c in _CASES], ids=[c[0] for c in _CASES])
+@pytest.mark.parametrize(
+    "name,handler", [(c[0], c[2]) for c in _CASES], ids=[c[0] for c in _CASES]
+)
 def test_handler_source_calls_require_user_token(name, handler):
     """Static guard so the gate cannot silently stop covering state management."""
     body = inspect.getsource(handler)
@@ -121,10 +156,21 @@ def test_handler_source_calls_require_user_token(name, handler):
 
 def _thread():
     return SimpleNamespace(
-        id=5, channel_id=8, server_id=9, owner_id=100, name="t",
-        thread_type="public", state="open", parent_message_id=None,
-        auto_archive_duration=60, message_count=0, member_count=0,
-        created_at=1, archived_at=None, last_message_at=None, locked=False,
+        id=5,
+        channel_id=8,
+        server_id=9,
+        owner_id=100,
+        name="t",
+        thread_type="public",
+        state="open",
+        parent_message_id=None,
+        auto_archive_duration=60,
+        message_count=0,
+        member_count=0,
+        created_at=1,
+        archived_at=None,
+        last_message_at=None,
+        locked=False,
     )
 
 
@@ -166,7 +212,9 @@ def stubbed(monkeypatch):
     return stub
 
 
-@pytest.mark.parametrize("name,backend,handler,invoke", _CASES, ids=[c[0] for c in _CASES])
+@pytest.mark.parametrize(
+    "name,backend,handler,invoke", _CASES, ids=[c[0] for c in _CASES]
+)
 def test_user_token_still_acts_as_itself(name, backend, handler, invoke, stubbed):
     result = _run(invoke(_USER))
     assert len(stubbed.calls) == 1

@@ -143,9 +143,7 @@ class _ThumbnailsMixin:
                     inserted.append(row)
                 except Exception as e:
                     failed_file_ids.add(row[1])
-                    logger.warning(
-                        f"Failed to store thumbnail size {row[2]}: {e}"
-                    )
+                    logger.warning(f"Failed to store thumbnail size {row[2]}: {e}")
         # Keep a warmed listing current in place instead of invalidating
         # it: the next ``get_thumbnails`` used to re-run the SELECT plus
         # one ``get_url`` per row, where patching resolves a URL only for
@@ -287,9 +285,7 @@ class _ThumbnailsMixin:
             "SELECT size, storage_path FROM media_thumbnails WHERE media_file_id = ?",
             (file_id,),
         )
-        urls = {
-            row["size"]: self._storage.get_url(row["storage_path"]) for row in rows
-        }
+        urls = {row["size"]: self._storage.get_url(row["storage_path"]) for row in rows}
         self._cache_thumbnail_urls(file_id, urls)
         return urls
 

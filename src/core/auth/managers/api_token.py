@@ -844,9 +844,7 @@ class ApiTokenMixin(AuthManagerProtocol):
         # index above lowercases/strips it, so a non-ASCII-padded variant of
         # a real token (e.g. NBSP-wrapped) resolves to the stored row and
         # then crashed here as a 500 instead of failing closed.
-        if not hmac.compare_digest(
-            token.encode("utf-8"), stored_token.encode("utf-8")
-        ):
+        if not hmac.compare_digest(token.encode("utf-8"), stored_token.encode("utf-8")):
             return verdict
 
         # Account-level revocation: a locked/disabled/deleted owner cannot

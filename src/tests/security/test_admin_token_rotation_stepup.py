@@ -187,9 +187,10 @@ class TestTokenRotationStepUp:
         # A correct confirmation proves possession of the credential, so the
         # slot it consumed must be refunded -- otherwise an operator doing
         # several distinct confirmations in one session gets throttled out.
-        with _gate() as (_db, _budget, _verify), patch(
-            "src.core.database.reset_rate_limit"
-        ) as reset:
+        with (
+            _gate() as (_db, _budget, _verify),
+            patch("src.core.database.reset_rate_limit") as reset,
+        ):
             _response, exc, rotate = _call_rotate(SECRET)
         assert exc is None
         rotate.assert_called_once()
@@ -198,11 +199,14 @@ class TestTokenRotationStepUp:
     def test_failed_step_up_does_not_refund_the_account_budget(self):
         # Wrong guesses must stay counted: refunding them would defeat the
         # account-scoped guessing budget entirely.
-        with _gate(password_result=(False, None, "Incorrect current password")) as (
-            _db,
-            _budget,
-            _verify,
-        ), patch("src.core.database.reset_rate_limit") as reset:
+        with (
+            _gate(password_result=(False, None, "Incorrect current password")) as (
+                _db,
+                _budget,
+                _verify,
+            ),
+            patch("src.core.database.reset_rate_limit") as reset,
+        ):
             _response, exc, rotate = _call_rotate(SECRET)
         assert exc is not None and exc.status_code == 401
         rotate.assert_not_called()
@@ -211,9 +215,12 @@ class TestTokenRotationStepUp:
     def test_budget_refund_failure_does_not_block_the_mutation(self):
         # The refund is best effort: a briefly unavailable counter store must
         # not turn a correctly confirmed rotation into a failure.
-        with _gate() as (_db, _budget, _verify), patch(
-            "src.core.database.reset_rate_limit",
-            side_effect=RuntimeError("counter store down"),
+        with (
+            _gate() as (_db, _budget, _verify),
+            patch(
+                "src.core.database.reset_rate_limit",
+                side_effect=RuntimeError("counter store down"),
+            ),
         ):
             _response, exc, rotate = _call_rotate(SECRET)
         assert exc is None
@@ -233,9 +240,7 @@ class TestStepUpConfirmationShape:
             with pytest.raises(HTTPException) as exc:
                 security_routes._require_admin_reauth(ADMIN_ID, confirmation)
         assert exc.value.status_code == 401
-        assert (
-            exc.value.detail["error"]["message"] == "Step-up authentication required"
-        )
+        assert exc.value.detail["error"]["message"] == "Step-up authentication required"
         budget.assert_not_called()
         verify.assert_not_called()
 

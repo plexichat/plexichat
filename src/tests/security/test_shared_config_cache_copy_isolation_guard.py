@@ -533,6 +533,9 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
     ("src/core/database/cache/serialization.py", "_enum_fields_for_type"): (
         "type metadata, not a decision verdict"
     ),
+    ("src/core/database/cache/serialization.py", "_resolved_hints_for_type"): (
+        "type-hint metadata consumed read-only via .get(); not a decision verdict"
+    ),
     ("src/core/migrations/manager.py", "validate_migration_integrity"): (
         "admin integrity report returned as a response, not fed into a gate"
     ),

@@ -89,9 +89,7 @@ def _ensure_voice_sweeper_task() -> None:
         _voice_sweeper_task = asyncio.create_task(_voice_stale_connection_sweeper())
 
 
-async def _dispatch_voice_leave(
-    user_id: int, channel_id: Any, state: Any
-) -> None:
+async def _dispatch_voice_leave(user_id: int, channel_id: Any, state: Any) -> None:
     """Fan out the "user left voice" frame for an abrupt socket drop.
 
     Reuses the opcode handler's dispatch helper so the audience is the
@@ -573,8 +571,8 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
         if disconnect_user_id:
             remaining_connections: Optional[int] = None
             try:
-                remaining_connections = (
-                    session_manager.get_user_connection_count(disconnect_user_id)
+                remaining_connections = session_manager.get_user_connection_count(
+                    disconnect_user_id
                 )
             except Exception as count_error:
                 logger.debug(

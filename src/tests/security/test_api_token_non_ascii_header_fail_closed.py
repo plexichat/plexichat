@@ -67,9 +67,7 @@ class _DB:
 
 class _Verifier:
     _introspect_api_access_token = ApiTokenMixin._introspect_api_access_token
-    _api_token_owner_active = staticmethod(
-        ApiTokenMixin._api_token_owner_active
-    )
+    _api_token_owner_active = staticmethod(ApiTokenMixin._api_token_owner_active)
     _normalize_access_token_scope_mode = (
         ApiTokenMixin._normalize_access_token_scope_mode
     )

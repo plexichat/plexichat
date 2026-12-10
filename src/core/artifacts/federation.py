@@ -157,9 +157,7 @@ def verify_payload_signature(
         ):
             return False
     expected = _sign_payload(shared_key, body, timestamp, nonce)
-    return _hmac.compare_digest(
-        expected.encode("utf-8"), signature.encode("utf-8")
-    )
+    return _hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8"))
 
 
 class HttpFederationTransport:

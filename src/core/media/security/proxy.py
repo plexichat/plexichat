@@ -509,7 +509,11 @@ class ExternalProxy:
             # unknown count is not proof this sweep won the row, so neither
             # count it nor unlink its blob (an orphaned blob is reclaimable,
             # a live sibling's blob is not).
-            if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
                 continue
             count += 1
 

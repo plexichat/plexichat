@@ -264,9 +264,7 @@ def test_clear_shared_backed_pattern_matches_fnmatch(pattern):
         for key in keys:
             operations._shared_backed_keys[key] = None
         operations._clear_shared_backed_pattern(pattern)
-        expected = [
-            k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern
-        ]
+        expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
         assert list(operations._shared_backed_keys) == expected
     finally:
         operations._shared_backed_keys.clear()

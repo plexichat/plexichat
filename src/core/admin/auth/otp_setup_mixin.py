@@ -309,9 +309,7 @@ class OTPSetupMixin:
             # Burn every copy of the matched digest, not just the matched
             # slot, so a duplicated stored digest cannot be redeemed twice.
             matched_hash = hashed_list[verified_backup_index]
-            remaining = [
-                entry for entry in hashed_list if entry != matched_hash
-            ]
+            remaining = [entry for entry in hashed_list if entry != matched_hash]
             cursor = self._db.execute(
                 "UPDATE admin_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
                 (json.dumps(remaining), admin_id, backup_codes_hashed),

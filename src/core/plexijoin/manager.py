@@ -222,6 +222,13 @@ def _reset_plexijoin_http_client() -> None:
         _PLEXIJOIN_HTTP_CLIENT_LOOP = None
 
 
+def _reset_plexijoin_transport_stats() -> None:
+    """Zero the transport counters so a test's delta is its own. Test-only."""
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_TRANSPORT_STATS["client_constructions"] = 0
+        _PLEXIJOIN_TRANSPORT_STATS["sends"] = 0
+
+
 def _get_http_client() -> Any:
     """Return the pooled federation client bound to the running event loop."""
     import asyncio

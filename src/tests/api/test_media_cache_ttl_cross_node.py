@@ -146,8 +146,7 @@ def test_serve_caches_carry_the_file_meta_ttl_bound():
         == DEFAULT_FILE_META_CACHE_TTL_SECONDS
     )
     assert (
-        _media_body_cache.stats()["ttl_seconds"]
-        == DEFAULT_FILE_META_CACHE_TTL_SECONDS
+        _media_body_cache.stats()["ttl_seconds"] == DEFAULT_FILE_META_CACHE_TTL_SECONDS
     )
     assert DEFAULT_FILE_META_CACHE_TTL_SECONDS == 30.0
 

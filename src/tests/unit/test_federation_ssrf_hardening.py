@@ -178,7 +178,9 @@ def test_https_downgrade_rejected_even_when_https_not_required():
         "src.utils.security.socket.getaddrinfo",
         return_value=_addresses("93.184.216.34"),
     ):
-        with pytest.raises(FederationEndpointRejected, match="downgrades https to http"):
+        with pytest.raises(
+            FederationEndpointRejected, match="downgrades https to http"
+        ):
             validate_redirect_chain(
                 "https://peer.example/start",
                 ["http://peer.example/next"],
@@ -193,7 +195,9 @@ def test_upgrade_then_downgrade_rejected_when_https_not_required():
         "src.utils.security.socket.getaddrinfo",
         return_value=_addresses("93.184.216.34"),
     ):
-        with pytest.raises(FederationEndpointRejected, match="downgrades https to http"):
+        with pytest.raises(
+            FederationEndpointRejected, match="downgrades https to http"
+        ):
             validate_redirect_chain(
                 "http://peer.example/start",
                 ["https://peer.example/upgraded", "http://peer.example/next"],

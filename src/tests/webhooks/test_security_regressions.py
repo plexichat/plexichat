@@ -435,9 +435,7 @@ class TestSSRFGate:
 
         def handler(request):
             seen_cookies.append(request.headers.get("cookie"))
-            return httpx.Response(
-                200, headers={"Set-Cookie": "planted=secret; Path=/"}
-            )
+            return httpx.Response(200, headers={"Set-Cookie": "planted=secret; Path=/"})
 
         client = httpx.Client(
             transport=httpx.MockTransport(handler), follow_redirects=False
@@ -445,9 +443,7 @@ class TestSSRFGate:
         try:
             deliverer = WebhookDeliverer(client=client)
             assert deliverer.deliver(_record("https://one.example.com/hook")) == 200
-            assert (
-                deliverer.deliver(_record("https://other.example.org/hook")) == 200
-            )
+            assert deliverer.deliver(_record("https://other.example.org/hook")) == 200
         finally:
             client.close()
         assert seen_cookies == [None, None]

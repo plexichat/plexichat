@@ -37,8 +37,7 @@ def _bot_username(tag):
 
 def _assert_no_bot_minted(db, username):
     assert (
-        db.fetch_one("SELECT id FROM auth_bots WHERE username = ?", (username,))
-        is None
+        db.fetch_one("SELECT id FROM auth_bots WHERE username = ?", (username,)) is None
     )
     assert (
         db.fetch_one("SELECT id FROM auth_users WHERE username = ?", (username,))
@@ -51,9 +50,7 @@ def test_create_bot_rejects_locked_owner(db, auth_manager):
     username = _bot_username("lockedcreatebot")
     # Failed-login lockout / admin status-toggle semantics: the account is
     # suspended but no auth_bots row exists for it yet.
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1 WHERE id = ?", (user.id,)
-    )
+    db.execute("UPDATE auth_users SET account_locked = 1 WHERE id = ?", (user.id,))
 
     with pytest.raises(PermissionDeniedError):
         auth_manager.create_bot(user.id, username, "Locked Owner Bot")

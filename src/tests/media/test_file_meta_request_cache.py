@@ -208,9 +208,7 @@ def test_file_meta_cache_is_bounded():
 def test_file_meta_cache_entries_expire_after_ttl():
     """Expired entries miss on *both* keys and are dropped, not resurrected."""
     now = [1000.0]
-    cache = FileMetaCache(
-        maxsize=8, ttl_seconds=30.0, clock=lambda: now[0]
-    )
+    cache = FileMetaCache(maxsize=8, ttl_seconds=30.0, clock=lambda: now[0])
     cache.put(FileMeta(id=7, filename="peer.png", uploaded_by=3))
     assert cache.get_by_id(7) is not None
     assert cache.get_by_filename("peer.png") is not None
@@ -243,15 +241,11 @@ def test_peer_delete_observed_after_cache_ttl(media_manager, db, test_user):
     stored = _stored_name(db, result.file_id)
 
     now = [1000.0]
-    cache = FileMetaCache(
-        maxsize=256, ttl_seconds=30.0, clock=lambda: now[0]
-    )
+    cache = FileMetaCache(maxsize=256, ttl_seconds=30.0, clock=lambda: now[0])
     media_manager._file_meta_cache = cache
     assert media_manager.get_file_by_filename(stored) is not None
 
-    db.execute(
-        "UPDATE media_files SET deleted = 1 WHERE id = ?", (result.file_id,)
-    )
+    db.execute("UPDATE media_files SET deleted = 1 WHERE id = ?", (result.file_id,))
 
     # Within the TTL the cached triple is still served (bounded staleness).
     assert media_manager.check_file_access(stored, test_user.id) is True

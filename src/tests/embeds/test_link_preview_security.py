@@ -529,9 +529,7 @@ class TestRedirectSchemeDowngrade:
             ("http://example.com/start", "http://example.com/plain"),
         ],
     )
-    def test_non_downgrade_redirects_still_followed(
-        self, service, start_url, location
-    ):
+    def test_non_downgrade_redirects_still_followed(self, service, start_url, location):
         client = _RedirectingClient(location)
         service._http_client = client
         content, final_url, content_type = service._fetch_with_redirects(

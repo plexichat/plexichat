@@ -73,9 +73,7 @@ class WebhookMixin(ApplicationManagerProtocol):
         # TypeError on non-ASCII str, which would let an unauthenticated
         # non-ASCII signature escape as a 500 instead of the documented
         # WebhookSignatureError denial.
-        if not hmac.compare_digest(
-            expected.encode("utf-8"), signature.encode("utf-8")
-        ):
+        if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
             raise WebhookSignatureError("Invalid webhook signature")
         # Replay protection: only a signature that just verified reaches here.
         replay_key = (

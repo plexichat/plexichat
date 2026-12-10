@@ -16,6 +16,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from typing import List, Tuple
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _SPEC = importlib.util.spec_from_file_location(
@@ -23,11 +24,14 @@ _SPEC = importlib.util.spec_from_file_location(
 )
 assert _SPEC is not None and _SPEC.loader is not None
 # ``dataclass`` looks its module up in ``sys.modules`` while building the
-# class, so register it before executing: an unregistered module makes
+# class, so register it while executing: an unregistered module makes
 # ``@dataclass`` fail with "'NoneType' object has no attribute '__dict__'".
+# ``patch.dict`` restores the mapping afterwards -- pytest imports every test
+# module before any test runs, so an entry left behind would follow every later
+# file in this worker.
 check_version_sync = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = check_version_sync
-_SPEC.loader.exec_module(check_version_sync)
+with patch.dict(sys.modules, {_SPEC.name: check_version_sync}):
+    _SPEC.loader.exec_module(check_version_sync)
 
 BACKEND = "2.0.0a7"
 CLIENT = "2.0.0a3"

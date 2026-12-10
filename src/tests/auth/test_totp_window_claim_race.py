@@ -108,9 +108,7 @@ def test_concurrent_adjacent_codes_accept_exactly_one(monkeypatch, db):
                 outcomes.append(accepted)
 
         with _no_shared_cache():
-            threads = [
-                threading.Thread(target=attempt, args=(code,)) for code in codes
-            ]
+            threads = [threading.Thread(target=attempt, args=(code,)) for code in codes]
             for thread in threads:
                 thread.start()
             for thread in threads:

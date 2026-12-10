@@ -473,11 +473,14 @@ def register_attachment_route(app: FastAPI) -> None:
                             # served the file to a caller whose access may
                             # have been revoked. An exception is a denial,
                             # exactly like a False return.
+                            # ``uid_matches`` above only holds when the caller
+                            # carries an id, so this is already an int; 0 is not
+                            # a user and keeps the check fail-closed if that
+                            # ever stops being true.
+                            viewer_id = int(current_user_id or 0)
                             try:
                                 access_granted = bool(
-                                    media.check_file_access(
-                                        filename, int(current_user_id)
-                                    )
+                                    media.check_file_access(filename, viewer_id)
                                 )
                             except Exception as access_error:
                                 logger.warning(

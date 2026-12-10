@@ -50,6 +50,24 @@ class MinimalBodyMixin(DataGeneratorBase):
             if "auth/register" in path:
                 body["username"] = f"user_{random.randint(10000, 99999)}"
 
+            # The presence route validates the status against its five allowed
+            # values before touching the event stream, so the schema
+            # placeholder ("string") is a manual 400.
+            if path.rstrip("/").endswith("/users/@me/presence"):
+                body = {"status": "online"}
+
+            # A reminder has to point at a real message the caller can read;
+            # a placeholder snowflake is rejected as unreadable. Creation also
+            # needs a due instant: the request model refuses a body carrying
+            # neither ``preset`` nor ``due_at`` before any lookup happens, and
+            # schema-driven generation leaves both unset because both are
+            # optional. Pin the documented preset so the real create path runs.
+            if path.rstrip("/").endswith("/features/reminders") and method == "POST":
+                if self.ctx.test_message_id:
+                    body["message_id"] = str(self.ctx.test_message_id)
+                if not body.get("preset") and not body.get("due_at"):
+                    body["preset"] = "one_hour"
+
             # Thread message posts require non-empty content; schema-driven
             # generation can omit it (optional in the model), so supply it
             # explicitly to exercise the real send path.

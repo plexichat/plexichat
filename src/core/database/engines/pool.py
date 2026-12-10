@@ -183,9 +183,7 @@ class ConnectionPool:
                         # pool the operator believes is drained (close()
                         # zeroed the counters, so capacity checks alone
                         # would happily create fresh connections).
-                        raise RuntimeError(
-                            f"{self._label} connection pool is closed"
-                        )
+                        raise RuntimeError(f"{self._label} connection pool is closed")
                     has_capacity = (
                         bool(self._available) or self._total_created < self._max_size
                     )

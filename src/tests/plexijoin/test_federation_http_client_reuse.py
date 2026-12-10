@@ -68,8 +68,13 @@ def pooled(monkeypatch):
     )
     monkeypatch.setattr(pj_manager, "_tls_verify", lambda: True)
     pj_manager._reset_plexijoin_http_client()
+    # The construction/send counters are module-global: without a reset an
+    # earlier test's launches leak into this test's expected delta once the
+    # files share a worker in a different order.
+    pj_manager._reset_plexijoin_transport_stats()
     yield
     pj_manager._reset_plexijoin_http_client()
+    pj_manager._reset_plexijoin_transport_stats()
 
 
 def _send():
@@ -93,9 +98,7 @@ def test_many_sends_in_one_loop_construct_one_client(pooled):
     assert stats["sends"] == _SENDS
     assert len(_Client.posts) == _SENDS
     # Requests stay pinned to the address the SSRF gate approved.
-    assert all(
-        url == "https://93.184.216.34:443" + _PATH for url, _ in _Client.posts
-    )
+    assert all(url == "https://93.184.216.34:443" + _PATH for url, _ in _Client.posts)
     assert all(
         kwargs["headers"].get("x-plexijoin-signature") for _, kwargs in _Client.posts
     )

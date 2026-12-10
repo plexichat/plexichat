@@ -33,11 +33,7 @@ class LRUCache:
             raise ValueError("LRUCache maxsize must be at least 1")
         self._cache: OrderedDict = OrderedDict()
         self._maxsize = maxsize
-        self._ttl = (
-            None
-            if ttl_seconds is None
-            else max(0.0, float(ttl_seconds))
-        )
+        self._ttl = None if ttl_seconds is None else max(0.0, float(ttl_seconds))
         self._clock = clock or time.monotonic
         # key -> monotonic deadline; only populated when a TTL is set.
         self._expires: dict = {}

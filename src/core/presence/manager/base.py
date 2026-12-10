@@ -4,7 +4,7 @@ Declares typed attributes so pyright can resolve self._db, self._relationships,
 etc. across all mixin files without suppression comments.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.core.base import BaseManager, SnowflakeID
 
@@ -89,6 +89,14 @@ class PresenceManagerBase(BaseManager):
 
     def _revalidate_online_users_set(self) -> None:
         """Evict stale members from the Valkey online-users set. Overridden by StatusMixin."""
+        raise NotImplementedError
+
+    def _reconcile_online_membership(self, user_id: int) -> None:
+        """Repair one user's membership in the Valkey online index.
+
+        Called from ``PresenceMixin`` on every heartbeat; implemented by
+        ``StatusMixin``, which owns the online index.
+        """
         raise NotImplementedError
 
     def __init__(

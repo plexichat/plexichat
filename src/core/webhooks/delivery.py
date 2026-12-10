@@ -453,8 +453,7 @@ class WebhookDeliverer:
                     self._client.cookies = _DiscardingCookieJar()
             except Exception:  # best effort: non-httpx seams may be read-only
                 logger.debug(
-                    "Could not install stateless cookie jar on injected "
-                    "webhook client"
+                    "Could not install stateless cookie jar on injected webhook client"
                 )
 
     def _session(self) -> Any:

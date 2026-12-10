@@ -1019,8 +1019,12 @@ class GatewayDispatcher:
         if not callable(eval_lua):
             return [c for c in connections if self._connection_owner_is_local(c)]
 
-        connection_ids = [getattr(conn, "connection_id", None) for conn in connections]
-        if not all(connection_ids):
+        connection_ids = [
+            cid
+            for cid in (getattr(conn, "connection_id", None) for conn in connections)
+            if isinstance(cid, str) and cid
+        ]
+        if len(connection_ids) != len(connections):
             # Unidentifiable sockets keep the single-key fallback (which also
             # treats a missing id as locally owned).
             return [c for c in connections if self._connection_owner_is_local(c)]

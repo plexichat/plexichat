@@ -11,6 +11,8 @@ import time
 import src.api as api
 import utils.logger as logger
 
+from src.core.chat_tracking.snippets import SnippetService
+
 from .base import SetupServiceBase
 
 
@@ -26,6 +28,27 @@ class FeatureSetupMixin(SetupServiceBase):
             logger.debug("Created test setting 'test_key'")
         except Exception as e:
             logger.warning(f"Failed to create test setting: {e}")
+
+    def create_test_snippet(self) -> None:
+        """Seed one saved snippet so the detail routes have a real row.
+
+        ``PATCH/DELETE /features/snippets/{snippet_id}`` resolve the caller's
+        own library only, so probing them with an invented snowflake reports a
+        false 404; the route itself is healthy.
+        """
+        if not self.ctx.test_user_id:
+            return
+        try:
+            db = api.get_db()
+            if not db:
+                return
+            snippet = SnippetService(db).create(
+                self.ctx.test_user_id, "self_test_snippet", "Self-test snippet"
+            )
+            self.ctx.test_snippet_id = int(snippet["id"])
+            logger.debug(f"Created test snippet ID: {self.ctx.test_snippet_id}")
+        except Exception as e:
+            logger.warning(f"Failed to create test snippet: {e}")
 
     def create_test_application_and_bot(self) -> None:
         applications_mod = api.get_applications()

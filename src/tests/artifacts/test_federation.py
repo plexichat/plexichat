@@ -44,17 +44,12 @@ def test_verify_payload_signature_non_ascii_fails_closed():
     body = b"payload"
     sig = _sign_payload("correct-key", body, "1700000000", "nonce-1")
     assert (
-        verify_payload_signature(
-            "correct-key", body, "é" * 64, "1700000000", "nonce-1"
-        )
+        verify_payload_signature("correct-key", body, "é" * 64, "1700000000", "nonce-1")
         is False
     )
+    assert verify_payload_signature("correct-key", body, sig, "éé", "nonce-1") is False
     assert (
-        verify_payload_signature("correct-key", body, sig, "éé", "nonce-1") is False
-    )
-    assert (
-        verify_payload_signature("correct-key", body, sig, "1700000000", "éé")
-        is False
+        verify_payload_signature("correct-key", body, sig, "1700000000", "éé") is False
     )
     # Non-string inputs likewise fail closed rather than raising.
     assert verify_payload_signature("correct-key", body, 123) is False

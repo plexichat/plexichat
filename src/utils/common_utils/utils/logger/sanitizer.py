@@ -289,7 +289,7 @@ def _redact_query_secrets(message: str) -> str:
     return _QUERY_PARAM_RE.sub(repl, message)
 
 
-# URL authority userinfo (``scheme://user:password@host``) is a credential with
+# URL authority userinfo (``scheme://user:password@host``) is a credential with  # pragma: allowlist secret
 # no credential *key* beside it: the keyword patterns below have nothing to
 # anchor on, and the email mask only fires for a dotted host -- even then it
 # leaves all but two characters of the password visible, and a single-label

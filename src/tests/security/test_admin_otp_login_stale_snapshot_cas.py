@@ -156,9 +156,7 @@ def _login(monkeypatch, db, rotate, conn=None):
         mixin.config,
         "get",
         lambda key, default=None: (
-            {"require_otp": True, "rate_limit": {}}
-            if key == "admin_ui"
-            else default
+            {"require_otp": True, "rate_limit": {}} if key == "admin_ui" else default
         ),
     )
     monkeypatch.setattr(mixin, "_check_rate_limit", lambda *a, **k: (True, 0))

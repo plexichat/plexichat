@@ -7,13 +7,14 @@ short window, a hard bound on retained claims, and — critically — no loss of
 correctness on stop/clear, Valkey outages, or window boundaries.
 """
 
-import sys
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
+import sys
 
 import pytest
 
-sys.path.insert(0, "/root/code-plexichat/plexichat/src/utils")
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "utils"))
 
 from src.core.presence.manager import PresenceManager
 from src.core.presence.manager.typing import _typing_write_coalescer
@@ -132,8 +133,13 @@ def _burst(pm, count, uid=USER, cid=CHANNEL):
 
 def test_burst_collapses_to_one_db_write_window():
     db, valkey = CountingDB(), FakeValkey()
-    with _manager(db, valkey) as (pm, _now):
-        indicators = _burst(pm, 100)
+    # The window is wall-clock, so a loaded runner can stretch 100 frames past
+    # the production 1s and split the burst into two writes. This test is about
+    # burst coalescing, not the boundary: pin one wide window [the boundary
+    # itself is covered by test_claim_expires_after_window_with_exact_pruning].
+    with patch.object(_typing_write_coalescer, "_window", 3600.0):
+        with _manager(db, valkey) as (pm, _now):
+            indicators = _burst(pm, 100)
 
     assert db.executes == 1  # one global expiry DELETE
     assert db.upserts == 1  # one row UPSERT

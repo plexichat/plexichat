@@ -42,9 +42,7 @@ def test_rotate_rejects_session_of_locked_owner(db, auth_manager):
     sid = login.session.id
     # Failed-login lockout / admin status-toggle semantics: the account is
     # suspended but the session row is deliberately left unrevoked.
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1 WHERE id = ?", (user.id,)
-    )
+    db.execute("UPDATE auth_users SET account_locked = 1 WHERE id = ?", (user.id,))
 
     with pytest.raises(TokenInvalidError):
         auth_manager.rotate_session_id(user.id, sid)

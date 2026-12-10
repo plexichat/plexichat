@@ -65,9 +65,9 @@ def test_try_combine_runs_ffmpeg_off_event_loop(tmp_path, monkeypatch) -> None:
 
     assert result is not None
     assert ffmpeg_threads, "ffmpeg was never invoked"
-    assert all(
-        thread != loop_thread for thread in ffmpeg_threads
-    ), "ffmpeg subprocess.run executed on the event-loop thread"
-    assert loop_alive_during_ffmpeg == [
-        True
-    ], "the event loop did not run while ffmpeg was combining segments"
+    assert all(thread != loop_thread for thread in ffmpeg_threads), (
+        "ffmpeg subprocess.run executed on the event-loop thread"
+    )
+    assert loop_alive_during_ffmpeg == [True], (
+        "the event loop did not run while ffmpeg was combining segments"
+    )

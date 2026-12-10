@@ -157,9 +157,7 @@ async def test_window_expiry_broadcasts_again(monkeypatch):
 
 
 def test_broadcast_memo_is_bounded_under_distinct_user_flood():
-    memo = _PresenceBroadcastMemo(
-        max_entries=8, ttl_seconds=60, clock=lambda: 1000.0
-    )
+    memo = _PresenceBroadcastMemo(max_entries=8, ttl_seconds=60, clock=lambda: 1000.0)
     for uid in range(500):
         assert memo.claim(uid, ("online", None, None, None)) is True
 

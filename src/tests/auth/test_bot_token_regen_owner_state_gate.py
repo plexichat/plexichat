@@ -29,27 +29,21 @@ def _make_user_and_bot(db, auth_manager, bot_username):
     with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
         user = auth_manager.register(name, f"{name}@example.com", "TestPass123!")
     bot = auth_manager.create_bot(user.id, bot_username, "Owner-State Bot")
-    hash_row = db.fetch_one(
-        "SELECT token_hash FROM auth_bots WHERE id = ?", (bot.id,)
-    )
+    hash_row = db.fetch_one("SELECT token_hash FROM auth_bots WHERE id = ?", (bot.id,))
     return user, bot, hash_row["token_hash"]
 
 
 def _token_hash(db, bot_id):
-    return db.fetch_one(
-        "SELECT token_hash FROM auth_bots WHERE id = ?", (bot_id,)
-    )["token_hash"]
+    return db.fetch_one("SELECT token_hash FROM auth_bots WHERE id = ?", (bot_id,))[
+        "token_hash"
+    ]
 
 
 def test_regenerate_rejects_bot_of_locked_owner(db, auth_manager):
-    user, bot, old_hash = _make_user_and_bot(
-        db, auth_manager, "lockedownerbot1"
-    )
+    user, bot, old_hash = _make_user_and_bot(db, auth_manager, "lockedownerbot1")
     # Failed-login lockout / admin status-toggle semantics: the account is
     # suspended but the auth_bots row is deliberately left untouched.
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1 WHERE id = ?", (user.id,)
-    )
+    db.execute("UPDATE auth_users SET account_locked = 1 WHERE id = ?", (user.id,))
 
     with pytest.raises(PermissionDeniedError):
         auth_manager.regenerate_bot_token(user.id, bot.id)
@@ -59,9 +53,7 @@ def test_regenerate_rejects_bot_of_locked_owner(db, auth_manager):
 
 
 def test_regenerate_rejects_bot_of_deletion_scheduled_owner(db, auth_manager):
-    user, bot, old_hash = _make_user_and_bot(
-        db, auth_manager, "deletingownerbot1"
-    )
+    user, bot, old_hash = _make_user_and_bot(db, auth_manager, "deletingownerbot1")
     db.execute(
         "UPDATE auth_users SET deletion_status = 'frozen' WHERE id = ?",
         (user.id,),
@@ -74,9 +66,7 @@ def test_regenerate_rejects_bot_of_deletion_scheduled_owner(db, auth_manager):
 
 
 def test_regenerate_rejects_bot_of_unknown_deletion_state_owner(db, auth_manager):
-    user, bot, old_hash = _make_user_and_bot(
-        db, auth_manager, "unknownstatebot1"
-    )
+    user, bot, old_hash = _make_user_and_bot(db, auth_manager, "unknownstatebot1")
     db.execute(
         "UPDATE auth_users SET deletion_status = 'scheduled' WHERE id = ?",
         (user.id,),
@@ -90,9 +80,7 @@ def test_regenerate_rejects_bot_of_unknown_deletion_state_owner(db, auth_manager
 
 def test_regenerate_still_rotates_for_active_owner(db, auth_manager):
     """Non-vacuity: a live owner's rotation is unaffected by the gate."""
-    user, bot, old_hash = _make_user_and_bot(
-        db, auth_manager, "activeownerbot1"
-    )
+    user, bot, old_hash = _make_user_and_bot(db, auth_manager, "activeownerbot1")
 
     new_token = auth_manager.regenerate_bot_token(user.id, bot.id)
 

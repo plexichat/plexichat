@@ -129,6 +129,10 @@ from src.tests._conftest.logger_isolation import (
     _app_logger_level_guard as _app_logger_level_guard,
     _global_singleton_guard as _global_singleton_guard,
 )
+from src.tests._conftest.registry_isolation import (
+    _live_lease_guard as _live_lease_guard,
+    _ttl_cache_guard as _ttl_cache_guard,
+)
 from src.tests._conftest.hooks import (
     pytest_configure as pytest_configure,
     pytest_collection_modifyitems as pytest_collection_modifyitems,

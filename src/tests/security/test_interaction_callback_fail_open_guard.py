@@ -66,9 +66,7 @@ def _interaction_rate_limit_key(client_ip: object) -> str:
             "normalise_ip_address": normalise_ip_address,
         }
         exec(
-            compile(
-                ast.Module(body=[fn], type_ignores=[]), str(path), "exec"
-            ),
+            compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"),
             namespace,
         )
         _INTERACTION_FN = namespace["_interaction_rate_limit_key"]

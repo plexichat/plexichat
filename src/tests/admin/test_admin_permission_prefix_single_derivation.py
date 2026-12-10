@@ -101,7 +101,5 @@ class TestWildcardGrantBoundaries:
             (({"*": 1},), "users.read", False),
         ],
     )
-    def test_wildcard_matches_only_its_namespace(
-        self, payloads, required, expected
-    ):
+    def test_wildcard_matches_only_its_namespace(self, payloads, required, expected):
         assert perms._payloads_grant(payloads, required) is expected

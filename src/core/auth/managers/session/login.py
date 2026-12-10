@@ -72,9 +72,7 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
             # inside it, so a per-source failure budget keyed on the full
             # address reset on every rotation. The fold also drops any
             # zone/scope id, which names a local interface, not a host.
-            return str(
-                ipaddress.IPv6Address(int(parsed) & (((1 << 64) - 1) << 64))
-            )
+            return str(ipaddress.IPv6Address(int(parsed) & (((1 << 64) - 1) << 64)))
         return str(parsed)
     except ValueError:
         # Fail closed: unparseable text is not an authoritative source
