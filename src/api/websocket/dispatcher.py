@@ -100,6 +100,12 @@ _AUTHZ_UNRESOLVED = object()
 _CHECKER_UNSET = object()
 _BUNDLE_UNSET = object()
 
+#: Sentinel for ``_live_invite_authorized``'s pre-resolved permission checker:
+#: distinguishes "not supplied, resolve the servers authority here" from a
+#: supplied ``None`` (the fan-out bundle resolved no usable checker, which
+#: keeps the same fail-open fallback as a per-recipient resolution miss).
+_HAS_PERMISSION_UNSET = object()
+
 
 # Owner-scoped fan-out used to issue one blocking ``HGET conn:<id>:info worker``
 # per recipient (see ``_connection_owner_is_local``). A 200-socket event paid
@@ -519,8 +525,9 @@ class _LiveAuthzBundle:
     coercions, the frame-type name and (for the bulk-less fallback) the
     pairwise block checker. None of those vary per recipient -- only the
     viewer-specific verdict calls (``get_channel`` / ``is_participant`` /
-    ``get_server`` / pairwise block query) do. Resolving them once per fan-out
-    and handing the bundle to the gate removes that repeated resolution from
+    ``get_server`` / ``has_permission`` / pairwise block query) do. Resolving
+    them once per fan-out and handing the bundle to the gate removes that
+    repeated resolution from
     the hot loop (measured: the gate's per-recipient resolution dominated
     ``dispatch_event``'s own time on a 300-socket fan-out).
 
@@ -542,6 +549,8 @@ class _LiveAuthzBundle:
         "get_server",
         "checker",
         "is_server_channel",
+        "has_permission",
+        "channel_exists",
     )
 
     def __init__(self, scope: Any) -> None:
@@ -555,6 +564,8 @@ class _LiveAuthzBundle:
         self.get_server: Any = None
         self.checker: Any = None
         self.is_server_channel: Any = _BUNDLE_UNSET
+        self.has_permission: Any = None
+        self.channel_exists: Any = None
 
 
 def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
@@ -579,6 +590,14 @@ def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
     if servers is not _AUTHZ_UNRESOLVED and servers:
         bundle.get_channel = getattr(servers, "get_channel", None)
         bundle.get_server = getattr(servers, "get_server", None)
+        # Invite-frame permission checker and the membership-agnostic
+        # existence probe are likewise fan-out invariant: resolving them
+        # here keeps ``_live_invite_authorized`` and the server-channel arm
+        # from re-running ``import src.api`` + ``get_servers()`` (and the
+        # attribute lookup) for every recipient. ``None`` (missing) keeps
+        # each arm's existing fail-open fallback.
+        bundle.has_permission = getattr(servers, "has_permission", None)
+        bundle.channel_exists = getattr(servers, "channel_exists", None)
     if messaging is not _AUTHZ_UNRESOLVED and messaging:
         bundle.is_participant = getattr(messaging, "is_participant", None)
     # Pairwise block checker, resolved once for the bulk-less fallback arm.
@@ -772,7 +791,11 @@ _INVITE_PERMISSION_FRAMES = frozenset({"INVITE_CREATE", "INVITE_DELETE"})
 
 
 def _live_invite_authorized(
-    user_id: Optional[int], server_id: int, channel_id: Optional[int] = None
+    user_id: Optional[int],
+    server_id: int,
+    channel_id: Optional[int] = None,
+    *,
+    has_permission: Any = _HAS_PERMISSION_UNSET,
 ) -> bool:
     """Re-check an invite recipient's LIVE grant at the dispatch boundary.
 
@@ -783,16 +806,23 @@ def _live_invite_authorized(
     False) withholds the code. A missing authority or a raising lookup cannot
     prove a denial, so it defers to the producer's audience rather than
     silencing every invite frame.
+
+    A fan-out supplies the bundle-resolved ``has_permission`` checker so the
+    ``import src.api`` + ``get_servers()`` + attribute lookup run once per
+    fan-out instead of once per recipient; a supplied ``None`` keeps the
+    same fail-open fallback as a resolution miss. Direct callers omit it and
+    resolve exactly as before. The per-viewer verdict calls still run.
     """
     if not isinstance(user_id, int) or isinstance(user_id, bool):
         return False
-    try:
-        import src.api as api
+    if has_permission is _HAS_PERMISSION_UNSET:
+        try:
+            import src.api as api
 
-        servers = api.get_servers() if api is not None else None
-    except Exception:
-        return True
-    has_permission = getattr(servers, "has_permission", None) if servers else None
+            servers = api.get_servers() if api is not None else None
+        except Exception:
+            return True
+        has_permission = getattr(servers, "has_permission", None) if servers else None
     if not callable(has_permission):
         return True
     try:
@@ -1977,7 +2007,14 @@ class GatewayDispatcher:
                                 chan = _coerce_envelope_scope_id(
                                     invite.get("channel_id")
                                 )
-                    if not _live_invite_authorized(user_id, server_id, chan):
+                    if not _live_invite_authorized(
+                        user_id,
+                        server_id,
+                        chan,
+                        has_permission=authz_bundle.has_permission
+                        if authz_bundle is not None
+                        else _HAS_PERMISSION_UNSET,
+                    ):
                         return False
             return True
         if not isinstance(user_id, int) or isinstance(user_id, bool):
@@ -2050,7 +2087,11 @@ class GatewayDispatcher:
             # A membership-agnostic existence probe distinguishes "no such
             # channel / source unavailable" from "channel exists but this
             # viewer lost access". Only the latter is a verified denial.
-            channel_exists = getattr(servers, "channel_exists", None)
+            channel_exists = (
+                authz_bundle.channel_exists
+                if authz_bundle is not None
+                else getattr(servers, "channel_exists", None)
+            )
             if callable(channel_exists):
                 # Prefer the fan-out's pre-resolved verdict when it belongs to
                 # this authority source; it is identical for every recipient.

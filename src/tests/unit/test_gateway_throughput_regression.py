@@ -200,6 +200,95 @@ async def test_fanout_resolves_live_gate_authorities_once_not_per_recipient(
 
 
 @pytest.mark.asyncio
+async def test_invite_fanout_resolves_invite_authority_once_not_per_recipient(
+    monkeypatch,
+):
+    """An INVITE_CREATE fan-out resolves the permission authority O(1) times.
+
+    The bundle hoist covered ``get_server`` but ``_live_invite_authorized``
+    still re-ran ``import src.api`` + ``get_servers()`` + the
+    ``has_permission`` attribute lookup for EVERY recipient of an invite
+    frame. The fan-out now resolves ``has_permission`` into the bundle once;
+    the per-viewer ``has_permission`` verdicts (and the ``get_server``
+    membership verdict) must still run per socket, and a verified denial
+    (neither ``invites.manage`` nor ``invites.create``) still withholds
+    that recipient's frame.
+    """
+    import src.api as api
+
+    counts = {"servers": 0, "messaging": 0, "relationships": 0}
+    permission_calls = []
+
+    class _Servers:
+        def get_server(self, server_id, user_id):
+            return True
+
+        def has_permission(self, user_id, server_id, permission, *args):
+            permission_calls.append((user_id, permission, args))
+            # 1002 lost both grants after the audience snapshot.
+            return permission == "invites.create" and user_id != 1002
+
+    class _Messaging:
+        def is_participant(self, channel_id, user_id):
+            return True
+
+    class _Relationships:
+        def is_blocked_by_either(self, recipient_id, actor_id):
+            return False
+
+    def _counted(name, value):
+        def _getter():
+            counts[name] += 1
+            return value
+
+        return _getter
+
+    monkeypatch.setattr(api, "get_servers", _counted("servers", _Servers()))
+    monkeypatch.setattr(api, "get_messaging", _counted("messaging", _Messaging()))
+    monkeypatch.setattr(
+        api, "get_relationships", _counted("relationships", _Relationships())
+    )
+
+    connections = []
+    for i in range(6):
+        conn = Connection(
+            websocket=AsyncMock(), connection_id=f"invite-{i}", intents=ALL_INTENTS
+        )
+        conn.state = ConnectionState.READY
+        conn.user_id = 1000 + i
+        conn.is_selftest = True
+        connections.append(conn)
+
+    dispatcher = GatewayDispatcher(cast(SessionManager, _SessionManager(connections)))
+    event = Event(
+        event_type=EventType.INVITE_CREATE,
+        data={
+            "author_id": 555,
+            "invite": {"channel_id": 99, "code": "secret-code"},
+        },
+        server_id=700,
+    )
+
+    sent = await dispatcher.dispatch_event(event, [1000, 1001, 1002, 1003, 1004, 1005])
+
+    # 1002's verified denial withholds only their frame.
+    assert sent == 5
+    # Authority resolution is fan-out-level work (bundle once; the bulk-block
+    # probe resolves relationships once more). It must not scale to 6.
+    assert counts["servers"] <= 2
+    assert counts["messaging"] <= 1
+    assert counts["relationships"] <= 2
+    # Per-viewer verdicts still run for every socket: manage first, then the
+    # channel-scoped create check (skipped verdict only on manage success,
+    # which never happens here).
+    expected = []
+    for uid in range(1000, 1006):
+        expected.append((uid, "invites.manage", ()))
+        expected.append((uid, "invites.create", (99,)))
+    assert permission_calls == expected
+
+
+@pytest.mark.asyncio
 async def test_slow_consumer_queue_is_bounded_and_counts_shedding():
     conn = _connection("slow", queue_size=8, max_batch=4)
     await _pause_auto_flush(conn)
