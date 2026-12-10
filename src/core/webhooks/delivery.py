@@ -23,6 +23,7 @@ a conditional ``UPDATE ... SET status='delivering'`` guarded by rowcount,
 so concurrent workers can never double-deliver the same record).
 """
 
+import http.cookiejar
 import json
 import threading
 import time
@@ -307,6 +308,37 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
     return cleaned
 
 
+class _DiscardingCookieJar(http.cookiejar.CookieJar):
+    """A cookie jar that never stores or sends cookies.
+
+    httpx clients keep a persistent cookie jar by default: a
+    ``Set-Cookie`` from one webhook endpoint would be stored on the
+    long-lived shared delivery client and automatically replayed on
+    later requests -- including deliveries to unrelated endpoints for
+    unrelated webhooks, and cross-host redirect hops whose stored
+    headers this module has just withheld, because the jar adds the
+    ``Cookie`` header at the transport layer, below
+    :func:`sanitize_forwarded_headers`. IP pinning makes it worse:
+    cookies are keyed by the pinned-IP request URL, so a cookie planted
+    by one virtual host is replayed to a different virtual host sharing
+    that IP. Webhook deliveries are one-shot signed POSTs, never a
+    browser session, so response cookies must go nowhere.
+
+    Pass the jar instance itself (not wrapped in ``httpx.Cookies``):
+    httpx re-wraps a ``Cookies`` object into a fresh plain jar, silently
+    discarding this subclass.
+    """
+
+    def extract_cookies(self, response, request):  # noqa: ARG002 - intentionally stateless
+        return None
+
+    def add_cookie_header(self, request):  # noqa: ARG002 - intentionally stateless
+        return None
+
+    def set_cookie(self, cookie):  # noqa: ARG002 - intentionally stateless
+        return None
+
+
 class WebhookDeliveryError(Exception):
     """Raised when an outbound webhook delivery fails at the transport level."""
 
@@ -405,6 +437,25 @@ class WebhookDeliverer:
                 self._client.trust_env = False
             except Exception:  # best effort: non-httpx seams may be read-only
                 logger.debug("Could not disable trust_env on injected webhook client")
+        # The cookie jar is a third silent-mutation seam on an injected
+        # client: httpx stores ``Set-Cookie`` responses in the client's
+        # jar and replays them on later requests, below every header
+        # gate in this module. Replace any httpx-shaped jar with a
+        # discarding one (which also drops anything already stored);
+        # non-httpx seams without extract/set_cookie_header are left
+        # alone. See _DiscardingCookieJar.
+        if self._client is not None and hasattr(self._client, "cookies"):
+            try:
+                existing_cookies = self._client.cookies
+                if hasattr(existing_cookies, "extract_cookies") and hasattr(
+                    existing_cookies, "set_cookie_header"
+                ):
+                    self._client.cookies = _DiscardingCookieJar()
+            except Exception:  # best effort: non-httpx seams may be read-only
+                logger.debug(
+                    "Could not install stateless cookie jar on injected "
+                    "webhook client"
+                )
 
     def _session(self) -> Any:
         """Return the HTTP client used for delivery."""
@@ -417,8 +468,15 @@ class WebhookDeliverer:
                 # Explicit rather than implicit: redirects are ours alone, and
                 # the environment is never allowed to route the pinned
                 # connection through a proxy (see the trust_env note above).
+                # The discarding cookie jar (passed as the instance itself,
+                # never wrapped in httpx.Cookies -- see _DiscardingCookieJar)
+                # keeps a Set-Cookie from one endpoint from being replayed
+                # on later deliveries or redirect hops by this shared client.
                 self._client = httpx.Client(
-                    timeout=self._timeout, follow_redirects=False, trust_env=False
+                    timeout=self._timeout,
+                    follow_redirects=False,
+                    trust_env=False,
+                    cookies=_DiscardingCookieJar(),
                 )
             return self._client
 

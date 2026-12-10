@@ -15,6 +15,7 @@ the defence:
 import time
 import uuid
 
+import httpx
 import pytest
 
 from src.core import webhooks as webhooks_module
@@ -23,6 +24,7 @@ from src.core.webhooks.delivery import (
     MAX_REDIRECTS,
     WebhookDeliverer,
     WebhookDeliveryError,
+    _DiscardingCookieJar,
 )
 from src.core.webhooks.retry import WebhookRetryQueue
 from src.core.webhooks.url_safety import (
@@ -420,6 +422,75 @@ class TestSSRFGate:
         status = WebhookDeliverer(client=client).deliver(_record())
         assert status == 302
         assert len(client.calls) == MAX_REDIRECTS + 1
+
+    def test_response_set_cookie_is_not_replayed_to_later_deliveries(self):
+        """A Set-Cookie from one endpoint must not ride the shared client.
+
+        httpx's default cookie jar stores response cookies and replays
+        them below the header sanitizer: pinned by IP, a cookie planted
+        by one virtual host would be sent on a later delivery to a
+        different host sharing that IP.
+        """
+        seen_cookies = []
+
+        def handler(request):
+            seen_cookies.append(request.headers.get("cookie"))
+            return httpx.Response(
+                200, headers={"Set-Cookie": "planted=secret; Path=/"}
+            )
+
+        client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        try:
+            deliverer = WebhookDeliverer(client=client)
+            assert deliverer.deliver(_record("https://one.example.com/hook")) == 200
+            assert (
+                deliverer.deliver(_record("https://other.example.org/hook")) == 200
+            )
+        finally:
+            client.close()
+        assert seen_cookies == [None, None]
+        assert list(client.cookies.jar) == []
+
+    def test_response_set_cookie_is_not_replayed_across_redirect_hop(self):
+        """Cross-host withholding must cover transport-added Cookie too."""
+        seen_cookies = []
+
+        def handler(request):
+            seen_cookies.append(request.headers.get("cookie"))
+            if request.headers.get("host") == "example.com":
+                return httpx.Response(
+                    302,
+                    headers={
+                        "Location": "https://second.example.com/hook",
+                        "Set-Cookie": "planted=secret; Path=/; Domain=.example.com",
+                    },
+                )
+            return httpx.Response(200)
+
+        client = httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        try:
+            deliverer = WebhookDeliverer(client=client)
+            record = _record(
+                headers={
+                    "X-Plexichat-Signature": "sig",
+                    "X-Plexichat-Timestamp": _fresh_ts(),
+                }
+            )
+            assert deliverer.deliver(record) == 200
+        finally:
+            client.close()
+        assert seen_cookies == [None, None]
+
+    def test_owned_session_uses_discarding_cookie_jar(self):
+        session = WebhookDeliverer()._session()
+        try:
+            assert isinstance(session.cookies.jar, _DiscardingCookieJar)
+        finally:
+            session.close()
 
 
 # ---------------------------------------------------------------------------
