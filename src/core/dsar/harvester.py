@@ -321,8 +321,21 @@ class DSARHarvester:
             )
             # resolve() + realpath comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
-            safe_join(str(export_root), storage_path)
+            resolved = safe_join(str(export_root), storage_path)
         except (OSError, ValueError, HardeningViolation):
+            return False
+
+        # Namespace confinement (mirror of the download getter): exports
+        # live under the ``dsar/`` layout, but the scrub hands the path to
+        # the configured backend, whose namespace is not the local root
+        # (e.g. the database backend shares ``media_blobs.path`` with
+        # media uploads). An in-root path outside ``dsar/`` names another
+        # object type and must never be scrubbed as an expired export.
+        try:
+            rel = Path(resolved).relative_to(export_root).as_posix()
+        except ValueError:
+            return False
+        if rel.split("/", 1)[0] != "dsar":
             return False
 
         # Id binding: when the artifact name uses the current DSAR scheme it

@@ -417,8 +417,23 @@ class DSARManager:
             )
             # realpath/resolve comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
-            safe_join(str(export_root), storage_path)
+            resolved = safe_join(str(export_root), storage_path)
         except (OSError, ValueError, RuntimeError, HardeningViolation):
+            return False
+
+        # Namespace confinement: every export is written under the
+        # ``dsar/`` layout (``ExportFormatGenerator._build_storage_path``),
+        # but the resolved path is then handed to the configured backend,
+        # whose namespace is not the local root (the database backend
+        # shares ``media_blobs.path`` with media uploads). An in-root path
+        # outside ``dsar/`` -- a media key, a bare in-root name, or a
+        # ``dsar/../`` traversal resolving beside it -- names some other
+        # object type, so refuse it on read.
+        try:
+            rel = Path(resolved).relative_to(export_root).as_posix()
+        except ValueError:
+            return False
+        if rel.split("/", 1)[0] != "dsar":
             return False
 
         # Mirror the cleanup rule: an object named dsar_<id>.<ext> must belong
@@ -852,37 +867,57 @@ class DSARManager:
         # a construction failure (bad S3 credentials, boto3 missing)
         # is still possible, so keep the local fallback below
         # reachable regardless.
-        try:
-            # Build the storage-backend generator once per manager and reuse it
-            # across a batch of scrubs. Each construction re-reads the DSAR/media
-            # config and builds a storage backend (for S3 that also creates a
-            # boto3 client and issues a HeadBucket call), so a batch caller such
-            # as the expiry sweep -- which uses ONE DSARManager for all expired
-            # rows -- previously paid that cost once per row. Deletion is keyed
-            # by the path argument and the backend config is identical for every
-            # row, so sharing one generator is safe.
-            generator = getattr(self, "_scrub_generator", None)
-            if generator is None:
-                from .export_formats import ExportFormatGenerator
+        #
+        # Gate the backend delete with the download confinement rule at
+        # this choke point: the local fallback below is root-confined,
+        # but a backend delete is not -- for the database backend the
+        # path keys the shared ``media_blobs`` namespace, so a tampered
+        # row naming a media object (which passes the reaper's
+        # ``dsar_<id>`` binding and the local-root lexical check) would
+        # delete that object. Only a ``dsar/``-namespace, id-bound path
+        # may be deleted through the backend; anything else is refused
+        # here and left ``removed`` False for an operator sweep (the
+        # confined local fallback below still handles legacy absolute
+        # in-root artifacts).
+        if self._download_export_path_is_safe(request):
+            try:
+                # Build the storage-backend generator once per manager and reuse it
+                # across a batch of scrubs. Each construction re-reads the DSAR/media
+                # config and builds a storage backend (for S3 that also creates a
+                # boto3 client and issues a HeadBucket call), so a batch caller such
+                # as the expiry sweep -- which uses ONE DSARManager for all expired
+                # rows -- previously paid that cost once per row. Deletion is keyed
+                # by the path argument and the backend config is identical for every
+                # row, so sharing one generator is safe.
+                generator = getattr(self, "_scrub_generator", None)
+                if generator is None:
+                    from .export_formats import ExportFormatGenerator
 
-                generator = ExportFormatGenerator(db=self._db)
-                self._scrub_generator = generator
-            if generator.delete(str(storage_path)):
-                removed = True
-                logger.info(
-                    f"DSAR: scrubbed export object for request "
-                    f"{request.get('id')} ({storage_backend}) at {storage_path}"
-                )
-            else:
+                    generator = ExportFormatGenerator(db=self._db)
+                    self._scrub_generator = generator
+                if generator.delete(str(storage_path)):
+                    removed = True
+                    logger.info(
+                        f"DSAR: scrubbed export object for request "
+                        f"{request.get('id')} ({storage_backend}) at {storage_path}"
+                    )
+                else:
+                    logger.warning(
+                        f"DSAR: export object for request {request.get('id')} "
+                        f"({storage_backend}) at {storage_path} was not deleted; "
+                        "it may still exist in the storage backend"
+                    )
+            except Exception as e:
                 logger.warning(
-                    f"DSAR: export object for request {request.get('id')} "
-                    f"({storage_backend}) at {storage_path} was not deleted; "
-                    "it may still exist in the storage backend"
+                    f"DSAR: failed to scrub export object for request "
+                    f"{request.get('id')}: {e}"
                 )
-        except Exception as e:
+        else:
             logger.warning(
-                f"DSAR: failed to scrub export object for request "
-                f"{request.get('id')}: {e}"
+                f"DSAR: refusing backend scrub for request "
+                f"{request.get('id')}: storage_path {storage_path!r} is "
+                f"outside the dsar export namespace or not bound to "
+                f"this request id"
             )
 
         # Local fallback for rows holding an absolute filesystem path
