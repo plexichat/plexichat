@@ -261,6 +261,38 @@ class BotMixin(AuthManagerProtocol):
                 details={"bot_id": str(bot_id), "reason": "not_owner"},
             )
             raise PermissionDeniedError("Bot not found or not owned by you")
+        # SECURITY: minting a fresh bot token is a credential-minting write,
+        # so the owner's LIVE account state must gate it exactly as it gates
+        # the credential itself in _verify_bot_token. A failed-login lockout
+        # sets ``account_locked = 1`` and a deletion schedule sets a
+        # non-active ``deletion_status`` WITHOUT touching ``auth_bots``, so
+        # the bot row alone cannot express a suspended/being-deleted owner.
+        # Without this gate, rotating a locked/deleting owner's bot handed
+        # that dead account a fresh, valid bearer secret -- one that revives
+        # the moment a lockout lapses or a deletion is cancelled. Re-read the
+        # authoritative owner row and fail closed on a missing, locked, or
+        # non-active owner (the same verdict _verify_bot_token applies).
+        # Test doubles that do not project the state columns simply have no
+        # ``account_locked``/``deletion_status`` keys and keep their
+        # historical result -- exactly as refresh_session treats them.
+        owner_row = self._db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (owner_id,),
+        )
+        owner_inactive = (
+            not owner_row
+            or bool(owner_row.get("account_locked"))
+            or str(owner_row.get("deletion_status") or "active").lower()
+            not in ("active", "none", "")
+        )
+        if owner_inactive:
+            self._log_audit(
+                AuditEventType.BOT_TOKEN_REGENERATED,
+                owner_id,
+                False,
+                details={"bot_id": str(bot_id), "reason": "owner_inactive"},
+            )
+            raise PermissionDeniedError("Bot not found or not owned by you")
         token, token_hash = create_bot_token(bot_id)
         # SECURITY: a bot token is rotated precisely because the old one may
         # be compromised. The OAuth grants and unspent authorization codes
