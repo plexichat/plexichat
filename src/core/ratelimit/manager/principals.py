@@ -99,6 +99,14 @@ def normalise_ip_address(value: object) -> Optional[str]:
         return INVALID_IP_PRINCIPAL
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in candidate):
         return INVALID_IP_PRINCIPAL
+    # A zone index (``fe80::1%eth0``) scopes a link-local address; it is not
+    # part of the address, and ``ipaddress`` rejects any value carrying one.
+    # Strip it so a zoned peer keeps its own bucket instead of collapsing onto
+    # the shared invalid sentinel, which would hand every zoned source one
+    # coarser budget.
+    candidate = candidate.split("%", 1)[0]
+    if not candidate:
+        return INVALID_IP_PRINCIPAL
     try:
         parsed = ipaddress.ip_address(candidate)
     except ValueError:
