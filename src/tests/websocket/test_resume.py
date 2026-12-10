@@ -439,3 +439,175 @@ class TestEventReplay:
         """Test getting replay events for invalid session."""
         events = session_manager.get_replay_events("invalid_id", 0)
         assert events == []
+
+
+class TestResumeAuthSessionBinding:
+    """A gateway session belongs to the auth session that created it.
+
+    RESUME re-verifies a token and checks the *user*, but before this
+    binding a token from any other auth session of the same user (e.g. a
+    second login after the originating device was revoked) could resume
+    the session and replay frames buffered for the revoked login.
+    """
+
+    @pytest.mark.asyncio
+    async def test_resume_under_different_auth_session_is_rejected(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+        # The gateway session recorded the originating auth binding.
+        created = session_manager.get_session(session_id)
+        assert created.auth_session_id == "auth-session"
+
+        # Same user, different auth session (a second login).
+        mock_auth_module.verify_token.return_value.session_id = "other-login"
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data["d"] is False
+        assert close_code is None
+        assert conn2.is_authenticated is False
+        # The failed RESUME must not leave its auth binding recorded on
+        # the still-open unauthenticated socket.
+        assert conn2.auth_session_id is None
+        # The session itself is untouched: still owned by its origin
+        # socket, still resumable by the originating login.
+        resumed = session_manager.get_session(session_id)
+        assert resumed.connection_id == conn1.connection_id
+
+    @pytest.mark.asyncio
+    async def test_resume_under_same_auth_session_still_succeeds(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data["t"] == "RESUMED"
+        assert close_code is None
+        assert conn2.is_authenticated is True
+        assert conn2.auth_session_id == "auth-session"
+
+    def test_resume_session_directly_refuses_different_auth_session(
+        self, session_manager, connection, mock_websocket
+    ):
+        """Direct ``resume_session`` callers get the same binding check."""
+        connection.auth_session_id = 111
+        session = session_manager.create_session(
+            connection, user_id=12345, intents=513
+        )
+        assert session.auth_session_id == 111
+
+        intruder = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        intruder.auth_session_id = 222
+        session_manager.add_connection(intruder)
+        assert session_manager.resume_session(intruder, session.session_id, 0) is None
+        assert session.connection_id == connection.connection_id
+        assert intruder.is_authenticated is False
+
+        # The originating binding resumes, and can_resume agrees throughout.
+        assert (
+            session_manager.can_resume_session(
+                session.session_id, 12345, auth_session_id=222
+            )
+            is False
+        )
+        assert (
+            session_manager.can_resume_session(
+                session.session_id, 12345, auth_session_id=111
+            )
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_failed_bot_verification_does_not_bind_auth_session(
+        self, opcode_handler, session_manager, mock_websocket, mock_auth_module
+    ):
+        """A bot verdict failing closed must not bind an auth session.
+
+        ``_verify_token`` used to record ``auth_session_id`` before the
+        bot principal checks, so a rejected verification left a binding
+        on the (still-open, unauthenticated) RESUME socket.
+        """
+        from src.core.auth.models import TokenInfo
+
+        mock_auth_module.verify_token.return_value = TokenInfo(
+            valid=True,
+            token_type="bot",
+            account_id=None,
+            user_id=12345,
+            session_id=555,
+            permissions={},
+            rate_limit_tier="free",
+            expires_at=None,
+            username="bot",
+            account_type="bot",
+        )
+        conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn)
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": "some_session", "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert conn.auth_session_id is None
+        assert conn.is_authenticated is False

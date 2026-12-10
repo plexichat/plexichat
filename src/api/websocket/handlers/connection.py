@@ -300,11 +300,24 @@ class ConnectionHandler:
         if user_id is None:
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
-        if not self._session_manager.can_resume_session(session_id, user_id):
+        # The verified token's auth-session binding (recorded on the
+        # connection by ``_verify_token``) must match the login that
+        # created this gateway session. Same user under a different auth
+        # session (e.g. the originating device was revoked) is refused;
+        # the client falls back to a fresh IDENTIFY on INVALID_SESSION.
+        if not self._session_manager.can_resume_session(
+            session_id, user_id, auth_session_id=connection.auth_session_id
+        ):
+            # INVALID_SESSION does not close the socket, so do not leave
+            # the just-verified binding recorded on this still-
+            # unauthenticated connection: a later single-session revoke
+            # must only ever match sockets that actually authenticated.
+            connection.auth_session_id = None
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         session = self._session_manager.resume_session(connection, session_id, seq)
         if not session:
+            connection.auth_session_id = None
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         logger.info(f"User {user_id} resumed session {session_id}")
@@ -405,16 +418,16 @@ class ConnectionHandler:
         if token_info_out is not None:
             token_info_out["value"] = token_info
 
-        # Bind only AFTER a successful verification, and only when a connection
-        # was supplied. Never bind on the failure paths below.
-        # ``session_id`` is Optional (bot tokens carry None); read it defensively
-        # so an unexpected/partial token-info shape cannot raise an unhandled
+        # Resolve the gateway principal FIRST, including every fail-closed
+        # bot check, and bind only after all of them pass. ``session_id``
+        # is Optional (bot tokens carry None); read it defensively so an
+        # unexpected/partial token-info shape cannot raise an unhandled
         # AttributeError out of the IDENTIFY/RESUME auth path and tear the
-        # socket open. A missing session id simply means "no session binding",
-        # matching the documented bot-token behaviour.
-        if bind_connection is not None:
-            bind_connection.auth_session_id = getattr(token_info, "session_id", None)
-
+        # socket open. A missing session id simply means "no session
+        # binding", matching the documented bot-token behaviour. Binding
+        # before the bot checks used to record an auth-session id on a
+        # connection whose verification ultimately FAILED (and, on
+        # RESUME, whose socket stays open after INVALID_SESSION).
         if getattr(token_info, "token_type", "user") == "bot":
             bot_id_raw = getattr(token_info, "account_id", None)
             # Fail closed: a bot verdict without a distinct bot account must
@@ -427,9 +440,14 @@ class ConnectionHandler:
                 return None
             if bot_id <= 0 or bot_id == token_info.user_id:
                 return None
-            return bot_id
+            principal_id = bot_id
+        else:
+            principal_id = token_info.user_id
 
-        return token_info.user_id
+        if bind_connection is not None:
+            bind_connection.auth_session_id = getattr(token_info, "session_id", None)
+
+        return principal_id
 
     async def _build_ready_payload(
         self,

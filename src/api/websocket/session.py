@@ -410,6 +410,37 @@ MAX_SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000  # 7 days
 #: time slightly in the future is fine, a wildly future-dated one fails closed.
 MAX_SESSION_CREATION_SKEW_MS = 60 * 1000
 
+#: Sentinel for "no auth-session expectation was supplied" to
+#: ``can_resume_session``. Distinct from ``None``, which is a real
+#: expectation carried by bot tokens (they have no auth session).
+_UNSET_AUTH_SESSION = object()
+
+
+def _auth_session_binding_matches(
+    session_auth_session_id: Any, presented_auth_session_id: Any
+) -> bool:
+    """Whether a RESUME presenter may take over a gateway session.
+
+    A gateway session is created under one *auth* session
+    (``auth_sessions.id``, recorded on the connection at IDENTIFY). A
+    presenter whose verified token belongs to a *different* auth session
+    of the same user must not resume it: single-session revoke closes the
+    originating login's sockets, but nothing removed the gateway session
+    itself, so a same-user/different-login token could otherwise resurrect
+    it and replay frames buffered for the revoked login -- disclosure a
+    fresh IDENTIFY under the new login would not grant.
+
+    ``None`` on either side means "unbound" (bot tokens, sessions created
+    before this binding existed, or direct test constructions) and is
+    allowed for compatibility; the first authenticated resume then heals
+    an unbound session to the presenter's binding. Two present values
+    must be equal (compared by string form so an int snowflake and its
+    JSON string twin still match).
+    """
+    if session_auth_session_id is None or presented_auth_session_id is None:
+        return True
+    return str(session_auth_session_id) == str(presented_auth_session_id)
+
 
 @dataclass
 class Session:
@@ -438,6 +469,16 @@ class Session:
     # hydration and advanced only by a successful compare-and-set write, so a
     # worker holding an older snapshot cannot overwrite a newer sibling write.
     shared_version: int = -1
+    # The *auth* session id (``auth_sessions.id``) this gateway session was
+    # created under, copied from the connection's verified binding at
+    # IDENTIFY time. ``None`` for bot-token sessions (bots carry no auth
+    # session) and for legacy/direct constructions. RESUME refuses a
+    # presenter whose verified token is bound to a different auth session
+    # (see ``_auth_session_binding_matches``); persisted in the shared
+    # snapshot so a cross-worker resume enforces the same binding. This is
+    # an identifier, not a credential: presenting it alone proves nothing,
+    # the RESUME token is still verified first.
+    auth_session_id: Any = None
     # Per-event size cache, aligned index-for-index with ``replay_events``.
     # Each entry is ``(signature, size)`` where ``signature`` is a cheap
     # structural key; ``_UNCACHEABLE`` signatures re-measure on use. The cache
@@ -947,6 +988,10 @@ class SessionManager:
             # brand-new connection. Random server-side token, never a
             # credential; the reader validates its shape before use.
             "connection_id": session.connection_id,
+            # Originating auth-session binding (see ``Session.auth_session_id``):
+            # a sibling worker hydrating this snapshot must refuse a RESUME
+            # presented under a different auth session of the same user.
+            "auth_session_id": session.auth_session_id,
             "sequence": session.sequence,
             "intents": session.intents,
             "created_at_epoch": session.created_at_epoch,
@@ -1242,6 +1287,38 @@ class SessionManager:
                     )
                     return None
                 connection_id = raw_connection_id
+            # The originating auth-session binding is peer-written and
+            # optional (legacy snapshots predate it, bot sessions carry
+            # ``None``). Accept the production int snowflake (and the
+            # string form test doubles use); anything else is corrupt:
+            # fail closed rather than hydrate a session under a bogus
+            # binding that a later RESUME check could be tricked by.
+            raw_auth_session_id = payload.get("auth_session_id")
+            auth_session_id: Any = None
+            if raw_auth_session_id is not None:
+                if isinstance(raw_auth_session_id, bool) or not isinstance(
+                    raw_auth_session_id, (int, str)
+                ):
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid auth session id"
+                    )
+                    return None
+                if isinstance(raw_auth_session_id, str) and not (
+                    1 <= len(raw_auth_session_id) <= 128
+                ):
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid auth session id"
+                    )
+                    return None
+                if isinstance(raw_auth_session_id, int) and raw_auth_session_id <= 0:
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid auth session id"
+                    )
+                    return None
+                auth_session_id = raw_auth_session_id
             # Fail closed on an invalid intent mask instead of applying it to
             # the resumed connection (which would silently blackhole events).
             raw_intents = payload.get("intents", 0)
@@ -1282,6 +1359,7 @@ class SessionManager:
                 connection_id=connection_id,
                 replay_events=payload.get("replay_events") or [],
                 shared_version=raw_version,
+                auth_session_id=auth_session_id,
             )
             # The persisted ``sequence`` and replay buffer are peer-written
             # fields of one snapshot; a lagging/corrupt ``sequence`` below
@@ -1386,6 +1464,11 @@ class SessionManager:
         # sibling's counted slot behind.
         if local.connection_id and local.connection_id in self._connections:
             shared.connection_id = local.connection_id
+        # A legacy shared snapshot may carry no auth binding while this
+        # worker's local copy (created here at IDENTIFY) does; keep the
+        # local binding rather than silently unbinding the session.
+        if shared.auth_session_id is None and local.auth_session_id is not None:
+            shared.auth_session_id = local.auth_session_id
         shared.last_activity = max(shared.last_activity, local.last_activity)
         shared.last_activity_epoch = max(
             shared.last_activity_epoch, local.last_activity_epoch
@@ -1821,6 +1904,11 @@ class SessionManager:
             user_id=user_id,
             intents=intents,
             connection_id=connection.connection_id,
+            # IDENTIFY verified the token (and bound ``auth_session_id`` on
+            # the connection) before calling this, so the gateway session
+            # is tied to the originating login from birth. RESUME later
+            # refuses presenters bound to a different auth session.
+            auth_session_id=getattr(connection, "auth_session_id", None),
         )
 
         with self._lock:
@@ -1875,13 +1963,22 @@ class SessionManager:
             session = self._sessions.pop(session_id, None)
         return session
 
-    def can_resume_session(self, session_id: str, user_id: int) -> bool:
+    def can_resume_session(
+        self, session_id: str, user_id: int, auth_session_id: Any = _UNSET_AUTH_SESSION
+    ) -> bool:
         """
         Check if a session can be resumed.
 
         Args:
             session_id: Session ID to check
             user_id: User ID attempting resume
+            auth_session_id: Auth-session binding of the presenter's
+                verified token. When supplied (the RESUME handler always
+                does), a presenter bound to a different auth session than
+                the one that created the gateway session is refused even
+                though the user matches. The default sentinel preserves
+                the legacy two-argument behaviour for internal callers
+                that have no presenter binding to check.
 
         Returns:
             True if session can be resumed
@@ -1891,6 +1988,13 @@ class SessionManager:
             return False
 
         if session.user_id != user_id:
+            return False
+
+        if auth_session_id is not _UNSET_AUTH_SESSION and not (
+            _auth_session_binding_matches(session.auth_session_id, auth_session_id)
+        ):
+            # Refused for THIS presenter only: the session may still be
+            # resumable by its originating login, so do not remove it.
             return False
 
         # The inactivity timeout alone is insufficient: activity is refreshed
@@ -1981,6 +2085,17 @@ class SessionManager:
             self.remove_session(session_id)
             return None
 
+        # Same defense in depth for the auth-session binding: a connection
+        # bound to a different auth session than the session's origin must
+        # not take it over (and replay its buffer) even for the same user.
+        # Unbound presenters (``None``) keep the legacy behaviour; a
+        # successful resume below heals an unbound session to the
+        # presenter's binding so later resumes are checked strictly.
+        if not _auth_session_binding_matches(
+            session.auth_session_id, getattr(connection, "auth_session_id", None)
+        ):
+            return None
+
         # Enforce the same per-user connection cap IDENTIFY enforces. A resume
         # whose previous socket is still tracked locally only MOVES the slot:
         # resume_session() disconnects that old socket and discards it from the
@@ -2017,6 +2132,12 @@ class SessionManager:
                 old_conn.set_disconnected()
 
             session.connection_id = connection.connection_id
+            if session.auth_session_id is None:
+                # Heal a legacy/bot-era unbound session to the presenter's
+                # verified binding; persisted below with the snapshot.
+                session.auth_session_id = getattr(
+                    connection, "auth_session_id", None
+                )
             # The client may have received fewer events than this worker has
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.
