@@ -65,6 +65,11 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "hold the leader inside the loader so the followers are observably waiting",
     ),
+    "artifacts/test_try_combine_offloads_event_loop.py": (
+        1,
+        "yield inside the heartbeat task so a loop task is observably running "
+        "while the ffmpeg combine sits in its worker thread",
+    ),
     "auth/test_2fa_attempt_atomic_incr_expire.py": (
         1,
         "stand in for the cache round trip that makes the increment race deterministic",
@@ -117,10 +122,6 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "let the bounded blacklist plan TTL expire so the remote change is observed",
     ),
-    "embeds/test_link_preview_inflight_coalescing.py": (
-        3,
-        "hold the leader fetch open long enough for the followers to join it",
-    ),
     "features/test_report_evidence_url_fanout_perf.py": (
         1,
         "synthetic per-URL latency in the stubbed check so fan-out overlap is measurable",
@@ -153,6 +154,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "slow compile double so a cached pattern is observably faster",
     ),
+    "unit/test_epoch_listener.py": (
+        2,
+        "the fake broker blocks for 20ms instead of returning nothing early, and the poll-fallback test waits out one file-stat interval before asserting the peer converged",
+    ),
     "webhooks/test_delivery_bounded_concurrency.py": (
         2,
         "stand-in delivery latency so concurrent deliveries overlap observably",
@@ -172,10 +177,6 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "api/test_read_receipt_dm_block_audience.py": (
         1,
         "yield to the loop so the fire-and-forget ACK broadcast runs",
-    ),
-    "auth/test_api_token_verify_cache.py": (
-        1,
-        "let the short access-token verify cache TTL expire",
     ),
     "automod/test_ai_check_backpressure.py": (
         1,
@@ -244,6 +245,11 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "avatars/test_checksum_cache_bound_m5.py": (
         1,
         "let the bounded checksum-cache TTL expire",
+    ),
+    "database/test_cache_cross_worker_flight.py": (
+        3,
+        "yield between background-task gathers so the scheduled refreshes run, "
+        "and poll a 5 ms tick for the sync SWR refresh to finish",
     ),
     "database/test_cache_request_local_coalescing.py": (
         1,

@@ -18,7 +18,7 @@ Use this file as your starting point. Copy it to `config/config.yaml` or
 # Copy to $XDG_CONFIG_HOME/plexichat/config.yaml (legacy: ~/.plexichat/config/config.yaml)
 application:
   name: Plexichat
-  version: 1.0.0a243
+  version: 1.0.0a245
   environment: development
 server:
   host: 127.0.0.1
@@ -77,6 +77,13 @@ authentication:
   encryption:
     require_secure_source: true
     media_key: ${PLEXICHAT_MEDIA_KEY:-}
+    hardware_root_of_trust:
+      mode: any_secure
+      require_hardware: false
+      allow_env_fallback: true
+    kek_validation:
+      enabled: true
+      min_entropy_bits_per_byte: 7.0
   account_deletion:
     enabled: true
     grace_period_days: 30
@@ -116,6 +123,10 @@ authentication:
     retention_days: 7
     pending_expiry_days: 30
     local_path: $XDG_DATA_HOME/plexichat/exports/dsar
+    s3_path_prefix: dsar-exports
+    rate_limit:
+      requests: 1
+      window_seconds: 86400
     audit_log:
       file_path: $XDG_DATA_HOME/plexichat/dsar_audit_log.jsonl
       hash_chain_enabled: true
@@ -127,6 +138,8 @@ authentication:
       interval_hours: 24
       boot_check_enabled: true
       batch_size: 20
+      require_admin_review: true
+      retention_days: 7
   email_validation:
     strict: true
     allow_custom_tlds: false
@@ -134,9 +147,12 @@ authentication:
   sessions:
     token_bytes: 32
     expire_hours: 168
+    absolute_timeout_hours: 720
     max_per_user: 10
     extend_on_activity: true
     extend_threshold_hours: 24
+    trusted_expire_hours: 720
+    trusted_extend_threshold_hours: 168
   reset_password:
     client_url: ""
     path: /reset-password
@@ -176,7 +192,7 @@ authentication:
 api:
   title: Plexichat API
   description: REST API for the Plexichat messaging platform
-  version: 1.0.0a243
+  version: 1.0.0a245
   api_prefix: /api/v1
   debug: true
   warmup_enabled: true
@@ -231,6 +247,9 @@ messaging:
   max_attachments_per_message: 10
   dm_auto_create: true
   message_preview_length: 100
+storage:
+  default_quota_mb: 5120
+  reservation_ttl_seconds: 900
 media:
   data_dir: $XDG_DATA_HOME/plexichat
   logs_dir: $XDG_STATE_HOME/plexichat/logs
@@ -292,6 +311,7 @@ media:
   - 512
   image_quality: 85
   image_optimize: true
+  processing_threads: 8
   image_processing:
     max_dimension: 16384
     max_pixels: 178956970
@@ -395,6 +415,7 @@ user_features:
       max_video_minutes_per_day: 60
       max_file_uploads_per_day: 50
       max_file_size_mb: 50
+      max_storage_mb: 5120
       max_servers: 100
       max_message_length: 2000
       max_reactions_per_message: 20
@@ -406,6 +427,7 @@ user_features:
       max_video_minutes_per_day: 240
       max_file_uploads_per_day: 200
       max_file_size_mb: 25
+      max_storage_mb: 10240
       max_servers: 200
       max_message_length: 4000
       max_reactions_per_message: 50
@@ -417,6 +439,7 @@ user_features:
       max_video_minutes_per_day: -1
       max_file_uploads_per_day: 500
       max_file_size_mb: 100
+      max_storage_mb: 51200
       max_servers: 500
       max_message_length: 4000
       max_reactions_per_message: 100
@@ -428,6 +451,7 @@ user_features:
       max_video_minutes_per_day: -1
       max_file_uploads_per_day: -1
       max_file_size_mb: 500
+      max_storage_mb: -1
       max_servers: -1
       max_message_length: 8000
       max_reactions_per_message: -1
@@ -452,12 +476,28 @@ voice:
   turn_secret: ''
   turn_ttl: 86400
   log_connections: false
+  acoustic_defense:
+    enabled: false
+    jitter_ms_min: 5.0
+    jitter_ms_max: 20.0
+    spectral_masking: true
+    spectral_mask_noise_db: -40.0
+    spectral_mask_low_hz: 1000.0
+    spectral_mask_high_hz: 8000.0
+    vad_gating: true
+    vad_speech_threshold: 0.02
+    vad_silence_frames: 3
+    transient_shaving: true
+    transient_attack_ms: 0.5
+    transient_release_ms: 5.0
+    transient_ratio: 0.3
 search:
   enabled: true
   backend: sqlite_fts5
   result_limit: 100
   batch_size: 100
   write_time_indexing: true
+  reindex_page_size: 200
   discovery:
     enabled: true
     min_members_for_listing: 10
@@ -500,12 +540,34 @@ encryption:
     worker_id: null
     datacenter_id: null
   key_rotation_days: 180
+  kms:
+    enabled: false
+    key_ref: ''
+  password_pepper:
+    enabled: true
+    current_id: v1
+    peppers:
+      v1:
+        source: keyring
   hsm:
     enabled: false
     library_path: /usr/lib/softhsm/libsofthsm2.so
     slot_id: 0
+    token_label: ''
     pin: ''
+    pin_env: PLEXICHAT_HSM_PIN
+    pin_file: ''
     key_label: plexichat_kek
+    key_extractable: true
+    allow_generate: true
+  tpm:
+    enabled: true
+    hierarchy: owner
+    key_template: aes256
+    label: PLEXICHAT_KEK_V2
+    salt: plexichat:tpm-kek:v2
+    persistent_handle: ''
+    pcr_selection: []
 monitoring:
   enabled: true
   log_interval: 300
@@ -737,14 +799,87 @@ artifacts:
     - xml
     - csv
     - conf
+    allowed_extensions:
+    - .py
+    - .js
+    - .ts
+    - .json
+    - .md
+    - .go
+    - .rs
+    - .sql
+    - .yaml
+    - .yml
+    - .html
+    - .htm
+    - .css
+    - .scss
+    - .less
+    - .cpp
+    - .c
+    - .h
+    - .hpp
+    - .java
+    - .rb
+    - .php
+    - .sh
+    - .bash
+    - .lua
+    - .swift
+    - .kt
+    - .scala
+    - .r
+    - .dart
+    - .graphql
+    - .dockerfile
+    - .makefile
+    - .toml
+    - .ini
+    - .proto
+    - .xml
+    - .csv
+    - .txt
+    - .env
+    - .cfg
+    - .conf
+    - .gitignore
+    - .editorconfig
+    blocked_extensions:
+    - .exe
+    - .dll
+    - .dmg
+    - .pkg
+    - .bin
+    - .wasm
+    - .so
+    - .o
+    - .a
+    - .class
+    - .jar
+    - .pyc
+    - .pyo
+    - .elf
+  plexistash:
+    enabled: true
+    licensed_feature: plexistash
+    cleanup_interval_minutes: 60
+    retention_days: 30
+  plexisum:
+    enabled: true
+    licensed_feature: plexisum
   whiteboard:
     enabled: true
     licensed_feature: artifacts_whiteboard
     max_participants: 50
     persist_ops: true
     op_rate_per_sec: 30
+    native_format_version: 2
   voice:
     allow_recording: true
+    recording:
+      output_dir: $XDG_DATA_HOME/plexichat/recordings
+      max_duration_minutes: 120
+      format: webm
     transcription:
       provider: local_whisper
       enabled: false
@@ -760,6 +895,7 @@ artifacts:
   retention:
     run_cleanup_interval_minutes: 60
     purge_expired: true
+    suite_deleted_retention_days: 30
 bots:
   enabled: true
   max_per_server: 10
@@ -787,7 +923,7 @@ bots:
   max_requests_pending_per_user: 10
 versioning:
   # Defaults to the server's own version at startup (src/config_defaults.py).
-  min_supported_version: 1.0.0a243
+  min_supported_version: 1.0.0a245
   update_url: null
 docs:
   enabled: true
@@ -831,6 +967,8 @@ reports:
 avatars:
   max_size: 512
   max_file_size: 5242880
+  max_dimension: 16384
+  max_pixels: 178956970
   allowed_types:
   - image/jpeg
   - image/png
@@ -860,11 +998,58 @@ embeds:
     allowed_schemes:
     - http
     - https
+transcript_export:
+  enabled: true
+  max_messages_per_export: 10000
+  max_date_range_days: 365
+  allowed_formats:
+  - json
+  - csv
+  - txt
+  - html
+  rate_limit:
+    requests_per_hour: 5
+    requests_per_day: 20
+  max_file_size_mb: 50
+  temporary_storage_hours: 24
 telemetry:
   enabled: false
   rate_limit:
     max_per_minute: 10
   retention_days: 30
+  max_distinct_endpoints: 500
+  max_total_rows: 100000
+  percentile_sample_rows: 25000
+  client_hash_salt: <auto-generated-32-byte-hex>
+dsar:
+  enabled: true
+  require_admin_review: true
+  auto_approve_after_hours: null
+  default_format: json
+  export_formats:
+  - json
+  - zip
+  max_export_size_mb: 500
+  retention_days: 7
+  pending_expiry_days: 30
+  local_path: $XDG_DATA_HOME/plexichat/exports/dsar
+  s3_path_prefix: dsar-exports
+  rate_limit:
+    requests: 1
+    window_seconds: 86400
+  audit_log:
+    file_path: $XDG_DATA_HOME/plexichat/dsar_audit_log.jsonl
+    hash_chain_enabled: true
+    backup_to_s3: true
+    s3_backup_path: audit/dsar/log_backup.jsonl
+    halt_on_invalid_audit: true
+    rotate_on_broken_chain: false
+  harvester:
+    interval_hours: 24
+    boot_check_enabled: true
+    batch_size: 20
+    require_admin_review: true
+    retention_days: 7
 static_client:
   enabled: false
   serve: true

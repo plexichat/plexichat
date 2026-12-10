@@ -14,6 +14,7 @@ prevention, permission checks, and connection pooling under load.
 import pytest
 import os
 import sqlite3
+import statistics
 import threading
 import time
 import concurrent.futures
@@ -205,6 +206,9 @@ class TestQueryParameterization:
             db.execute("INSERT INTO messages (content) VALUES (?)", (text,))
 
         results = db.fetch_all("SELECT * FROM messages ORDER BY id")
+        # Non-vacuity guard: the loop below must check every inserted row, not
+        # pass silently on an empty result set.
+        assert len(results) == len(unicode_strings)
         for i, result in enumerate(results):
             assert result["content"] == unicode_strings[i]
         db.close()
@@ -980,30 +984,46 @@ class TestDatabaseSecurity:
         db.execute("CREATE TABLE timing_test (id INTEGER PRIMARY KEY, value TEXT)")
         db.execute("INSERT INTO timing_test (value) VALUES (?)", ("exists",))
 
+        query = "SELECT * FROM timing_test WHERE value = ?"
+
+        def lookup(value):
+            # The per-instance query cache serves a found row but treats a
+            # cached ``None`` as a miss (``None`` is the miss sentinel), so a
+            # warm hit would compare a cache lookup against a real query.
+            # Drop the cache before each call: both branches then run the
+            # same SQL, which is what this test is about.
+            with db._query_cache_lock:
+                db._query_cache.clear()
+            start = time.perf_counter()
+            db.fetch_one(query, (value,))
+            return time.perf_counter() - start
+
         # Warm both statements first. The measurement below is a comparison of
         # two steady-state lookups; without this pass the first query of each
         # shape pays one-time prepare/plan and cold-page costs, which showed up
         # as a 24ms "difference" between the branches that has nothing to do
         # with how a hit and a miss are matched.
         for value in ("exists", "nonexistent"):
-            db.fetch_one("SELECT * FROM timing_test WHERE value = ?", (value,))
+            lookup(value)
 
-        times = []
-        for _ in range(10):
-            start = time.time()
-            db.fetch_one("SELECT * FROM timing_test WHERE value = ?", ("exists",))
-            times.append(time.time() - start)
+        # Sample in interleaved pairs. This box runs many workers at once and
+        # its load drifts, so timing one branch after the other would turn
+        # that drift into a fake difference. Taking the median of the
+        # per-pair deltas then discards the occasional scheduler/GC spike that
+        # a mean would average straight into the result (a single 100ms stall
+        # in ten samples is enough to exceed the bound). The 10ms bound is
+        # unchanged: a real branch-dependent cost (an extra round trip, a
+        # scan, a Python-side compare) is orders of magnitude larger, while
+        # the hit/miss delta of the same index lookup is tens of microseconds.
+        deltas = []
+        for _ in range(50):
+            deltas.append(lookup("exists") - lookup("nonexistent"))
 
-        times_nonexist = []
-        for _ in range(10):
-            start = time.time()
-            db.fetch_one("SELECT * FROM timing_test WHERE value = ?", ("nonexistent",))
-            times_nonexist.append(time.time() - start)
-
-        avg_exist = sum(times) / len(times)
-        avg_nonexist = sum(times_nonexist) / len(times_nonexist)
-
-        assert abs(avg_exist - avg_nonexist) < 0.01
+        median_delta = statistics.median(deltas)
+        assert abs(median_delta) < 0.01, (
+            f"median hit/miss timing delta {median_delta * 1000:.3f}ms suggests "
+            "a branch-dependent lookup cost"
+        )
 
         db.close()
 

@@ -81,17 +81,20 @@ _MAGIC_SIGNATURES: MappingProxyType[str, tuple[tuple[bytes, ...], int]] = (
                 "image/jpeg": (b"\xff\xd8\xff",),
                 "image/png": (b"\x89PNG\r\n\x1a\n",),
                 "image/gif": (b"GIF87a", b"GIF89a"),
-                "image/webp": (b"RIFF",),
+                # No ``image/webp`` entry: RIFF-family types are discriminated
+                # by the form type at offset 8 in ``_validate_magic_bytes``
+                # (a bare ``RIFF`` prefix is shared by WebP/WAV/AVI).
                 "image/bmp": (b"BM",),
                 "image/tiff": (b"II*\x00", b"MM\x00*"),
+                # No bare ``ftyp`` signature: ``ftyp`` at offset 0 is not an
+                # ISO-BMFF box header (the 4-byte box size must precede it).
                 "video/mp4": (
                     b"\x00\x00\x00\x18ftypmp4",
                     b"\x00\x00\x00\x1cftypmp4",
                     b"\x00\x00\x00 ftypisom",
-                    b"ftyp",
                 ),
                 "video/webm": (b"\x1a\x45\xdf\xa3",),
-                "video/quicktime": (b"\x00\x00\x00\x14ftypqt", b"ftypqt"),
+                "video/quicktime": (b"\x00\x00\x00\x14ftypqt",),
                 "audio/mpeg": (
                     b"\xff\xfb",
                     b"\xff\xfa",
@@ -99,8 +102,18 @@ _MAGIC_SIGNATURES: MappingProxyType[str, tuple[tuple[bytes, ...], int]] = (
                     b"\xff\xf2",
                     b"ID3",
                 ),
+                # ``audio/mp3`` is the alias the voice route advertises for
+                # the same MP3 container; without an entry here it was
+                # exempt from magic-byte validation entirely.
+                "audio/mp3": (
+                    b"\xff\xfb",
+                    b"\xff\xfa",
+                    b"\xff\xf3",
+                    b"\xff\xf2",
+                    b"ID3",
+                ),
                 "audio/ogg": (b"OggS",),
-                "audio/wav": (b"RIFF",),
+                # No ``audio/wav`` entry: see the RIFF note on ``image/webp``.
                 "audio/webm": (b"\x1a\x45\xdf\xa3",),
                 "application/pdf": (b"%PDF",),
                 "application/zip": (b"PK\x03\x04", b"PK\x05\x06"),
@@ -151,12 +164,21 @@ class _ValidationMixin:
 
     def _detect_content_type(self, file_data: bytes, fallback: str) -> str:
         """Detect actual content type from magic bytes."""
+        # RIFF is a family header, not a type: only the form type at
+        # offset 8 discriminates WebP from WAVE. Labelling every RIFF
+        # payload ``image/webp`` served WAV uploads (declared with the
+        # generic fallback type) under the wrong content type.
+        if file_data.startswith(b"RIFF") and len(file_data) >= 12:
+            if file_data[8:12] == b"WEBP":
+                return "image/webp"
+            if file_data[8:12] == b"WAVE":
+                return "audio/wav"
+            return fallback
         signatures = {
             b"\xff\xd8\xff": "image/jpeg",
             b"\x89PNG\r\n\x1a\n": "image/png",
             b"GIF87a": "image/gif",
             b"GIF89a": "image/gif",
-            b"RIFF": "image/webp",
             b"%PDF": "application/pdf",
         }
         for sig, mime in signatures.items():
@@ -173,6 +195,19 @@ class _ValidationMixin:
     def _validate_magic_bytes(self, file_data: bytes, content_type: str) -> bool:
         """Validate file content matches declared content type using magic bytes."""
         ct_lower = content_type.lower()
+        # SECURITY: RIFF-family containers (WebP/WAV) share the ``RIFF``
+        # header; only the form type at offset 8 discriminates them. The
+        # previous bare-``RIFF`` signature accepted WAV bytes declared as
+        # ``image/webp`` (and vice versa), letting a client store one
+        # container under another's served content type. Require the
+        # matching form type, exactly as the media proxy sniff does.
+        if ct_lower in ("image/webp", "audio/wav", "audio/x-wav", "audio/wave"):
+            expected_form = b"WEBP" if ct_lower == "image/webp" else b"WAVE"
+            return (
+                len(file_data) >= 12
+                and file_data[:4] == b"RIFF"
+                and file_data[8:12] == expected_form
+            )
         entry = _MAGIC_SIGNATURES.get(ct_lower)
         if entry is None:
             return True
@@ -186,8 +221,8 @@ class _ValidationMixin:
                 return True
             if (
                 ct_lower in ("video/mp4", "video/quicktime")
-                and len(file_data) >= 12
-                and b"ftyp" in file_data[:12]
+                and len(file_data) >= 8
+                and file_data[4:8] == b"ftyp"
             ):
                 return True
         return False

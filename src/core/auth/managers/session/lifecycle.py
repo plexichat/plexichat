@@ -182,6 +182,7 @@ class LifecycleMixin(AuthManagerProtocol):
             )
             # Evicted sessions must not remain verifiable via the verify cache.
             invalidate_pattern("token_verify:*")
+            revoked_evicted: List[int] = []
             for candidate in evicted_candidates:
                 evicted_id = int(candidate["id"])
                 row = self._db.fetch_one(
@@ -190,9 +191,36 @@ class LifecycleMixin(AuthManagerProtocol):
                 if row and row["revoked"]:
                     # An evicted session is dead; its socket must not stay
                     # authenticated. Target only that auth session.
+                    revoked_evicted.append(evicted_id)
                     close_session_gateway_connections(
                         user_id, evicted_id, "Session revoked"
                     )
+            # The closes above are worker-local. Publish the cross-worker
+            # revocation for exactly the evicted sessions so a sibling worker
+            # closes its own sockets for them -- and only them: the session
+            # just created (and any concurrently kept one) must stay open.
+            # Chunked to the receiver's per-event cap like the other bounded
+            # revocation publishers.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                for start in range(
+                    0,
+                    len(revoked_evicted),
+                    _MAX_BULK_REVOKE_REVOCATION_SESSIONS,
+                ):
+                    emit_security_alert(
+                        user_id,
+                        "session_revoked",
+                        detail={
+                            "revoke": True,
+                            "session_ids": revoked_evicted[
+                                start : start + _MAX_BULK_REVOKE_REVOCATION_SESSIONS
+                            ],
+                        },
+                    )
+            except Exception as exc:
+                logger.debug(f"session_revoked alert not emitted: {exc}")
 
         return Session(
             id=sid,
@@ -729,6 +757,20 @@ class LifecycleMixin(AuthManagerProtocol):
             # session row is revoked above, but a socket authenticated under it
             # stays live server-side unless we close it too. Target only this
             # auth session so the user's other valid sessions keep working.
+            # Publish the cross-worker revocation bound to this exact session:
+            # the local close below cannot reach a socket owned by a sibling
+            # worker, and a replayed leaked bearer is exactly the case where
+            # every worker must drop it server-side.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    row["user_id"],
+                    "session_revoked",
+                    detail={"revoke": True, "session_ids": [session_id]},
+                )
+            except Exception as exc:
+                logger.debug(f"session_revoked alert not emitted: {exc}")
             close_session_gateway_connections(
                 row["user_id"], session_id, "Session revoked"
             )
@@ -979,6 +1021,21 @@ class LifecycleMixin(AuthManagerProtocol):
                 # at IDENTIFY/RESUME. Close just this auth session's sockets so
                 # a stolen token used for logout cannot be the only thing that
                 # drops the socket, and sibling sessions are unaffected.
+                # The close below is worker-local: the dispatcher only knows
+                # sockets in this process, so a gateway socket for this session
+                # on a sibling worker would stay authenticated. Publish the
+                # cross-worker revocation bound to the exact session id so every
+                # worker closes its own matching socket (and only that one).
+                try:
+                    from src.core.events.gateway_emit import emit_security_alert
+
+                    emit_security_alert(
+                        row["user_id"],
+                        "session_revoked",
+                        detail={"revoke": True, "session_ids": [parsed["id"]]},
+                    )
+                except Exception as exc:
+                    logger.debug(f"session_revoked alert not emitted: {exc}")
                 close_session_gateway_connections(
                     row["user_id"], parsed["id"], "Session revoked"
                 )

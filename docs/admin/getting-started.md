@@ -12,9 +12,11 @@ Make sure you have:
 
 Configuration is discovered in this order:
 
-1. `./config/config.yaml`
-2. `~/.plexichat/config/config.yaml`
-3. Built-in defaults in `src/config_defaults.py`
+1. `--config PATH` or `PLEXICHAT_CONFIG` (explicit)
+2. `$PLEXICHAT_CONFIG_DIR/config.yaml`, otherwise `$XDG_CONFIG_HOME/plexichat/config.yaml` (legacy `~/.plexichat/config/config.yaml`)
+3. `/etc/plexichat/config.yaml` (read-only system config, Linux only)
+4. `<repo>/config/config.yaml` (development fallback)
+5. Built-in defaults in `src/config_defaults.py`
 
 If no file exists, the server starts with built-in defaults and logs a warning. See [Configuration overview](../configuration.md) for details.
 

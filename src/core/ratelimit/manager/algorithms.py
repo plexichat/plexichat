@@ -59,10 +59,29 @@ def sliding_window(
     cost: int,
     unix_now: float,
 ) -> tuple[bool, int, float]:
-    """Evaluate a sliding-window bucket."""
+    """Evaluate a sliding-window bucket.
+
+    Expired timestamps are a *prefix* of the list in the normal case: entries
+    are appended in clock order and only expire from the front. Re-testing
+    every live timestamp on each request (a full list comprehension) made
+    this O(window occupancy) in Python -- a busy user at the 12.5k limit paid
+    thousands of comparisons per request. Scan just the expired prefix and
+    drop it with one C-level slice instead.
+
+    The scan stops at the first live timestamp, so a live entry is never
+    dropped even if the wall clock moved backwards and left the list slightly
+    out of order; in that pathological case a stale entry may be retained,
+    which over-counts the window (stricter, never looser).
+    """
     cutoff = unix_now - config.window_seconds
     timestamps = state.get("timestamps", [])
-    timestamps = [ts for ts in timestamps if ts > cutoff]
+    drop = 0
+    for ts in timestamps:
+        if ts > cutoff:
+            break
+        drop += 1
+    if drop:
+        timestamps = timestamps[drop:]
 
     if len(timestamps) + cost <= config.effective_limit:
         for _ in range(cost):

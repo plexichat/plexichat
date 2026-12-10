@@ -93,7 +93,12 @@ class IpBlacklistMixin(AuthManagerProtocol):
         logger.info("IP unblocked")
         return True
 
-    @cached(ttl=300, key_builder=_ip_blocked_cache_key)
+    # single_flight: the IP-blocking middleware runs this verdict on every
+    # request, and every block/unblock invalidates ``ip_blocked:*`` (as does
+    # the 300s TTL). Without coalescing, the resulting cold miss makes every
+    # concurrent in-flight request for the same IP re-run both blind-index
+    # hashes and the SELECT itself -- one compute per thread per worker.
+    @cached(ttl=300, key_builder=_ip_blocked_cache_key, single_flight=True)
     def is_ip_blocked(self, ip_address: str) -> bool:
         # Fail OPEN on DB/crypto/cache errors: a transient outage must not
         # turn into a site-wide lockout. Listed IPs are still blocked via

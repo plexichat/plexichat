@@ -150,7 +150,7 @@ Then check database logs:
 docker compose logs db --tail 50
 ```
 
-The health check runs `pg_isready -U ${POSTGRES_USER}` (`plexichat/docker/docker-compose.yml`).
+The health check runs `pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}` (`plexichat/docker/docker-compose.yml`).
 
 ### Error: `Could not connect to Valkey`
 
@@ -329,7 +329,7 @@ Check pool settings:
 docker compose exec backend env | grep DB_POOL
 ```
 
-Increase the maximum connections in `plexichat/.env` (see `plexichat/.env.example:28`):
+Increase the maximum connections in `plexichat/.env` (see `plexichat/.env.example:39`):
 
 ```bash
 DB_POOL_MAX_CONNECTIONS=100
@@ -385,7 +385,7 @@ docker compose restart db
 502 Bad Gateway
 ```
 
-**Cause:** Backend is not healthy or Nginx cannot reach `backend:8000` (`plexichat-client/docker/nginx/default.conf:53`).
+**Cause:** Backend is not healthy or Nginx cannot reach `backend:8000` (`plexichat-client/docker/nginx/default.conf.template:134`).
 
 **Fix:**
 
@@ -412,7 +412,7 @@ docker compose logs backend --tail 50
 WebSocket: connection refused
 ```
 
-**Cause:** Backend gateway is not ready or Nginx WebSocket proxy is misconfigured (`plexichat-client/docker/nginx/default.conf:90`).
+**Cause:** Backend gateway is not ready or Nginx WebSocket proxy is misconfigured (`plexichat-client/docker/nginx/default.conf.template:185`).
 
 **Fix:**
 

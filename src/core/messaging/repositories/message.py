@@ -18,6 +18,15 @@ _MAX_SEARCH_TOKENS = 64
 # bind-parameter limits or hold an unbounded in-memory batch. Matches the
 # sibling repositories' chunk size.
 _MAX_BULK_CHUNK = 500
+# Ceiling for a single conversation-history fetch. The channel-list service
+# already caps its pages at 100; the only caller that legitimately needs
+# more is transcript export, whose documented/configured ceiling is 10,000
+# (``max_messages_per_export``). Bounding the SQL LIMIT here stops a
+# negative limit (SQLite ``LIMIT -1`` = unlimited) or an arbitrarily large
+# one from turning one history read into a full-conversation dump, whoever
+# passes it in -- the service clamp alone is bypassed by the export path,
+# which forwards the config value straight through.
+_MAX_CONVERSATION_FETCH = 10_000
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
@@ -102,14 +111,42 @@ class MessageRepository(BaseRepository[Message]):
         )
 
     def get_batch_by_ids(self, msg_ids: List[SnowflakeID]) -> List[Dict[str, Any]]:
-        """Get multiple messages by ID."""
+        """Get multiple messages by ID (deduplicated, bounded IN chunks).
+
+        Callers hand this an arbitrary id list (the status/reader batch
+        services forward their request ids straight through), so one
+        ``IN (?,?,...)`` statement could exceed the SQLite/PostgreSQL
+        bind-parameter ceiling. Split into ``_MAX_BULK_CHUNK`` slices: the
+        union of the per-chunk rows is the same result set as the single
+        statement because every id belongs to exactly one chunk.
+
+        Duplicate ids are collapsed first (order of first appearance kept),
+        matching ``Database.fetch_many_by_ids`` and the SQL ``IN`` semantics
+        inside a single chunk: a repeated id used to bind a second parameter
+        and could return the same row twice once it crossed a chunk boundary.
+        """
         if not msg_ids:
             return []
-        in_clause, params = self._build_in_clause(msg_ids)
-        return self._fetch_all(
-            "SELECT * FROM msg_messages WHERE id IN {ids}".format(ids=in_clause),
-            params,
-        )
+        unique_ids: List[SnowflakeID] = []
+        seen = set()
+        for msg_id in msg_ids:
+            if msg_id in seen:
+                continue
+            seen.add(msg_id)
+            unique_ids.append(msg_id)
+        rows: List[Dict[str, Any]] = []
+        for start in range(0, len(unique_ids), _MAX_BULK_CHUNK):
+            chunk = unique_ids[start : start + _MAX_BULK_CHUNK]
+            in_clause, params = self._build_in_clause(chunk)
+            rows.extend(
+                self._fetch_all(
+                    "SELECT * FROM msg_messages WHERE id IN {ids}".format(
+                        ids=in_clause
+                    ),
+                    params,
+                )
+            )
+        return rows
 
     @cached(ttl=60, prefix="messages_list")
     def get_by_conversation(
@@ -130,9 +167,20 @@ class MessageRepository(BaseRepository[Message]):
 
         ``from_ts``/``to_ts`` are optional inclusive epoch-millisecond
         bounds on ``created_at``; ``ascending`` selects chronological order
-        for the uncursored (no ``before_id``/``after_id``) query. The
-        defaults preserve the original descending, unbounded behaviour.
+        for the uncursored (no ``before_id``/``after_id``) query. The row
+        count is always bounded: ``limit`` is clamped into
+        ``[0, _MAX_CONVERSATION_FETCH]`` below.
         """
+        # Clamp at the repository boundary (mirrors the pin/edit-history
+        # repositories): SQLite treats LIMIT -1 as unlimited, and a huge
+        # positive limit materializes the whole conversation. A bogus
+        # limit type fails closed to an empty page instead of raising.
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            limit = 0
+        limit = max(0, min(limit, _MAX_CONVERSATION_FETCH))
+
         query = "SELECT * FROM msg_messages WHERE conversation_id = ?"
         params: List[Any] = [conversation_id]
 
@@ -251,21 +299,29 @@ class MessageRepository(BaseRepository[Message]):
         ]
 
         if token_indexes:
-            placeholders = ", ".join("?" for _ in token_indexes)
+            # One EXISTS probe per distinct query token. The previous shape
+            # counted DISTINCT matching tokens for every candidate message
+            # (``COUNT(DISTINCT token_index) = N``); with only the global
+            # ``token_index`` index to drive that count, each candidate
+            # rescanned every message sharing a token -- O(candidates x
+            # postings) per search. An EXISTS probe is served by the
+            # (message_id, position) primary key, so a candidate reads only
+            # its own handful of token rows.
+            unique_indexes = list(dict.fromkeys(token_indexes))
             match_clause = (
                 "  m.content LIKE ? ESCAPE '\\' "
                 "  OR ("
-                "    SELECT COUNT(DISTINCT t.token_index) FROM msg_message_tokens t "
-                "    WHERE t.message_id = m.id AND t.token_index IN ("
-                + placeholders
+                + " AND ".join(
+                    "EXISTS(SELECT 1 FROM msg_message_tokens t "
+                    "WHERE t.message_id = m.id AND t.token_index = ?)"
+                    for _ in unique_indexes
+                )
                 + ")"
-                "  ) = ?"
             )
             params: List[Any] = [
                 conversation_id,
                 like_pattern,
-                *token_indexes,
-                len(token_indexes),
+                *unique_indexes,
             ]
             try:
                 return self._search_matching(
@@ -437,7 +493,7 @@ class MessageRepository(BaseRepository[Message]):
         updated_at: int,
         content_index: Optional[str] = None,
         mark_edited: bool = True,
-    ) -> bool:
+    ) -> Optional[Dict[str, Any]]:
         """Atomically apply an edit only while the stored revision is unchanged.
 
         Compare-and-swap counterpart of :meth:`update_content`. The revision
@@ -445,13 +501,18 @@ class MessageRepository(BaseRepository[Message]):
         of the same edit cannot both win: the first advances the revision and
         the second fails the WHERE, failing closed before recording history or
         emitting a second MESSAGE_UPDATE.
+
+        Returns the post-update row (``RETURNING *``) when the swap applied,
+        else ``None``. The row is authoritative for the write that just landed,
+        so callers hydrate from it instead of paying a follow-up ``SELECT *``
+        reload (and the conversation-id probe that reload used to need).
         """
         existing = self._fetch_one(
             "SELECT content, updated_at, edited_at FROM msg_messages WHERE id = ?",
             (msg_id,),
         )
         if existing is None:
-            return False
+            return None
         content_changed = existing["content"] != content
         prior_revision = max(
             int(existing.get("updated_at") or 0),
@@ -470,7 +531,8 @@ class MessageRepository(BaseRepository[Message]):
                    edited_at = CASE WHEN ? THEN ? ELSE edited_at END
                WHERE id = ?
                  AND COALESCE(NULLIF(edited_at, 0), updated_at) = ?
-                 AND COALESCE(deleted, 0) = 0""",
+                 AND COALESCE(deleted, 0) = 0
+               RETURNING *""",
             (
                 content,
                 raise_edited,
@@ -484,17 +546,28 @@ class MessageRepository(BaseRepository[Message]):
             ),
         )
         try:
-            changed = int(getattr(cursor, "rowcount", 0) or 0)
+            raw_rows = cursor.fetchall()
+            columns = [column[0] for column in (cursor.description or [])]
         finally:
-            close = getattr(cursor, "close", None)
-            if callable(close):
-                close()
-        if changed > 0:
-            cid = self._get_conv_id(msg_id)
-            if cid:
-                self.invalidate_conversation_cache(cid)
-            return True
-        return False
+            try:
+                close = getattr(cursor, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                # A RETURNING statement keeps its pooled connection until the
+                # rows are consumed (execution.execute skips the early release
+                # for it), so hand it back explicitly, as the webhook claim does.
+                release = getattr(self._db, "_release_conn", None)
+                if callable(release):
+                    release()
+        if not raw_rows:
+            return None
+        row = raw_rows[0]
+        updated = dict(row) if hasattr(row, "keys") else dict(zip(columns, row))
+        cid = updated.get("conversation_id")
+        if cid:
+            self.invalidate_conversation_cache(cid)
+        return updated
 
     def update_metadata(
         self,

@@ -1,4 +1,4 @@
-.PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain shard-map shard-map-check lint typecheck test large-files serve format security selftest openapi-clear client-test client-lint fmt clean version test-quiet audit deps check
+.PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain shard-map shard-map-check config-drift config-verify-nodes config-sha lint typecheck test large-files serve format security selftest openapi-clear client-test client-lint fmt clean version test-quiet audit deps check
 
 COMPOSE ?= docker/docker-compose.yml
 REPORTS ?= test-results-*.xml
@@ -19,7 +19,10 @@ help:
 	@echo "  scan-images          Trivy/grype image scans for compose images (best-effort if tools present)"
 	@echo "  ci-supply-chain      verify + dep scans + SBOM/provenance generation"
 	@echo "  shard-map            Rebalance .ci/tooling/pytest-shard-map.json from JUnit reports"
-	@echo "  shard-map-check      Fail if the committed pytest shard map is stale"
+	@echo "  shard-map-check       Fail if the committed pytest shard map is stale"
+	@echo "  config-drift         Fail if config/config.yaml structure drifts from defaults"
+	@echo "  config-verify-nodes  Fail if this node's config sha differs from the fleet snapshot"
+	@echo "  config-sha           Write the reference config sha256 sidecar (.ci/config.sha256)"
 	@echo "  lint                 Ruff + mypy over src/"
 	@echo "  typecheck            pyright over src/"
 	@echo "  test                 pytest"
@@ -116,6 +119,15 @@ shard-map:
 
 shard-map-check:
 	python3 .ci/tooling/balance_pytest_shards.py --check
+
+config-drift:
+	python3 .ci/tooling/check_config_drift.py
+
+config-verify-nodes:
+	python3 .ci/tooling/check_config_nodes.py
+
+config-sha:
+	python3 .ci/tooling/check_config_drift.py --write-sha
 
 scan-deps:
 	python3 .ci/tooling/license_audit.py

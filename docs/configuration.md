@@ -53,7 +53,7 @@ valkey:
   port: "${VALKEY_PORT:-6379}"
 ```
 
-Startup then compares every default key with the loaded config: missing keys are logged as warnings, and type mismatches raise an error that exits with status 1 unless `NO_STRICT_CONFIG=true`.
+Startup then compares every default key with the loaded config: missing keys are logged as warnings, type mismatches raise an error that exits with status 1 unless `NO_STRICT_CONFIG=true`, and unknown keys (typos) abort startup in production but are only logged as warnings elsewhere.
 
 ## File format and bounded parsing
 
@@ -105,7 +105,7 @@ From lowest to highest:
 4. **Environment overrides** — applied by `setup_config()` after the file is loaded, using `config.set()` so the effective values are written back to the config file on startup. These run on the auto-detected path; an explicit `--config` / `PLEXICHAT_CONFIG` file is loaded directly without this override pass.
 5. **Bind address** — `--host` / `--port` beat `HOST` / `PORT`, which beat `server.host` / `server.port` in the file, which beat `127.0.0.1:8000`.
 
-Unknown keys are ignored; the effective configuration is always the merged default set.
+Unknown keys never take effect: outside production they are ignored with a warning, and in production validation rejects them so a typo cannot silently no-op. The effective configuration is always the merged default set.
 
 ### Deep merge and security allowlists
 

@@ -84,6 +84,26 @@ CREATE INDEX IF NOT EXISTS idx_srv_channels_deleted ON srv_channels(deleted);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_server_deleted_position
     ON srv_channels(server_id, deleted, position);
 
+-- Channel topic history: one immutable row per recorded topic change, so a
+-- channel's earlier topics survive an overwrite or a clear (empty string).
+-- ``topic_encrypted`` mirrors srv_channels.topic_encrypted: ciphertext when
+-- description encryption is enabled, plaintext otherwise.
+CREATE TABLE IF NOT EXISTS srv_channel_topic_history (
+    id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    topic_encrypted TEXT,
+    changed_by INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL,
+    FOREIGN KEY (channel_id) REFERENCES srv_channels(id) ON DELETE CASCADE,
+    FOREIGN KEY (changed_by) REFERENCES auth_users(id) ON DELETE CASCADE
+);
+
+-- History reads filter one channel and order newest-first; the composite
+-- serves the filter and the order in one scan, and also backs the per-channel
+-- prune that keeps the newest entries bounded.
+CREATE INDEX IF NOT EXISTS idx_srv_channel_topic_history_channel
+    ON srv_channel_topic_history(channel_id, changed_at);
+
 -- Roles table
 CREATE TABLE IF NOT EXISTS srv_roles (
     id INTEGER PRIMARY KEY,

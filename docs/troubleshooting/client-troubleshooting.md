@@ -147,7 +147,7 @@ Handle any close as follows:
 *   A literal `*` origin is rejected unless `api.allow_wildcard_cors: true`, and is rejected again when `api.cors_allow_credentials: true` (the default) because that combination would let any site make credentialed cross-origin calls. The config fails closed.
 *   In the default deployment the client is served by the same backend, so requests are same-origin. CORS failures usually appear with a separate dev server or CDN: add that exact origin (scheme + host + port) to `api.cors_origins` and reload.
 
-**CSRF** applies only to the cookie-authentication fallback, where the browser automatically attaches the `plexichat_token` cookie. A mutating request is any method outside the safe set `GET`, `HEAD`, `OPTIONS`, plus any request carrying a method-override header ([`src/api/middleware/authentication.py`](../../src/api/middleware/authentication.py)). The gate works as follows:
+**CSRF** applies only to the cookie-authentication fallback, where the browser automatically attaches the session cookie (`__Host-plexichat_token`, or the legacy `plexichat_token` when `Secure` is disabled). A mutating request is any method outside the safe set `GET`, `HEAD`, `OPTIONS`, plus any request carrying a method-override header ([`src/api/middleware/authentication.py`](../../src/api/middleware/authentication.py)). The gate works as follows:
 
 *   `Sec-Fetch-Site: cross-site` is always denied. Fetch metadata may only *deny* — it is never treated as proof of trust.
 *   For every other value (`same-origin`, `same-site`, `none`, or missing), the request must still carry `X-Plexichat-Request: 1` **and** pass an `Origin`/`Referer` allowlist check against `api.cors_origins`. `same-origin` is not accepted on its own, and `same-site` is not a security boundary.
@@ -191,7 +191,7 @@ These mappings come from [`src/api/routes/exception_mapping.py`](../../src/api/r
 
 ## Common environmental failures
 
-**Database.** The default is SQLite at `~/.plexichat/data/plexichat.db`; PostgreSQL is configured under `database.postgres` (host, port, user, password, dbname, sslmode) and migrations are auto-applied by default (`database.migrations.auto_migrate: true`) ([`src/config_defaults.py`](../../src/config_defaults.py)). If logins fail with database errors, read the backend log, confirm the configured database is reachable, and verify migrations. For PostgreSQL:
+**Database.** The default is SQLite at `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy `~/.plexichat/data/plexichat.db`); PostgreSQL is configured under `database.postgres` (host, port, user, password, dbname, sslmode) and migrations are auto-applied by default (`database.migrations.auto_migrate: true`) ([`src/config_defaults.py`](../../src/config_defaults.py)). If logins fail with database errors, read the backend log, confirm the configured database is reachable, and verify migrations. For PostgreSQL:
 
 ```bash
 psql -h "$POSTGRES_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DBNAME" -c 'SELECT 1;'

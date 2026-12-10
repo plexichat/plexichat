@@ -37,16 +37,18 @@ and `8000`). Those keys live under `server`, not `api`: there is no `api.host`
 or `api.port`.
 
 Routes mounted **outside** the API prefix (`src/api/app.py`,
-`src/api/routes/help.py`, `src/api/websocket/gateway.py`):
+`src/api/websocket/gateway.py`):
 
 | Path | Purpose |
 |---|---|
 | `GET /` | API metadata: `name`, `version`, `docs`, `api`, and `api_docs` when narrative docs are enabled. |
 | `GET /health` | Deep health check; same payload as `GET /api/v1/health`. |
 | `GET /docs`, `GET /redoc`, `GET /openapi.json` | Generated reference (configurable; see below). |
-| `GET /robots.txt` | Robots file. |
 | `GET /admin` | Redirect to `<admin-base>/ui` when `admin_ui.enabled` is true. |
 | `wss://<host>/gateway` | WebSocket gateway. |
+
+`GET /robots.txt` is served by the API router at `/api/v1/robots.txt`
+(`src/api/routes/help.py`), not at the application root.
 
 The admin surface is mounted inside the API router at
 `<admin-base> = <api_prefix><admin_ui.path>`, default `/api/v1/admin`
@@ -73,7 +75,8 @@ Authorization: Bot <bot-token>          # bot credential
 
 Obtain a session token through the [Authentication](authentication.md) flows
 (`POST /api/v1/auth/login`, `/auth/register`, 2FA, OAuth, passkeys). Browsers
-normally receive an HttpOnly `plexichat_token` cookie instead of a body token;
+normally receive an HttpOnly `__Host-plexichat_token` cookie (legacy
+`plexichat_token` when `Secure` is disabled) instead of a body token;
 non-browser clients opt in with `X-Plexichat-Token-Mode: bearer` so the auth
 response includes `token`. Cookie-authenticated state changes additionally
 require `X-Plexichat-Request: 1` and an allowed `Origin`/`Referer`; bearer and

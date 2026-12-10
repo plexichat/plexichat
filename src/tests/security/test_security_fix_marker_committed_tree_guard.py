@@ -453,6 +453,7 @@ _N757_LIVE_GATE_DEF = (
     "        event: Optional[Event] = None,\n"
     "        channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,\n"
     "        presence_blocked: Any = _PRESENCE_BLOCK_UNSET,\n"
+    "        blocked_map: Any = _BLOCKED_MAP_UNSET,\n"
     "    ) -> bool:\n"
     '        """Authoritative per-dispatch re-check for a LIVE connection.'
 )
@@ -465,6 +466,7 @@ _N757_LIVE_GATE_FANOUT_CALL = (
     "                event=event,\n"
     "                channel_exists_verdict=fanout_channel_exists,\n"
     "                presence_blocked=presence_blocked,\n"
+    "                blocked_map=fanout_blocked,\n"
     "            ):\n"
     "                logger.debug(\n"
     '                    f"Dropping live {event.event_type.value} for connection "\n'
@@ -613,6 +615,21 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
             "guard's distinctive violation message in its committed blob."
         ),
     ),
+    CommittedFixMarker(
+        key="ae1adb8a-fbe5e33b-permission-batch-committed-pin",
+        path="src/tests/security/test_security_fix_marker_committed_tree_guard.py",
+        marker=(
+            '        key="fbe5e33b-permission-batch-nonmember-override-fail-closed",\n'
+            '        path="src/core/servers/handlers/roles/permissions.py",'
+        ),
+        why=(
+            "ae1adb8a is a test-only guard change: it pinned fbe5e33b's "
+            "get_permissions_batch membership fail-closed guard in this "
+            "committed-tree registry. Pinned by the distinctive registry "
+            "key+path lines it introduced, so a stale staged copy of this "
+            "guard that drops the fbe5e33b pin is caught by name."
+        ),
+    ),
     # --- N987 reflog audit: three more empty-reflog private-index commits ---
     # Two (0752a44f, 7eaf64f0) are byte-identical re-landings of the cd9bcf44
     # edit unwired-server fail-closed gate: all three commits carry the same
@@ -740,6 +757,30 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
             "edit unwired-server fail-closed gate (blob 7fe3fd4d); pinned by "
             "the same distinctive introduced text under its own SHA key so a "
             "stale staged copy restoring the bare return is caught."
+        ),
+    ),
+    # fbe5e33b (private-index CAS land, lane S65): get_permissions_batch
+    # applied member-targeted channel overrides by channel id for a user who
+    # was no longer a member, so a kicked member kept a private channel's
+    # channels.view grant and the batch re-warmed the shared
+    # perms:{user}:{server}:{channel} tier with it. The reflog enumeration
+    # surfaces this land through a worktree-creation HEAD entry, so pin the
+    # membership fail-closed guard it introduced.
+    CommittedFixMarker(
+        key="fbe5e33b-permission-batch-nonmember-override-fail-closed",
+        path="src/core/servers/handlers/roles/permissions.py",
+        marker=(
+            "        # get_permissions: no membership (or ownership) -> no permissions.\n"
+            "        if not self.manager._is_member(server_id, user_id):\n"
+            "            return {}"
+        ),
+        why=(
+            "fbe5e33b: get_permissions_batch mirrors the single-channel "
+            "membership boundary before applying channel overrides; a stale "
+            "staged copy skips it for a removed member and re-applies their "
+            "member-targeted srv_channel_overrides rows by channel id, keeping "
+            "the private channel's channels.view grant and re-warming the "
+            "shared perms:{user}:{server}:{channel} tier with it"
         ),
     ),
     CommittedFixMarker(
@@ -2869,6 +2910,10 @@ PRIVATE_INDEX_NON_SECURITY_SHAS: frozenset[str] = frozenset(
         "6a6f8297",
         "47b03e2a",  # empty/docs-only, no security behavior
         "e7562b9b",  # empty/docs-only, no security behavior
+        # Tests only: makes the API-token cache and SEC-201 rotation-race
+        # fixtures deterministic (no src/ file touched), so there is no
+        # behaviour to pin.
+        "4eefc599",
     }
 )
 

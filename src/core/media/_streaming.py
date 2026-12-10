@@ -82,6 +82,21 @@ def _close_stream(stream: Any) -> None:
             pass
 
 
+def _iter_read_chunks(stream: Any, size: int) -> Iterator[Any]:
+    """Yield bounded chunks from a file-like object via ``read(size)``.
+
+    Iterating a file-like object goes through ``IOBase.__next__`` ->
+    ``readline()``, which for a raw binary stream is a ``read(1)`` per byte and
+    for newline-free binary data can buffer the whole object as one "line".
+    Explicit fixed-size reads keep both cost and memory bounded.
+    """
+    while True:
+        chunk = stream.read(size)
+        if not chunk:
+            return
+        yield chunk
+
+
 def iter_bounded_chunks(
     stream: Any,
     skip: int,
@@ -130,10 +145,16 @@ def iter_bounded_chunks(
 
     # Iterator / push stream. We cannot seek, so walk until the offset is
     # consumed. Count in a local to keep the event-loop-facing generator tiny.
+    # File-like push streams are consumed through bounded ``read`` calls:
+    # iterating them instead runs readline() (one byte at a time for a raw
+    # binary stream such as the encrypted-media adapter, or a whole
+    # newline-free object buffered for an S3 body).
+    read = getattr(stream, "read", None)
+    source = _iter_read_chunks(stream, size) if callable(read) else stream
     consumed = 0
     yielded = 0
     try:
-        for chunk in stream:
+        for chunk in source:
             if not chunk:
                 continue
             chunk_len = len(chunk)

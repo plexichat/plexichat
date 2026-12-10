@@ -120,3 +120,69 @@ def test_dm_rows_without_channel_are_untouched(monkeypatch):
     assert len(kept) == 5
     assert servers.lookup_calls == [_DM_CONV], servers.lookup_calls
     assert servers.permission_calls == []
+
+
+class _BulkCountingServers(_CountingServers):
+    """Authority that also answers the page-wide reverse lookup."""
+
+    def __init__(self, allowed, bulk_error=None):
+        super().__init__(allowed)
+        self.bulk_calls = []
+        self.bulk_error = bulk_error
+
+    def get_channels_by_conversations(self, conversation_ids):
+        ids = [int(cid) for cid in conversation_ids]
+        self.bulk_calls.append(ids)
+        if self.bulk_error is not None:
+            raise self.bulk_error
+        return {cid: _CONV_MAP.get(cid) for cid in ids}
+
+
+def test_page_of_distinct_conversations_pays_one_bulk_lookup(monkeypatch):
+    """N distinct conversations resolve with one bulk query, not N point reads."""
+    servers = _BulkCountingServers({_CHANNEL, _OTHER_CHANNEL})
+    rows = _rows(8, _CONV) + _rows(8, _OTHER_CONV)
+
+    kept = _filter(monkeypatch, servers, rows)
+
+    assert len(kept) == 16
+    assert servers.bulk_calls == [[_CONV, _OTHER_CONV]], servers.bulk_calls
+    assert servers.lookup_calls == [], "per-row reverse lookups must be skipped"
+    assert len(servers.permission_calls) == 2
+
+
+def test_bulk_lookup_failure_falls_back_to_per_row_path(monkeypatch):
+    """A failed bulk resolver must not drop the gate: fall back and still check."""
+    servers = _BulkCountingServers({_CHANNEL}, bulk_error=RuntimeError("down"))
+
+    kept = _filter(monkeypatch, servers, _rows(4, _CONV))
+
+    assert len(kept) == 4
+    assert servers.lookup_calls == [_CONV], servers.lookup_calls
+    assert len(servers.permission_calls) == 1
+
+
+def test_partial_bulk_answer_falls_back_instead_of_allowing_channel(monkeypatch):
+    """An id missing from the bulk answer must not be treated as a DM allow."""
+
+    class _PartialBulk(_BulkCountingServers):
+        def get_channels_by_conversations(self, conversation_ids):
+            return {}
+
+    servers = _PartialBulk(set())
+
+    kept = _filter(monkeypatch, servers, _rows(3, _CONV))
+
+    # Per-row lookup resolved the channel; the missing viewer grant drops it.
+    assert servers.lookup_calls == [_CONV], servers.lookup_calls
+    assert kept == []
+
+
+def test_bulk_dm_rows_skip_the_permission_walk(monkeypatch):
+    """Bulk-resolved DM rows stay allowed without a live permission check."""
+    servers = _BulkCountingServers(set())
+
+    kept = _filter(monkeypatch, servers, _rows(5, _DM_CONV))
+
+    assert len(kept) == 5
+    assert servers.permission_calls == []

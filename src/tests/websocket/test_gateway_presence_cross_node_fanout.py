@@ -39,7 +39,13 @@ def test_ws_presence_update_is_published_to_sibling_workers(monkeypatch):
     monkeypatch.setattr(
         presence_route,
         "_build_presence_event_data",
-        lambda uid, status, custom, emoji: {"user_id": str(uid), "status": status},
+        # The handler passes the custom-status expiry as a fifth positional
+        # argument; a narrower stub raised TypeError inside the handler's
+        # except-branch and made this test pass vacuously on zero deliveries.
+        lambda uid, status, custom, emoji, expires=None: {
+            "user_id": str(uid),
+            "status": status,
+        },
     )
     # This test covers the cross-worker publication, not the live re-auth of a
     # snapshot audience (covered by the presence delivery suites).

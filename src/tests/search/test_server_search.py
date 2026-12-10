@@ -63,6 +63,9 @@ class TestServerSearchBasic:
 
         results = search.search_servers(owner.id, unique_id)
 
+        # The unique token names exactly one indexed server; without this the
+        # type check below is skipped whenever search returns nothing.
+        assert len(results) == 1, results
         if results:
             assert isinstance(results[0], ServerSearchResult)
 

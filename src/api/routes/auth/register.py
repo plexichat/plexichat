@@ -53,6 +53,25 @@ def configured_guidance_url(raw):
         return None
 
 
+def registration_allowed() -> bool:
+    """Return whether public self-service registration is enabled.
+
+    ``authentication.accounts.allow_registration`` is the documented switch
+    for closing public sign-ups (private/enterprise deployments use invites or
+    SSO instead). It was declared in the defaults but never read, so a
+    deployment that set it to ``False`` still accepted anonymous password
+    registrations. Absent or non-dict config keeps the historical default
+    (enabled); an explicit ``false`` always wins.
+    """
+    if not config_util:
+        return True
+    auth_cfg = config_util.get("authentication", {})
+    accounts_cfg = auth_cfg.get("accounts", {}) if isinstance(auth_cfg, dict) else {}
+    if not isinstance(accounts_cfg, dict):
+        return True
+    return bool(accounts_cfg.get("allow_registration", True))
+
+
 router = APIRouter()
 
 
@@ -66,6 +85,7 @@ router = APIRouter()
             "model": ErrorResponse,
             "description": "Invalid credentials or session expired",
         },
+        403: {"model": ErrorResponse, "description": "Registration is disabled"},
         409: {"model": ErrorResponse, "description": "User already exists"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
@@ -75,6 +95,12 @@ router = APIRouter()
 def register(
     request: Request, response: Response, body: RegisterRequest
 ) -> LoginResponse:
+    if not registration_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": 403, "message": "Registration is disabled"}},
+        )
+
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")

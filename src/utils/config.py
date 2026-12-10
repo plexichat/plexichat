@@ -10,4 +10,6 @@ from .common_utils.utils.config import (
     get as get,
     set as set,
     get_all as get_all,
+    reload as reload,
+    merge_overlay as merge_overlay,
 )

@@ -71,10 +71,24 @@ class TestDelegableVocabulary:
             {"*": True},
             {"admin.*": True},
             {"users.*": True},
+            # Wildcard spellings that do not equal a single trailing ".*" are
+            # still refused -- either by the wildcard rule or the vocabulary.
+            {"*.*": True},
+            {"users.*.*": True},
+            {"users.*.read": True},
+            # No dot / empty namespace / casing / padding never match a scope.
+            {"": True},
+            {".": True},
+            {"users": True},
+            {"Users.Read": True},
+            {" users.read": True},
+            {"users.read ": True},
             {"totally.made.up": True},
             {"users.read": "yes"},
             {"users.read": 1},
             {1: True},
+            {True: True},
+            {b"users.read": True},
             "users.read",
             None,
         ],
@@ -85,7 +99,16 @@ class TestDelegableVocabulary:
 
     def test_valid_leaf_map_is_accepted_and_copied(self):
         payload = {"users.read": True, "users.delete": False}
-        assert validate_delegable_permissions(payload) == payload
+        validated = validate_delegable_permissions(payload)
+        assert validated == payload
+        # A fresh dict: the caller's payload cannot be mutated through the
+        # validated copy (or vice versa).
+        assert validated is not payload
+        validated["users.read"] = False
+        assert payload["users.read"] is True
+
+    def test_empty_map_is_accepted(self):
+        assert validate_delegable_permissions({}) == {}
 
 
 class TestRoleRoutesUseClosedVocabulary:

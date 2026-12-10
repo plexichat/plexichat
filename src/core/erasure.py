@@ -72,6 +72,10 @@ _RESIDUE_TABLES = (
     "user_last_chat",
     "user_recent_chats",
     "user_bookmarks",
+    "user_channel_bookmarks",
+    "user_snippets",
+    "saved_searches",
+    "user_reminders",
     "msg_scheduled",
     "msg_forwarded",
     "webhook_retry_queue",
@@ -82,11 +86,22 @@ _RESIDUE_TABLES = (
     "auth_api_access_token_scopes",
     "auth_api_access_token_events",
     "auth_passkey_challenges",
+    # Private per-(owner, target) user notes. The table declares FK cascades
+    # from ``auth_users`` on both columns, but SQLite purge paths run with
+    # foreign keys off, so the rows must be deleted explicitly (see
+    # ``purge_user_personal_rows``) or they survive as residue keyed by a
+    # dead id on either side.
+    "auth_user_notes",
     # Storage-quota rows key on a bare user id with no FK to ``auth_users``.
     # The override's admin ``note`` can carry PII about the person, and these
     # tables are created lazily, so a missing table is an older install.
     "user_storage_quotas",
     "storage_quota_reservations",
+    # Channel topic history keeps the authored topic text and the changing
+    # user. ``changed_by`` has an FK cascade on PostgreSQL, but the SQLite
+    # purge paths run with foreign keys off, so both the server purge and the
+    # per-user purge delete it explicitly.
+    "srv_channel_topic_history",
 )
 
 
@@ -161,6 +176,15 @@ def purge_server_recursive(db: Any, server_id: int) -> None:
     ):
         delete_conversation(db, row["conversation_id"])
 
+    # Topic history keeps the channel's past topic text (possibly PII). Its FK
+    # cascade does not fire on the SQLite purge paths, so remove it before the
+    # channel rows it points at.
+    _execute(
+        db,
+        "DELETE FROM srv_channel_topic_history WHERE channel_id IN "
+        "(SELECT id FROM srv_channels WHERE server_id = ?)",
+        (sid,),
+    )
     _execute(db, "DELETE FROM srv_channels WHERE server_id = ?", (sid,))
     _execute(db, "DELETE FROM srv_roles WHERE server_id = ?", (sid,))
     _execute(
@@ -222,6 +246,15 @@ def delete_conversation(db: Any, conversation_id: int) -> None:
     )
     _execute(db, "DELETE FROM user_last_chat WHERE conversation_id = ?", (cid,))
     _execute(db, "DELETE FROM user_recent_chats WHERE conversation_id = ?", (cid,))
+    # Channel shortcuts key on the client-facing channel id, not the
+    # conversation id; resolve it through srv_channels before the server
+    # purge can remove the binding.
+    _execute(
+        db,
+        "DELETE FROM user_channel_bookmarks WHERE channel_id IN "
+        "(SELECT id FROM srv_channels WHERE conversation_id = ?)",
+        (cid,),
+    )
     _execute(
         db,
         "DELETE FROM msg_message_status WHERE message_id IN "
@@ -616,7 +649,8 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
     ``auth_users``. Left behind they keep the deleted account's status, bio,
     device tokens and recent-conversation history queryable under a dead id.
     Children go before ``pres_presence`` for the benefit of any schema that
-    does declare a cascade between them.
+    does declare a cascade between them. Private user notes are also removed
+    here, from both the author and the target side (see below).
     """
     uid = int(user_id)
     affected = 0
@@ -630,6 +664,10 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
         "user_last_chat",
         "user_recent_chats",
         "user_bookmarks",
+        "user_channel_bookmarks",
+        "user_snippets",
+        "saved_searches",
+        "user_reminders",
         "msg_scheduled",
         "msg_forwarded",
     ):
@@ -650,6 +688,31 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
             if table not in _RESIDUE_TABLES:
                 raise
             logger.debug("Erase: optional residue cleanup skipped (%s): %s", table, exc)
+    # Private notes about other users key on BOTH accounts: rows the erased
+    # user authored (``user_id``) and rows anyone wrote about the erased
+    # user (``target_user_id``). The FK cascades declared in the schema do
+    # not fire on the SQLite purge paths (foreign keys off), so delete both
+    # sides explicitly; a notes table from before this erasure step existed
+    # in an older install is tolerated like the other residue tables.
+    try:
+        cursor = db.execute(
+            "DELETE FROM auth_user_notes WHERE user_id = ? OR target_user_id = ?",
+            (uid, uid),
+        )
+        affected += int(getattr(cursor, "rowcount", 0) or 0)
+    except Exception as exc:
+        logger.debug("Erase: user-notes cleanup skipped: %s", exc)
+    # Topic history rows the erased user authored. The schema declares a
+    # cascade from ``auth_users``, but the SQLite purge paths run with foreign
+    # keys off, so the row (and the topic text it preserves) must be deleted
+    # explicitly or it survives under a dead id.
+    try:
+        cursor = db.execute(
+            "DELETE FROM srv_channel_topic_history WHERE changed_by = ?", (uid,)
+        )
+        affected += int(getattr(cursor, "rowcount", 0) or 0)
+    except Exception as exc:
+        logger.debug("Erase: topic-history cleanup skipped: %s", exc)
     return affected
 
 

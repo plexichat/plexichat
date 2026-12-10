@@ -19,6 +19,7 @@ from src.api.schemas.common import (
     snowflake_from_str,
     snowflake_to_str,
 )
+from src.core.security.hardening import SNOWFLAKE_MAX, bounded_int
 
 
 def _declared_types(schema: dict) -> set:
@@ -157,3 +158,106 @@ def test_snowflake_from_str_normalises(value, expected):
 def test_snowflake_from_str_rejects_invalid(value):
     with pytest.raises(ValueError):
         snowflake_from_str(value)
+
+
+# ---------------------------------------------------------------------------
+# Canonical fast path
+#
+# The dominant wire form of an id is already canonical decimal text, so the
+# validator returns it after a C-speed digit/length check instead of paying
+# strip + ASCII regex + int() -> str() on every id field of every response
+# model. These tests pin both halves: canonical text must not reach the generic
+# parser, and the fast path's accepted grammar must stay exactly the shared
+# ``bounded_int`` gate's.
+# ---------------------------------------------------------------------------
+
+# Values chosen to straddle every branch: canonical, leading zero/sign/
+# whitespace (normalised by the generic path), the 64-bit boundary in both
+# directions, Unicode homoglyphs and PEP 515 separators (rejected), and
+# over-long text.
+_GATE_MATRIX = [
+    "0",
+    "00",
+    "000",
+    "1",
+    "01",
+    "123",
+    "00123",
+    "  123  ",
+    "\t123\n",
+    "+123",
+    "-0",
+    "-1",
+    "",
+    " ",
+    "12.5",
+    "1_2",
+    "١٢٣",
+    "１２３",
+    str(SNOWFLAKE_MAX),
+    str(SNOWFLAKE_MAX + 1),
+    "9" * 19,
+    "0" * 5 + str(SNOWFLAKE_MAX),
+    "0" * 5 + str(SNOWFLAKE_MAX + 1),
+    "1" + "0" * 19,
+]
+
+
+def test_canonical_ids_skip_the_generic_parser(monkeypatch):
+    """Canonical text is accepted without the generic parse/normalise work."""
+    from src.api.schemas import common
+
+    calls = []
+    real = common._parse_snowflake_string
+
+    def counting(value):
+        calls.append(value)
+        return real(value)
+
+    monkeypatch.setattr(common, "_parse_snowflake_string", counting)
+    adapter = TypeAdapter(SnowflakeID)
+
+    for canonical in ("0", "7", "1700000000000000000", str(SNOWFLAKE_MAX)):
+        assert adapter.validate_python(canonical) == canonical
+    assert calls == []
+
+    # Non-canonical spellings still go through the one shared parser...
+    assert adapter.validate_python("00123") == "123"
+    assert adapter.validate_python("  123  ") == "123"
+    assert adapter.validate_python("+123") == "123"
+    assert calls == ["00123", "  123  ", "+123"]
+
+    # ...and so does text that only looks canonical but is out of range: the
+    # fast path may never be the thing that decides a value is valid.
+    with pytest.raises(ValidationError):
+        adapter.validate_python(str(SNOWFLAKE_MAX + 1))
+    assert calls == ["00123", "  123  ", "+123", str(SNOWFLAKE_MAX + 1)]
+
+
+@pytest.mark.parametrize("value", _GATE_MATRIX)
+def test_string_validation_agrees_with_the_shared_range_gate(value):
+    """Fast path and generic path accept/reject exactly the same spellings."""
+    try:
+        expected = str(
+            bounded_int(value, "snowflake ID", minimum=0, maximum=SNOWFLAKE_MAX)
+        )
+    except ValueError:
+        with pytest.raises(ValidationError):
+            TypeAdapter(SnowflakeID).validate_python(value)
+    else:
+        assert TypeAdapter(SnowflakeID).validate_python(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [0, 1, 123, SNOWFLAKE_MAX, SNOWFLAKE_MAX + 1, -1, 2**64]
+)
+def test_int_validation_agrees_with_the_shared_range_gate(value):
+    try:
+        expected = str(
+            bounded_int(value, "snowflake ID", minimum=0, maximum=SNOWFLAKE_MAX)
+        )
+    except ValueError:
+        with pytest.raises(ValidationError):
+            TypeAdapter(SnowflakeID).validate_python(value)
+    else:
+        assert TypeAdapter(SnowflakeID).validate_python(value) == expected

@@ -28,6 +28,7 @@ import json
 import hmac
 import secrets
 import hashlib
+import stat
 import time
 from pathlib import Path
 from typing import ContextManager, Optional, Dict, Tuple, Any, cast
@@ -229,13 +230,35 @@ class DeletionLog:
             return True
 
     def _load_local_key(self) -> Tuple[str, str]:
-        """Load (or first create) the restricted local HMAC key sidecar."""
+        """Load (or first create) the restricted local HMAC key sidecar.
+
+        SECURITY: the local key is this chain's trust anchor. A pre-existing
+        sidecar that is group/world-readable, a symlink, or not a regular file
+        leaks (or lets a local actor redirect) the HMAC secret, and anyone who
+        holds it can recompute every checksum and forge the deletion audit
+        trail. Enforce the same fail-closed custody as the telemetry and DSAR
+        chains: only a private (0600) regular file is trusted.
+        """
         key_path = self._local_key_path()
         try:
+            if os.name == "posix":
+                info = os.lstat(key_path)
+                if stat.S_ISLNK(info.st_mode):
+                    raise RuntimeError(
+                        "deletion log chain key sidecar must not be a symlink"
+                    )
+                if not stat.S_ISREG(info.st_mode):
+                    raise RuntimeError(
+                        "deletion log chain key sidecar must be a regular file"
+                    )
+                if stat.S_IMODE(info.st_mode) & 0o077:
+                    raise RuntimeError(
+                        "deletion log chain key sidecar has unsafe permissions"
+                    )
             raw = key_path.read_bytes()
             text = raw.decode("ascii").strip()
             if not text or len(text) > _MAX_KEY_CHARS:
-                raise ValueError("key sidecar is invalid")
+                raise RuntimeError("deletion log chain key sidecar is invalid")
             return _LOCAL_KEY_ID, text
         except FileNotFoundError:
             # Fail closed: a chain that already holds evidence must never
@@ -266,6 +289,11 @@ class DeletionLog:
                 except OSError:
                     pass
             return _LOCAL_KEY_ID, key
+        except (RuntimeError, OSError, UnicodeError, ValueError) as exc:
+            # Fail closed: keep the chain unverifiable/unwritable instead of
+            # trusting a key whose custody cannot be proven.
+            self._key_error = str(exc)
+            return "", ""
 
     def _chain_is_prekeying(self) -> bool:
         """True when every existing row predates per-record chain keys.
@@ -403,9 +431,33 @@ class DeletionLog:
         directory = os.path.dirname(self.file_path)
         if directory and not os.path.exists(directory):
             try:
-                os.makedirs(directory, exist_ok=True)
+                # Private from the start: the deletion audit trail holds user
+                # ids and metadata. An existing operator directory is left
+                # untouched (mode only applies to directories we create).
+                os.makedirs(directory, mode=0o700, exist_ok=True)
             except Exception as e:
                 logger.error(f"Failed to create audit log directory {directory}: {e}")
+
+    def _open_log_append(self):
+        """Open the deletion audit log for append+read with private perms.
+
+        ``open(path, "a+")`` uses the process umask (0644 under the common
+        022), exposing deletion-audit PII to every local user, and follows a
+        symlink planted at the configured path. Pre-create the file 0600,
+        tighten a pre-existing log, and refuse a symlink -- the same custody
+        the telemetry and DSAR audit chains enforce.
+        """
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.file_path, flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:  # pragma: no cover - POSIX uses fchmod
+                os.chmod(self.file_path, 0o600)
+            return os.fdopen(fd, "a+")
+        except Exception:
+            os.close(fd)
+            raise
 
     def _rotate_broken_log(self, reason: str) -> Optional[str]:
         """Move the current log to ``.broken-<ts>`` so a fresh chain can start.
@@ -528,7 +580,7 @@ class DeletionLog:
         }
 
         try:
-            with open(self.file_path, "a+") as f:
+            with self._open_log_append() as f:
                 with _file_lock(
                     f
                 ):  # _file_lock typed as `object`; runtime is a contextmanager

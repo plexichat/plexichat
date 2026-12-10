@@ -1010,3 +1010,41 @@ a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:VALID_KEY_MATERIAL
 """
 
         assert "AES_CM_128_HMAC_SHA1_80" in sdp_with_strong_crypto
+
+
+_VALID_SDP = (
+    "v=0\r\n"
+    "o=- 123456 2 IN IP4 127.0.0.1\r\n"
+    "s=-\r\n"
+    "t=0 0\r\n"
+    "a=ice-ufrag:clientufrag\r\n"
+    "a=ice-pwd:clientpasswordclientpassword\r\n"
+    "a=fingerprint:sha-256 "
+    "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:"
+    "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n"
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+    "c=IN IP4 0.0.0.0\r\n"
+    "a=rtpmap:111 opus/48000/2\r\n"
+)
+
+
+class TestSDPMessageSerialization:
+    """The serialized SDP message keeps its shape and carries the type name."""
+
+    @pytest.mark.parametrize("sdp_type", list(SDPType))
+    def test_to_dict_reports_the_type_value_as_a_plain_string(self, sdp_type):
+        message = SDPMessage(sdp_type=sdp_type, sdp=_VALID_SDP, session_id="sess-1")
+
+        data = message.to_dict()
+
+        assert data == {
+            "type": sdp_type.value,
+            "sdp": _VALID_SDP,
+            "session_id": "sess-1",
+        }
+        assert isinstance(data["type"], str)
+
+    def test_to_dict_is_json_serializable(self):
+        message = SDPMessage(sdp_type=SDPType.ANSWER, sdp=_VALID_SDP, session_id=None)
+
+        assert json.loads(json.dumps(message.to_dict()))["type"] == "answer"

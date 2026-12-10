@@ -70,15 +70,13 @@ async def get_audit_log(
             if e.target_type == "member" and e.target_id:
                 user_ids.add(int(e.target_id))
 
-        # Deferred on purpose (avoids a module-level circular import), but it
-        # only needs resolving once per request, not once per distinct user id.
-        from ..users import _user_to_public_response
+        # Deferred on purpose (avoids a module-level circular import). Only the
+        # public projection is serialized, so resolve it through the narrow,
+        # cached profile lookup instead of the full-user bulk read that
+        # decrypts every user's email and date of birth for the page.
+        from ..users import _public_users_map
 
-        users_map = {}
-        if auth_mod:
-            users_dict = auth_mod.get_users_bulk(list(user_ids))
-            for uid, u in users_dict.items():
-                users_map[int(uid)] = _user_to_public_response(u)
+        users_map = _public_users_map(auth_mod, user_ids) if auth_mod else {}
 
         # Role and channel target names used to be resolved with one get_role /
         # get_channel call per distinct target id — an N+1 fan-out that grew

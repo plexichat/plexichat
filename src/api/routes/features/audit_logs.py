@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Query
-from typing import Optional
+from typing import Any, Optional, cast
 
 import utils.logger as logger
 import src.api as api
@@ -21,6 +21,54 @@ router = APIRouter()
 # misconfigured servers module must not turn one request into an unbounded
 # placeholder list or a full srv_audit_log scan.
 _MAX_AUDIT_SERVERS = 200
+
+
+def _candidate_server_ids(servers_mod, user_id):
+    """Return the bounded ids of every server the caller belongs to.
+
+    Prefer the manager's id-only ``get_server_ids`` projection: this route
+    reads nothing off a server row except its id, so hydrating full
+    ``Server`` objects -- a description decrypt and a metadata parse per
+    row, plus the grouped channel/role/member count queries ``get_servers``
+    runs on every cold read -- was pure waste on the fan-out. The id query
+    keeps the exact candidate set of ``get_servers(user_id)`` (same default
+    page, same membership/deleted/order semantics) in one indexed query.
+
+    Servers modules predating the projection (fakes, older deployments)
+    keep working through the legacy full-object read, and a projection
+    failure falls through to it too; both paths end at the same
+    ``_MAX_AUDIT_SERVERS`` bound so the SQL ``IN (...)`` list built from
+    the result stays bounded either way.
+    """
+    get_ids = getattr(servers_mod, "get_server_ids", None)
+    if callable(get_ids):
+        try:
+            ids = []
+            for sid in cast(Any, get_ids(user_id)) or []:
+                try:
+                    ids.append(int(sid))
+                except (TypeError, ValueError):
+                    continue
+            return ids[:_MAX_AUDIT_SERVERS]
+        except Exception as exc:
+            logger.debug(f"id-only server fan-out failed, falling back: {exc}")
+
+    try:
+        servers = servers_mod.get_servers(user_id)
+    except Exception:
+        servers = []
+
+    candidate_ids = []
+    for srv in servers or []:
+        sid = getattr(srv, "id", None) or (
+            srv.get("id") if isinstance(srv, dict) else None
+        )
+        if sid:
+            try:
+                candidate_ids.append(int(sid))
+            except (TypeError, ValueError):
+                continue
+    return candidate_ids[:_MAX_AUDIT_SERVERS]
 
 
 def _resolve_view_audit_server_ids(servers_mod, user_id, server_ids):
@@ -87,26 +135,12 @@ async def get_user_audit_logs(
     # the caller happens to have any visible audit-log servers.
     target_sid = parse_id(server_id, "server ID") if server_id else None
 
-    try:
-        servers = servers_mod.get_servers(current_user.user_id)
-    except Exception:
-        servers = []
-
-    # Collect candidate ids once, then resolve view-audit-log access in a
+    # Collect candidate ids once (id-only projection preferred; see
+    # _candidate_server_ids), then resolve view-audit-log access in a
     # single batched call. Bounding here keeps both the permission fan-out and
     # the SQL IN-list below bounded regardless of what the servers module
     # returns (defence in depth alongside get_servers' own cap).
-    candidate_ids = []
-    for srv in servers or []:
-        sid = getattr(srv, "id", None) or (
-            srv.get("id") if isinstance(srv, dict) else None
-        )
-        if sid:
-            try:
-                candidate_ids.append(int(sid))
-            except (TypeError, ValueError):
-                continue
-    candidate_ids = candidate_ids[:_MAX_AUDIT_SERVERS]
+    candidate_ids = _candidate_server_ids(servers_mod, current_user.user_id)
 
     visible_server_ids = _resolve_view_audit_server_ids(
         servers_mod, current_user.user_id, candidate_ids

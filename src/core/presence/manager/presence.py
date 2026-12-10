@@ -197,37 +197,46 @@ class PresenceMixin(PresenceManagerBase):
         if not missing_ids:
             return [results_map[uid] for uid in user_ids]
 
-        # Resolve the cache misses with bounded ``IN (...)`` batches. One query
-        # per chunk per backing table keeps the statement size constant even
-        # for a roster larger than the 500-id budget; the alternative (one
-        # ``get_presence`` call per member) cost several round trips per user.
+        # Resolve the cache misses with bounded ``IN (...)`` batches. The
+        # three per-table reads (presence, custom status, activity) are folded
+        # into ONE joined statement per chunk: all three tables are keyed by
+        # the same ``user_id``, so the join is one indexed lookup per id and
+        # yields exactly the rows the separate reads returned. A roster of N
+        # members therefore costs one statement per backing store instead of
+        # three (three network round trips per chunk on a remote database),
+        # while each statement stays bounded by the 500-id budget below.
         # Rebuild the miss list in the caller's first-seen order before
         # the bounded IN (...) batches.
         missing_ordered = [uid for uid in user_ids if uid in missing_ids]
         for chunk in _chunk_user_ids(missing_ordered):
             placeholders = ",".join("?" * len(chunk))
-            presence_rows = self._db.fetch_all(
-                f"SELECT * FROM pres_presence WHERE user_id IN ({placeholders})",
-                tuple(chunk),
-            )
-            presence_map = {row["user_id"]: row for row in presence_rows}
-
+            # Purge expired custom statuses before reading, exactly as the
+            # per-table reads did, so an expired status is never served.
             self._cleanup_expired_custom_status_batch(chunk)
-            custom_rows = self._db.fetch_all(
-                f"SELECT * FROM pres_custom_status WHERE user_id IN ({placeholders})",
+            rows = self._db.fetch_all(
+                f"""
+                SELECT
+                    p.user_id,
+                    p.status, p.last_seen, p.updated_at,
+                    cs.user_id AS cs_user_id, cs.text AS cs_text,
+                    cs.emoji AS cs_emoji, cs.expires_at AS cs_expires,
+                    a.user_id AS act_user_id, a.activity_type, a.name AS act_name,
+                    a.details AS act_details, a.url AS act_url,
+                    a.state AS act_state, a.start_timestamp, a.end_timestamp,
+                    a.large_image, a.large_text, a.small_image, a.small_text,
+                    a.created_at AS act_created
+                FROM pres_presence p
+                LEFT JOIN pres_custom_status cs ON p.user_id = cs.user_id
+                LEFT JOIN pres_activity a ON p.user_id = a.user_id
+                WHERE p.user_id IN ({placeholders})
+                """,
                 tuple(chunk),
             )
-            custom_map = {row["user_id"]: row for row in custom_rows}
-
-            activity_rows = self._db.fetch_all(
-                f"SELECT * FROM pres_activity WHERE user_id IN ({placeholders})",
-                tuple(chunk),
-            )
-            activity_map = {row["user_id"]: row for row in activity_rows}
+            row_map = {row["user_id"]: row for row in rows}
 
             for uid in chunk:
-                pres_row = presence_map.get(uid)
-                if not pres_row:
+                row = row_map.get(uid)
+                if not row:
                     presence = Presence(
                         user_id=uid,
                         status=UserStatus.OFFLINE,
@@ -237,44 +246,45 @@ class PresenceMixin(PresenceManagerBase):
                         updated_at=0,
                     )
                 else:
-                    cust_row = custom_map.get(uid)
+                    # The joined user_id columns act as row-existence markers:
+                    # a NULL means that table had no row for this user, the
+                    # same branch the per-table maps took.
                     custom_status = (
                         CustomStatus(
-                            text=cust_row["text"],
-                            emoji=cust_row["emoji"],
-                            expires_at=cust_row["expires_at"],
+                            text=row["cs_text"],
+                            emoji=row["cs_emoji"],
+                            expires_at=row["cs_expires"],
                         )
-                        if cust_row
+                        if row["cs_user_id"] is not None
                         else None
                     )
 
-                    act_row = activity_map.get(uid)
                     activity = (
                         Activity(
-                            activity_type=ActivityType(act_row["activity_type"]),
-                            name=act_row["name"],
-                            details=act_row["details"],
-                            url=act_row["url"],
-                            state=act_row["state"],
-                            start_timestamp=act_row["start_timestamp"],
-                            end_timestamp=act_row["end_timestamp"],
-                            large_image=act_row["large_image"],
-                            large_text=act_row["large_text"],
-                            small_image=act_row["small_image"],
-                            small_text=act_row["small_text"],
-                            created_at=act_row["created_at"],
+                            activity_type=ActivityType(row["activity_type"]),
+                            name=row["act_name"],
+                            details=row["act_details"],
+                            url=row["act_url"],
+                            state=row["act_state"],
+                            start_timestamp=row["start_timestamp"],
+                            end_timestamp=row["end_timestamp"],
+                            large_image=row["large_image"],
+                            large_text=row["large_text"],
+                            small_image=row["small_image"],
+                            small_text=row["small_text"],
+                            created_at=row["act_created"],
                         )
-                        if act_row
+                        if row["act_user_id"] is not None
                         else None
                     )
 
                     presence = Presence(
                         user_id=uid,
-                        status=UserStatus(pres_row["status"]),
+                        status=UserStatus(row["status"]),
                         custom_status=custom_status,
                         activity=activity,
-                        last_seen=pres_row["last_seen"],
-                        updated_at=pres_row["updated_at"],
+                        last_seen=row["last_seen"],
+                        updated_at=row["updated_at"],
                     )
 
                 # CORRECTNESS FIX: merge the transient focused-channel state into
@@ -317,6 +327,10 @@ class PresenceMixin(PresenceManagerBase):
             "SELECT last_seen FROM pres_presence WHERE user_id = ?", (user_id,)
         )
         if row and (now - row["last_seen"]) < 30000:
+            # Even when the DB write is throttled, the heartbeat is the only
+            # periodic signal that can repair a shared online index which lost
+            # this member (broker flush/eviction, sibling startup sweep).
+            self._reconcile_online_membership(user_id)
             return self._reseed_presence_cache(user_id)
 
         # Ensure a presence record exists (e.g. freshly registered users) so
@@ -327,15 +341,9 @@ class PresenceMixin(PresenceManagerBase):
             (now, now, user_id),
         )
 
-        if valkey_available():
-            try:
-                client = get_valkey_client()
-                if client and client.sismember("presence:online_users", str(user_id)):
-                    client.expire(
-                        "presence:online_users", self._presence_timeout_ms // 1000
-                    )
-            except Exception as cache_error:
-                logger.debug(f"presence online-set remove failed: {cache_error}")
+        # Re-assert shared-index membership, not just its TTL: a live member
+        # missing from the set would otherwise stay missing forever.
+        self._reconcile_online_membership(user_id)
 
         # CORRECTNESS FIX: periodically evict stale members from the Valkey
         # online-users set so ghost entries cannot survive indefinitely just

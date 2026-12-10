@@ -6,7 +6,6 @@ from src.core.base import SnowflakeID
 from ..models import (
     Rule,
     RuleMatch,
-    RuleType,
     ActionType,
     CheckResult,
     AICheckResult,
@@ -47,6 +46,9 @@ class EvaluationMixin(AutoModProtocol):
           - ``"ai"``: only AI-moderation rules. Used asynchronously after a
             message has been broadcast.
         """
+        # Pick up a global config change committed by a sibling worker before
+        # any verdict (enabled gate, thresholds, AI adapters) is derived.
+        self._refresh_config_if_stale()
         logger.debug(f"AutoMod checking message from {user_id} in server {server_id}")
         if not self._config.get("enabled", True):
             return CheckResult(passed=True, violations=[], actions_to_take=[])
@@ -68,13 +70,13 @@ class EvaluationMixin(AutoModProtocol):
             logger.debug(f"User {user_id} is exempt from AutoMod in server {server_id}")
             return CheckResult(passed=True, violations=[], actions_to_take=[])
 
-        rules = self._get_server_rules(server_id, enabled_only=True)
+        # Scope is applied while selecting rows (see _get_server_rules), so
+        # each pass maps only the rules it will actually run instead of the
+        # whole server rule set twice per message.
+        rules = self._get_server_rules(
+            server_id, enabled_only=True, rule_scope=rule_scope
+        )
         rules.sort(key=lambda r: r.priority, reverse=True)
-
-        if rule_scope == "fast":
-            rules = [r for r in rules if r.rule_type != RuleType.AI_MODERATION]
-        elif rule_scope == "ai":
-            rules = [r for r in rules if r.rule_type == RuleType.AI_MODERATION]
 
         logger.debug(
             f"Checking {len(rules)} rules (scope={rule_scope}) for server {server_id}"
@@ -337,6 +339,9 @@ class EvaluationMixin(AutoModProtocol):
         backend: str = "shieldstral",
         context: Optional[Dict[str, Any]] = None,
     ) -> AICheckResult:
+        # AI adapters are rebuilt from global config; a sibling worker may have
+        # rotated or revoked the credential since this process started.
+        self._refresh_config_if_stale()
         adapter = self._ai_adapters.get(backend)
 
         if not adapter:

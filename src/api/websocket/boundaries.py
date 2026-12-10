@@ -560,6 +560,7 @@ def parse_snowflake(value: object, field: str = "id") -> int:
 MAX_STATUS_LEN = 32
 MAX_CUSTOM_STATUS_LEN = 128
 MAX_EMOJI_LEN = 64
+MAX_CUSTOM_STATUS_EXPIRY_LEN = 64
 MAX_ACTIVITY_TYPE_LEN = 64
 MAX_ACTIVITY_NAME_LEN = 128
 MAX_ACTIVITY_TEXT_LEN = 256
@@ -599,6 +600,18 @@ def validate_presence_payload(data: object) -> dict:
             data["custom_emoji"], "custom_emoji", MAX_EMOJI_LEN
         )
 
+    # The expiry is a preset token or ISO-8601 instant; its semantic bounds
+    # (future, at most 7 days) are enforced by the presence handler through
+    # ``resolve_custom_status_expiry``. Here only the untrusted string shape
+    # is bounded, like every other field in this payload.
+    custom_status_expiry = None
+    if data.get("custom_status_expiry") is not None:
+        custom_status_expiry = _bounded_text(
+            data["custom_status_expiry"],
+            "custom_status_expiry",
+            MAX_CUSTOM_STATUS_EXPIRY_LEN,
+        )
+
     activities = data.get("activities", [])
     if not isinstance(activities, list):
         raise HardeningViolation("activities must be a list")
@@ -635,6 +648,7 @@ def validate_presence_payload(data: object) -> dict:
         "status": status,
         "custom_status": custom_status,
         "custom_emoji": custom_emoji,
+        "custom_status_expiry": custom_status_expiry,
         "activities": clean_activities,
     }
 

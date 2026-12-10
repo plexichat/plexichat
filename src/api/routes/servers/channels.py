@@ -153,7 +153,28 @@ def get_server_channels(
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Failed to fetch channels"}},
             )
-        return [_channel_to_response(c) for c in channels]
+        # Stamp the caller's effective per-channel mute onto each row in
+        # one bulk read. Unavailable notification storage must not break
+        # the channel list: fall back to unmuted defaults.
+        overrides_by_channel = {}
+        try:
+            notif_mod = api.get_notifications()
+            getter = getattr(notif_mod, "get_channel_overrides_for_user", None)
+            if callable(getter):
+                overrides = getter(current_user.user_id)
+                if isinstance(overrides, (list, tuple)):
+                    for override in overrides:
+                        cid = getattr(override, "channel_id", None)
+                        if cid is not None:
+                            overrides_by_channel[str(cid)] = override
+        except Exception:
+            overrides_by_channel = {}
+        return [
+            _channel_to_response(
+                c, notification_override=overrides_by_channel.get(str(c.id))
+            )
+            for c in channels
+        ]
     except HTTPException:
         raise
     except Exception as e:
@@ -398,14 +419,11 @@ async def get_server_invites(
         }
         if inviter_ids:
             auth_mod = api.get_auth()
-            if auth_mod and hasattr(auth_mod, "get_users_bulk"):
+            if auth_mod:
                 try:
-                    from ..users import _user_to_public_response
+                    from ..users import _public_users_map
 
-                    for uid, u in (
-                        auth_mod.get_users_bulk(list(inviter_ids)) or {}
-                    ).items():
-                        inviter_map[int(uid)] = _user_to_public_response(u)
+                    inviter_map = _public_users_map(auth_mod, inviter_ids)
                 except Exception as ue:
                     logger.debug(f"Failed to enrich invite inviters: {ue}")
 

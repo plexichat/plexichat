@@ -18,6 +18,7 @@ import pytest
 
 import utils.config as config
 from src.core.database.core import Database
+from src.core.database.engines.pool import ConnectionPool
 from src.core.database.engines.postgres import PostgresEngine
 from src.core.database.pool_budget import (
     DEFAULT_MAX_CONNECTION_AGE_HOURS,
@@ -174,6 +175,70 @@ class TestPoolLimits:
             assert len(created) == 3  # min connections opened eagerly
         finally:
             pool.close()
+
+
+class _DummyConn:
+    """Minimal DB-API-shaped connection that records whether it was closed."""
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class TestPoolConstructionCleanup:
+    """A failed warm-up must close the connections it already opened.
+
+    ``ConnectionPool.__init__`` opens ``min_size`` connections eagerly. A
+    failure part-way through used to abandon the handles opened so far: the
+    half-built pool is never returned, and its sockets stayed checked out
+    against the database. Every scaled worker builds its own pool, so a
+    fleet-wide connection limit could turn one failure into N leaked pools.
+    """
+
+    def test_shared_pool_closes_partial_warm_up(self):
+        opened = []
+        attempts = {"n": 0}
+
+        def make():
+            attempts["n"] += 1
+            if attempts["n"] == 3:
+                raise RuntimeError("database refused connection")
+            conn = _DummyConn()
+            opened.append(conn)
+            return conn
+
+        with pytest.raises(RuntimeError, match="refused"):
+            ConnectionPool(make, min_size=3, max_size=5)
+
+        assert len(opened) == 2
+        assert all(conn.closed for conn in opened)
+
+    def test_postgres_pool_creation_closes_partial_warm_up(self, monkeypatch):
+        for name in ("BACKEND_REPLICAS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
+            monkeypatch.delenv(name, raising=False)
+        engine = PostgresEngine(
+            {"connection_pool": {"min_connections": 3, "max_connections": 10}}
+        )
+        opened = []
+        attempts = {"n": 0}
+
+        def make():
+            attempts["n"] += 1
+            if attempts["n"] == 3:
+                raise RuntimeError("too many connections")
+            conn = _DummyConn()
+            opened.append(conn)
+            return conn
+
+        monkeypatch.setattr(engine, "_create_single_connection", make)
+
+        with pytest.raises(RuntimeError, match="too many connections"):
+            engine.create_pool(3, 10)
+
+        assert len(opened) == 2
+        assert all(conn.closed for conn in opened)
 
 
 class TestTransactionErrorCleanup:

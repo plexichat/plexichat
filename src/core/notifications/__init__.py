@@ -91,6 +91,7 @@ __all__ = [
     "get_notification_settings",
     "update_notification_settings",
     "get_channel_override",
+    "get_channel_overrides_for_user",
     "set_channel_override",
     "delete_channel_override",
     # Push notification hooks
@@ -300,6 +301,13 @@ def get_channel_override(
 ) -> Optional[ChannelNotificationOverride]:
     """Get channel notification override for a user."""
     return _get_manager().get_channel_override(user_id, channel_id)
+
+
+def get_channel_overrides_for_user(
+    user_id: int,
+) -> List[ChannelNotificationOverride]:
+    """Get every channel notification override stored for a user."""
+    return _get_manager().get_channel_overrides_for_user(user_id)
 
 
 def set_channel_override(

@@ -283,6 +283,10 @@ class MemberCrudMixin:
                 user_id, server_id, "members.manage_nicknames"
             )
 
+        # Bound up front so the write-time re-derivation below can reference
+        # it from a branch the checker cannot tie to the guard above; the
+        # value is only ever consumed on paths that ran that guard.
+        owner_id: Optional[int] = None
         moderating_other = (
             user_id != member_user_id
             and user_id != 0
@@ -452,6 +456,52 @@ class MemberCrudMixin:
                     self.manager.require_permission(
                         user_id, server_id, "members.manage_roles"
                     )
+                if moderating_other:
+                    # N840 follow-up (member update): the owner/hierarchy
+                    # verdict above was computed BEFORE this lock, and unlike
+                    # the permission checks it was not re-derived below. A
+                    # promotion of the target (or loss of ownership) landing
+                    # in the check->write gap still let a lower-ranked actor
+                    # time out / mute / deafen / rename a member now at or
+                    # above their rank. Re-read the authoritative owner row
+                    # and role rows under the held lock and fail closed.
+                    fresh_is_owner = owner_id == user_id
+                    fresh_owner = None
+                    if hasattr(self.db, "fetch_one"):
+                        try:
+                            candidate = self.db.fetch_one(
+                                "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                                (server_id,),
+                            )
+                        except Exception:
+                            candidate = None
+                        if candidate is not None:
+                            try:
+                                fresh_owner = candidate["owner_id"]
+                            except (TypeError, KeyError, IndexError):
+                                fresh_owner = None
+                    if fresh_owner is not None:
+                        if type(fresh_owner) is not int:
+                            raise CannotModifyOwnerError(
+                                "Cannot verify server owner identity at write time"
+                            )
+                        fresh_is_owner = fresh_owner == int(user_id)
+                        if fresh_owner == int(member_user_id):
+                            raise CannotModifyOwnerError(
+                                "Cannot moderate the server owner"
+                            )
+                    fresh_user_roles = self.manager._get_member_role_rows(
+                        server_id, user_id
+                    )
+                    fresh_target_roles = self.manager._get_member_role_rows(
+                        server_id, member_user_id
+                    )
+                    if not can_manage_member(
+                        fresh_user_roles, fresh_target_roles, fresh_is_owner, False
+                    ):
+                        raise RoleHierarchyError(
+                            "Cannot moderate a member with equal or higher role"
+                        )
                 self.db.execute(query, (*set_params, server_id, member_user_id))
                 self.db.commit()
             except Exception:

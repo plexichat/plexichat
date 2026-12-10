@@ -2,7 +2,7 @@
 
 Plexichat is a real-time messaging platform built around a REST API and a WebSocket gateway. This portal is the narrative documentation for the backend: installation, configuration, deployment, API route-group guides, gateway guides, and reference material. For exact request and response schemas, use the generated OpenAPI documentation.
 
-Current server version: **1.0.0a243** — see [Versioning and updates](deployment/versioning.md) for the release scheme.
+Current server version: **1.0.0a245** — see [Versioning and updates](deployment/versioning.md) for the release scheme.
 
 ## Documentation surfaces
 
@@ -107,8 +107,8 @@ These subcommands are defined by the argument parser in `src/cli/main.py`.
 `src/server/config_loader.py` resolves the config file in this order:
 
 1. `--config PATH` or `PLEXICHAT_CONFIG`, used directly.
-2. The first existing file of `~/.plexichat/config/config.yaml`, then `<repo>/config/config.yaml`.
-3. If neither exists, `~/.plexichat/config/config.yaml` is the default path.
+2. The first existing file of the user config (`$PLEXICHAT_CONFIG_DIR/config.yaml` when set; otherwise `$XDG_CONFIG_HOME/plexichat/config.yaml`, or `~/.plexichat/config/config.yaml` for a legacy install), then `/etc/plexichat/config.yaml` on Linux, then `<repo>/config/config.yaml`.
+3. If none exists, the user config path is the default.
 
 The YAML is deep-merged over the built-in defaults from `src/config_defaults.py`, then environment-variable overrides are applied. Boolean values accept `true`, `1`, or `yes` (case-insensitive).
 
@@ -129,4 +129,4 @@ With the defaults (`server.host` `127.0.0.1`, `server.port` `8000`, `api.api_pre
 | `/api/v1/status` | `GET` | Server state, version, and uptime |
 | `/api/v1/capabilities` | `GET` | Public capability/feature state; no token required |
 
-The running build is `1.0.0a243` (`src/server/lifecycle.py`). Health and readiness endpoints are implemented in `src/api/routes/health.py`, version and status endpoints in `src/api/routes/version.py`, and the gateway in `src/api/websocket/gateway.py`.
+The running build is `1.0.0a245` (`src/server/lifecycle.py`). Health and readiness endpoints are implemented in `src/api/routes/health.py`, version and status endpoints in `src/api/routes/version.py`, and the gateway in `src/api/websocket/gateway.py`.

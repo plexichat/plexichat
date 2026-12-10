@@ -25,7 +25,7 @@ The bundled web client reads its API origin at runtime from `window.PLEXICHAT_CO
 
 ### Sessions are cookies by default
 
-Login, registration, refresh, 2FA completion, OAuth callbacks, and passkey login set an HttpOnly session cookie named `plexichat_token` (`Path=/`, `SameSite=Lax`, `Secure` by default; `authentication.security.session_cookie_secure: false` is the opt-out for plain-HTTP local development). The JSON body carries a status marker and `expires_in` (the session lifetime in seconds) but **no** raw token unless the caller explicitly opts in:
+Login, registration, refresh, 2FA completion, OAuth callbacks, and passkey login set an HttpOnly session cookie named `__Host-plexichat_token` when `Secure` is on (the default), or the legacy `plexichat_token` when `authentication.security.session_cookie_secure: false` relaxes it for plain-HTTP local development. The cookie is `Path=/`, `SameSite=Lax`; both names are accepted on input, so clients never need to parse it (it is HttpOnly anyway). The JSON body carries a status marker and `expires_in` (the session lifetime in seconds) but **no** raw token unless the caller explicitly opts in:
 
 ```http
 X-Plexichat-Token-Mode: bearer
@@ -546,7 +546,7 @@ window.PLEXICHAT_CONFIG = {
   serverUrl: "http://localhost:8000",
   hideServerField: false,
   defaultTheme: "ocean",
-  version: "1.0.0a243"
+  version: "1.0.0a245"
 };
 ```
 

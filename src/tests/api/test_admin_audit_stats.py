@@ -21,9 +21,17 @@ def non_utc_host(monkeypatch):
     """Run the test as if the server lived in a non-UTC timezone."""
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
-    yield
-    # monkeypatch restores TZ afterwards; re-sync the C library clock.
-    time.tzset()
+    try:
+        yield
+    finally:
+        # Undo the environment change *before* re-syncing the C library clock:
+        # monkeypatch restores TZ only at teardown, so calling ``tzset()`` here
+        # first re-read New York and left the whole worker on UTC-5. pyotp
+        # formats naive local time as if it were UTC, so the next file's TOTP
+        # codes came out five hours off their window and 2FA failed with
+        # "Invalid code" only in the single-process shuffled run.
+        monkeypatch.undo()
+        time.tzset()
 
 
 class _CapturingDB:
@@ -109,8 +117,14 @@ def test_stats_counts_bucketed_by_action_family():
 
 
 def test_tz_fixture_restores_utc():
-    """Guard: the non-UTC fixture above must not leak TZ into other tests."""
+    """Guard: the non-UTC fixture above must not leak TZ into other tests.
+
+    The environment variable alone is not enough: the C library keeps its own
+    copy of the zone until ``tzset()`` runs again, and that is the copy
+    ``time.mktime`` (and therefore pyotp) reads.
+    """
     assert os.environ.get("TZ") != "America/New_York"
+    assert time.timezone == 0, time.strftime("%Z %z")
 
 
 class _ExportDB:

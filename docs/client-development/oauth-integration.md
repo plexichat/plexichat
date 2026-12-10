@@ -120,7 +120,7 @@ curl -i -X POST 'http://localhost:8000/api/v1/auth/oauth/google/callback' \
       }'
 ```
 
-A browser sends the state cookie automatically; the explicit `Cookie` header above is only for reproducing the request with `curl`. Omit `X-Plexichat-Token-Mode: bearer` in a browser: the session is then delivered solely as an HttpOnly `plexichat_token` cookie.
+A browser sends the state cookie automatically; the explicit `Cookie` header above is only for reproducing the request with `curl`. Omit `X-Plexichat-Token-Mode: bearer` in a browser: the session is then delivered solely as an HttpOnly `__Host-plexichat_token` cookie (legacy `plexichat_token` when `Secure` is disabled).
 
 The callback checks, in order: field size and verifier alphabet bounds; the redirect URI allow-list; the stored state (provider, redirect URI, expiry, atomic single-use consumption); the state cookie via `hmac.compare_digest` when `state_cookie_required` is true; the PKCE verifier via `verify_pkce()`; then it exchanges the code at the provider's token endpoint, verifies the OIDC ID token and nonce, fetches user info, requires a verified email address, and calls the auth layer. A successful response is a `LoginResponse`:
 

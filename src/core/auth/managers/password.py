@@ -403,37 +403,85 @@ class PasswordMixin(AuthManagerProtocol):
             return True
         tid = self._generate_id()
         token, token_hash = create_email_token(tid)
-        # SECURITY: keep exactly one live password-reset token per user, the
-        # same invariant the verification-email flow enforces. Without this,
-        # every reset request leaves an independently valid link behind, so an
-        # older (stolen/intercepted) link can still take over the account after
-        # the victim redeemed a newer one. Re-issuing a reset supersedes all
-        # earlier ones. Different token types are deliberately untouched.
-        self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
-            (user["id"],),
-        )
         # Timestamps are milliseconds (see ``_get_timestamp``); a bare
         # ``+ 3600`` here would expire tokens ~3.6 seconds after issue. Derive
         # both columns from one clock read so the recorded lifetime is exactly
         # one hour instead of drifting by the millisecond between calls.
         issued_at = self._get_timestamp()
-        self._db.execute(
-            "INSERT INTO auth_email_tokens (id, user_id, token_hash, token_type, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                tid,
-                user["id"],
-                token_hash,
-                "reset_password",
-                issued_at,
-                issued_at + 3600 * 1000,
-            ),
+        # SECURITY: bind the mint to the address the account has on file NOW.
+        # The lookup above is a snapshot: a concurrent address change can commit
+        # between it and this insert, and the reset row stores only a user id --
+        # redemption would then accept a link mailed to the OLD (possibly
+        # attacker-controlled) address and rewrite the password even though the
+        # account moved to a new recovery address. This is the same TOCTOU the
+        # verification mint closes: make the INSERT conditional on the
+        # authoritative blind index, and hold the supersede in ONE transaction
+        # so a stale mint rolls back instead of destroying the token the winning
+        # address change just issued.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        # L8: deliver a deep link (the client pre-fills ?token=) instead of a
-        # bare token that users would otherwise paste into a form - pasted
-        # URLs/tokens linger in history and referrers. The token stays in the
-        # email as a fallback for clients that cannot open links.
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            # SECURITY: keep exactly one live password-reset token per user, the
+            # same invariant the verification-email flow enforces. Without this,
+            # every reset request leaves an independently valid link behind, so an
+            # older (stolen/intercepted) link can still take over the account after
+            # the victim redeemed a newer one. Re-issuing a reset supersedes all
+            # earlier ones. Different token types are deliberately untouched.
+            self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
+                (user["id"],),
+            )
+            cursor = self._db.execute(
+                "INSERT INTO auth_email_tokens (id, user_id, token_hash, token_type, created_at, expires_at) "
+                "SELECT ?, ?, ?, 'reset_password', ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM auth_users WHERE id = ? AND email_index = ?)",
+                (
+                    tid,
+                    user["id"],
+                    token_hash,
+                    issued_at,
+                    issued_at + 3600 * 1000,
+                    user["id"],
+                    email_index,
+                ),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            try:
+                cursor.close()
+            except Exception as exc:
+                logger.debug(f"reset token cursor close failed: {exc}")
+            # An unknown rowcount (None / -1 / bool) is not proof that the
+            # address binding matched, so fail closed exactly like
+            # reset_password's single-use claim.
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                if supports_txn:
+                    self._db.rollback()
+                # Enumeration-safe: the public response is uniform.
+                return True
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn and getattr(self._db, "in_transaction", False):
+                self._db.rollback()
+            raise
+        # L8: deliver a deep link instead of a bare token that users would
+        # otherwise paste into a form. The credential goes in the URL FRAGMENT
+        # (#token=...), never the query string: a fragment is not sent to the
+        # web server, so the reset token cannot land in access/proxy logs,
+        # Referer headers or shared caches, and the shipped client reads it
+        # from location.hash only (the legacy ?token= query variant was
+        # deliberately dropped there for exactly that reason). The token stays
+        # in the email as a fallback for clients that cannot open links.
         import utils.config as config_util
 
         reset_cfg = {}
@@ -447,9 +495,9 @@ class PasswordMixin(AuthManagerProtocol):
         reset_path = str(reset_cfg.get("path") or "/reset-password").lstrip("/")
         client_url = _validated_reset_client_url(reset_cfg)
         reset_url = (
-            f"{client_url}/{reset_path}?token={token}"
+            f"{client_url}/{reset_path}#token={token}"
             if client_url
-            else f"/{reset_path}?token={token}"
+            else f"/{reset_path}#token={token}"
         )
         self.email_sender.send(
             email,

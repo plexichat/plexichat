@@ -5,6 +5,7 @@ Handles user notifications.
 """
 
 import asyncio
+import time
 
 import utils.logger as logger
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -13,9 +14,16 @@ from starlette.concurrency import run_in_threadpool
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
-from src.api.schemas.notifications import NotificationsResponse, NotificationInfo
+from src.api.schemas.notifications import (
+    NotificationsResponse,
+    NotificationInfo,
+    ChannelMuteRequest,
+    ChannelNotificationOverrideResponse,
+    ALLOWED_CHANNEL_MUTE_DURATIONS_MINUTES,
+)
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.notifications.exceptions import NotificationNotFoundError
+from src.core.notifications.models import NotificationLevel
 from src.core.security.hardening import HardeningViolation, parse_id
 from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.telemetry.scrubbing import redact_secrets
@@ -47,6 +55,83 @@ def _parse_notification_id(raw: str) -> int:
         return parse_id(raw, "notification_id")
     except HardeningViolation as exc:
         raise ValueError(str(exc)) from exc
+
+
+def _parse_channel_id(raw: str) -> int:
+    """Parse a channel id as a positive snowflake (400 on malformed)."""
+    if len(raw) > MAX_NOTIFICATION_ID_LENGTH or not raw.isdigit():
+        raise ValueError("channel id is not a valid snowflake")
+    try:
+        return parse_id(raw, "channel_id")
+    except HardeningViolation as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _resolve_readable_channel(user_id, channel_id):
+    """Return the channel only when the caller can read it, else 404.
+
+    ``servers.get_channel(cid, user_id)`` already applies the view/access
+    gate, so an unreadable (private) channel is indistinguishable from a
+    missing one: fail closed with 404 instead of confirming existence or
+    storing an override the caller could never benefit from.
+    """
+    servers_mod = api.get_servers()
+    if not servers_mod:
+        raise HTTPException(status_code=500, detail="Servers module not available")
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if not callable(get_channel):
+        raise HTTPException(status_code=500, detail="Servers module not available")
+    try:
+        channel = get_channel(channel_id, user_id)
+    except Exception as e:
+        logger.error(f"Failed to resolve channel {channel_id}: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+    if channel is None:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    return channel
+
+
+def _effective_mute_response(channel_id, override, now_ms=None):
+    """Build the effective mute payload from a stored override (or None)."""
+    if now_ms is None:
+        now_ms = _now_ms()
+    level_value = "all"
+    muted = False
+    muted_until = None
+    if override is not None:
+        level = getattr(override, "level", NotificationLevel.ALL_MESSAGES)
+        level_value = str(getattr(level, "value", level))
+        raw_until = getattr(override, "muted_until", None)
+        try:
+            until_int = int(raw_until) if raw_until is not None else None
+        except (TypeError, ValueError):
+            until_int = None
+        if level_value in ("muted", "nothing") and (
+            until_int is None or until_int > now_ms
+        ):
+            muted = True
+            muted_until = until_int
+            level_value = "muted"
+    return ChannelNotificationOverrideResponse(
+        channel_id=str(channel_id),
+        muted=muted,
+        muted_until=muted_until,
+        level=level_value,
+    )
+
+
+def _invalidate_channel_lists():
+    """Drop cached channel lists so a fresh fetch shows the new mute."""
+    try:
+        from src.core.database import invalidate_pattern
+
+        invalidate_pattern("server_channels_api:*")
+    except Exception:
+        pass
 
 
 def _notif_to_response(notif) -> NotificationInfo:
@@ -88,6 +173,78 @@ def _notif_to_response(notif) -> NotificationInfo:
     )
 
 
+# A notifications page spanning many channels used to pay one
+# ``has_permission(user, server, 'channels.view', channel)`` walk per distinct
+# channel (owner/member/roles/overrides each time), coalesced only when rows
+# shared a channel. Resolve every distinct channel on the page with ONE
+# bounded ``get_permissions_batch`` call per server -- the same set-based
+# source the automod-violation, bookmark and recent-chat gates use -- and let
+# this gate read its verdict from that map. Chunking keeps the IN-lists under
+# the DB bind ceiling even if a caller supplies more rows than the route cap.
+_NOTIF_VIEW_BATCH_CHUNK = 500
+
+
+def _batch_notifications_channel_view_verdicts(servers, user_id, notifications):
+    """Pre-resolve ``channels.view`` verdicts for a page, keyed by (server, channel).
+
+    Returns ``None`` when the bulk resolver is missing or fails, so the caller
+    keeps the original per-channel ``has_permission`` path (itself fail
+    closed) for alternate servers modules and store outages. A channel the
+    batch did not prove (missing/non-dict entry, malformed id) is simply
+    absent from the map and likewise falls back to that per-channel check;
+    malformed ids never enter the bind list.
+    """
+    try:
+        role_handler = getattr(servers, "role_handler", None)
+    except Exception:
+        return None
+    batch = getattr(role_handler, "get_permissions_batch", None)
+    if not callable(batch):
+        return None
+
+    by_server: dict = {}
+    for n in notifications:
+        sid_raw = getattr(n, "server_id", None)
+        cid_raw = getattr(n, "channel_id", None)
+        if sid_raw is None or cid_raw is None:
+            continue
+        try:
+            sid = parse_id(sid_raw, "server_id")
+            cid = parse_id(cid_raw, "channel_id")
+        except (HardeningViolation, TypeError, ValueError):
+            continue
+        by_server.setdefault(sid, set()).add(cid)
+    if not by_server:
+        return {}
+
+    verdicts: dict = {}
+    for sid, channel_ids in by_server.items():
+        ordered = sorted(channel_ids)
+        for start in range(0, len(ordered), _NOTIF_VIEW_BATCH_CHUNK):
+            chunk = ordered[start : start + _NOTIF_VIEW_BATCH_CHUNK]
+            try:
+                resolved = batch(user_id, sid, chunk) or {}
+            except Exception as exc:
+                logger.debug(f"notification live-view batch failed: {exc}")
+                return None
+            if not isinstance(resolved, dict):
+                # An unrecognised bulk result is unproven: keep the
+                # original per-channel gate instead of guessing a verdict.
+                return None
+            for raw_cid, perms in resolved.items():
+                if not isinstance(perms, dict):
+                    continue
+                try:
+                    cid = parse_id(raw_cid, "channel_id")
+                except (HardeningViolation, TypeError, ValueError):
+                    continue
+                # Only ever file a verdict for a channel this page asked
+                # about on this server.
+                if cid in channel_ids:
+                    verdicts[(sid, cid)] = bool(perms.get("channels.view", False))
+    return verdicts
+
+
 def _filter_notifications_by_live_view(notifications, user_id):
     """Drop channel-scoped rows the caller can no longer view (fail closed).
 
@@ -120,6 +277,13 @@ def _filter_notifications_by_live_view(notifications, user_id):
             or getattr(n, "channel_id", None) is None
         ]
 
+    # One bounded batch per server resolves the whole page's distinct
+    # channels; channels it did not prove keep the coalesced per-channel
+    # check below. ``None`` (resolver missing/failed) is exactly the old path.
+    batch_verdicts = _batch_notifications_channel_view_verdicts(
+        servers, user_id, notifications
+    )
+
     allowed = []
     for n in notifications:
         sid = getattr(n, "server_id", None)
@@ -127,6 +291,15 @@ def _filter_notifications_by_live_view(notifications, user_id):
         if sid is None or cid is None:
             allowed.append(n)
             continue
+        if batch_verdicts is not None:
+            try:
+                batch_key = (parse_id(sid, "server_id"), parse_id(cid, "channel_id"))
+            except (HardeningViolation, TypeError, ValueError):
+                batch_key = None
+            if batch_key is not None and batch_key in batch_verdicts:
+                if batch_verdicts[batch_key]:
+                    allowed.append(n)
+                continue
         try:
             # The viewer, server, channel and permission are fixed for every
             # row from the same channel and cannot change mid-request, yet the
@@ -318,3 +491,125 @@ async def delete_notification(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
+
+
+@router.put(
+    "/users/@me/notification-settings/channels/{channel_id}/mute",
+    response_model=ChannelNotificationOverrideResponse,
+    summary="Mute or unmute one channel for the caller",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid channel ID or duration"},
+        401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        404: {"model": ErrorResponse, "description": "Channel not found"},
+        500: {"model": ErrorResponse, "description": "Internal server error"},
+    },
+)
+async def set_channel_mute(
+    channel_id: str,
+    body: ChannelMuteRequest,
+    current_user: TokenInfo = Depends(get_current_user),
+) -> ChannelNotificationOverrideResponse:
+    """Set/clear the caller's per-channel notification mute override.
+
+    Independent of any server-wide/global setting: this only writes the
+    caller's ``notif_channel_overrides`` row for this one channel.
+    Durations are a closed set (0 = until unmuted, 15/60/480/1440
+    minutes); the schema enforces it for HTTP callers and it is
+    re-checked here so direct handler calls cannot bypass it.
+    """
+    require_user_token(current_user)
+    notif_mod = api.get_notifications()
+    if not notif_mod:
+        raise HTTPException(status_code=500, detail="Notification module not available")
+
+    try:
+        cid = _parse_channel_id(channel_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid channel ID")
+
+    muted = bool(getattr(body, "muted", False))
+    duration = getattr(body, "duration_minutes", None)
+    if muted:
+        if duration is None:
+            duration = 0
+        if duration not in ALLOWED_CHANNEL_MUTE_DURATIONS_MINUTES:
+            raise HTTPException(
+                status_code=400,
+                detail="duration_minutes must be one of 0, 15, 60, 480, 1440",
+            )
+    elif duration not in (None, 0):
+        raise HTTPException(
+            status_code=400,
+            detail="duration_minutes must be omitted when muted is false",
+        )
+
+    # Only channels the caller can read may be muted (404 otherwise).
+    _resolve_readable_channel(current_user.user_id, cid)
+
+    now_ms = _now_ms()
+    try:
+        if muted:
+            muted_until = None if not duration else now_ms + int(duration) * 60_000
+            override = notif_mod.set_channel_override(
+                current_user.user_id,
+                cid,
+                NotificationLevel.MUTED,
+                muted_until,
+            )
+        else:
+            notif_mod.delete_channel_override(current_user.user_id, cid)
+            override = None
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"Failed to set channel mute {channel_id} for user {current_user.user_id}: {e}"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Internal server error"}},
+        )
+
+    _invalidate_channel_lists()
+    return _effective_mute_response(cid, override, now_ms=now_ms)
+
+
+@router.get(
+    "/users/@me/notification-settings/channels/{channel_id}/mute",
+    response_model=ChannelNotificationOverrideResponse,
+    summary="Get the caller's effective mute state for one channel",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid channel ID"},
+        401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        404: {"model": ErrorResponse, "description": "Channel not found"},
+        500: {"model": ErrorResponse, "description": "Internal server error"},
+    },
+)
+async def get_channel_mute(
+    channel_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+) -> ChannelNotificationOverrideResponse:
+    """Return the effective per-channel mute state + expiry for the caller."""
+    require_user_token(current_user)
+    notif_mod = api.get_notifications()
+    if not notif_mod:
+        raise HTTPException(status_code=500, detail="Notification module not available")
+
+    try:
+        cid = _parse_channel_id(channel_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid channel ID")
+
+    _resolve_readable_channel(current_user.user_id, cid)
+
+    try:
+        override = notif_mod.get_channel_override(current_user.user_id, cid)
+    except Exception as e:
+        logger.error(
+            f"Failed to get channel mute {channel_id} for user {current_user.user_id}: {e}"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Internal server error"}},
+        )
+    return _effective_mute_response(cid, override)

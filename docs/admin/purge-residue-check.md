@@ -7,7 +7,7 @@ Deleting only the account row used to leave servers, channels, conversations and
 ## Before you run it
 
 - **Run it where the data lives.** The CLI boots the server itself on `127.0.0.1`; it never targets a remote deployment. `--base-url` is only accepted together with `--status`, so it cannot be combined with this check.
-- **Use a writable config and data directory.** Startup auto-detects `~/.plexichat/config/config.yaml` or `./config/config.yaml`; pass the global `--config PATH` before the subcommand to select another file. The media backend must accept a test upload.
+- **Use a writable config and data directory.** Startup auto-detects the user config (`$XDG_CONFIG_HOME/plexichat/config.yaml`, or legacy `~/.plexichat/config/config.yaml`), then `/etc/plexichat/config.yaml`, then `./config/config.yaml`; pass the global `--config PATH` before the subcommand to select another file. The media backend must accept a test upload.
 - **No fixtures to prepare.** The runner creates its own admin identity, gives it a wildcard (`*`) grant that covers `users.force_purge`, and seeds the distinct co-approver admins the approval gate requires (see `src/core/selftest/runner.py` and `src/core/selftest/services/setup/`). On a single-admin install the route's `single_admin_bypass` may satisfy the gate instead.
 - **It deletes an account**, so it is deliberately absent from the default `python main.py self-test` run. Nothing in the commit pipeline infers it from a normal self-test.
 
@@ -72,18 +72,7 @@ See detailed logs above or in latest.log
 
 ## Continuous integration
 
-In the committed tree, no CI job runs this check. `.ci/pipeline.yml` defines `test:self_test` with `python main.py self-test`, and `.github/workflows/pr-checks.yml` runs the same default command; `.gitlab-ci.yml` only includes those pipelines and the supply-chain gates. To make the residue check a deliberate gate, add a separate job with its own port:
-
-```yaml
-test:purge_residue:
-  stage: test
-  script:
-    - python main.py --port 8100 self-test --purge-residue
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-```
-
-Keep it separate from the default self-test: it deletes an account and must never be inferred from an ordinary run.
+`.ci/pipeline.yml` runs this check as its own job, `test:purge_residue` (`python main.py --port 8100 self-test --purge-residue`), on branch pipelines. It is kept separate from `test:self_test` (SQLite, port 8000) and `test:self_test_postgres`: it deletes an account, so it must never be inferred from an ordinary run, and its own port lets it share a runner host with `test:self_test`. `.github/workflows/pr-checks.yml` runs only the default `python main.py self-test`, so the residue check is a GitLab-side gate. Keep any new job separate from the default self-test for the same reason.
 
 ## Troubleshoot
 

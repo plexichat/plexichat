@@ -167,7 +167,7 @@ class _FakeClient:
     def __exit__(self, *args):
         return False
 
-    def post(self, url, json=None, headers=None):
+    def post(self, url, json=None, headers=None, **kwargs):
         self.posts.append({"url": url, "json": json, "headers": headers})
         return _FakeResponse()
 

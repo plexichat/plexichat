@@ -51,9 +51,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# .ci/tooling/ -> .ci/ -> repository root, so the default scan root stays the
-# repo and not the config directory it now lives under.
-REPO = HERE.parent.parent
+# ``.ci/tooling`` -> repository root. The default scan root is ``REPO / "src"``,
+# so resolving REPO to ``.ci`` pointed the scan at ``.ci/src`` and the gate
+# failed with "scan root does not exist" instead of scanning any code.
+REPO = HERE.parents[1]
 
 # ---------------------------------------------------------------------------
 # Detection configuration

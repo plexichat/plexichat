@@ -307,6 +307,12 @@ FOLD_FUNCTIONS = (
 # plain COUNT(*) so a future concrete-metric duplicate in these functions is
 # still flagged rather than silently allowlisted.
 _KNOWN_LEGITIMATE_COUNTS = {
+    # Per-user bookmark cap: count, insert, count again to confirm the cap held.
+    (
+        "core/chat_tracking/channel_bookmarks.py",
+        "add_bookmark",
+        (frozenset({"user_channel_bookmarks"}), ("user_id = ?",), ()),
+    ),
     (
         "core/applications/manager/application_crud.py",
         "create_application",

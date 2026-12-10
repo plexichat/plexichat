@@ -73,7 +73,7 @@ def test_send_fails_closed_on_injected_headers(kwargs):
     with patch("smtplib.SMTP") as mock_smtp:
         sender = _sender()
         assert sender.send(**send) is False
-        instance = mock_smtp.return_value.__enter__.return_value
+        instance = mock_smtp.return_value
         instance.send_message.assert_not_called()
 
 
@@ -81,7 +81,7 @@ def test_send_legitimate_mail_still_works():
     with patch("smtplib.SMTP") as mock_smtp:
         sender = _sender()
         assert sender.send("victim@example.com", "Hello", "Body") is True
-        instance = mock_smtp.return_value.__enter__.return_value
+        instance = mock_smtp.return_value
         instance.send_message.assert_called_once()
         message = instance.send_message.call_args.args[0]
         assert message["To"] == "victim@example.com"

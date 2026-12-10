@@ -282,3 +282,104 @@ def test_bulk_resolver_matches_calculate_base_permissions():
     for sid in result:
         refs = [{"permissions": p} for p in roles.get(members[(sid, U1)], [])]
         assert result[sid] == calculate_base_permissions(refs, owners[sid] == U1)
+
+
+# --- Id-only server fan-out (no full Server hydration) ---
+
+
+class _IdOnlyServers:
+    """Fake exposing the id projection; the full read must never run."""
+
+    def __init__(self, server_ids, perms):
+        self._server_ids = list(server_ids)
+        self._perms = perms
+        self.id_calls = 0
+        self.get_servers_calls = 0
+        self.bulk_calls = 0
+
+    def get_server_ids(self, user_id):
+        self.id_calls += 1
+        assert user_id == U1
+        return list(self._server_ids)
+
+    def get_servers(self, user_id):
+        self.get_servers_calls += 1
+        raise AssertionError("full server hydration used for an id-only fan-out")
+
+    def get_permissions_bulk(self, user_id, server_ids):
+        self.bulk_calls += 1
+        return {sid: self._perms.get(sid, {}) for sid in server_ids}
+
+
+@pytest.mark.asyncio
+async def test_candidate_ids_use_id_projection_not_full_servers():
+    """The fan-out resolves ids without ever hydrating full Server rows."""
+    server_ids = [10, 11, 12]
+    perms = {10: _perms(view=True), 11: _perms(view=True), 12: {}}
+    rows = _audit_rows((10, "a"), (11, "b"), (12, "c"))
+
+    servers = _IdOnlyServers(server_ids, perms)
+    result = await _Env(servers, _RecordingDB(rows)).call()
+
+    assert servers.id_calls == 1
+    assert servers.get_servers_calls == 0
+    assert servers.bulk_calls == 1
+    assert [e["server_id"] for e in result["entries"]] == ["11", "10"]
+
+
+@pytest.mark.asyncio
+async def test_candidate_ids_fall_back_when_projection_fails():
+    """A broken id projection degrades to the legacy full read, not a 500."""
+
+    class _BrokenIds(_FakeServers):
+        def get_server_ids(self, user_id):
+            raise RuntimeError("projection unavailable")
+
+    perms = {10: _perms(view=True)}
+    servers = _BrokenIds([10], perms, with_bulk=True)
+    result = await _Env(servers, _RecordingDB(_audit_rows((10, "a")))).call()
+
+    assert [e["server_id"] for e in result["entries"]] == ["10"]
+
+
+class _IdQueryDB:
+    """Recording fake for the core id-only listing query."""
+
+    def __init__(self):
+        self.queries = []
+
+    def fetch_all(self, query, params=None):
+        self.queries.append((" ".join(query.split()), tuple(params or ())))
+        return [{"id": 10}, {"id": 11}]
+
+
+def test_get_server_ids_is_one_id_only_query_with_same_clamp():
+    """ServerOpsMixin.get_server_ids: one s.id query, no counts, clamped page."""
+    from src.core.servers.manager.server_ops import ServerOpsMixin
+
+    db = _IdQueryDB()
+
+    class _Mgr(ServerOpsMixin):
+        _db = db
+
+    mgr = _Mgr()
+    assert mgr.get_server_ids(U1, limit=5000) == [10, 11]
+    assert mgr.get_server_ids(U1, limit=-5) == [10, 11]
+
+    assert len(db.queries) == 2
+    sql, params = db.queries[0]
+    assert "SELECT s.id" in sql
+    assert "FROM srv_servers s" in sql
+    assert "srv_members" in sql
+    # Membership drives the page through the uncorrelated IN subquery over
+    # idx_srv_members_user; the correlated EXISTS form scanned the whole
+    # server catalogue before sorting and applying the LIMIT.
+    assert "s.id IN (" in sql
+    # No count hydration and no full-row projection on the id-only path.
+    assert "COUNT" not in sql
+    assert "srv_channels" not in sql and "srv_roles" not in sql
+    assert "s.*" not in sql
+    # Oversized page clamps to the get_servers ceiling; negative clamps to 0
+    # (SQLite LIMIT -1 would otherwise be unlimited).
+    assert params == (U1, 200)
+    assert db.queries[1][1] == (U1, 0)

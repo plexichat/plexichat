@@ -22,6 +22,38 @@ _CHANNEL_READ_BULK_CHUNK = 200
 
 
 class FeedMixin(NotificationProtocol):
+    def _get_notification_scope(
+        self, notification_id: SnowflakeID, user_id: SnowflakeID
+    ) -> Optional[dict]:
+        """Owner-scoped minimal lookup for the mutation paths.
+
+        ``mark_notification_read`` / ``delete_notification`` only need two
+        things from the row before writing: proof that it belongs to
+        ``user_id`` and its ``conversation_id`` (to decrement the matching
+        ``notif_unread`` counters). They used to call ``get_notification``,
+        which selects every column and runs ``row_to_notification`` -- a
+        sanitize plus an AES-GCM DECRYPT of the content preview (with its
+        keyring lookup) -- for a preview the mutation then discarded. Project
+        only the consumed column; the ownership predicate and the not-found
+        outcome are exactly the same as the full read.
+        """
+        row = self._db.fetch_one(
+            "SELECT conversation_id FROM notif_notifications "
+            "WHERE id = ? AND user_id = ?",
+            (notification_id, user_id),
+        )
+        return row if row else None
+
+    def _notification_exists(
+        self, notification_id: SnowflakeID, user_id: SnowflakeID
+    ) -> bool:
+        """Owner-scoped existence probe (no column hydration, no decrypt)."""
+        row = self._db.fetch_one(
+            "SELECT 1 FROM notif_notifications WHERE id = ? AND user_id = ?",
+            (notification_id, user_id),
+        )
+        return row is not None
+
     def get_notification(
         self,
         notification_id: SnowflakeID,
@@ -144,7 +176,8 @@ class FeedMixin(NotificationProtocol):
     def mark_notification_read(
         self, user_id: SnowflakeID, notification_id: SnowflakeID
     ) -> bool:
-        notif = self.get_notification(notification_id, user_id)
+        # Minimal owner-scoped read: only conversation_id is consumed below.
+        notif = self._get_notification_scope(notification_id, user_id)
         if not notif:
             raise NotificationNotFoundError("Notification not found")
 
@@ -167,13 +200,14 @@ class FeedMixin(NotificationProtocol):
             # Confirm the row still belongs to the caller before reporting
             # success — a concurrent delete between the scoped read and this
             # UPDATE must surface as "not found", not a false success for a
-            # notification that no longer exists.
-            if self.get_notification(notification_id, user_id) is None:
+            # notification that no longer exists. An existence probe is
+            # enough; no preview hydration (and no decrypt) is needed.
+            if not self._notification_exists(notification_id, user_id):
                 raise NotificationNotFoundError("Notification not found")
             return True
 
-        self._decrement_mention_count(user_id, notif.conversation_id)
-        self._decrement_unread_count(user_id, notif.conversation_id)
+        self._decrement_mention_count(user_id, notif["conversation_id"])
+        self._decrement_unread_count(user_id, notif["conversation_id"])
 
         self._dispatch_notification_event(
             user_id,
@@ -448,7 +482,8 @@ class FeedMixin(NotificationProtocol):
     def delete_notification(
         self, user_id: SnowflakeID, notification_id: SnowflakeID
     ) -> bool:
-        notif = self.get_notification(notification_id, user_id)
+        # Minimal owner-scoped read: only conversation_id is consumed below.
+        notif = self._get_notification_scope(notification_id, user_id)
         if not notif:
             raise NotificationNotFoundError("Notification not found")
 
@@ -468,8 +503,8 @@ class FeedMixin(NotificationProtocol):
             (notification_id, user_id),
         )
         if getattr(cursor, "rowcount", 0) > 0:
-            self._decrement_mention_count(user_id, notif.conversation_id)
-            self._decrement_unread_count(user_id, notif.conversation_id)
+            self._decrement_mention_count(user_id, notif["conversation_id"])
+            self._decrement_unread_count(user_id, notif["conversation_id"])
         else:
             # The row is either already read (a legitimate dismiss of a read
             # notification) or was deleted by a competing request. Delete it

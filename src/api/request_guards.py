@@ -1,10 +1,15 @@
-"""Request-boundary guards for uploads and raw bodies.
+"""Request-boundary guards for uploads, raw bodies and state-changing reads.
 
 ``UploadFile.read()`` with no argument materialises the whole part into memory,
 and ``request.body()`` does the same for an arbitrary payload, so an endpoint's
 real limit was whatever the reverse proxy happened to allow. These helpers put
 the limit at the endpoint: the declared size is checked first, then the read is
 capped so a lying ``Content-Length`` cannot force the allocation either.
+
+:func:`cross_site_state_change_blocked` is the companion guard for GET
+handlers that write. It binds the browser's fetch-metadata hint to the same
+exact Origin/Referer allowlist the cookie-CSRF gate uses instead of trusting
+``Sec-Fetch-Site`` alone.
 """
 
 from __future__ import annotations
@@ -114,3 +119,57 @@ async def read_body_capped(request: Any, limit: int) -> bytes:
     except (AttributeError, TypeError):  # pragma: no cover - exotic doubles
         pass
     return body
+
+
+def cross_site_state_change_blocked(request: Any) -> bool:
+    """Reject a cross-site GET that performs a state change.
+
+    Some GET handlers write (create the caller's notes channel, mark a DSAR
+    export downloaded, mint a voice media token). The session cookie is
+    ``SameSite=Lax``, so a top-level cross-site navigation still carries it,
+    and the cookie-CSRF gate in ``AuthenticationMiddleware`` treats GET as a
+    safe read. ``Sec-Fetch-Site`` closes the navigation path in modern
+    browsers, but it is a deny-only hint: it is absent on older
+    browsers/WebViews and may be stripped by an intermediary, and
+    ``same-site`` admits any sibling subdomain -- a boundary the auth
+    middleware explicitly does not trust (see its marker/Origin gate).
+    A claimed ``same-origin``/``same-site`` value is therefore never proof of
+    origin: whenever an ``Origin``/``Referer`` is presented it must match the
+    same exact CORS allowlist that gate uses. Requests carrying neither
+    header (non-browser clients) keep the fetch-metadata-only contract.
+
+    Duplicated ``Sec-Fetch-Site`` values are ambiguous and fail closed, as
+    they do in the auth middleware.
+    """
+    if request is None:
+        return False
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    try:
+        getlist = getattr(headers, "getlist", None)
+        if getlist is not None:
+            fetch_sites = list(getlist("Sec-Fetch-Site"))
+        else:
+            # Plain mappings (unit-test doubles) are case-sensitive: honour
+            # both the canonical and the lower-cased spelling.
+            value = headers.get("Sec-Fetch-Site")
+            if value is None:
+                value = headers.get("sec-fetch-site")
+            fetch_sites = [value] if value else []
+    except Exception:
+        # A guard that cannot read its inputs must not wave the request
+        # through (mirrors the WebSocket handshake's fail-closed parsing).
+        return True
+    if len(fetch_sites) > 1:
+        return True
+    if fetch_sites:
+        value = fetch_sites[0]
+        if isinstance(value, str) and value.strip().lower() == "cross-site":
+            return True
+    # A presented Origin/Referer outside the allowlist is cross-origin no
+    # matter what Sec-Fetch-Site claims (or omits). Imported lazily so this
+    # route-level helper does not pull the middleware in at import time.
+    from src.api.middleware.authentication import AuthenticationMiddleware
+
+    return not AuthenticationMiddleware._origin_allowed(request)

@@ -9,6 +9,7 @@ Provides:
 """
 
 from src.core.security.hardening import HardeningViolation, bounded_int
+from src.utils.subprocess_env import subprocess_env
 
 import os
 import re
@@ -492,7 +493,10 @@ class VideoCompressor:
         if ffmpeg_path:
             try:
                 result = subprocess.run(
-                    [ffmpeg_path, "-version"], capture_output=True, timeout=5
+                    [ffmpeg_path, "-version"],
+                    capture_output=True,
+                    timeout=5,
+                    env=subprocess_env(),
                 )
                 if result.returncode == 0:
                     return ffmpeg_path
@@ -668,6 +672,7 @@ class VideoCompressor:
                 cmd,
                 capture_output=True,
                 timeout=300,  # 5 minute timeout
+                env=subprocess_env(),
             )
 
             if result.returncode != 0:

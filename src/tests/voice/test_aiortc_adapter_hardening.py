@@ -15,6 +15,11 @@ from src.core.voice.signaling.sfu.aiortc_adapter import (
     validate_payload_mapping,
     validate_sdp_payload,
 )
+from src.core.voice.signaling.sfu.aiortc_adapter.constants import (
+    MAX_ICE_CANDIDATE_BYTES,
+    MAX_ICE_UFRAG_LEN,
+)
+from src.core.voice.signaling.sfu.aiortc_adapter.errors import SFUValidationError
 
 pytestmark = pytest.mark.skipif(not AIORTC_AVAILABLE, reason="aiortc is not installed")
 
@@ -133,6 +138,67 @@ class TestValidation:
         assert cand.startswith("candidate:")
         assert mid == "0"
         assert idx == 0
+
+
+def _candidate_of_length(total: int) -> str:
+    suffix = " 1 udp 2130706431 8.8.8.8 54321 typ host"
+    fill = total - len("candidate:") - len(suffix)
+    assert fill > 0
+    return "candidate:" + "a" * fill + suffix
+
+
+class TestIceCandidatePayloadBounds:
+    """Adapter-side candidate/m-line bounds are inclusive at their edges."""
+
+    def test_candidate_length_cap_is_inclusive(self) -> None:
+        candidate = _candidate_of_length(MAX_ICE_CANDIDATE_BYTES)
+        assert len(candidate) == MAX_ICE_CANDIDATE_BYTES
+
+        cand, _mid, _idx = validate_ice_candidate_payload(candidate, sdp_mid="0")
+
+        assert cand == candidate
+        with pytest.raises(SFUValidationError):
+            validate_ice_candidate_payload(candidate + "x", sdp_mid="0")
+
+    @pytest.mark.parametrize("index", [0, 65535])
+    def test_mline_index_bounds_are_inclusive(self, index: int) -> None:
+        _cand, _mid, idx = validate_ice_candidate_payload(
+            "candidate:1 1 udp 1 8.8.8.8 9 typ host", sdp_mline_index=index
+        )
+        assert idx == index
+
+    @pytest.mark.parametrize("index", [-1, 65536])
+    def test_mline_index_outside_bounds_is_rejected(self, index: int) -> None:
+        with pytest.raises(SFUValidationError):
+            validate_ice_candidate_payload(
+                "candidate:1 1 udp 1 8.8.8.8 9 typ host", sdp_mline_index=index
+            )
+
+    @pytest.mark.parametrize("index", [True, 1.0, "0"])
+    def test_mline_index_type_is_strict(self, index: object) -> None:
+        with pytest.raises(SFUValidationError):
+            validate_ice_candidate_payload(
+                "candidate:1 1 udp 1 8.8.8.8 9 typ host",
+                sdp_mline_index=index,  # pyright: ignore[reportArgumentType]
+            )
+
+    def test_sdp_mid_length_cap_is_inclusive(self) -> None:
+        mid = "a" * MAX_ICE_UFRAG_LEN
+        _cand, out_mid, _idx = validate_ice_candidate_payload(
+            "candidate:1 1 udp 1 8.8.8.8 9 typ host", sdp_mid=mid
+        )
+        assert out_mid == mid
+        with pytest.raises(SFUValidationError):
+            validate_ice_candidate_payload(
+                "candidate:1 1 udp 1 8.8.8.8 9 typ host",
+                sdp_mid=mid + "a",
+            )
+
+    def test_empty_sdp_mid_is_rejected(self) -> None:
+        with pytest.raises(SFUValidationError):
+            validate_ice_candidate_payload(
+                "candidate:1 1 udp 1 8.8.8.8 9 typ host", sdp_mid=""
+            )
 
     def test_rejects_deep_or_huge_payload(self) -> None:
         nested: dict[str, object] = {"a": "b"}

@@ -1,0 +1,127 @@
+"""Encrypted attachment streams must open the stored object exactly once.
+
+``EncryptedStorage.retrieve_stream`` used to peek the encryption header from a
+first ``retrieve_stream`` call, close it, and then re-open the same object to
+hand a fresh stream to the decryptor (and for small files it re-read the whole
+blob through ``retrieve``).  On the attachment-serving path that doubles every
+request's storage work: two opens plus a duplicated header parse per request,
+which on S3 is two extra network round trips (HEAD + GET) per attachment.
+
+The fix parses the header once and decrypts the rest of the *same* stream.  The
+tests below count backend calls so the pre-fix double open fails, while the
+decrypted bytes and the seekability of small (buffered) results stay pinned.
+"""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+
+from src.core.media.storage.encrypted import EncryptedStorage
+from src.core.media.storage.local import LocalStorage
+from src.utils.encryption.file_encryption import (
+    FileEncryptor,
+    Keyring,
+    StreamingFileEncryptor,
+)
+
+pytestmark = [pytest.mark.media]
+
+_PATH = "uploads/2026/12/attachment.bin"
+
+
+class _CountingBackend:
+    """Delegate to a real storage backend while counting read calls."""
+
+    def __init__(self, inner: LocalStorage) -> None:
+        self._inner = inner
+        self.exists_calls: list[str] = []
+        self.retrieve_stream_calls: list[str] = []
+        self.retrieve_calls: list[str] = []
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def exists(self, path: str) -> bool:
+        self.exists_calls.append(path)
+        return self._inner.exists(path)
+
+    def retrieve_stream(self, path: str):
+        self.retrieve_stream_calls.append(path)
+        return self._inner.retrieve_stream(path)
+
+    def retrieve(self, path: str) -> bytes:
+        self.retrieve_calls.append(path)
+        return self._inner.retrieve(path)
+
+
+@pytest.fixture
+def encrypted_storage(tmp_path):
+    """Encrypted local storage with an injectable, cheap keyring."""
+    backend = _CountingBackend(LocalStorage(base_path=str(tmp_path / "uploads")))
+    storage = EncryptedStorage(backend, enabled=False)
+    keyring = Keyring(tmp_path / "keyring.json")
+    storage._enabled = True
+    storage._encryptor = FileEncryptor(keyring)
+    storage._streaming_encryptor = StreamingFileEncryptor(keyring, chunk_size=1024)
+    storage._streaming_threshold = 4096
+    return storage, backend
+
+
+def _drain(stream) -> bytes:
+    try:
+        return stream.read()
+    finally:
+        stream.close()
+
+
+def test_small_encrypted_file_is_opened_once(encrypted_storage):
+    storage, backend = encrypted_storage
+    payload = b"small attachment payload" * 16
+
+    storage.store(payload, _PATH, "application/octet-stream")
+    backend.retrieve_stream_calls.clear()
+    backend.retrieve_calls.clear()
+
+    stream, size = storage.retrieve_stream(_PATH)
+
+    assert size == len(payload)
+    # Small blobs stay buffered so callers keep a seekable stream (Range).
+    assert stream.seekable()
+    assert _drain(stream) == payload
+    # Before the fix: two retrieve_stream opens and one full retrieve re-read.
+    assert backend.retrieve_stream_calls == [_PATH + ".enc"]
+    assert backend.retrieve_calls == []
+
+
+def test_streamed_encrypted_file_is_opened_once(encrypted_storage):
+    storage, backend = encrypted_storage
+    payload = bytes(range(256)) * 64  # 16 KiB > streaming threshold
+
+    storage.store_stream(
+        io.BytesIO(payload), _PATH, "application/octet-stream", len(payload)
+    )
+    backend.retrieve_stream_calls.clear()
+    backend.retrieve_calls.clear()
+
+    stream, size = storage.retrieve_stream(_PATH)
+
+    assert size == len(payload)
+    assert not stream.seekable()
+    assert _drain(stream) == payload
+    # Before the fix the header peek and the decryptor each opened the object.
+    assert backend.retrieve_stream_calls == [_PATH + ".enc"]
+    assert backend.retrieve_calls == []
+
+
+def test_legacy_unencrypted_file_still_serves(encrypted_storage):
+    storage, backend = encrypted_storage
+    payload = b"legacy plaintext attachment"
+
+    backend.store(payload, _PATH, "application/octet-stream")
+
+    stream, size = storage.retrieve_stream(_PATH)
+
+    assert size == len(payload)
+    assert _drain(stream) == payload

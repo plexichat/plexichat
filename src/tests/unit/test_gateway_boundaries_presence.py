@@ -4,6 +4,7 @@ import pytest
 
 from src.api.websocket.boundaries import (
     MAX_ACTIVITIES,
+    MAX_CUSTOM_STATUS_EXPIRY_LEN,
     MAX_CUSTOM_STATUS_LEN,
     MAX_EMOJI_LEN,
     MAX_STATUS_LEN,
@@ -18,12 +19,14 @@ def test_valid_presence_payload_normalized():
             "status": "online",
             "custom_status": "working",
             "custom_emoji": ":code:",
+            "custom_status_expiry": "1h",
             "activities": [{"type": 0, "name": "PlexiChat"}],
         }
     )
     assert result["status"] == "online"
     assert result["custom_status"] == "working"
     assert result["custom_emoji"] == ":code:"
+    assert result["custom_status_expiry"] == "1h"
     assert result["activities"][0]["name"] == "PlexiChat"
 
 
@@ -34,6 +37,9 @@ def test_valid_presence_payload_normalized():
         {"status": "on\x00line"},
         {"custom_status": "x" * (MAX_CUSTOM_STATUS_LEN + 1)},
         {"custom_emoji": "x" * (MAX_EMOJI_LEN + 1)},
+        {"custom_status_expiry": "x" * (MAX_CUSTOM_STATUS_EXPIRY_LEN + 1)},
+        {"custom_status_expiry": "1h\x00"},
+        {"custom_status_expiry": 3600},
         {"activities": [{"type": 0}] * (MAX_ACTIVITIES + 1)},
         {"activities": "not-a-list"},
         {"activities": ["not-a-dict"]},

@@ -367,6 +367,14 @@ class ThreadListingMixin(ThreadProtocol):
         redundant point read per public thread (plus a wasted name decrypt).
         Evaluate the identical ``_check_permission`` call from the row in hand
         instead: same authorization decision, no per-row fetch.
+
+        The ``channels.view`` verdict depends only on
+        ``(user, server, channel)`` -- never on the thread -- yet it was
+        re-resolved for every public row, re-entering the servers-module
+        permission cache (including its shared-epoch reads) once per thread
+        even when many listed threads share one channel. Memoize it per
+        distinct ``(server_id, channel_id)`` for the duration of this single
+        listing call: identical decisions, one resolution per channel.
         """
         threads = [_row_to_thread(row, self._encrypt_thread_names) for row in rows]
         # These listings are unpaginated and span servers, so resolve every
@@ -382,6 +390,8 @@ class ThreadListingMixin(ThreadProtocol):
         )
 
         visible: List[Thread] = []
+        # Request-local memo, keyed below per (server, channel): see docstring.
+        channel_view: Dict[Any, bool] = {}
         for thread in threads:
             if thread.thread_type == ThreadType.PRIVATE:
                 # The listing JOIN proves membership, but leaving/kicking a
@@ -392,8 +402,28 @@ class ThreadListingMixin(ThreadProtocol):
                 # private threads (name/owner/counts) via ``/users/@me/threads``.
                 if thread.server_id in live_member_servers:
                     visible.append(thread)
-            elif self._check_permission(
-                user_id, thread.server_id, "channels.view", thread.channel_id
-            ):
-                visible.append(thread)
+            else:
+                key = (thread.server_id, thread.channel_id)
+                try:
+                    allowed = channel_view.get(key)
+                except TypeError:
+                    # Unhashable malformed id: resolve directly, never memoize.
+                    allowed = None
+                    key = None
+                if allowed is None:
+                    allowed = bool(
+                        self._check_permission(
+                            user_id,
+                            thread.server_id,
+                            "channels.view",
+                            thread.channel_id,
+                        )
+                    )
+                    if key is not None:
+                        try:
+                            channel_view[key] = allowed
+                        except TypeError:
+                            pass
+                if allowed:
+                    visible.append(thread)
         return visible

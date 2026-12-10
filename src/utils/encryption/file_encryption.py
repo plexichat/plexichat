@@ -389,6 +389,32 @@ class FileEncryptor:
         cipher = AESGCM(dek)
         return cipher.decrypt(header.nonce, ciphertext, aad)
 
+    def decrypt_after_header(
+        self,
+        stream: BinaryIO,
+        header: EncryptedFileHeader,
+        aad: Optional[bytes] = b"",
+    ) -> bytes:
+        """Decrypt a blob whose header was already consumed from ``stream``.
+
+        ``deserialize_header_from_stream`` leaves ``stream`` positioned at
+        the first ciphertext byte, so the payload can be decrypted from that
+        same handle instead of re-opening and re-reading the whole object.
+        Handles both the single-shot blob format and the chunked stream
+        format stored by :class:`StreamingFileEncryptor`.
+        """
+        if header.is_stream:
+            return b"".join(
+                StreamingFileEncryptor(self.keyring).decrypt_stream_generator(
+                    stream, aad, header=header
+                )
+            )
+
+        ciphertext = stream.read()
+        dek = self._unwrap_key(header.wrapped_key, header.key_version)
+        cipher = AESGCM(dek)
+        return cipher.decrypt(header.nonce, ciphertext, aad)
+
 
 class StreamingFileEncryptor:
     """Streaming encryption/decryption."""
@@ -481,7 +507,10 @@ class StreamingFileEncryptor:
         return {"bytes": total, "checksum": sha.hexdigest(), "verified": True}
 
     def decrypt_stream_generator(
-        self, input_stream: BinaryIO, aad: Optional[bytes] = b""
+        self,
+        input_stream: BinaryIO,
+        aad: Optional[bytes] = b"",
+        header: Optional[EncryptedFileHeader] = None,
     ):
         """Streaming decryption generator.
 
@@ -491,9 +520,14 @@ class StreamingFileEncryptor:
         ``header.original_size`` bytes are produced. Cryptographic failures
         are never swallowed: a truncated or modified file must not be served
         as a successful short decryption.
+
+        ``header`` may carry a header already parsed from ``input_stream`` by
+        the caller (positioned at the first chunk); passing it avoids parsing
+        the same header twice on one request.
         """
         encryptor = FileEncryptor(self.keyring)
-        header, _ = encryptor.deserialize_header_from_stream(input_stream)
+        if header is None:
+            header, _ = encryptor.deserialize_header_from_stream(input_stream)
         dek = encryptor._unwrap_key(header.wrapped_key, header.key_version)
         cipher = AESGCM(dek)
 

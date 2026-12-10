@@ -60,7 +60,7 @@ class _FakeStatusRepo:
         self.settings_calls.append(convs)
         return {c: c not in DISABLED for c in convs}
 
-    def batch_mark_read_bulk(self, uid, ranges, ts):
+    def batch_mark_read_bulk(self, uid, ranges, ts, auto_commit=True):
         self.range_calls.append(list(ranges))
         return {conv: 1 for conv, _, _ in ranges}
 
@@ -72,7 +72,7 @@ class _FakeParticipantRepo:
     def get_last_read_positions(self, uid, convs):
         return {c: 0 for c in convs}
 
-    def update_last_read_bulk(self, updates):
+    def update_last_read_bulk(self, updates, auto_commit=True):
         self.position_updates.append(list(updates))
 
 

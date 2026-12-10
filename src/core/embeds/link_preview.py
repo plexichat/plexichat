@@ -52,6 +52,11 @@ IMAGE_MAGIC_BYTES = {
 # Blocked image types (security risk)
 BLOCKED_IMAGE_TYPES = {"image/svg+xml"}  # SVG can contain scripts
 
+# Characters of HTML fed to MetaTagParser per feed() call. Bounded so parsing
+# can stop shortly after </head> instead of walking the whole body; every byte
+# after the head is pure cost for preview metadata extraction.
+METADATA_PARSE_CHUNK_CHARS = 4096
+
 # Default configuration
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -279,8 +284,14 @@ class MetaTagParser(HTMLParser):
         self.title: Optional[str] = None
         self._in_title = False
         self._title_content: List[str] = []
+        # Set once the document's head is closed. Preview metadata lives in
+        # the head, so the caller stops feeding input after this flips rather
+        # than walking a multi-hundred-KB body.
+        self.head_closed = False
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self.head_closed:
+            return
         if tag == "title":
             self._in_title = True
             return
@@ -305,12 +316,20 @@ class MetaTagParser(HTMLParser):
                 self.meta[name] = content
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "head":
+            # Preview metadata belongs in the head; anything after it is
+            # ignored so the result does not depend on how the input was
+            # sliced for feeding.
+            self.head_closed = True
+            return
+        if self.head_closed:
+            return
         if tag == "title" and self._in_title:
             self._in_title = False
             self.title = "".join(self._title_content).strip()
 
     def handle_data(self, data: str) -> None:
-        if self._in_title:
+        if self._in_title and not self.head_closed:
             self._title_content.append(data)
 
 
@@ -367,6 +386,17 @@ class LinkPreviewService:
 
                 self._http_client = httpx.Client(
                     follow_redirects=False,  # We handle redirects manually for security
+                    # The request URL is rewritten to the SSRF-approved IP (see
+                    # _fetch_with_redirects). With httpx's default
+                    # trust_env=True, HTTP_PROXY/HTTPS_PROXY from the
+                    # environment would receive that pinned request instead:
+                    # the TCP connection lands on an authority the SSRF gate
+                    # never vetted, and a proxy can answer without forwarding.
+                    # Every other pinned transport (webhooks, federation,
+                    # artifacts, Web Push, static client) already disables env
+                    # trust; keep the embed fetcher aligned so the pin is the
+                    # only route to the network.
+                    trust_env=False,
                     timeout=httpx.Timeout(
                         self._config["timeout_seconds"],
                         connect=min(5, self._config["timeout_seconds"]),
@@ -778,7 +808,16 @@ class LinkPreviewService:
 
         parser = MetaTagParser()
         try:
-            parser.feed(html_text)
+            # Feed in bounded slices so parsing can stop at </head>. Preview
+            # metadata (OpenGraph/Twitter/title) lives in the head; walking a
+            # 512KB body through the pure-Python HTMLParser was ~20x the cost
+            # of parsing the head alone. Slicing is behavior-preserving: the
+            # parser buffers partial tags across feed() calls, and documents
+            # without a closing </head> are still parsed in full.
+            for start in range(0, len(html_text), METADATA_PARSE_CHUNK_CHARS):
+                parser.feed(html_text[start : start + METADATA_PARSE_CHUNK_CHARS])
+                if parser.head_closed:
+                    break
         except Exception as e:
             logger.warning(f"HTML parsing error: {e}")
 

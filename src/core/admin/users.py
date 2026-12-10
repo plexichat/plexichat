@@ -608,6 +608,28 @@ def lock_user(
             "AND used = 0",
             (user_id,),
         )
+        # SECURITY (account-disable revocation): admin-panel sessions are the
+        # one live credential family this transition did not retire.
+        # ``validate_session`` authenticates an ``admin_sessions`` row by token
+        # hash + expiry, gated only by a NOT EXISTS check on
+        # ``auth_users.account_locked`` for the *id-equal* mapping
+        # (``u.id = s.admin_id``). That left two survivors: (a) a token minted
+        # before a timed lock became valid again the moment the lock expired
+        # or an admin unlocked the account, because the row was never
+        # deleted -- unlike every family above, which is consumed permanently;
+        # and (b) a username-linked admin (``admin_users.id`` differs from the
+        # ``auth_users`` id, the same mapping the user-facing password paths
+        # resolve) whose id never matches the guard at all, so the locked
+        # account kept full admin access throughout the lock. Delete the rows
+        # here, in the SAME transaction and before the lock write (fail
+        # closed), covering both mappings exactly as password change/reset do.
+        db.execute(
+            "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+            "SELECT a.id FROM admin_users a "
+            "JOIN auth_users u ON u.username = a.username "
+            "WHERE u.id = ?)",
+            (user_id, user_id),
+        )
         db.execute(
             "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
             (locked_until, user_id),

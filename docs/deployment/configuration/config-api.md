@@ -45,7 +45,7 @@ The `server` block has no `workers` key. To cap the thread pool for
 api:
   title: Plexichat API
   description: REST API for the Plexichat messaging platform
-  version: 1.0.0a243
+  version: 1.0.0a245
   api_prefix: /api/v1   # Route prefix for all REST endpoints. Do not use `prefix`.
   debug: false
   max_worker_threads: 16
@@ -166,8 +166,8 @@ TLS is configured under the top-level `tls` key, not under `api.ssl`.
 tls:
   enabled: false
   auto_generate_self_signed: false
-  cert_path: /root/.plexichat/certs/server.crt
-  key_path: /root/.plexichat/certs/server.key
+  cert_path: $XDG_CONFIG_HOME/plexichat/certs/server.crt
+  key_path: $XDG_CONFIG_HOME/plexichat/certs/server.key
   hostname: localhost
   cert_days: 365
 ```

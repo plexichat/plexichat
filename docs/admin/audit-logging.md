@@ -18,10 +18,10 @@ The implementation is split across four committed modules:
 
 You need an admin session with the `admin.audit.read` scope, which is declared
 in `PERMISSION_SCOPES` in `src/core/admin/permissions.py`. A role carrying the
-super-admin `*` scope, or the `admin.*` wildcard, also grants it. Wildcards are
-reserved for system roles: `validate_delegable_permissions()` rejects `*`,
-`scope.*`, unknown keys and non-boolean values in role create/update payloads.
-See [RBAC](rbac.md).
+super-admin `*` scope also grants it; `admin.*` is not a declared scope.
+Wildcards are reserved for system roles: `validate_delegable_permissions()`
+rejects `*`, `scope.*`, unknown keys and non-boolean values in role
+create/update payloads. See [RBAC](rbac.md).
 
 Two server-side gates run on every audit request in
 `src/api/routes/admin/audit.py`, before any cache is consulted:

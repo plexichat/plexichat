@@ -112,6 +112,9 @@ class StashManagerProtocol:
     def _resolve_media_object(self, media_object_id: Any, owner_id: int) -> Any:
         raise NotImplementedError
 
+    def _require_share_link_issuer_authorized(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
     def _resolve_share_link_row(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 

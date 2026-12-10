@@ -218,6 +218,9 @@ def test_lock_user_alert_stringifies_actor():
         patch("src.utils.system_alerts.record_system_alert", capture),
         patch("src.core.admin.lock_user", return_value=None),
         patch("src.api.get_db", return_value=_non_admin_hierarchy_db()),
+        # Step-up is covered in test_admin_lock_user_stepup.py; stub it so
+        # this test stays focused on the alert payload.
+        patch.object(routes, "_require_admin_reauth", return_value=None),
     ):
         resp = TestClient(app, raise_server_exceptions=False).post(
             "/api/v1/admin/security/lock-user",

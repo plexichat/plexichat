@@ -23,6 +23,7 @@ from enum import Enum
 import utils.logger as logger
 import utils.config as config
 
+from src.core.security.hardening import HardeningViolation, bounded_int, parse_id
 from src.utils.encryption import generate_snowflake_id
 
 
@@ -163,6 +164,19 @@ USER_REPORT_COLUMNS = (
 # fixes that; clamping from above keeps one request from materializing an
 # unbounded result set.
 MAX_PAGE_SIZE = 200
+
+# The legacy moderator queues page with ``LIMIT ? OFFSET ?``: SQLite walks the
+# whole ordered index and discards ``offset`` rows before returning a page, so
+# page N costs O(N). The optional keyset cursor below seeks instead, using the
+# ``(reported_at, id)`` pair every listed row already carries. ``id DESC`` is
+# the stable tiebreaker because many reports can share one millisecond.
+# 19 digits of epoch-ms, a colon, 19 digits of snowflake id: the longest real
+# cursor is 39 chars; 41 is a hard cap with a little slack.
+_REPORT_CURSOR_MAX_CHARS = 41
+
+# Only these tables may be interpolated into the page query; the value is a
+# module-private constant, never caller input, but the guard keeps it that way.
+_REPORT_LIST_TABLES = ("message_reports", "user_reports")
 
 
 # ``ReportCategory`` is a closed set, but the core submission helpers are also
@@ -427,6 +441,19 @@ def report_message(
     except Exception:
         if supports_txn:
             db.rollback()
+        # Concurrent duplicate: another worker won the insert between the
+        # route's find_open check and this one, and the partial unique index
+        # on pending rows (idx_message_reports_active_reporter_message)
+        # rejected ours. Return the winner's pending report so the retry is
+        # an idempotent success instead of a 500. Re-query rather than sniff
+        # driver-specific error text; a failure with no pending winner keeps
+        # the original error.
+        try:
+            existing = find_open_message_report(reporter_id, message_id)
+        except Exception:
+            existing = None
+        if existing is not None:
+            return existing
         raise
 
     # ``reason`` is user-supplied free text that routinely quotes the reported
@@ -508,32 +535,94 @@ def find_open_user_report(
     return _row_to_user_report(row) if row else None
 
 
-def get_message_reports(
-    status_filter: Optional[str] = None, limit: int = 50, offset: int = 0
-) -> List[MessageReport]:
-    """Get message reports for admin review."""
+def _parse_report_cursor(before: Any) -> tuple:
+    """Parse a ``"reported_at:id"`` keyset cursor.
+
+    Both halves are already returned on every listed row, so a caller can pass
+    the last row it saw back to continue the listing. They go through the
+    shared integer gates: a malformed, homoglyph, negative or oversized token
+    is rejected with ``HardeningViolation`` (a ``ValueError``) before it can
+    become a live range predicate.
+    """
+    if isinstance(before, bool) or not isinstance(before, str):
+        raise HardeningViolation("report cursor must be a string")
+    if len(before) > _REPORT_CURSOR_MAX_CHARS:
+        raise HardeningViolation("report cursor is too long")
+    parts = before.split(":")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise HardeningViolation("report cursor must be 'reported_at:id'")
+    # reported_at is an epoch-millisecond BIGINT: same signed 64-bit range.
+    reported_at = bounded_int(
+        parts[0], "cursor.reported_at", minimum=0, maximum=MAX_SNOWFLAKE_ID
+    )
+    report_id = parse_id(parts[1], "cursor.id")
+    return reported_at, report_id
+
+
+def _query_report_page(
+    db,
+    table: str,
+    status_filter: Optional[str],
+    limit: int,
+    offset: int,
+    before: Optional[str],
+) -> List[Any]:
+    """Fetch one page of a legacy report queue from ``db``.
+
+    ``before`` is additive: when omitted the historical ``ORDER BY reported_at
+    DESC LIMIT ? OFFSET ?`` query runs byte-for-byte. When supplied, the page
+    is seeked with ``(reported_at, id) < (?, ?)`` on the same index the OFFSET
+    walk uses, so a deep page costs O(page size) instead of O(offset). Mixing
+    the two addressing styles is refused rather than silently preferring one.
+    """
+    if table not in _REPORT_LIST_TABLES:
+        raise ValueError("invalid report table")
+
     # Clamp from below: SQLite reads ``LIMIT -1`` as *unlimited*, so a
     # negative limit would dump every report instead of an empty page.
     limit = max(0, min(limit, MAX_PAGE_SIZE))
     offset = max(0, offset)
-    db = _get_db()
 
+    where = ""
+    params: List[Any] = []
     if status_filter:
-        rows = db.fetch_all(
-            """SELECT * FROM message_reports 
-               WHERE status = ?
-               ORDER BY reported_at DESC
-               LIMIT ? OFFSET ?""",
-            (status_filter, limit, offset),
-        )
-    else:
-        rows = db.fetch_all(
-            """SELECT * FROM message_reports 
-               ORDER BY reported_at DESC
-               LIMIT ? OFFSET ?""",
-            (limit, offset),
+        where = " WHERE status = ?"
+        params.append(status_filter)
+
+    if before is None:
+        return db.fetch_all(
+            f"SELECT * FROM {table}{where} ORDER BY reported_at DESC LIMIT ? OFFSET ?",
+            tuple(params + [limit, offset]),
         )
 
+    if offset:
+        raise HardeningViolation("report cursor cannot be combined with offset")
+    reported_at, report_id = _parse_report_cursor(before)
+    where += " AND " if where else " WHERE "
+    # Row-value comparison keeps the seek in one index range; the expanded
+    # OR form (reported_at < ? OR (reported_at = ? AND id < ?)) is a filter
+    # the planner cannot turn into a single ordered range.
+    return db.fetch_all(
+        f"SELECT * FROM {table}{where}(reported_at, id) < (?, ?) "
+        "ORDER BY reported_at DESC, id DESC LIMIT ?",
+        tuple(params + [reported_at, report_id, limit]),
+    )
+
+
+def get_message_reports(
+    status_filter: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    before: Optional[str] = None,
+) -> List[MessageReport]:
+    """Get message reports for admin review.
+
+    ``before`` is an optional keyset cursor (``"reported_at:id"`` of the last
+    row seen) that replaces the OFFSET walk with an indexed seek.
+    """
+    rows = _query_report_page(
+        _get_db(), "message_reports", status_filter, limit, offset, before
+    )
     return [_row_to_message_report(row) for row in rows]
 
 
@@ -672,22 +761,38 @@ def report_user(
     if validated_evidence:
         evidence_str = ",".join(str(mid) for mid in validated_evidence)
 
-    db.execute(
-        """INSERT INTO user_reports 
-           (id, reported_user_id, reporter_id, reason, category, details,
-            evidence_message_ids, status, reported_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-        (
-            report_id,
-            reported_user_id,
-            reporter_id,
-            reason,
-            category,
-            details,
-            evidence_str,
-            now,
-        ),
-    )
+    try:
+        db.execute(
+            """INSERT INTO user_reports 
+               (id, reported_user_id, reporter_id, reason, category, details,
+                evidence_message_ids, status, reported_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (
+                report_id,
+                reported_user_id,
+                reporter_id,
+                reason,
+                category,
+                details,
+                evidence_str,
+                now,
+            ),
+        )
+    except Exception:
+        # Concurrent duplicate: another worker won the insert between the
+        # route's find_open check and this one, and the partial unique index
+        # on pending rows (idx_user_reports_active_reporter_reported)
+        # rejected ours. Return the winner's pending report so the retry is
+        # an idempotent success instead of a 500. Re-query rather than sniff
+        # driver-specific error text; a failure with no pending winner keeps
+        # the original error.
+        try:
+            existing = find_open_user_report(reporter_id, reported_user_id)
+        except Exception:
+            existing = None
+        if existing is not None:
+            return existing
+        raise
 
     # Free-text ``reason`` stays out of logs; see the message-report call above.
     logger.info(
@@ -732,31 +837,19 @@ def get_user_report(report_id: int) -> Optional[UserReport]:
 
 
 def get_user_reports(
-    status_filter: Optional[str] = None, limit: int = 50, offset: int = 0
+    status_filter: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    before: Optional[str] = None,
 ) -> List[UserReport]:
-    """Get user reports for admin review."""
-    # Clamp from below: SQLite reads ``LIMIT -1`` as *unlimited*, so a
-    # negative limit would dump every report instead of an empty page.
-    limit = max(0, min(limit, MAX_PAGE_SIZE))
-    offset = max(0, offset)
-    db = _get_db()
+    """Get user reports for admin review.
 
-    if status_filter:
-        rows = db.fetch_all(
-            """SELECT * FROM user_reports 
-               WHERE status = ?
-               ORDER BY reported_at DESC
-               LIMIT ? OFFSET ?""",
-            (status_filter, limit, offset),
-        )
-    else:
-        rows = db.fetch_all(
-            """SELECT * FROM user_reports 
-               ORDER BY reported_at DESC
-               LIMIT ? OFFSET ?""",
-            (limit, offset),
-        )
-
+    ``before`` is an optional keyset cursor (``"reported_at:id"`` of the last
+    row seen) that replaces the OFFSET walk with an indexed seek.
+    """
+    rows = _query_report_page(
+        _get_db(), "user_reports", status_filter, limit, offset, before
+    )
     return [_row_to_user_report(row) for row in rows]
 
 

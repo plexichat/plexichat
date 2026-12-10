@@ -15,6 +15,18 @@ from src.utils.encryption import generate_snowflake_id
 # blow the SQLite/Postgres parameter ceiling or spike memory.
 _MAX_BULK_CHUNK = 500
 
+# int64 extremes used to normalise an absent range bound in
+# ``batch_mark_read_bulk``. ``(r.up_to_id IS NULL OR m.id <= r.up_to_id)``
+# reads the same as a plain comparison but the planner cannot derive an index
+# constraint from an OR: every bulk ack fell back to scanning each
+# conversation's whole history and discarded the already-read prefix in
+# Python. Substituting the extreme keeps the predicate a plain
+# ``id <= ? / id > ?`` range (message ids are int64 snowflakes), so the
+# ``(conversation_id, id, deleted)`` index bounds the scan to the unread
+# window on both SQLite and PostgreSQL.
+_MAX_MESSAGE_ID_BOUND = (1 << 63) - 1
+_MIN_MESSAGE_ID_BOUND = -(1 << 63)
+
 
 def _iter_chunks(items: List[Any], size: int = _MAX_BULK_CHUNK):
     """Yield bounded slices of ``items``."""
@@ -211,17 +223,33 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
         auto_commit: bool = True,
         start_from_id: Optional[SnowflakeID] = None,
     ) -> int:
-        """Mark messages as read in batch."""
+        """Mark messages as read in batch.
+
+        The participant's ``joined_at`` bounds the scan from below, mirroring
+        the unread-count predicate (``m.created_at >= p.joined_at``): a late
+        joiner (``last_read_message_id`` still NULL, so the caller passes no
+        ``start_from_id``) otherwise selected and wrote a read-status row for
+        every message in the conversation's entire history, including the
+        pre-join backlog the unread badge never counted. The LEFT JOIN keeps
+        direct repository callers without a participant row on the legacy
+        unbounded behaviour instead of silently marking nothing.
+        """
         # 1. Find all messages in the conversation that need marking (not by user, not deleted)
-        query = "SELECT id FROM msg_messages WHERE conversation_id = ? AND author_id != ? AND deleted = 0"
-        params: List[Any] = [conversation_id, user_id]
+        query = (
+            "SELECT m.id FROM msg_messages m "
+            "LEFT JOIN msg_participants p "
+            "ON p.conversation_id = m.conversation_id AND p.user_id = ? "
+            "WHERE m.conversation_id = ? AND m.author_id != ? AND m.deleted = 0 "
+            "AND (p.joined_at IS NULL OR m.created_at >= p.joined_at)"
+        )
+        params: List[Any] = [user_id, conversation_id, user_id]
 
         if up_to_message_id:
-            query += " AND id <= ?"
+            query += " AND m.id <= ?"
             params.append(up_to_message_id)
 
         if start_from_id:
-            query += " AND id > ?"
+            query += " AND m.id > ?"
             params.append(start_from_id)
 
         msg_rows = self._fetch_all(query, tuple(params))
@@ -268,7 +296,13 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
         ``ranges`` holds ``(conversation_id, up_to_id, start_from_id)`` triples.
         One CTE query resolves every message to mark across all channels and a
         single chunked ``executemany`` performs all the writes, instead of the
-        per-channel SELECT + INSERT pair the old bulk route triggered.
+        per-channel SELECT + INSERT pair the old bulk route triggered. The
+        participant ``joined_at`` lower bound applies here too (see
+        ``batch_mark_read``) so a late joiner's first bulk ack does not scan
+        or write read receipts for the pre-join history of every channel.
+        Optional per-range bounds are bound as int64 extremes rather than
+        ``NULL`` so the id predicates stay an indexable range (see
+        ``_MAX_MESSAGE_ID_BOUND``).
         """
         counts: Dict[SnowflakeID, int] = {conv: 0 for conv, _, _ in ranges}
         if not ranges:
@@ -284,15 +318,22 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                     FROM receipt_ranges r
                     JOIN msg_messages m
                       ON m.conversation_id = r.conversation_id
-                     AND (r.up_to_id IS NULL OR m.id <= r.up_to_id)
-                     AND (r.start_from_id IS NULL OR m.id > r.start_from_id)
-                    WHERE m.author_id != ? AND m.deleted = 0""",
+                     AND m.id <= r.up_to_id
+                     AND m.id > r.start_from_id
+                    LEFT JOIN msg_participants p
+                      ON p.conversation_id = r.conversation_id AND p.user_id = ?
+                    WHERE m.author_id != ? AND m.deleted = 0
+                      AND (p.joined_at IS NULL OR m.created_at >= p.joined_at)""",
                 tuple(
                     param
                     for conv, up_to, start in chunk
-                    for param in (conv, up_to, start)
+                    for param in (
+                        conv,
+                        _MAX_MESSAGE_ID_BOUND if up_to is None else up_to,
+                        _MIN_MESSAGE_ID_BOUND if start is None else start,
+                    )
                 )
-                + (user_id,),
+                + (user_id, user_id),
             )
             if not rows:
                 continue

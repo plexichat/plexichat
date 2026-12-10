@@ -156,7 +156,16 @@ class BoundedBackgroundDispatcher:
                 continue
             try:
                 job, key, timeout = item
-                self._execute(job, key, timeout)
+                try:
+                    self._execute(job, key, timeout)
+                except Exception as e:
+                    # A failed job *start* (e.g. the OS refuses a new thread)
+                    # must never kill the only consumer. If it did, every
+                    # later submit would keep filling the bounded queue and
+                    # then shed work, and the shutdown drain would join a
+                    # dead thread and silently discard the backlog. The item
+                    # is already dequeued, so log the loss and keep going.
+                    logger.warning(f"{self._name} job dispatch failed: {e}")
             finally:
                 self._queue.task_done()
 
@@ -192,7 +201,18 @@ class BoundedBackgroundDispatcher:
             name=f"{self._name}-job",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            # The slot was reserved before the thread existed. A refused
+            # start (the OS can still refuse under thread exhaustion) must
+            # hand it back and free the dedupe key, otherwise every later
+            # job is shed against a cap that nothing can release.
+            with self._lock:
+                self._active_jobs -= 1
+                if key is not None:
+                    self._pending_keys.discard(key)
+            raise
         if not done.wait(deadline):
             logger.warning(
                 f"{self._name} job exceeded {deadline:g}s timeout; continuing "

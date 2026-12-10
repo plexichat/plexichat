@@ -24,7 +24,7 @@ try:
     # aiortc_adapter imports the aiortc backend itself, so a missing
     # backend surfaces here as ImportError and skips the module.
     from src.core.voice.signaling.manager.ice_mixin import ICEMixin
-    from src.core.voice.signaling.models import SignalingState
+    from src.core.voice.signaling.models import ICECandidate, SignalingState
     from src.core.voice.signaling.sfu.aiortc_adapter import (
         AiortcAdapter,
         AiortcPeer,
@@ -132,7 +132,9 @@ class _StubManager(ICEMixin):
     def __init__(self, sfu):
         self._connections = {}
         self._ice_manager = SimpleNamespace(
-            add_candidate=lambda *a, **k: None, clear_candidates=lambda *a: None
+            # Mirror the real manager's contract: return the recorded candidate.
+            add_candidate=lambda *a, **k: ICECandidate(candidate=a[1]),
+            clear_candidates=lambda *a: None,
         )
         self._sfu = sfu
         self.now = 1000

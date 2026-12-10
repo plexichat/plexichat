@@ -84,6 +84,20 @@ def _map_lookup(mapping, user_id: int):
     return value
 
 
+def _identity_field(user, field):
+    """Read a rendered identity field from a profile dict or a user object.
+
+    The narrow profile bulk lookup returns plain dicts keyed by ``str(uid)``;
+    the legacy wide bulk lookup returns user objects. Both render the same
+    ``username``/``avatar_url`` fields here.
+    """
+    if user is None:
+        return None
+    if isinstance(user, dict):
+        return user.get(field)
+    return getattr(user, field, None)
+
+
 class GuildHandler:
     """Handles guild-related opcodes."""
 
@@ -283,7 +297,18 @@ class GuildHandler:
         # a chunked roster pays one threadpool wait instead of a serialized
         # wait per helper/chunk. Each read keeps its own per-field fallback:
         # gather(return_exceptions=True) isolates a failure to that one field.
-        bulk_users = getattr(auth, "get_users_bulk", None) if auth else None
+        # Prefer the narrow, cached public-profile bulk lookup (the same
+        # primitive the REST member roster uses in servers/members.py).
+        # ``get_users_bulk`` fetches full user objects via ``SELECT u.*``
+        # and decrypts every member's email/date-of-birth on each cold
+        # roster read, even though this payload renders only username and
+        # avatar_url. Fall back to the legacy lookup for auth objects that
+        # do not expose the narrow API so fakes/older callers keep working.
+        bulk_users = None
+        if auth:
+            bulk_users = getattr(auth, "get_user_profiles_bulk", None)
+            if not callable(bulk_users):
+                bulk_users = getattr(auth, "get_users_bulk", None)
         visible_presences = (
             getattr(presence_module, "get_visible_presences_bulk", None)
             if presence_module
@@ -340,9 +365,9 @@ class GuildHandler:
             member_list.append(
                 {
                     "user_id": str(u_id),
-                    "username": user.username if user else f"User {u_id}",
+                    "username": _identity_field(user, "username") or f"User {u_id}",
                     "nickname": m.nickname,
-                    "avatar_url": getattr(user, "avatar_url", None)
+                    "avatar_url": _identity_field(user, "avatar_url")
                     or getattr(m, "avatar_url", None),
                     "joined_at": m.joined_at,
                     "roles": [str(r) for r in (m.roles or [])],

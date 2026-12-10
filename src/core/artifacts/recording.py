@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.voice.signaling.sfu.paths import ensure_within_recording_dir
+from src.utils.subprocess_env import subprocess_env
 
 RECORDING_FORMATS = {
     "webm": ("audio/webm", "webm"),
@@ -598,6 +599,28 @@ class RecordingManager:
                 recording_file_ids=file_ids,
             )
 
+    async def _run_ffmpeg(
+        self, cmd: List[str], *, timeout: int
+    ) -> "subprocess.CompletedProcess":
+        """Run an ffmpeg command in a worker thread, never on the event loop.
+
+        ``subprocess.run`` blocks until the child exits (bounded only by
+        ``timeout``), and the recording lifecycle schedules these coroutines
+        onto the request event loop. Combining segments can take minutes, so
+        running it inline froze every concurrent request on that loop for the
+        duration of the ffmpeg call. ``asyncio.to_thread`` keeps the loop free
+        while preserving the child's own timeout, captured output and exit
+        status.
+        """
+        return await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=subprocess_env(),
+        )
+
     async def _try_combine(self, filepaths: List[str]) -> Optional[str]:
         """Try to combine multiple WebM files with ffmpeg.
 
@@ -605,12 +628,7 @@ class RecordingManager:
         is not possible.
         """
         try:
-            result = subprocess.run(
-                ["ffmpeg", "-version"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
+            result = await self._run_ffmpeg(["ffmpeg", "-version"], timeout=5)
             if result.returncode != 0:
                 return None
         except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -645,12 +663,7 @@ class RecordingManager:
         )
 
         try:
-            subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
+            await self._run_ffmpeg(cmd, timeout=300)
             # One stat serves both the regular-file gate and the non-empty
             # check. ``os.path.isfile`` used to stat ``out_path`` for the
             # gate and ``os.path.getsize`` stat'd the same combine output a

@@ -146,6 +146,15 @@ MAGIC_SIGNATURES = {
         (0, b"\xff\xf2"),
         (0, b"ID3"),
     ],
+    # ``audio/mp3`` is the alias the voice route advertises for the same MP3
+    # container; without an entry here it was exempt from magic validation.
+    "audio/mp3": [
+        (0, b"\xff\xfb"),
+        (0, b"\xff\xfa"),
+        (0, b"\xff\xf3"),
+        (0, b"\xff\xf2"),
+        (0, b"ID3"),
+    ],
     "audio/ogg": [(0, b"OggS")],
     "audio/wav": [(0, b"RIFF"), (8, b"WAVE")],
     "audio/webm": [(0, b"\x1a\x45\xdf\xa3")],
@@ -358,10 +367,41 @@ class FileValidator:
         if not self._config.magic_byte_validation:
             return True, None
 
+        ct_lower = content_type.lower()
+
+        # SECURITY: RIFF-family containers share the ``RIFF`` header; only
+        # the form type at offset 8 discriminates WebP/WAVE/AVI. The
+        # signature loop below matches ANY listed signature and the old
+        # fallback accepted any ``RIFF`` prefix, so WAV bytes declared as
+        # ``image/webp`` (and vice versa) passed. Require the matching
+        # form type, exactly as the media proxy sniff does. This runs
+        # before the <16-byte bypass so a truncated RIFF header cannot
+        # slip through as "too small to validate" either.
+        if ct_lower in (
+            "image/webp",
+            "audio/wav",
+            "audio/x-wav",
+            "video/x-msvideo",
+        ):
+            if ct_lower == "image/webp":
+                expected_form = b"WEBP"
+            elif ct_lower == "video/x-msvideo":
+                expected_form = b"AVI "
+            else:
+                expected_form = b"WAVE"
+            if (
+                len(file_data) >= 12
+                and file_data[:4] == b"RIFF"
+                and file_data[8:12] == expected_form
+            ):
+                return True, None
+            return (
+                False,
+                f"File content does not match declared type: {content_type}",
+            )
+
         if len(file_data) < 16:
             return True, None  # Too small to validate
-
-        ct_lower = content_type.lower()
 
         # If we don't have signatures for this type, allow through
         if ct_lower not in MAGIC_SIGNATURES:
@@ -380,16 +420,11 @@ class FileValidator:
                 if file_data_lower[offset : offset + len(sig)] == sig.lower():
                     return True, None
 
-        # Special handling for container formats
-        if ct_lower in ("video/mp4", "video/quicktime"):
-            # ftyp can be at various offsets
-            if b"ftyp" in file_data[:32]:
-                return True, None
-
-        if ct_lower in ("image/webp", "audio/wav", "video/x-msvideo"):
-            # RIFF-based formats
-            if file_data[:4] == b"RIFF":
-                return True, None
+        # No container fallbacks past this point: ``video/mp4`` /
+        # ``video/quicktime`` are matched by their offset-4 ``ftyp``
+        # signature above (``ftyp`` merely present somewhere in the first
+        # bytes is not an ISO-BMFF box header), and the RIFF family was
+        # discriminated by form type at the top of this method.
 
         logger.warning(f"Magic byte validation failed for content type: {content_type}")
         return False, f"File content does not match declared type: {content_type}"

@@ -2,6 +2,7 @@
 Presence routes - User status and presence endpoints.
 """
 
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -10,6 +11,7 @@ import src.api as api
 from src.core.database import cached, invalidate_pattern
 from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
 from src.core.presence.validation import (
+    resolve_custom_status_expiry,
     validate_emoji,
     validate_status,
     validate_status_text,
@@ -23,6 +25,35 @@ import utils.logger as logger
 router = APIRouter(tags=["Presence"])
 
 
+def _custom_status_expired(expires_at, now_ms: Optional[int] = None) -> bool:
+    """True when a custom-status expiry has passed (computed at read time).
+
+    The core presence manager reaps expired rows on read, but the REST
+    presence body is memoized for a few seconds; evaluating the timestamp on
+    every response keeps an expiring status from lingering in that window.
+    A malformed legacy value is treated as "no expiry" rather than hiding a
+    status the user can still see in the database.
+    """
+    if expires_at is None:
+        return False
+    try:
+        expiry = int(expires_at)
+    except (TypeError, ValueError):
+        return False
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return expiry <= now_ms
+
+
+def _scrub_expired_presence(response: PresenceResponse) -> PresenceResponse:
+    """Blank an expired custom status on an already-serialized presence body."""
+    if _custom_status_expired(response.custom_status_expires_at):
+        response.custom_status = None
+        response.custom_emoji = None
+        response.custom_status_expires_at = None
+    return response
+
+
 def _presence_to_response(pres, user_id: int) -> PresenceResponse:
     """Convert presence object to response model."""
     status = getattr(pres, "status", None)
@@ -32,9 +63,15 @@ def _presence_to_response(pres, user_id: int) -> PresenceResponse:
     custom = getattr(pres, "custom_status", None)
     custom_text = None
     custom_emoji = None
+    custom_expires = None
     if custom:
         custom_text = getattr(custom, "text", None)
         custom_emoji = getattr(custom, "emoji", None)
+        custom_expires = getattr(custom, "expires_at", None)
+        if _custom_status_expired(custom_expires):
+            custom_text = None
+            custom_emoji = None
+            custom_expires = None
 
     # CORRECTNESS FIX: a never-online user has last_seen == 0 in the DB.
     # Exposing 0 leaks the fact that the user exists but has never been seen;
@@ -48,6 +85,7 @@ def _presence_to_response(pres, user_id: int) -> PresenceResponse:
         status=status or "offline",
         custom_status=custom_text,
         custom_emoji=custom_emoji,
+        custom_status_expires_at=custom_expires,
         last_seen=last_seen,
     )
 
@@ -57,19 +95,29 @@ def _build_presence_event_data(
     status: str,
     custom_status: Optional[str],
     custom_emoji: Optional[str],
+    custom_status_expires_at: Optional[int] = None,
 ) -> dict:
     """Build the PRESENCE_UPDATE event payload, scrubbing invisible state.
 
     An invisible user must always appear offline with no custom status to
-    everyone else, exactly like ``get_visible_presence`` renders them.
+    everyone else, exactly like ``get_visible_presence`` renders them. The
+    expiry is carried so every viewer's client can clear the status at the
+    same instant instead of waiting for a reload.
     """
     is_invisible = status == "invisible"
-    return {
+    data = {
         "user_id": str(user_id),
         "status": "offline" if is_invisible else status,
         "custom_status": None if is_invisible else custom_status,
         "custom_emoji": None if is_invisible else custom_emoji,
     }
+    if (
+        not is_invisible
+        and custom_status_expires_at is not None
+        and not _custom_status_expired(custom_status_expires_at)
+    ):
+        data["custom_status_expires_at"] = int(custom_status_expires_at)
+    return data
 
 
 def _presence_recipients_live_authorized(subject_id, recipients):
@@ -95,11 +143,18 @@ def _presence_recipients_live_authorized(subject_id, recipients):
     servers = api.get_servers()
     if relationships is None and servers is None:
         return list(recipients)
+    # PERF: the viewer side of every check below is the SAME subject. Resolve
+    # its friend/shared-server sets once for the whole fan-out; the old loop
+    # called ``_can_view_presence(subject_id, uid)`` per recipient, re-running
+    # both lookups and rebuilding both full sets each time (2N queries and
+    # O(N*M) set construction for one broadcast). The per-recipient verdict is
+    # unchanged: each recipient is still checked against live data.
+    view_sets = _presence_view_sets(subject_id)
     allowed = []
     for uid in recipients:
         if type(uid) is not int:
             continue
-        if _can_view_presence(subject_id, uid):
+        if _can_view_presence(subject_id, uid, view_sets=view_sets):
             allowed.append(uid)
         else:
             logger.debug(
@@ -129,8 +184,21 @@ async def _dispatch_presence_event(
             if not target_user_ids:
                 return
             event = Event(event_type=EventType.PRESENCE_UPDATE, data=presence_data)
-            # Send to all users who should see this presence update
-            await dispatcher.dispatch_event(event, target_user_ids)
+            # Cross-node fan-out: EventManager.dispatch() is the ONLY path
+            # that publishes to the cross-worker Valkey channel. The direct
+            # dispatcher call reached just this process's sockets, so a
+            # friend connected to a sibling node never saw the presence
+            # transition. The gateway dispatcher is registered as a critical
+            # subscriber, so routing via the manager still delivers locally
+            # exactly once (no duplicate).
+            from src.core import events as events_module
+
+            if events_module.is_setup():
+                events_module.dispatch(event, user_ids=list(target_user_ids))
+            else:
+                # Standalone/test scaffolding without the events manager
+                # keeps the historical local-only behaviour.
+                await dispatcher.dispatch_event(event, target_user_ids)
     except Exception as e:
         logger.debug(f"Failed to dispatch presence event for user {user_id}: {e}")
 
@@ -245,10 +313,18 @@ async def update_presence(
         validate_status(body.status)
         validate_status_text(body.custom_status)
         validate_emoji(body.custom_emoji)
+        custom_status_expires_at = resolve_custom_status_expiry(
+            body.custom_status_expiry
+        )
     except HardeningViolation as exc:
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": 400, "message": "Invalid status, text or emoji"}},
+            detail={
+                "error": {
+                    "code": 400,
+                    "message": "Invalid status, text, emoji or expiry",
+                }
+            },
         ) from exc
 
     presence = api.get_presence()
@@ -310,6 +386,7 @@ async def update_presence(
                             user_id=current_user.user_id,
                             text=text,
                             emoji=emoji,
+                            expires_at=custom_status_expires_at,
                         )
                     else:
                         presence.clear_custom_status(current_user.user_id)
@@ -333,11 +410,15 @@ async def update_presence(
             # one (P1).
             actual_custom = pres.custom_status.text if pres.custom_status else None
             actual_emoji = pres.custom_status.emoji if pres.custom_status else None
+            actual_expires = (
+                pres.custom_status.expires_at if pres.custom_status else None
+            )
             presence_data = _build_presence_event_data(
                 current_user.user_id,
                 body.status,
                 actual_custom,
                 actual_emoji,
+                actual_expires,
             )
 
             if target_user_ids:
@@ -391,16 +472,67 @@ async def update_presence(
         )
 
 
-def _can_view_presence(viewer_id: int, target_id: int) -> bool:
+def _presence_view_sets(viewer_id: int) -> tuple:
+    """Resolve the viewer-side friend/shared-server id sets once.
+
+    ``_can_view_presence`` rebuilds both sets (and re-runs both lookups) on
+    every call. A presence fan-out checks the SAME viewer (the subject)
+    against every recipient, so that per-recipient resolution is O(N)
+    identical queries plus O(N*M) set rebuilds for one broadcast. Resolve
+    them once here; each recipient then costs one set membership test.
+
+    Failures keep the gate's existing fail-closed behaviour: a raising lookup
+    contributes an empty set, and the other source is still consulted.
+    """
+    friend_ids: set = set()
+    relationships = api.get_relationships()
+    if relationships:
+        try:
+            raw_friend_ids = relationships.get_friend_ids(viewer_id)
+            if raw_friend_ids:
+                friend_ids = {int(f) for f in raw_friend_ids}
+        except Exception as e:
+            logger.debug(f"Friend check failed for presence gate: {e}")
+
+    shared_ids: set = set()
+    servers = api.get_servers()
+    if servers:
+        try:
+            if hasattr(servers, "get_all_shared_member_ids"):
+                raw_shared_ids = servers.get_all_shared_member_ids(viewer_id)
+                if raw_shared_ids:
+                    shared_ids = {int(s) for s in raw_shared_ids}
+        except Exception as e:
+            logger.debug(f"Shared-server check failed for presence gate: {e}")
+
+    return friend_ids, shared_ids
+
+
+def _can_view_presence(
+    viewer_id: int, target_id: int, view_sets: Optional[tuple] = None
+) -> bool:
     """Relationship/membership gate for reading another user's presence.
 
     A viewer may read a target's presence when they are the target, share a
     friendship, or share at least one server. Everything else (strangers,
     blocked relationships) is denied; invisible/block scrubbing still applies
     on top of an allowed read.
+
+    ``view_sets`` is an optional ``(friend_ids, shared_ids)`` pair already
+    resolved for ``viewer_id`` by a fan-out; when supplied the authoritative
+    lookups are not repeated. Direct callers omit it and keep the original
+    per-call resolution.
     """
     if viewer_id == target_id:
         return True
+
+    if view_sets is not None:
+        friend_ids, shared_ids = view_sets
+        try:
+            target = int(target_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return target in friend_ids or target in shared_ids
 
     relationships = api.get_relationships()
     if relationships:
@@ -469,6 +601,7 @@ def _get_visible_presence_cached(*, user_id: int, current_user: TokenInfo) -> di
             status="offline",
             custom_status=None,
             custom_emoji=None,
+            custom_status_expires_at=None,
             last_seen=None,
         )
     else:
@@ -522,7 +655,9 @@ def get_user_presence(
             data = _get_visible_presence_cached(
                 user_id=user_id, current_user=current_user
             )
-            return PresenceResponse.model_validate(data)
+            # The memoized body may predate the expiry instant by up to the
+            # cache TTL: re-evaluate the timestamp on every read.
+            return _scrub_expired_presence(PresenceResponse.model_validate(data))
         except Exception as e:
             exc_name = type(e).__name__
             if "NotFound" in exc_name:
@@ -531,6 +666,7 @@ def get_user_presence(
                     status="offline",
                     custom_status=None,
                     custom_emoji=None,
+                    custom_status_expires_at=None,
                     last_seen=None,
                 )
 

@@ -262,3 +262,38 @@ class SetMixin(ValkeyClientBase):
             logger.error(f"GLIDE SISMEMBER (async) failed for {key}: {e}")
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SISMEMBER failed: {e}")
+
+    def smismember(self, key: str, values: List[ValkeyValue]) -> List[bool]:
+        """Check membership for many values in one round trip per call.
+
+        Callers checking a candidate list against a large shared set (e.g.
+        the global online-users SET) use this instead of SMEMBERS, which
+        would transfer the whole set on every read, or one SISMEMBER per
+        candidate. Chunking is the caller's job, mirroring GLIDE itself.
+        """
+        self._ensure_connected()
+        client = self._client
+        assert client is not None
+        full_key = self._prefixed_key(self._sanitize_key(key))
+        encoded = self._encode_set_values(values)
+
+        try:
+            raw = client.smismember(full_key, encoded)
+            return [bool(flag) for flag in raw]
+        except Exception as e:
+            logger.error(f"GLIDE SMISMEMBER failed for {key}: {e}")
+            self._note_operation_error(e)
+            raise ValkeyOperationError(f"SMISMEMBER failed: {e}")
+
+    async def asmismember(self, key: str, values: List[ValkeyValue]) -> List[bool]:
+        aclient = self._ensure_aconnected()
+        full_key = self._prefixed_key(self._sanitize_key(key))
+        encoded = self._encode_set_values(values)
+
+        try:
+            raw = await aclient.smismember(full_key, encoded)
+            return [bool(flag) for flag in raw]
+        except Exception as e:
+            logger.error(f"GLIDE SMISMEMBER (async) failed for {key}: {e}")
+            self._note_operation_error(e)
+            raise ValkeyOperationError(f"SMISMEMBER failed: {e}")

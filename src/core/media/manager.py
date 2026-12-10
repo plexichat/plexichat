@@ -14,7 +14,6 @@ All optimisation work is preserved in the mixins:
 """
 
 import threading
-import uuid
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -66,7 +65,6 @@ class MediaManager(
     _messaging: object = None
     _config: dict = {}
     _lock: Optional[threading.RLock] = None
-    _rl_prefix: str = ""
     _storage: object = None
     _db_storage: object = None
     _image_processor: object = None
@@ -85,7 +83,6 @@ class MediaManager(
         self._messaging = messaging_module
         self._config = self._load_config()
         self._lock = threading.RLock()
-        self._rl_prefix = f"media:{uuid.uuid4().hex}"
 
         # Bounded cache of stable media-file identity metadata. Invalidated
         # by the upload and every deletion path; never holds scan_status or

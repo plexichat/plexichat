@@ -146,10 +146,18 @@ class ProfileUpdateRequest(BaseModel):
     pronouns: Optional[str] = Field(None, max_length=40, description="Pronouns")
     location: Optional[str] = Field(None, max_length=100, description="Location")
     timezone: Optional[str] = Field(None, max_length=64, description="Timezone")
+    # No pattern/max_length here on purpose: the manager owns the strict
+    # #RRGGBB check so a refusal surfaces as this route's 400, not a 422.
+    # Empty string clears the accent color.
+    accent_color: Optional[str] = Field(
+        None, description="Profile accent color (#RRGGBB; empty string clears)"
+    )
     banner_url: Optional[str] = Field(None, description="Banner image URL")
     social_links: Optional[List[dict]] = Field(None, description="Social link objects")
 
-    @field_validator("bio", "status", "pronouns", "location", "timezone")
+    @field_validator(
+        "bio", "status", "pronouns", "location", "timezone", "accent_color"
+    )
     @classmethod
     def _safe_profile_text(cls, value, info):
         if value is None:
@@ -189,6 +197,7 @@ class FullProfile(BaseModel):
     pronouns: Optional[str] = None
     location: Optional[str] = None
     timezone: Optional[str] = None
+    accent_color: Optional[str] = None
     created_at: int
     updated_at: int
 
@@ -441,6 +450,7 @@ def _profile_payload(profile: dict) -> dict:
 _PROFILE_VALIDATION_MESSAGES = (
     ("social links allowed", "Too many social links"),
     ("banner url", "Invalid banner URL"),
+    ("accent color", "Invalid accent color"),
     ("expiry time", "Invalid custom status expiry time"),
 )
 
@@ -514,6 +524,7 @@ async def update_own_profile(
             pronouns=body.pronouns,
             location=body.location,
             timezone=body.timezone,
+            accent_color=body.accent_color,
             banner_url=body.banner_url,
             social_links=body.social_links,
         )

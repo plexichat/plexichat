@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.database import cache_get, cache_get_many, cache_set
+from src.core.database.cache.base import mem_cache_set
+from src.core.database.cache.operations import cache_set_many
 from src.core.database.cache.request_local import (
     channel_by_conversation_key,
     coalesced_cache_get,
@@ -191,6 +193,33 @@ def _cached_recent_payload(payload: Any) -> Optional[Message]:
     return rebuilt if isinstance(rebuilt, Message) else None
 
 
+# TTL of the per-message payload cache (``msg:obj:{id}``) written back by the
+# listing paths; the recent-messages fast path reads these entries.
+_MSG_OBJ_TTL = 3600
+
+
+def _cache_message_payloads(messages: List[Message]) -> None:
+    """Write a hydrated page back under ``msg:obj:{id}`` in ONE round trip.
+
+    The listing paths used to call ``cache_set`` once per message, so a
+    100-message page paid 100 SET-with-EXPIRE round trips to the shared store
+    right after its own read fan-out -- even though the whole page is written
+    for the same reason (the recent-messages fast path reads it back) and
+    ``cache_set_many`` already folds a fan-out into one atomic Lua EVAL.
+    Bounded chunks keep a large page to a handful of round trips.
+
+    The local L1 tier keeps ``cache_set``'s fallback semantics: it is only
+    populated when the shared write is unavailable, so a deployment with a
+    healthy Valkey sees the same tiers as before.
+    """
+    if not messages:
+        return
+    pairs = [(f"msg:obj:{msg.id}", msg) for msg in messages]
+    if not cache_set_many(pairs, ttl=_MSG_OBJ_TTL):
+        for key, msg in pairs:
+            mem_cache_set(key, msg, _MSG_OBJ_TTL)
+
+
 class RetrievalMixin(BaseService, MessageServiceProtocol):
     """Mixin providing message retrieval operations."""
 
@@ -338,8 +367,9 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
             mid = row["id"]
             msg = self._repo.row_to_model(row, pins_map.get(mid))
             msg.attachments = attachments_map.get(mid, [])
-            cache_set(f"msg:obj:{mid}", msg, ttl=3600)
             result[mid] = msg
+        # One batched write-back for the whole page instead of one SET per row.
+        _cache_message_payloads(list(result.values()))
         return result
 
     def get_messages(
@@ -355,6 +385,12 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
             raise ConversationAccessDeniedError(
                 "Not a participant in this conversation"
             )
+        # Participation in a server channel is granted to every server member
+        # and is NOT a live ``messages.read`` grant on that channel. The list
+        # route's DM fallback addresses a channel by its linked conversation
+        # id, and service callers never hit the route's channel gate, so the
+        # live grant is enforced here as well.
+        _require_live_channel_read_access(user_id, conversation_id)
 
         # Clamp from below too: SQLite treats LIMIT -1 as *unlimited*, so a
         # negative limit would bypass the page cap and dump the conversation.
@@ -412,7 +448,9 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
             msg = self._repo.row_to_model(row, pin_info)
             msg.attachments = attachments_map.get(row["id"], [])
             messages.append(msg)
-            cache_set(f"msg:obj:{msg.id}", msg, ttl=3600)
+        # The whole page is written for the same reason; batch it into one
+        # shared-store round trip instead of one SET per message.
+        _cache_message_payloads(messages)
 
         if not before_id and not after_id:
             try:
@@ -447,13 +485,17 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
 
         Kept separate from ``get_messages`` so the cached recent-list fast
         path (which only applies to the first, uncursored page) cannot hide a
-        stale page boundary. Pins and attachments are still batch-fetched for
-        the rows on this page, so paging deeper adds no per-message queries.
+        stale         page boundary. Pins and attachments are still batch-fetched for the
+        rows on this page, so paging deeper adds no per-message queries.
         """
         if not self._participant_svc.is_participant(conversation_id, user_id):
             raise ConversationAccessDeniedError(
                 "Not a participant in this conversation"
             )
+        # Same live ``messages.read`` gate as ``get_messages``: paging a
+        # channel conversation by its alias must not return history a channel
+        # override denies.
+        _require_live_channel_read_access(user_id, conversation_id)
 
         limit = max(0, min(int(limit), 100))
         page = self._repo.get_by_conversation_page(conversation_id, limit, cursor)

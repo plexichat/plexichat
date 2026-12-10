@@ -1311,6 +1311,13 @@ async def admin_lock_user(request: Request, body: UserLockRequest):
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.sessions")
+    # Locking sets account_locked = 1 (permanently, if no duration) and logs
+    # out every session: it disables another account at least as completely
+    # as force-logout, which already requires this step-up. Without it, a
+    # stolen admin session plus the scope could lock an account without the
+    # fresh password force-logout demands. Require the same fail-closed
+    # step-up before parsing the target or issuing any write.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     try:
         # SECURITY: strict snowflake gate on the caller-supplied target id
         # before ANY write; bare ``int()`` laundered bool/float/homoglyph ids

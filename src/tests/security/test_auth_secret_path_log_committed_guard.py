@@ -50,13 +50,14 @@ _GET_CURRENT_USER_REDACTION = (
 # uses it for ALL its path logs.  The comment is pinned too so a stale copy that
 # keeps the helper but reverts the call sites is caught.
 _MIDDLEWARE_SAFE_PATH = (
-    '            path = scope.get("path", "")\n'
-    "            # SECURITY: AuthenticationMiddleware runs before routing, so\n"
-    '            # scope["route"] is absent here. _safe_log_path still fails closed\n'
-    "            # for credential-bearing paths (webhook token, invite code, push\n"
-    "            # token) by masking the secret segment. Use this for ALL path\n"
-    "            # logs below; never interpolate the raw resolved ``path``.\n"
-    "            log_path = _safe_log_path(scope, path)"
+    "        # SECURITY: AuthenticationMiddleware runs before routing, so\n"
+    '        # scope["route"] is absent here. _safe_log_path still fails closed\n'
+    "        # for credential-bearing paths (webhook token, invite code, push\n"
+    "        # token) by masking the secret segment. Use this for ALL path\n"
+    "        # logs below; never interpolate the raw resolved ``path``.\n"
+    '        request = Request(scope) if scope["type"] == "http" else None\n'
+    '        path = scope.get("path", "")\n'
+    '        log_path = _safe_log_path(scope, path) if request is not None else ""'
 )
 
 # The exact site that leaked in the probe.  Pinning it independently catches a
@@ -69,10 +70,14 @@ _MIDDLEWARE_FAILED_AUTH_REDACTION = (
 )
 
 # _safe_log_path's no-route-metadata branch must know about push tokens,
-# otherwise the two pins above would still emit the raw credential.
+# otherwise the two pins above would still emit the raw credential. The rule
+# anchors on the non-empty segment sequence (``push``/``tokens``/value), not
+# on positions counted from the end of the raw split, so a trailing slash or
+# empty segment cannot shift the anchor and expose the credential segment.
 _PUSH_TOKEN_SEGMENT_REDACTION = (
-    '    if len(parts) >= 4 and parts[-3] == "push" and parts[-2] == "tokens":\n'
-    '        return "/".join(parts[:-1]) + "/{token_value}"'
+    "    for idx, seg in enumerate(segments):\n"
+    '        if seg == "push" and idx + 2 < len(segments) and segments[idx + 1] == "tokens":\n'
+    '            return _redacted(idx + 2, "{token_value}")'
 )
 
 

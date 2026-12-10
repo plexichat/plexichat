@@ -4,11 +4,16 @@ import pytest
 
 import utils.config as config
 from src.server.config_loader import (
+    ENV_OVERRIDE_TABLE,
     _apply_bool,
     _apply_env_overrides,
     _apply_float,
     _apply_int,
     _as_bool,
+    _enforce_literal_guard,
+    _note,
+    drain_early_messages,
+    env_override_paths,
 )
 
 
@@ -27,6 +32,14 @@ def fresh_config(tmp_path):
             "monitoring": {},
             "media": {},
             "valkey": {},
+            "logging": {"level": "DEBUG"},
+            "search": {
+                "backend": "sqlite_fts5",
+                "enabled": True,
+                "result_limit": 100,
+                "batch_size": 100,
+                "write_time_indexing": True,
+            },
         },
     )
     yield
@@ -149,3 +162,279 @@ class TestApplyEnvOverrides:
         valkey = config.get("valkey")
         assert valkey["enabled"] is False
         assert valkey["port"] == 6380
+
+
+class TestEarlyLogQueue:
+    """Config loading runs before ``setup_logging``.
+
+    ``utils.logger`` raises "Logger not configured" until ``logger.setup()``
+    runs, so a message logged from the config loader used to abort startup: the
+    literal-secret guard warning was enough to crash the server at boot. Lines
+    are queued and replayed once logging is live.
+    """
+
+    def test_invalid_env_override_is_queued(self, fresh_config, monkeypatch):
+        drain_early_messages()
+        monkeypatch.setenv("POSTGRES_PORT", "not-an-int")
+
+        _apply_env_overrides()
+
+        messages = drain_early_messages()
+        assert any("Invalid POSTGRES_PORT value" in text for _, text in messages)
+        assert all(level == "warning" for level, _ in messages)
+
+    def test_draining_empties_the_queue(self):
+        drain_early_messages()
+        _note("info", "queued before logging")
+
+        assert drain_early_messages() == [("info", "queued before logging")]
+        assert drain_early_messages() == []
+
+    def test_literal_guard_reports_through_the_queue(self, fresh_config):
+        drain_early_messages()
+        config.set("rate_limiting", {"bypass_secret": "a-literal-secret"})
+
+        _enforce_literal_guard()
+
+        messages = [text for _, text in drain_early_messages()]
+        assert any("Literal secret values found" in text for text in messages)
+
+
+class TestTableEnvOverrides:
+    def test_valkey_overrides(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("VALKEY_HOST", "cache.internal")
+        monkeypatch.setenv("VALKEY_PORT", "6380")
+        monkeypatch.setenv("VALKEY_DB", "3")
+        monkeypatch.setenv("VALKEY_CONNECTION_POOL", "7")
+
+        _apply_env_overrides()
+
+        valkey = config.get("valkey")
+        assert valkey["host"] == "cache.internal"
+        assert valkey["port"] == 6380
+        assert valkey["db"] == 3
+        assert valkey["connection_pool"]["max_connections"] == 7
+
+    def test_log_level_is_uppercased(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("LOG_LEVEL", "debug")
+
+        _apply_env_overrides()
+
+        assert config.get("logging")["level"] == "DEBUG"
+
+    @pytest.mark.parametrize("raw", ["0", "65536", "not-a-port"])
+    def test_scanner_port_out_of_range_is_ignored(self, fresh_config, monkeypatch, raw):
+        monkeypatch.setenv("SCANNER_PORT", raw)
+
+        _apply_env_overrides()
+
+        assert "scanner_port" not in config.get("media")
+
+    def test_scanner_port_in_range_applies(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("SCANNER_PORT", "3311")
+
+        _apply_env_overrides()
+
+        assert config.get("media")["scanner_port"] == 3311
+
+    def test_monitoring_threshold_rules_apply(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("MONITORING_ALERT_QUERY_TIME_MS", "1234")
+        monkeypatch.setenv("MONITORING_ALERT_MEMORY_THRESHOLD", "91.5")
+        monkeypatch.setenv("MONITORING_ALERT_ACTIVE_CONNECTIONS", "99")
+
+        _apply_env_overrides()
+
+        thresholds = config.get("monitoring")["alert_thresholds"]
+        assert thresholds["query_time_ms"] == 1234
+        assert thresholds["memory_percent"] == 91.5
+        assert thresholds["active_connections"] == 99
+
+
+class TestDatabaseUrlOverrides:
+    def test_sqlite_url_sets_type_and_path(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///relative.db")
+
+        _apply_env_overrides()
+
+        db = config.get("database")
+        assert db["type"] == "sqlite"
+        assert db["path"] == "relative.db"
+
+    def test_postgres_url_fills_missing_parts_with_defaults(
+        self, fresh_config, monkeypatch
+    ):
+        monkeypatch.setenv("DATABASE_URL", "postgresql://dbhost")
+
+        _apply_env_overrides()
+
+        assert config.get("database")["postgres"] == {
+            "host": "dbhost",
+            "port": 5432,
+            "user": "postgres",
+            "password": "",
+            "dbname": "plexichat",
+            "sslmode": "prefer",
+        }
+
+    def test_postgres_url_with_every_part_and_sslmode_query(
+        self, fresh_config, monkeypatch
+    ):
+        monkeypatch.setenv("DATABASE_URL", "postgres://u:p@h:5999/mydb?sslmode=disable")
+
+        _apply_env_overrides()
+
+        assert config.get("database")["postgres"] == {
+            "host": "h",
+            "port": 5999,
+            "user": "u",
+            "password": "p",
+            "dbname": "mydb",
+            "sslmode": "disable",
+        }
+
+    def test_individual_postgres_credentials_apply(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("POSTGRES_PASSWORD", "pw")
+        monkeypatch.setenv("POSTGRES_DBNAME", "db2")
+
+        _apply_env_overrides()
+
+        postgres = config.get("database")["postgres"]
+        assert postgres["password"] == "pw"
+        assert postgres["dbname"] == "db2"
+
+
+class TestPoolValidationQuery:
+    @pytest.mark.parametrize("raw", ["SELECT 1", "SELECT 1;", " select version(); "])
+    def test_allowlisted_query_is_kept(self, fresh_config, monkeypatch, raw):
+        monkeypatch.setenv("DB_POOL_VALIDATION_QUERY", raw)
+
+        _apply_env_overrides()
+
+        pool = config.get("database")["connection_pool"]
+        assert pool["validation_query"] == raw
+
+    def test_unsafe_query_falls_back_and_warns(self, fresh_config, monkeypatch):
+        drain_early_messages()
+        monkeypatch.setenv("DB_POOL_VALIDATION_QUERY", "DROP TABLE users")
+
+        _apply_env_overrides()
+
+        pool = config.get("database")["connection_pool"]
+        assert pool["validation_query"] == "SELECT 1"
+        messages = [text for _, text in drain_early_messages()]
+        assert any(
+            "Blocked potentially unsafe DB_POOL_VALIDATION_QUERY" in text
+            for text in messages
+        )
+
+
+class TestSearchEnvOverrides:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("sqlite", "sqlite_fts5"),
+            ("ES", "elasticsearch"),
+            ("Meilisearch", "meilisearch"),
+            ("postgres", "postgres"),
+        ],
+    )
+    def test_backend_aliases(self, fresh_config, monkeypatch, raw, expected):
+        monkeypatch.setenv("SEARCH_BACKEND", raw)
+
+        _apply_env_overrides()
+
+        assert config.get("search")["backend"] == expected
+
+    def test_invalid_backend_warns_without_crashing(self, fresh_config, monkeypatch):
+        # Regression: this used utils.logger directly, which raises before
+        # setup_logging and aborted startup on a typo'd SEARCH_BACKEND.
+        drain_early_messages()
+        monkeypatch.setenv("SEARCH_BACKEND", "bogus")
+
+        _apply_env_overrides()
+
+        assert config.get("search")["backend"] == "sqlite_fts5"
+        messages = [text for _, text in drain_early_messages()]
+        assert any("Invalid SEARCH_BACKEND value: bogus" in text for text in messages)
+
+    @pytest.mark.parametrize("raw", ["0", "1001", "not-an-int"])
+    def test_result_limit_out_of_bounds_is_ignored(
+        self, fresh_config, monkeypatch, raw
+    ):
+        monkeypatch.setenv("SEARCH_RESULT_LIMIT", raw)
+
+        _apply_env_overrides()
+
+        assert config.get("search")["result_limit"] == 100
+
+    def test_limits_apply_in_range(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("SEARCH_RESULT_LIMIT", "250")
+        monkeypatch.setenv("SEARCH_BATCH_SIZE", "50")
+
+        _apply_env_overrides()
+
+        search = config.get("search")
+        assert search["result_limit"] == 250
+        assert search["batch_size"] == 50
+
+    def test_enabled_flags_accept_falsey_values(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("SEARCH_ENABLED", "0")
+        monkeypatch.setenv("SEARCH_WRITE_TIME_INDEXING", "no")
+
+        _apply_env_overrides()
+
+        search = config.get("search")
+        assert search["enabled"] is False
+        assert search["write_time_indexing"] is False
+
+    def test_meilisearch_aliases_and_api_key(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("MEILISEARCH_HOST", "http://meili:7700")
+        monkeypatch.setenv("MEILISEARCH_API_KEY", "key")
+
+        _apply_env_overrides()
+
+        assert config.get("search")["meilisearch"] == {
+            "host": "http://meili:7700",
+            "api_key": "key",
+        }
+
+    def test_search_specific_meilisearch_env_wins(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("MEILISEARCH_HOST", "http://old:7700")
+        monkeypatch.setenv("SEARCH_MEILISEARCH_HOST", "http://new:7700")
+
+        _apply_env_overrides()
+
+        assert config.get("search")["meilisearch"]["host"] == "http://new:7700"
+
+    def test_empty_api_key_is_treated_as_unset(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("SEARCH_MEILISEARCH_HOST", "http://meili:7700")
+        monkeypatch.setenv("SEARCH_MEILISEARCH_API_KEY", "")
+
+        _apply_env_overrides()
+
+        assert config.get("search")["meilisearch"] == {"host": "http://meili:7700"}
+
+    def test_elasticsearch_hosts_are_split_and_trimmed(self, fresh_config, monkeypatch):
+        monkeypatch.setenv("ELASTICSEARCH_HOSTS", "http://a:9200, http://b:9200,,")
+
+        _apply_env_overrides()
+
+        assert config.get("search")["elasticsearch"]["hosts"] == [
+            "http://a:9200",
+            "http://b:9200",
+        ]
+
+
+class TestEnvOverridePaths:
+    def test_paths_are_sorted_unique_and_cover_the_table(self):
+        paths = env_override_paths()
+
+        assert paths == sorted(set(paths))
+        assert {rule.dotted for rule in ENV_OVERRIDE_TABLE} <= set(paths)
+        for expected in (
+            "database.postgres.host",
+            "database.connection_pool.validation_query",
+            "search.backend",
+            "search.elasticsearch.hosts",
+        ):
+            assert expected in paths

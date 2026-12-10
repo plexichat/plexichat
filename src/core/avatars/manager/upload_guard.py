@@ -19,10 +19,13 @@ side effects.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 __all__ = [
@@ -35,6 +38,7 @@ __all__ = [
     "contains_tracking_metadata",
     "is_markup_payload",
     "is_polyglot",
+    "clear_scan_memo",
     "assert_safe_media_payload",
     "declared_type_matches_bytes",
     "verify_upload_content",
@@ -350,6 +354,51 @@ def _scan_payload(data: bytes) -> tuple[frozenset[str], bytes]:
     return _markers_from_head(data, head), _ENTITY_COLON.sub(b":", head)
 
 
+# One avatar upload runs the same whole-payload guard three times over the
+# *same* bytes: route validation (``assert_safe_media_payload``), the manager's
+# re-validation, and the declared-type match (``declared_type_matches_bytes``).
+# Each pass costs O(payload) Python-level normalisation -- hundreds of
+# milliseconds for a multi-megabyte image -- so the repeated work, not the
+# Pillow decode, dominated upload latency. Remember the (markers, active
+# content) verdict for the most recent payloads, keyed by the SHA-256 of the
+# exact bytes: a hit can only ever be the identical payload, and the values are
+# small (a frozenset of marker names plus a bool), so the memo stays tiny.
+# It is bounded and thread-safe; a miss simply recomputes.
+_SCAN_MEMO_MAX = 64
+_scan_memo: "OrderedDict[bytes, tuple[frozenset[str], bool]]" = OrderedDict()
+_scan_memo_lock = threading.Lock()
+
+
+def clear_scan_memo() -> None:
+    """Drop cached scan verdicts (tests and long-lived reconfigurations)."""
+    with _scan_memo_lock:
+        _scan_memo.clear()
+
+
+def _inspect_payload(data: bytes) -> tuple[frozenset[str], bool]:
+    """Return ``(container markers, carries active content)`` for ``data``.
+
+    The payload is normalised at most once per distinct byte string while its
+    verdict stays in the bounded memo. Callers keep their own error handling;
+    exceptions from the scan propagate exactly as before.
+    """
+    if not data:
+        return frozenset(), False
+    digest = hashlib.sha256(data).digest()
+    with _scan_memo_lock:
+        cached = _scan_memo.get(digest)
+        if cached is not None:
+            _scan_memo.move_to_end(digest)
+            return cached
+    markers, active_head = _scan_payload(data)
+    verdict = (markers, _has_active_content(active_head))
+    with _scan_memo_lock:
+        _scan_memo[digest] = verdict
+        while len(_scan_memo) > _SCAN_MEMO_MAX:
+            _scan_memo.popitem(last=False)
+    return verdict
+
+
 def _has_active_content(active_head: bytes) -> bool:
     if any(token in active_head for token in _ACTIVE_TOKENS):
         return True
@@ -371,14 +420,14 @@ def detect_containers(data: bytes) -> frozenset[str]:
     """
     if not data:
         return frozenset()
-    return _markers_from_head(data, _head(data))
+    return _inspect_payload(data)[0]
 
 
 def contains_active_content(data: bytes) -> bool:
     """True when the payload carries script-capable constructs anywhere."""
     if not data:
         return False
-    return _has_active_content(_scan_payload(data)[1])
+    return _inspect_payload(data)[1]
 
 
 # Markers for metadata that can carry payloads or track users (EXIF/GPS,
@@ -434,14 +483,14 @@ def serve_payload_is_safe(content_type: str | None, data: bytes) -> bool:
     try:
         if _too_large_to_inspect(data):
             return False
-        markers, active_head = _scan_payload(data)
+        markers, has_active = _inspect_payload(data)
     except Exception:
         return False
     if "markup" in markers:
         return False
     if _is_polyglot_markers(markers):
         return False
-    return not _has_active_content(active_head)
+    return not has_active
 
 
 def declared_type_matches_bytes(content_type: str | None, data: bytes) -> bool:
@@ -453,7 +502,7 @@ def declared_type_matches_bytes(content_type: str | None, data: bytes) -> bool:
     required = _MIME_TO_CONTAINERS.get(normalize_mime(content_type))
     if required is None:
         return True
-    return bool(detect_containers(data) & required)
+    return bool(_inspect_payload(data)[0] & required)
 
 
 def assert_safe_media_payload(data: bytes) -> None:
@@ -465,10 +514,10 @@ def assert_safe_media_payload(data: bytes) -> None:
     """
     if _too_large_to_inspect(data):
         raise UploadContentError("Payload too large to inspect safely")
-    markers, active_head = _scan_payload(data)
+    markers, has_active = _inspect_payload(data)
     if "markup" in markers:
         raise UploadContentError("Markup documents are not allowed")
-    if _has_active_content(active_head) or _is_polyglot_markers(markers):
+    if has_active or _is_polyglot_markers(markers):
         raise UploadContentError("Active or polyglot content detected")
 
 
@@ -495,10 +544,10 @@ def verify_upload_content(
     if _too_large_to_inspect(data):
         raise UploadContentError("Payload too large to inspect safely")
 
-    markers, active_head = _scan_payload(data)
+    markers, has_active = _inspect_payload(data)
     if "markup" in markers:
         raise UploadContentError("Markup documents are not allowed")
-    if _has_active_content(active_head) or _is_polyglot_markers(markers):
+    if has_active or _is_polyglot_markers(markers):
         raise UploadContentError("Active or polyglot content detected")
 
     expected = normalize_mime(expected_mime) if expected_mime else normalized

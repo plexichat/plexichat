@@ -49,15 +49,22 @@ def _stored_hash_is_argon2(password_hash: Any) -> bool:
 # of the time of the wrong-password path, giving an unauthenticated caller a
 # username/budget enumeration oracle. Mirrors the user-login dummy-hash path in
 # ``src/core/auth/managers/base.py``.
-# Structurally valid Argon2id PHC with an unusable digest. A constant avoids
-# building the ballast at runtime, which would depend on the pepper store: a
-# missing/unconfigured pepper would silently skip the burn and reopen the
-# timing oracle this deny path exists to close.
-_DUMMY_ADMIN_PASSWORD_HASH = "$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
+# Structurally valid Argon2id PHC with an unusable digest, wrapped in the pepper
+# envelope verification requires. ``EncryptionManager.verify_password`` rejects
+# anything that is not a ``$plexichat$pepper-v1$pid=...$`` envelope BEFORE it
+# touches the hasher, so the old bare PHC constant burned no Argon2 at all and
+# silently reopened the timing oracle it was meant to close. The bogus pepper
+# id can never be configured: its prehash lookup is skipped, then every
+# configured pepper is tried against the unusable digest, paying exactly the
+# Argon2 verifications a wrong-password attempt pays (one per configured
+# pepper). A constant avoids building the ballast at runtime.
+_DUMMY_ADMIN_PASSWORD_HASH = (
+    "$plexichat$pepper-v1$pid=timing-dummy$$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
+)
 
 
 def _dummy_admin_password_hash() -> str:
-    """Return the fixed, non-matching Argon2 hash used for timing ballast."""
+    """Return the fixed, non-matching peppered hash used for timing ballast."""
     return _DUMMY_ADMIN_PASSWORD_HASH
 
 
@@ -106,19 +113,50 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         password_hash = encryption.hash_password(password)
         admin_id = encryption.generate_snowflake_id()
         now = int(time.time())
-        db.execute(
-            """INSERT INTO admin_users (id, username, password_hash, email, created_at, must_setup_otp)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+        # ``admin.setup()`` runs in every worker, so two workers can reach this
+        # bootstrap at the same time on a fresh install. The insert is an
+        # atomic create-if-absent (username is UNIQUE): the loser must not
+        # abort its worker's startup, overwrite the credential file with a
+        # password that was never stored, or seed roles for a row that lost.
+        inserted = db.insert_or_ignore(
+            "admin_users",
+            [
+                "id",
+                "username",
+                "password_hash",
+                "email",
+                "created_at",
+                "must_setup_otp",
+            ],
             (admin_id, "admin", password_hash, "admin@example.com", now, 1),
         )
-        _sync_password_to_auth_users(db, "admin", password_hash)
-        _save_admin_credentials(password)
+        if inserted:
+            _sync_password_to_auth_users(db, "admin", password_hash)
+            _save_admin_credentials(password)
 
+            import utils.logger as logger
+
+            logger.info("Created admin user with random password using Argon2id")
+        else:
+            # Another worker won the insert between our existence check and
+            # this write: converge on the surviving row so the role seed and
+            # later reads use the id that actually exists.
+            survivor = db.fetch_one(
+                "SELECT id FROM admin_users WHERE username = ?", ("admin",)
+            )
+            if not survivor:
+                raise RuntimeError("Failed to seed the admin user")
+            resolved_id = (
+                survivor.get("id") if isinstance(survivor, dict) else survivor[0]
+            )
+            if resolved_id is None:
+                raise RuntimeError("Failed to seed the admin user")
+            admin_id = int(resolved_id)
+
+        # Idempotent and safe from every worker: keeps the built-in account
+        # tied to the system roles even if the winning worker died between its
+        # insert and the role seed.
         _seed_default_admin_roles(db, admin_id, now)
-
-        import utils.logger as logger
-
-        logger.info("Created admin user with random password using Argon2id")
 
     def authenticate_admin(
         self, username: str, password: str, ip: str = "unknown"

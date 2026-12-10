@@ -23,11 +23,13 @@ class OwnerStubValkey:
         self.worker_id = "node-B"
         self.hashes = {}
         self.expire_calls = []
+        self.hset_calls = []
 
     def hget(self, key, field):
         return self.hashes.get(key, {}).get(field)
 
     def hset(self, key, field, value):
+        self.hset_calls.append((key, field, str(value)))
         self.hashes.setdefault(key, {})[field] = str(value)
         return 1
 
@@ -44,7 +46,7 @@ def _manager(monkeypatch, fake):
     return sm
 
 
-KEY = "conn:conn-x:info"
+KEY = session_module.connection_info_key("conn-x")
 
 
 def test_owner_renewal_extends_own_lease(monkeypatch):
@@ -104,3 +106,55 @@ def test_bytes_owner_token_is_honoured(monkeypatch):
     monkeypatch.setattr(session_module, "_now_ms", lambda: t0 + 500)
     sm._valkey_refresh_connection_lease(5, "conn-x")
     assert int(fake.hashes[KEY]["expires_at"]) == fresh
+
+
+def test_heartbeat_skips_lease_write_when_not_due(monkeypatch):
+    """A heartbeat far ahead of the lease deadline writes nothing.
+
+    The lease TTL is 120s and heartbeats arrive every ~45s, so refreshing
+    (HSET + EXPIRE) on every frame rewrites a deadline that siblings cannot
+    act on for another minute. Only a lease at/past its half-life is due.
+    """
+    fake = OwnerStubValkey()
+    sm = _manager(monkeypatch, fake)
+    ttl_ms = session_module.CONNECTION_LEASE_TTL_S * 1000
+    t0 = 50_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    fake.hashes[KEY] = {"worker": "node-B", "expires_at": str(t0 + ttl_ms - 1000)}
+
+    sm._valkey_refresh_connection_lease(5, "conn-x")
+
+    assert int(fake.hashes[KEY]["expires_at"]) == t0 + ttl_ms - 1000
+    assert fake.hset_calls == []
+    assert fake.expire_calls == []
+
+
+def test_heartbeat_refreshes_lease_at_half_life(monkeypatch):
+    """Exactly at the half-life boundary the lease is due and is extended."""
+    fake = OwnerStubValkey()
+    sm = _manager(monkeypatch, fake)
+    ttl_ms = session_module.CONNECTION_LEASE_TTL_S * 1000
+    t0 = 60_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    fake.hashes[KEY] = {"worker": "node-B", "expires_at": str(t0 + ttl_ms // 2)}
+
+    sm._valkey_refresh_connection_lease(5, "conn-x")
+
+    assert int(fake.hashes[KEY]["expires_at"]) == t0 + ttl_ms
+    assert len(fake.hset_calls) == 1
+    assert fake.expire_calls == [(KEY, 3600)]
+
+
+def test_missing_lease_deadline_is_treated_as_due(monkeypatch):
+    """No stored deadline cannot prove freshness, so the owner refreshes."""
+    fake = OwnerStubValkey()
+    sm = _manager(monkeypatch, fake)
+    ttl_ms = session_module.CONNECTION_LEASE_TTL_S * 1000
+    t0 = 70_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    fake.hashes[KEY] = {"worker": "node-B"}
+
+    sm._valkey_refresh_connection_lease(5, "conn-x")
+
+    assert int(fake.hashes[KEY]["expires_at"]) == t0 + ttl_ms
+    assert fake.expire_calls == [(KEY, 3600)]

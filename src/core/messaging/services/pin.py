@@ -18,7 +18,33 @@ from ..exceptions import (
 from .base import BaseService
 from .participant import ParticipantService
 from src.core.base import SnowflakeID
-from src.core.database.cache.operations import cache_delete
+from src.core.database.cache.operations import cache_delete, invalidate_pattern
+
+
+# The HTTP pins listing is served by ``@cached(ttl=120,
+# prefix="channel_pins_api", key_builder=authenticated_cache_key(...))`` in
+# ``src/api/routes/messages/messages_list.py``. That entry lives in the SHARED
+# Valkey tier (plus each worker's short L1), is keyed per credential and
+# channel, and caches the whole pinned-message page for two minutes. A
+# pin/unpin is a channel-wide mutation: every viewer's page changes. Without
+# an eviction from this single mutation funnel every worker keeps serving the
+# pre-mutation list for the full TTL -- including the worker that handled the
+# write. Clear the namespace (the channel id is not reconstructable here and
+# callers may address the channel by its conversation alias, so a narrower glob
+# could miss entries); pin mutations are rare compared with pin reads.
+_PINNED_LIST_CACHE_PATTERN = "channel_pins_api:*"
+
+
+def _invalidate_pinned_list_cache() -> None:
+    """Evict shared pinned-message listings after a committed pin/unpin.
+
+    Best effort: the mutation has already committed, so a cache outage must
+    never turn it into an error; the short TTL remains the backstop.
+    """
+    try:
+        invalidate_pattern(_PINNED_LIST_CACHE_PATTERN)
+    except Exception as exc:  # pragma: no cover - invalidation is not critical
+        logger.debug(f"pinned-message list invalidation failed: {exc}")
 
 
 def _server_authoritative_actor(fallback: Any) -> Any:
@@ -261,6 +287,9 @@ class PinService(BaseService):
         # broadcast carry pinned=false for up to an hour (same contract as
         # the edit/delete paths, which delete before re-hydrating).
         cache_delete(f"msg:obj:{message_id}")
+        # The shared HTTP pins page is now stale for every credential and
+        # worker; evict it so a refetch after CHANNEL_PINS_UPDATE sees the pin.
+        _invalidate_pinned_list_cache()
 
         return True
 
@@ -303,6 +332,9 @@ class PinService(BaseService):
         # Mirror the pin path: drop the stale cached message object so the
         # unpin broadcast reports pinned=false immediately.
         cache_delete(f"msg:obj:{message_id}")
+        # Mirror the pin path: the shared pins page still lists the message
+        # until its TTL unless this mutation evicts it on every worker.
+        _invalidate_pinned_list_cache()
 
         return True
 

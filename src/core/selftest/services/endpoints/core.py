@@ -20,6 +20,14 @@ from .base import EndpointTesterBase
 # Idempotency-Key header so the server can deduplicate.
 _IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
+# Keyset cursors are opaque server-issued tokens, not ids: the generic probe
+# value "1" (or a synthesised snowflake) is never a valid cursor, and the
+# cursor-style listings deliberately refuse a cursor combined with offset
+# pagination. Filling these in turned GET /admin/message-reports,
+# /admin/user-reports and /admin/plexijoin/requests into 400s on endpoints that
+# were healthy; leave them unset so the probe exercises the offset listing.
+_OPAQUE_QUERY_PARAMS = frozenset({"before", "cursor"})
+
 
 class CoreMixin(EndpointTesterBase):
     """Executes single-endpoint HTTP tests."""
@@ -88,6 +96,8 @@ class CoreMixin(EndpointTesterBase):
                 url_path = url_path.replace(f"{{{p_name}}}", val)
                 url_path = url_path.replace(f"{{{p_name.lower()}}}", val)
             elif param.get("in") == "query":
+                if p_name.lower() in _OPAQUE_QUERY_PARAMS:
+                    continue
                 query_params[p_name] = val
 
         if "delay-deletion" in path and method == "POST":

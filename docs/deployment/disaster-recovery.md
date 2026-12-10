@@ -198,8 +198,8 @@ If you lose the primary host, use this procedure:
     # PostgreSQL
     psql -U plexichat -d plexichat -c "SELECT * FROM pg_stat_database WHERE datname = 'plexichat';"
 
-    # SQLite (development)
-    sqlite3 ~/.plexichat/data/plexichat.db "PRAGMA integrity_check;"
+    # SQLite (development; legacy installs: ~/.plexichat/data/plexichat.db)
+    sqlite3 $XDG_DATA_HOME/plexichat/plexichat.db "PRAGMA integrity_check;"
     ```
 
 3.  Restore from the restic backup. Prefer the restic `restore-db` command:
@@ -214,8 +214,8 @@ If you lose the primary host, use this procedure:
     # PostgreSQL
     gunzip < /backups/plexichat-latest.sql.gz | psql -U plexichat plexichat
 
-    # SQLite (development)
-    cp /backups/plexichat-latest.db ~/.plexichat/data/plexichat.db
+    # SQLite (development; legacy installs: ~/.plexichat/data/plexichat.db)
+    cp /backups/plexichat-latest.db $XDG_DATA_HOME/plexichat/plexichat.db
     ```
 
 4.  Verify integrity:
@@ -469,7 +469,7 @@ Expected response:
   "status": "healthy",
   "database": "connected",
   "valkey": "connected",
-  "version": "1.0.0a243"
+  "version": "1.0.0a245"
 }
 ```
 

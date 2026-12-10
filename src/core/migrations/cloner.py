@@ -269,6 +269,15 @@ class DataCloner:
                     f"{total_rows} rows, target received {target_count}; "
                     "transaction rolled back"
                 )
+            # Commit the verified copy. Without this the transaction stayed
+            # open after clone_table() returned: the next table's
+            # begin_transaction() merely opened a nested savepoint, and the
+            # eventual Database.close() rolled the whole chain back -- so a
+            # "successful" clone silently lost every copied row (the sequence
+            # reset below still took effect because setval is
+            # non-transactional; PostgreSQL then handed out ids past data
+            # that no longer existed).
+            self.target.commit()
         except Exception:
             self.target.rollback()
             logger.error(f"Cloning table {table_name} failed; target rolled back")

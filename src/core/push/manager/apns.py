@@ -267,7 +267,14 @@ class ApnsMixin(PushManagerBase):
             client = _get_apns_client()
             with _APNS_HTTP_CLIENT_LOCK:
                 _APNS_TRANSPORT_STATS["sends"] += 1
-            response = client.post(url, json=payload_dict, headers=headers)
+            # The pooled client carries its own timeout=10.0, but state the
+            # deadline on the call as well: the outbound-timeout scan only
+            # recognises an explicit ``timeout=`` here, and a bare call would
+            # silently reintroduce an unbounded request if the pooled client
+            # is ever swapped for one without a default timeout.
+            response = client.post(
+                url, json=payload_dict, headers=headers, timeout=10.0
+            )
 
             if response.status_code == 200:
                 logger.debug(

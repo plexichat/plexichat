@@ -70,6 +70,13 @@ class NotificationProtocol:
             user_ids, channel_id
         )
 
+    def get_channel_overrides_for_user(
+        self, user_id: SnowflakeID
+    ) -> List[ChannelNotificationOverride]:
+        return cast(NotificationProtocol, super()).get_channel_overrides_for_user(
+            user_id
+        )
+
     def get_notification(
         self,
         notification_id: SnowflakeID,
@@ -98,6 +105,9 @@ class NotificationProtocol:
         cast(NotificationProtocol, super())._dispatch_notification_event(
             user_id, event_type, data
         )
+
+    def _dispatch_notification_events_bulk(self, entries: List[Any]) -> None:
+        cast(NotificationProtocol, super())._dispatch_notification_events_bulk(entries)
 
     def _update_unread_count(
         self,

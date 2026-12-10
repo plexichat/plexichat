@@ -39,7 +39,7 @@ openssl rand -base64 32
 Set the two required image tags (the values below show the format; use a released pair from the release notes):
 
 ```bash
-BACKEND_VERSION=1.0.0a243
+BACKEND_VERSION=1.0.0a245
 CLIENT_VERSION=1.0.0a147
 ```
 
@@ -50,7 +50,7 @@ The deploy scripts generate `config/docker-config.yaml` and `docker/runtime/clie
 Start the stack with one backend on a fresh install:
 
 ```bash
-BACKEND_VERSION=1.0.0a243 CLIENT_VERSION=1.0.0a147 docker compose up -d
+BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147 docker compose up -d
 ```
 
 A fresh install must be bootstrapped with a single backend: the first start writes `config/docker-config.yaml` and generates `media.signing_key`. Starting several replicas against an uninitialized config races that one-time write and can leave replicas with different signing keys, which breaks signed media URLs. Scale out only after this first boot succeeded.
@@ -316,7 +316,7 @@ Docker healthchecks enforce startup order and feed `docker compose ps`:
 | `clamav` | `PING` over TCP 3310 | 30 s / 10 s / 5 / 120 s |
 | `backup` | `/scripts/healthcheck.sh` | 5 m / 10 s / 3 / 2 m |
 
-The client container has no Docker healthcheck; probe it with `curl -f http://localhost/` and `curl -kf https://localhost/`.
+The client container's healthcheck comes from the client image, not Compose (`curl -kfsS -o /dev/null https://127.0.0.1/health`, 30 s interval, 5 s timeout, 3 retries, 20 s start period). Probe it directly with `curl -f http://localhost/` and `curl -kf https://localhost/`.
 
 For external monitoring, probe `GET /api/v1/ready` for liveness and `GET /api/v1/health` for status, version, and advisory event/cross-worker metrics. Both send `Cache-Control: no-store`. Do not treat `/api/v1/health` as a database or Valkey probe: verify those dependencies directly when investigating an incident:
 

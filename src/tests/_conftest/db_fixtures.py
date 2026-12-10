@@ -210,23 +210,151 @@ def _isolate_process_globals():
 # =============================================================================
 
 
+# Bump when the template-building code changes in a way the content hash
+# below cannot see (the hash covers every file under ``src``).
+_TEMPLATE_CACHE_VERSION = 1
+# Templates are cheap to rebuild and every distinct source state produces a
+# new key, so entries are only kept for a day (a pytest run never lives that
+# long, and this keeps a busy shared checkout from growing the cache forever).
+_TEMPLATE_CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def _repo_root() -> str:
+    return os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+
+
+def _template_cache_key() -> str:
+    """Content hash of everything the migrated template is built from.
+
+    The template embeds the schema produced by the migration chain, which
+    imports schema modules from across ``src``. Hashing file contents (rather
+    than HEAD or mtimes) means uncommitted edits -- this workspace is shared
+    by several sessions -- can never be served a stale template, while an
+    unchanged checkout hits the cache from every xdist worker and every run.
+    """
+    import hashlib
+
+    root = _repo_root()
+    digest = hashlib.sha256()
+    digest.update(
+        f"plexichat-test-template-v{_TEMPLATE_CACHE_VERSION}|"
+        f"sqlite={sqlite3.sqlite_version}".encode()
+    )
+    for dirpath, dirnames, filenames in os.walk(os.path.join(root, "src")):
+        rel_dir = os.path.relpath(dirpath, root)
+        if rel_dir == os.path.join("src", "tests"):
+            # Test bodies cannot change the schema; only the conftest package
+            # that installs the config can.
+            dirnames[:] = [d for d in dirnames if d == "_conftest"]
+            filenames = [f for f in filenames if f in ("conftest.py", "__init__.py")]
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for name in sorted(filenames):
+            if name.endswith(".pyc"):
+                continue
+            path = os.path.join(dirpath, name)
+            digest.update(os.fsencode(os.path.relpath(path, root)))
+            digest.update(b"\0")
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _prune_template_cache(cache_dir: str, keep: str) -> None:
+    """Best-effort removal of cache entries no run has touched recently."""
+    import time
+
+    cutoff = time.time() - _TEMPLATE_CACHE_MAX_AGE_SECONDS
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(cache_dir, name)
+        if path == keep:
+            continue
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def _ensure_cached_template():
+    """Return ``(template_path, shared)`` for the migrated template.
+
+    The template is a read-only artifact: every test copies it, so sharing it
+    across workers/processes keeps full isolation. ``shared`` is false when
+    the checkout changed mid-build and the freshly built template must not be
+    published under a key it no longer matches; the caller then owns the file.
+    Returns ``None`` when the cache cannot be used (e.g. a read-only
+    checkout), in which case the caller builds a private template instead.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - the suite targets POSIX
+        return None
+
+    cache_dir = os.path.join(_repo_root(), "test_artifacts", "migrated-db-templates")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        key = _template_cache_key()
+        lock_file = open(os.path.join(cache_dir, f"{key}.lock"), "w")
+    except OSError:
+        return None
+
+    cache_path = os.path.join(cache_dir, f"{key}.db")
+    with lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        except OSError:
+            return None
+        if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+            _prune_template_cache(cache_dir, keep=cache_path)
+            return cache_path, True
+
+        # Build beside the final path and publish atomically: readers never
+        # see a half-written template and a crashed build leaves only a
+        # temporary file behind.
+        build_path = f"{cache_path}.{os.getpid()}.tmp"
+        try:
+            _build_migrated_template(build_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(build_path)
+            raise
+        # The checkout may have changed while the template was being built
+        # (other sessions share this worktree). Only publish when the content
+        # still matches the key it was built from; otherwise hand the built
+        # file to this session without caching it under a wrong key.
+        if _template_cache_key() != key:
+            return build_path, False
+        os.replace(build_path, cache_path)
+        _prune_template_cache(cache_dir, keep=cache_path)
+        return cache_path, True
+
+
 @pytest.fixture(scope="session")
 def migrated_db_template():
-    """Fully-migrated empty test database, built once per worker process.
+    """Fully-migrated empty test database, built once per checkout.
 
     The function-scoped ``db`` fixture copies this template file instead of
     re-running the full migration chain for every test (measured ~560 ms/test
     — the suite's dominant fixture cost). Isolation is preserved because
     each test connects to its own fresh copy of the template.
 
+    Building the template itself costs several seconds per worker (mostly
+    importing the schema modules the migration chain validates), so it is
+    cached under ``test_artifacts/`` by a content hash of the source tree and
+    shared by every xdist worker and every run of the same checkout.
+
     Test-friendly crypto/encryption state is also initialised here, once per
     worker, rather than per test (~175 ms/test) — no test mutates the
     encryption module singletons, so the state is identical either way.
     """
-    import shutil
-    from src.core.database import Database
-    from src.core.migrations import run_migrations
-
     # Test-friendly crypto + keyring state, once per worker.
     encryption.setup(
         worker_id=1,
@@ -235,8 +363,25 @@ def migrated_db_template():
         argon2_parallelism=1,
     )
 
-    temp_dir = tempfile.mkdtemp(prefix="plexichat_template_")
-    template_path = os.path.join(temp_dir, "template.db")
+    cached = _ensure_cached_template()
+    if cached is not None:
+        template_path, shared = cached
+        try:
+            yield template_path
+        finally:
+            if not shared:
+                with contextlib.suppress(OSError):
+                    os.unlink(template_path)
+        return
+
+    with tempfile.TemporaryDirectory(prefix="plexichat_template_") as temp_dir:
+        yield _build_migrated_template(os.path.join(temp_dir, "template.db"))
+
+
+def _build_migrated_template(template_path):
+    """Build the migrated template at ``template_path`` and return the path."""
+    from src.core.database import Database
+    from src.core.migrations import run_migrations
 
     old_db_conf = config.get("database", None)
     # Every per-test pool copies these settings from the singleton engine.
@@ -345,6 +490,20 @@ def migrated_db_template():
                 )
             """)
 
+            # Admin dashboard bearer sessions. Account lock/delete paths clear
+            # them by admin_id, so the fixture schema has to carry the table or
+            # those paths fail with "no such table: admin_sessions" here while
+            # working against a migrated database.
+            template_db.execute("""
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    id INTEGER PRIMARY KEY,
+                    admin_id INTEGER NOT NULL,
+                    token TEXT,
+                    created_at INTEGER,
+                    expires_at INTEGER
+                )
+            """)
+
             template_db.execute("""
                 CREATE TABLE IF NOT EXISTS srv_servers (
                     id INTEGER PRIMARY KEY,
@@ -405,8 +564,7 @@ def migrated_db_template():
     if old_db_conf:
         config.set("database", old_db_conf)
 
-    yield template_path
-    shutil.rmtree(temp_dir, ignore_errors=True)
+    return template_path
 
 
 @pytest.fixture

@@ -540,21 +540,71 @@ class RegistrationMixin(AuthManagerProtocol):
         # now + 24h * 3600 s/h * 1000 ms/s. (86-seconds bug when the day was
         # encoded as 86400 raw.)
         now = self._get_timestamp()
-        # Keep exactly one live verification token per user. Re-issuing (a
-        # resend, or a fresh token after an address change) must invalidate
-        # earlier tokens so a stale one cannot be replayed later — notably
-        # after the account's address has moved to a value the holder never
-        # proved they control. Reset-password tokens use the same table but a
-        # different token_type and are intentionally not touched here.
-        self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE user_id = ? AND token_type = 'verify_email' AND used = 0",
-            (user_id,),
+        # The token row carries only a user id, never the address it was
+        # mailed to, so verification trusts whatever address is on file at
+        # resolve time. ``email`` is the caller's snapshot read before this
+        # mint: a concurrent address change can commit in between, and the
+        # stale token would then mark the NEW (never proved) address
+        # verified. Bind the mint to the authoritative blind index on file --
+        # the INSERT is conditional on it -- and hold the supersede and the
+        # insert in ONE transaction so a failed binding rolls back instead of
+        # destroying the token the winning address change just minted.
+        email_index = self.crypto.blind_index(email, "user_email")
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        self._db.execute(
-            "INSERT INTO auth_email_tokens (id, user_id, token_hash, token_type, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (tid, user_id, token_hash, "verify_email", now, now + 86400 * 1000),
-        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            # Keep exactly one live verification token per user. Re-issuing (a
+            # resend, or a fresh token after an address change) must invalidate
+            # earlier tokens so a stale one cannot be replayed later — notably
+            # after the account's address has moved to a value the holder never
+            # proved they control. Reset-password tokens use the same table but a
+            # different token_type and are intentionally not touched here.
+            self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE user_id = ? AND token_type = 'verify_email' AND used = 0",
+                (user_id,),
+            )
+            cursor = self._db.execute(
+                "INSERT INTO auth_email_tokens (id, user_id, token_hash, token_type, created_at, expires_at) "
+                "SELECT ?, ?, ?, 'verify_email', ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM auth_users WHERE id = ? AND email_index = ?)",
+                (
+                    tid,
+                    user_id,
+                    token_hash,
+                    now,
+                    now + 86400 * 1000,
+                    user_id,
+                    email_index,
+                ),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            try:
+                cursor.close()
+            except Exception as exc:
+                logger.debug(f"registration cursor close failed: {exc}")
+            # An unknown rowcount (None/-1/bool) is not proof that the address
+            # binding matched, so fail closed exactly like reset_password's
+            # single-use claim.
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                if supports_txn:
+                    self._db.rollback()
+                return False
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn and getattr(self._db, "in_transaction", False):
+                self._db.rollback()
+            raise
         try:
             self.email_sender.send(
                 email, "Verify Email", f"Verification Token: {token}"

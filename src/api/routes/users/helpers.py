@@ -1,4 +1,5 @@
 import hashlib
+from typing import Any, cast
 
 from fastapi import HTTPException
 
@@ -166,6 +167,34 @@ def _user_to_public_response(user) -> UserPublicResponse:
     except Exception as e:
         logger.error(f"Error converting user object to public response: {e}")
         raise e
+
+
+def _public_users_map(auth, user_ids) -> dict:
+    """Resolve the public user projection for list enrichment, keyed by int id.
+
+    List endpoints that only serialize ``UserPublicResponse`` (id, username,
+    avatar_url, created_at, badges) used ``get_users_bulk`` to hydrate their
+    rows. That resolver reads ``auth_users.*`` and decrypts every user's email
+    and date of birth, so a page of N distinct users paid 2N AES decryptions
+    for fields the response never renders. Prefer the narrow, cached
+    ``get_user_profiles_bulk`` resolver (the same primitive the member roster,
+    message pages and relationship listing already use) and keep the legacy
+    bulk lookup only as a fallback for auth objects that do not expose it.
+    """
+    if not auth or not user_ids:
+        return {}
+    ids = list(user_ids)
+    getter = getattr(auth, "get_user_profiles_bulk", None)
+    if callable(getter):
+        raw = getter(ids)
+    else:
+        legacy = getattr(auth, "get_users_bulk", None)
+        if not callable(legacy):
+            return {}
+        raw = legacy(ids)
+    return {
+        int(uid): _user_to_public_response(u) for uid, u in cast(Any, raw or {}).items()
+    }
 
 
 def _user_to_dict(user) -> dict:

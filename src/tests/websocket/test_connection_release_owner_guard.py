@@ -10,14 +10,18 @@ threads or sleeps are used.
 from types import SimpleNamespace
 
 from src.api.websocket import session as session_module
-from src.api.websocket.session import SessionManager, connection_registry_key
+from src.api.websocket.session import (
+    SessionManager,
+    connection_info_key,
+    connection_registry_key,
+)
 
 USER_ID = 7
 CONN_ID = "conn-owner-guard"
 WORKER = "worker-a"
 PEER = "worker-b"
-INFO_KEY = f"conn:{CONN_ID}:info"
-COUNTER_KEY = "stats:total_connections"
+INFO_KEY = connection_info_key(CONN_ID)
+COUNTER_KEY = session_module.TOTAL_CONNECTIONS_COUNTER_KEY
 REGISTRY_KEY = connection_registry_key(USER_ID)
 MEMBER = f"{WORKER}:{CONN_ID}"
 PEER_MEMBER = f"{PEER}:{CONN_ID}"

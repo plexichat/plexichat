@@ -53,10 +53,14 @@ def trio(auth_manager):
 
 
 def _set_private_fields(db, owner_id):
+    # update_profile validates the timezone against the IANA database, so the
+    # sentinel must be a real zone: an invalid one would be refused before the
+    # private fields are stored and the read-projection assertions would never
+    # run. The value only has to be private to the owner, not exotic.
     ProfileManager(db).update_profile(
         owner_id,
         location="Secret Location",
-        timezone="Secret/Zone",
+        timezone="Europe/London",
         pronouns="they/them",
         social_links=[{"platform": "website", "url": "https://example.com/secret"}],
     )

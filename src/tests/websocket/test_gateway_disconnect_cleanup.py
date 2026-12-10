@@ -1,0 +1,153 @@
+"""Regression: an identified socket's disconnect must run voice/offline cleanup.
+
+``gateway_endpoint`` used to evaluate ``connection.is_authenticated`` AFTER
+``connection.set_disconnected()`` in its teardown. ``is_authenticated``
+requires ``state == READY``, so the condition was always false and the voice
+cleanup plus the offline presence transition never ran for ANY disconnect.
+
+The identity check must not depend on the transient connection state either:
+``_close_connection`` (heartbeat timeout, pre-auth deadline, protocol error)
+already moves the socket to ``DISCONNECTING`` before the message loop returns,
+so a fix that merely captures ``is_authenticated`` earlier would still skip
+cleanup on every server-initiated close. The identified user id is the durable
+fact; these tests pin both paths.
+
+Assertions are scalar/attribute based.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+import src.api as api
+from src.api.websocket import gateway as gateway_mod
+from src.api.websocket import handshake as handshake_mod
+from src.api.websocket.connection import ConnectionState
+
+
+class _FakeWebSocket:
+    def __init__(self) -> None:
+        self.accepted = False
+        self.closed = None
+        self.headers = {}
+        self.query_params = {}
+        self.client = SimpleNamespace(host="127.0.0.1")
+
+    async def accept(self):
+        self.accepted = True
+
+    async def close(self, code=1000, reason=""):
+        self.closed = (code, reason)
+
+
+class _FakeSessionManager:
+    heartbeat_interval_ms = 45000
+
+    def __init__(self) -> None:
+        self.added = []
+        self.removed = []
+
+    def generate_connection_id(self) -> str:
+        return "conn-disconnect"
+
+    def add_connection(self, connection) -> None:
+        self.added.append(connection)
+
+    def remove_connection(self, connection_id):
+        self.removed.append(connection_id)
+        return None
+
+    def get_user_connection_count(self, user_id: int) -> int:
+        return 0
+
+
+class _FakeDispatcher:
+    def __init__(self) -> None:
+        self.loops = []
+
+    def set_event_loop(self, loop) -> None:
+        self.loops.append(loop)
+
+    async def send_hello(self, connection) -> None:
+        return None
+
+
+async def _run_endpoint(monkeypatch, message_loop):
+    ws = _FakeWebSocket()
+    sessions = _FakeSessionManager()
+    dispatcher = _FakeDispatcher()
+    voice_cleanups = []
+    offline_dispatches = []
+
+    async def _fake_voice_cleanup(user_id):
+        voice_cleanups.append(user_id)
+
+    async def _fake_offline(
+        user_id, presence_module, dispatcher_arg, session_manager=None
+    ):
+        offline_dispatches.append((user_id, session_manager))
+
+    monkeypatch.setattr(api, "is_self_test_request", lambda request: False)
+    monkeypatch.setattr(
+        handshake_mod,
+        "validate_handshake",
+        lambda websocket, is_selftest=False: None,
+    )
+    monkeypatch.setattr(
+        gateway_mod,
+        "_get_modules",
+        lambda: (sessions, dispatcher, None, None, None),
+    )
+    monkeypatch.setattr(gateway_mod, "OpcodeHandler", lambda **kwargs: object())
+    monkeypatch.setattr(gateway_mod, "_message_loop", message_loop)
+    monkeypatch.setattr(gateway_mod, "_ensure_voice_sweeper_task", lambda: None)
+    monkeypatch.setattr(gateway_mod, "_cleanup_voice_connection", _fake_voice_cleanup)
+    monkeypatch.setattr(gateway_mod, "_dispatch_offline_presence", _fake_offline)
+
+    await gateway_mod.gateway_endpoint(ws)
+
+    assert ws.accepted is True
+    assert sessions.removed == ["conn-disconnect"]
+    return voice_cleanups, offline_dispatches
+
+
+@pytest.mark.asyncio
+async def test_identified_disconnect_dispatches_offline_and_voice_cleanup(monkeypatch):
+    async def _message_loop(connection, handler, dispatcher):
+        connection.set_identified(7, "sess", 0)
+
+    voice, offline = await _run_endpoint(monkeypatch, _message_loop)
+
+    assert voice == [7]
+    assert [user_id for user_id, _ in offline] == [7]
+    # The offline transition must observe the connection AFTER unregistration.
+    assert offline[0][1] is not None
+
+
+@pytest.mark.asyncio
+async def test_server_initiated_close_still_cleans_up(monkeypatch):
+    """A close that already set DISCONNECTING must not skip the cleanup."""
+
+    async def _message_loop(connection, handler, dispatcher):
+        connection.set_identified(9, "sess", 0)
+        # ``_close_connection`` does this before returning to the endpoint.
+        connection.set_disconnecting()
+        assert connection.state == ConnectionState.DISCONNECTING
+
+    voice, offline = await _run_endpoint(monkeypatch, _message_loop)
+
+    assert voice == [9]
+    assert [user_id for user_id, _ in offline] == [9]
+
+
+@pytest.mark.asyncio
+async def test_anonymous_disconnect_skips_cleanup(monkeypatch):
+    async def _message_loop(connection, handler, dispatcher):
+        return None
+
+    voice, offline = await _run_endpoint(monkeypatch, _message_loop)
+
+    assert voice == []
+    assert offline == []

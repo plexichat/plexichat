@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 from src.api.websocket.opcodes import GatewayOpcode
 from src.api.websocket.connection import Connection, ConnectionState
+from src.api.websocket.session import REPLAY_SCOPE_KEY
 from src.core import events
 from src.core.events.models import Event
 from src.core.events.types import EventType, GatewayIntent
@@ -523,3 +524,106 @@ class TestBroadcastToServerScoping:
         # 333 is a member but has no live connection; 111 is excluded.
         assert count == 0
         ws.send_json.assert_not_called()
+
+
+class TestDispatchPayloadShape:
+    """Canonical wire shape of DISPATCH frames and their stored replay copies.
+
+    Every outbound event crosses the wire as ``{op, t, s, d}`` and, when the
+    connection has a session, is recorded for RESUME as an exact copy plus the
+    private ``REPLAY_SCOPE_KEY`` marker. Pinning the shape keeps a future
+    producer from smuggling extra top-level keys into the frame, from leaking
+    the private marker onto the wire, or from letting the replay copy drift
+    away from what the client already received.
+    """
+
+    @staticmethod
+    def _event() -> Event:
+        return Event(
+            event_type=EventType.MESSAGE_CREATE,
+            data={
+                "id": 1234567890123456789,
+                "channel_id": 22,
+                "server_id": 44,
+                "content": "hello",
+                "count": 2,
+            },
+            server_id=44,
+            channel_id=22,
+        )
+
+    def test_build_dispatch_payload_wire_shape(
+        self, dispatcher, authenticated_connection
+    ):
+        event = self._event()
+        original = dict(event.data)
+
+        payload = dispatcher._build_dispatch_payload(authenticated_connection, event)
+
+        assert set(payload) == {"op", "t", "s", "d"}
+        assert type(payload["op"]) is int
+        assert payload["op"] == int(GatewayOpcode.DISPATCH)
+        assert payload["t"] == EventType.MESSAGE_CREATE.value
+        assert type(payload["s"]) is int
+        assert isinstance(payload["d"], dict)
+        # Ids are decimal strings on the wire; non-id numbers stay numeric.
+        assert payload["d"]["id"] == "1234567890123456789"
+        assert payload["d"]["channel_id"] == "22"
+        assert payload["d"]["server_id"] == "44"
+        assert payload["d"]["count"] == 2
+        # A real JSON round trip keeps the frame intact.
+        assert json.loads(json.dumps(payload)) == payload
+        # Rendering rebuilds the payload; the source Event is never mutated.
+        assert event.data == original
+
+    def test_recorded_replay_frame_is_wire_frame_plus_private_scope(
+        self, dispatcher, session_manager, authenticated_connection
+    ):
+        payload = dispatcher._build_dispatch_payload(
+            authenticated_connection, self._event()
+        )
+
+        recorded = session_manager.get_replay_events(
+            authenticated_connection.session_id, 0
+        )[-1]
+
+        # The scope marker lives only on the stored copy...
+        assert recorded[REPLAY_SCOPE_KEY] == [44, 22]
+        assert REPLAY_SCOPE_KEY not in payload
+        # ...and everything else is exactly what the client received.
+        assert recorded is not payload
+        assert {
+            key: value for key, value in recorded.items() if key != REPLAY_SCOPE_KEY
+        } == payload
+
+    def test_scope_less_event_records_no_private_marker(
+        self, dispatcher, session_manager, authenticated_connection
+    ):
+        event = Event(event_type=EventType.READY, data={"user": {"id": 7}})
+        dispatcher._build_dispatch_payload(authenticated_connection, event)
+
+        recorded = session_manager.get_replay_events(
+            authenticated_connection.session_id, 0
+        )[-1]
+        assert REPLAY_SCOPE_KEY not in recorded
+
+    @pytest.mark.asyncio
+    async def test_non_dispatch_frame_shape(
+        self, dispatcher, session_manager, authenticated_connection
+    ):
+        await dispatcher.dispatch_raw(
+            authenticated_connection,
+            GatewayOpcode.HEARTBEAT_ACK,
+            {"latency_ms": 12},
+        )
+
+        sent = authenticated_connection.websocket.send_json.await_args.args[0]
+        assert sent == {
+            "op": int(GatewayOpcode.HEARTBEAT_ACK),
+            "d": {"latency_ms": 12},
+        }
+        # Only DISPATCH frames are replayable.
+        assert (
+            session_manager.get_replay_events(authenticated_connection.session_id, 0)
+            == []
+        )

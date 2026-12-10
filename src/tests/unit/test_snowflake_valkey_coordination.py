@@ -135,12 +135,20 @@ def test_startup_wiring_rebinds_both_generators(monkeypatch):
     monkeypatch.setattr(
         messaging_base, "set_machine_id", lambda n: applied.setdefault("msg", n)
     )
+    # Restore whatever lease, if any, the process already held after the test.
+    monkeypatch.setattr(initializer, "_snowflake_node_lease", None, raising=False)
 
     initializer._coordinate_snowflake_node_id(FakeValkey())
 
     lease = initializer._snowflake_node_lease
     assert lease is not None
     assert applied == {"enc": lease.node_id, "msg": lease.node_id}
+    # Coordination starts the shared refresher and registers the lease in the
+    # process-wide registry. Releasing it here keeps this test from counting
+    # as a live lease in every later test in the worker (the shutdown suite
+    # asserts how many ``release_all`` releases).
+    lease.release()
+    assert lease._active is False
 
 
 def test_startup_wiring_respects_explicit_ids(monkeypatch):

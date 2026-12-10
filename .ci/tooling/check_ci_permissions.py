@@ -192,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     ci_files = args.ci
     if not ci_files:
         ci_files = [".gitlab-ci.yml"]
-        included = sorted((repo / ".ci").glob("*.yml"))
+        included = sorted((repo / ".gitlab" / "ci").glob("*.yml"))
         ci_files.extend(str(path.relative_to(repo)) for path in included)
 
     errors = check(repo, args.policy.resolve(), [Path(ci) for ci in ci_files])

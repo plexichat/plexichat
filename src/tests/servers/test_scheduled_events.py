@@ -231,6 +231,7 @@ class TestScheduledEventRetrieval:
         events = servers.get_scheduled_events(
             owner.id, server.id, status=servers.ScheduledEventStatus.SCHEDULED
         )
+        assert len(events) == 1
         assert all(e.status == servers.ScheduledEventStatus.SCHEDULED for e in events)
 
     def test_member_can_view_events(self, server_with_members):

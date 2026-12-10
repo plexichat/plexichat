@@ -320,7 +320,7 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "src/core/plexijoin/manager.py",
         "test_connection",
         "pinned",
-        ("resolve_remote_target", "_pinned_target", "httpx.AsyncClient", "client.get"),
+        ("resolve_remote_target", "_pinned_target", "_get_http_client", "client.get"),
         "Stored remote_url is SSRF-validated and the request is pinned to the "
         "approved IP before the httpx GET.",
     ),
@@ -329,7 +329,7 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "src/core/plexijoin/manager.py",
         "_post_signed",
         "pinned",
-        ("resolve_remote_target", "_pinned_target", "httpx.AsyncClient", "client.post"),
+        ("resolve_remote_target", "_pinned_target", "_get_http_client", "client.post"),
         "Signed federation POST uses the same resolve + pin seam as the health "
         "check, so a rebinding peer cannot redirect delivery internally.",
     ),
@@ -385,24 +385,20 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "http://localhost:3000) plus fixed endpoint constants; httpx does not "
         "follow redirects by default, and no user input reaches the host.",
     ),
+    # ``_follow_safe_redirects`` and ``_download_to_stream`` no longer issue a
+    # transport call of their own: both screen the URL with parse_outbound_url
+    # and hand it to ``_fetch_pinned`` below, which is the single site the
+    # guard discovers and the pinned-adapter entry documents.
     FetchSite(
-        "static-client redirect follower",
+        "static-client pinned fetch helper",
         "src/static_client/fetcher.py",
-        "_follow_safe_redirects",
-        "no_redirect",
-        ("allow_redirects=False", "parse_outbound_url", "requests.get"),
-        "requests auto-follow is disabled; each Location is re-screened with "
-        "parse_outbound_url and credential headers are dropped on cross-host "
-        "hops before the next get.",
-    ),
-    FetchSite(
-        "static-client streaming download",
-        "src/static_client/fetcher.py",
-        "_download_to_stream",
-        "no_redirect",
-        ("allow_redirects=False", "requests.get", "_follow_safe_redirects"),
-        "Initial get disables redirects and delegates any 3xx to the validated "
-        "redirect follower.",
+        "_fetch_pinned",
+        "pinned",
+        ("_PinnedHTTPAdapter", "allow_redirects=False", "session.get"),
+        "The one transport every gated asset/hop fetch uses: the adapter "
+        "connects only to the gate-approved address (real hostname kept as "
+        "Host/TLS identity), env proxies are ignored, and redirects stay "
+        "manual so no 3xx can bypass the per-hop gate.",
     ),
     FetchSite(
         "static-client release listing",

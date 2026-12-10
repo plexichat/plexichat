@@ -38,6 +38,17 @@ CREATE TABLE auth_deletion_records (
     status TEXT NOT NULL,
     scheduled_at INTEGER NOT NULL
 );
+CREATE TABLE admin_users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL
+);
+CREATE TABLE admin_sessions (
+    id INTEGER PRIMARY KEY,
+    admin_id INTEGER NOT NULL,
+    token TEXT,
+    created_at INTEGER,
+    expires_at INTEGER
+);
 """
 
 PASSWORD = "TestPass123!"

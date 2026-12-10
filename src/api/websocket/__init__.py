@@ -16,7 +16,7 @@ Usage:
 import asyncio
 import math
 import threading
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import utils.logger as logger
 
@@ -322,19 +322,66 @@ def _get_worker_id() -> str:
     return "unknown"
 
 
+# Attributes a pub/sub message object may expose its payload under.
+# ``glide_sync.PubSubMsg`` (the object the listener's dedicated client
+# returns) uses ``message``; older wrappers and test doubles used
+# ``payload``. ``str(msg)`` is only a last resort for a bare value: for a
+# PubSubMsg it is the dataclass repr, not the payload, and feeding that repr
+# to the bounded envelope decoder silently dropped EVERY cross-worker event.
+_PUBSUB_PAYLOAD_ATTRS = ("message", "payload")
+
+
+def _pubsub_message_text(msg: Any) -> Optional[str]:
+    """Return the UTF-8 payload text of one pub/sub message, or ``None``.
+
+    Fail closed on an undecodable payload: the caller skips the message
+    rather than handing the envelope decoder a non-JSON repr.
+    """
+    for attr in _PUBSUB_PAYLOAD_ATTRS:
+        raw = getattr(msg, attr, None)
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            try:
+                return bytes(raw).decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        if isinstance(raw, str):
+            return raw
+    if isinstance(msg, (bytes, bytearray, memoryview)):
+        try:
+            return bytes(msg).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(msg, str):
+        return msg
+    if msg is None:
+        return None
+    # Preserve the historical behaviour for custom message objects that only
+    # define ``__str__``; the decoder still rejects a non-JSON result.
+    return str(msg)
+
+
 # Resource ids that identify one piece of state on the bus. The ordering key
 # deliberately omits the event type: a delayed ARTIFACT_DELETE must be compared
 # with a newer ARTIFACT_CREATE for the SAME artifact, not filed under a
 # different key where it would escape the guard and resurrect the deletion.
+#
+# Most-specific first: an event's own ``id`` (the message/thread/channel it is
+# about) outranks the broad scope ids (conversation/channel/server/user).
+# Message-family payloads carry the message id as ``id`` and the containing
+# channel as ``channel_id``; keying them by channel made every message in a
+# channel share ONE watermark, so a delayed MESSAGE_CREATE for message B was
+# dropped as "stale" after a newer event for message A -- silently losing B on
+# that worker while the publishing worker's clients saw it. Scope ids remain
+# as fallbacks for payloads with no object id (typing, presence, receipts).
 _CROSS_WORKER_ORDER_ID_FIELDS = (
     "artifact_id",
     "workbook_id",
     "message_id",
+    "id",
     "conversation_id",
     "channel_id",
     "server_id",
     "user_id",
-    "id",
 )
 
 # Session revocations must ALWAYS reach the receiving worker: a stale
@@ -406,14 +453,35 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     # fanned out after a newer revision of the same resource was applied on
     # this node. Security revocations are exempt (see the helper above), and
     # envelopes without a usable stamp keep legacy mixed-version behaviour.
+    #
+    # The guard is applied PER RECIPIENT: this worker receives every event on
+    # the shared bus, including events for users with no socket here, so a
+    # single resource-wide watermark would let one recipient's newer delivery
+    # drop another recipient's older (but never-seen) one. ``filter_stale``
+    # returns only the recipients that are not stale for their own stream.
     order_key = _cross_worker_order_key(event_type, event_data)
-    if order_key is not None and _cross_worker_dedupe.is_stale(
-        order_key, payload.get("ts")
-    ):
-        logger.debug(
-            "Cross-worker: dropping stale delivery %s for %s", event_id, order_key
-        )
-        return
+    if order_key is not None:
+        filter_stale = getattr(_cross_worker_dedupe, "filter_stale", None)
+        if callable(filter_stale):
+            fresh_recipients = cast(
+                list, filter_stale(order_key, payload.get("ts"), user_ids)
+            )
+            if len(fresh_recipients) != len(user_ids):
+                logger.debug(
+                    "Cross-worker: dropping stale delivery %s for %s (%d/%d recipients)",
+                    event_id,
+                    order_key,
+                    len(user_ids) - len(fresh_recipients),
+                    len(user_ids),
+                )
+                if not fresh_recipients:
+                    return
+                user_ids = fresh_recipients
+        elif _cross_worker_dedupe.is_stale(order_key, payload.get("ts")):
+            logger.debug(
+                "Cross-worker: dropping stale delivery %s for %s", event_id, order_key
+            )
+            return
 
     # The publisher carries the authoritative routing scope in its own
     # envelope field because ``d`` is not required to duplicate it. Pass it
@@ -533,11 +601,17 @@ async def _cross_worker_poll_loop() -> None:
             while not _cross_worker_stop.is_set():
                 msg = pubsub_client.try_get_pubsub_message()
                 if msg is not None:
-                    try:
-                        raw = msg.payload if hasattr(msg, "payload") else str(msg)
-                        await _handle_cross_worker_message(raw)
-                    except Exception:
-                        logger.debug("Cross-worker: failed to handle message")
+                    # GLIDE's PubSubMsg carries the payload in ``message``;
+                    # reading only ``payload`` (or falling back to the repr)
+                    # made the bounded envelope decoder reject every event.
+                    raw = _pubsub_message_text(msg)
+                    if raw is None:
+                        logger.debug("Cross-worker: unreadable pub/sub payload")
+                    else:
+                        try:
+                            await _handle_cross_worker_message(raw)
+                        except Exception:
+                            logger.debug("Cross-worker: failed to handle message")
                 else:
                     await asyncio.sleep(_POLL_INTERVAL_SEC)
 

@@ -36,6 +36,38 @@ from .list_counts import prime_server_list_counts
 from .protocol import ServerProtocol
 
 
+# Both server-list reads page one caller's servers ordered by name. Membership
+# is an uncorrelated IN subquery, not a correlated EXISTS: there is no index on
+# srv_servers(name), so with EXISTS the planner scans *every* non-deleted
+# server, probes membership for each, and only then sorts and applies the
+# LIMIT. The IN subquery is evaluated once from idx_srv_members_user (the
+# caller's memberships) and each hit is a srv_servers primary-key seek, so the
+# work scales with how many servers the caller belongs to, not with the total
+# server count. srv_members is UNIQUE(server_id, user_id), so the subquery
+# cannot duplicate rows and the result set is identical to the EXISTS form.
+_USER_SERVERS_QUERY = """
+    SELECT s.*
+    FROM srv_servers s
+    WHERE s.deleted = 0
+      AND s.id IN (
+          SELECT server_id FROM srv_members WHERE user_id = ?
+      )
+    ORDER BY s.name
+    LIMIT ?
+"""
+
+_USER_SERVER_IDS_QUERY = """
+    SELECT s.id
+    FROM srv_servers s
+    WHERE s.deleted = 0
+      AND s.id IN (
+          SELECT server_id FROM srv_members WHERE user_id = ?
+      )
+    ORDER BY s.name
+    LIMIT ?
+"""
+
+
 def _is_genuine_server_owner(server: Any, user_id: SnowflakeID) -> bool:
     """Only a genuine ``int`` owner id from the authoritative row proves ownership.
 
@@ -362,9 +394,8 @@ class ServerOpsMixin(ServerProtocol):
         # negative limit would bypass the page cap and dump the whole list.
         limit = max(0, min(limit, 200))
 
-        # One row per server, with membership as an EXISTS rather than a join:
-        # the old LEFT JOIN form materialised a members x channels x roles
-        # cross product per server before collapsing it with distinct counts.
+        # One row per server; see _USER_SERVERS_QUERY above for why membership
+        # is an uncorrelated IN subquery rather than a correlated EXISTS.
         #
         # None of the three display counts is a correlated subquery here. The
         # member count comes from a bounded, short-TTL per-server cache (see
@@ -372,18 +403,7 @@ class ServerOpsMixin(ServerProtocol):
         # join/leave mutations invalidate it. The channel/role counts are
         # hydrated for the whole page by one grouped aggregate over the page's
         # ids (bounded IN chunks, fail-closed per-id fallback) in list_counts.
-        query = """
-            SELECT s.*
-            FROM srv_servers s
-            WHERE s.deleted = 0
-              AND EXISTS (
-                  SELECT 1 FROM srv_members
-                  WHERE server_id = s.id AND user_id = ?
-              )
-            ORDER BY s.name
-            LIMIT ?
-        """
-        rows = self._db.fetch_all(query, (user_id, limit))
+        rows = self._db.fetch_all(_USER_SERVERS_QUERY, (user_id, limit))
         if not rows:
             return []
 
@@ -399,6 +419,34 @@ class ServerOpsMixin(ServerProtocol):
             data["member_count"] = member_counts[int(row["id"])]
             servers.append(_row_to_server(data, self._encrypt_descriptions))
         return servers
+
+    def get_server_ids(
+        self, user_id: SnowflakeID, limit: int = 100
+    ) -> List[SnowflakeID]:
+        """Ids of the servers a user is a member of, and nothing else.
+
+        The id-only counterpart of :meth:`get_servers` for callers that need
+        the membership set itself (the ``GET /users/@me/audit-logs`` server
+        fan-out) rather than hydrated ``Server`` rows. ``get_servers``
+        decrypts every description, parses every metadata blob and runs the
+        grouped channel/role/member count hydrations; a caller that only
+        reads ``.id`` off each row paid all of that per cold read. This
+        projects ``s.id`` alone: the same ``deleted = 0`` visibility gate,
+        the same membership set (one row per server even with duplicate
+        membership rows, resolved by the uncorrelated IN subquery over
+        ``idx_srv_members_user``) and the same ``ORDER BY name`` page, in a
+        single indexed query with no per-row work.
+
+        Deliberately uncached (unlike ``get_servers``): one point-cost query
+        is cheaper than the cold full hydration it replaces, and an uncached
+        membership set can never lag a join/leave behind a TTL the way a
+        second cached listing tier would. The page clamp mirrors
+        ``get_servers`` exactly, including the below-zero clamp SQLite's
+        ``LIMIT -1`` (unlimited) needs.
+        """
+        limit = max(0, min(limit, 200))
+        rows = self._db.fetch_all(_USER_SERVER_IDS_QUERY, (user_id, limit))
+        return [row["id"] for row in rows or []]
 
     def server_exists(self, server_id: SnowflakeID) -> bool:
         """Check if a server exists by ID (without permission check)."""

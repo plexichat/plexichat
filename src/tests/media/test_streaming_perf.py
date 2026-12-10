@@ -183,6 +183,31 @@ def test_generator_stream_range_uses_push_path_without_seeking():
     assert seek_calls == []
 
 
+class _RecordingGeneratorStream(_GeneratorStream):
+    """Forward-only RawIOBase stream that records every ``read`` size."""
+
+    def __init__(self, gen):
+        super().__init__(gen)
+        self.read_sizes = []
+
+    def read(self, n=-1):
+        self.read_sizes.append(n)
+        return super().read(n)
+
+
+def test_file_like_push_stream_is_read_in_bounded_chunks():
+    # ``_GeneratorStream`` is an io.RawIOBase, so ``for chunk in stream`` runs
+    # IOBase.__next__ -> readline() -> read(1) per byte: the whole download was
+    # decrypted one byte at a time. A file-like push stream must be consumed
+    # through bounded reads instead.
+    stream = _RecordingGeneratorStream(iter([b"x" * 4096] * 4))
+
+    parts = list(iter_bounded_chunks(stream, skip=0, limit=64))
+
+    assert b"".join(bytes(part) for part in parts) == b"x" * 64
+    assert stream.read_sizes == [DEFAULT_CHUNK_SIZE]
+
+
 def test_seekable_probe_that_raises_fails_closed():
     class _RaisingSeekable(_SeekableStub):
         def seekable(self):

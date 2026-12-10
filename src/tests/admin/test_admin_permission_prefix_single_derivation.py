@@ -8,6 +8,8 @@ requested scope, so it is now resolved once before the loop. The three grant
 checks (super-admin ``*``, wildcard ``scope.*``, exact scope) are unchanged.
 """
 
+import pytest
+
 from src.core.admin import permissions as perms
 
 
@@ -65,3 +67,39 @@ def test_grant_semantics_unchanged_by_hoist():
     assert perms._payloads_grant(({"users.read": True},), "users.delete") is False
     assert perms._payloads_grant(({"maintenance": True},), "maintenance") is True
     assert perms._payloads_grant((), "users.read") is False
+
+
+class TestWildcardGrantBoundaries:
+    """A stored wildcard only grants inside its own dotted namespace.
+
+    The prefix check is textual (``first_segment + '.*'``), so these cases pin
+    the dot boundary: a wildcard never leaks into a lookalike family, never
+    matches the bare namespace itself, and a deeper stored wildcard is not
+    expanded beyond the single level the vocabulary actually delegates.
+    """
+
+    @pytest.mark.parametrize(
+        ("payloads", "required", "expected"),
+        [
+            # Exact family wildcard grants its leaves.
+            (({"admin.*": True},), "admin.roles", True),
+            (({"reports.*": True},), "reports.read", True),
+            # ... but not a sibling family sharing the string prefix.
+            (({"admin.*": True},), "adminx.roles", False),
+            (({"reports.*": True},), "reportsx.read", False),
+            # ... and not the bare undotted namespace.
+            (({"reports.*": True},), "reports", False),
+            # Only one wildcard level is honoured: the derived prefix is the
+            # first segment, so a deeper stored wildcard cannot widen a gate.
+            (({"admin.security.*": True},), "admin.security.devices", False),
+            # An exact leaf never grants a longer scope.
+            (({"users.read": True},), "users.read.extra", False),
+            # The full wildcard is the only one that crosses families.
+            (({"*": True},), "maintenance", True),
+            # Grants are strict booleans; truthy strings/ints never grant.
+            (({"*": "true"},), "users.read", False),
+            (({"*": 1},), "users.read", False),
+        ],
+    )
+    def test_wildcard_matches_only_its_namespace(self, payloads, required, expected):
+        assert perms._payloads_grant(payloads, required) is expected

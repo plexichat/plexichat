@@ -94,6 +94,9 @@ def test_warm_private_entry_from_user_a_is_not_served_to_user_b():
     assert any("CONV-7" in r.content for r in first)
 
     second = host.search_messages(user_id=2, query="secret", limit=10)
+    # Non-vacuous: B really got exactly its own private body, so the all()/any()
+    # checks below cannot pass by iterating an empty page.
+    assert len(second) == 1
     assert not any("CONV-7" in r.content for r in second)
     assert all("CONV-8" in r.content for r in second)
     # One backend computation per viewer scope, never a shared entry.

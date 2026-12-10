@@ -317,8 +317,30 @@ class AuthManager(
         except Exception as e:
             logger.warning(f"Failed to encrypt device fingerprint: {e}")
             fingerprint_encrypted = None
-        self._db.execute(
-            "INSERT INTO auth_devices (id, user_id, fingerprint, name, device_type, name_encrypted, device_type_encrypted, fingerprint_encrypted, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        # CROSS-WORKER: auth_devices is UNIQUE(user_id, fingerprint) and every
+        # worker shares it. The SELECT above is only a fast path -- two workers
+        # logging in from the same device can both miss it and both INSERT, and
+        # the loser used to raise a UNIQUE violation (a 500 on login, or an
+        # aborted transaction on PostgreSQL) even though the device row it
+        # needed already existed. Claim the row with insert-or-ignore -- the
+        # same atomic primitive _track_ip uses for auth_known_ips -- then
+        # resolve the winner from the authoritative row, so both workers return
+        # the SAME device id. Device trust, session TTLs and revocations are all
+        # keyed by that id, so a per-worker duplicate/error would split them.
+        inserted = self._db.insert_or_ignore(
+            "auth_devices",
+            [
+                "id",
+                "user_id",
+                "fingerprint",
+                "name",
+                "device_type",
+                "name_encrypted",
+                "device_type_encrypted",
+                "fingerprint_encrypted",
+                "first_seen_at",
+                "last_seen_at",
+            ],
             (
                 did,
                 user_id,
@@ -332,4 +354,21 @@ class AuthManager(
                 now,
             ),
         )
-        return did
+        if inserted:
+            return did
+        # A sibling worker won the insert (or the driver could not report an
+        # affected-row count). Re-read the authoritative row instead of
+        # assuming either outcome.
+        row = self._db.fetch_one(
+            "SELECT id FROM auth_devices WHERE user_id = ? AND fingerprint = ?",
+            (user_id, fp),
+        )
+        if row is None:
+            # Defensive: the conditional insert touched no row and none is
+            # visible. Hand back the id we would have used rather than None.
+            return did
+        self._db.execute(
+            "UPDATE auth_devices SET last_seen_at = ? WHERE id = ?",
+            (now, row["id"]),
+        )
+        return row["id"]

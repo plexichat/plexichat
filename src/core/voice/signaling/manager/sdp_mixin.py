@@ -182,7 +182,11 @@ class SDPMixin:
 
         try:
             answer_sdp = await self._get_sfu_answer(
-                user_id, channel_id, modified_sdp, connection.session_id
+                user_id,
+                channel_id,
+                modified_sdp,
+                connection.session_id,
+                parsed_offer=parsed_sdp,
             )
             logger.info(f"Got SDP answer from SFU for user {user_id}")
         except Exception as e:
@@ -211,6 +215,7 @@ class SDPMixin:
         channel_id: int,
         offer_sdp: str,
         session_id: str,
+        parsed_offer: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Get SDP answer from the SFU by creating a transport.
@@ -218,8 +223,11 @@ class SDPMixin:
         Args:
             user_id: User ID
             channel_id: Voice channel ID
-            offer_sdp: Client's SDP offer
+            offer_sdp: Client's SDP offer (already bitrate-munged)
             session_id: Session ID
+            parsed_offer: The offer's validated parse, when the caller already
+                has it. Reused by the transport fallback instead of parsing
+                the same offer a second time.
 
         Returns:
             SDP answer string
@@ -265,7 +273,7 @@ class SDPMixin:
                 connection.sfu_peer_id = peer_id
 
             answer_sdp = self._build_sdp_from_transport(
-                offer_sdp, transport, session_id
+                offer_sdp, transport, session_id, parsed_offer=parsed_offer
             )
             return answer_sdp
 
@@ -346,7 +354,11 @@ class SDPMixin:
         return True
 
     def _build_sdp_from_transport(
-        self, offer_sdp: str, transport, session_id: str
+        self,
+        offer_sdp: str,
+        transport,
+        session_id: str,
+        parsed_offer: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Build an SDP answer from mediasoup transport parameters.
@@ -355,11 +367,16 @@ class SDPMixin:
             offer_sdp: Client's SDP offer
             transport: SFUTransport with ICE/DTLS parameters
             session_id: Session ID
+            parsed_offer: Optional parse of the offer. The caller validates the
+                offer (which parses it) before munging it with ``set_bitrate``;
+                that rewrite only touches ``b=`` and ``a=fmtp`` lines, so the
+                media sections read below are unchanged and the validated
+                parse can be reused instead of parsing the offer again.
 
         Returns:
             SDP answer string
         """
-        parsed = parse_sdp(offer_sdp)
+        parsed = parsed_offer if parsed_offer is not None else parse_sdp(offer_sdp)
 
         numeric_session_id = str(int(session_id[:16], 16) % (10**18))
 

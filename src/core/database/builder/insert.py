@@ -1,5 +1,6 @@
 """INSERT query builder."""
 
+import logging
 from typing import Any, Dict, Optional, Type, TypeVar
 
 from pydantic import BaseModel
@@ -123,8 +124,12 @@ class InsertQuery(TableQuery):
         # belonged to, so the shared sanitizer could not apply its sensitive-
         # key rules and the raw secrets reached the debug log. Log the
         # column-keyed data instead so sanitize_data() masks them first.
-        sanitized_params = sanitize_data(self.data)
-        logger.debug(f"Executing INSERT: {sql} with params: {sanitized_params}")
+        # Only build that redacted copy when a DEBUG record will actually be
+        # emitted: sanitize_data() walks every value and runs per-key/regex
+        # checks, and this runs on every INSERT while DEBUG is normally off.
+        if logging.getLogger("AppLogger").isEnabledFor(logging.DEBUG):
+            sanitized_params = sanitize_data(self.data)
+            logger.debug(f"Executing INSERT: {sql} with params: {sanitized_params}")
 
         try:
             if self.db_type == "sqlite":

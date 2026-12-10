@@ -2,9 +2,10 @@
 Gateway dispatcher - Dispatches events to connected clients.
 """
 
-from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING, cast
+from typing import Any, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING, cast
 import asyncio
 import threading
+from collections.abc import Mapping
 
 import utils.logger as logger
 
@@ -14,7 +15,12 @@ from src.core.events.snowflakes import stringify_snowflake_ids
 
 from .opcodes import GatewayCloseCode, GatewayOpcode
 from .connection import Connection
-from .session import REPLAY_SCOPE_KEY, SessionManager, _replay_scope_id
+from .session import (
+    REPLAY_SCOPE_KEY,
+    SessionManager,
+    _replay_scope_id,
+    connection_info_key,
+)
 from .intents import filter_event_by_intents
 from .rendering import PayloadRenderCache, freeze_payload
 
@@ -68,12 +74,19 @@ _REPLAY_SCOPE_UNSET = object()
 _PRESENCE_BLOCK_UNSET = object()
 _PRESENCE_BLOCK_FAIL_CLOSED = object()
 
+#: Fan-out-supplied two-way block map for ``_live_dispatch_authorized``.
+#: Without it the gate runs one uncached ``is_blocked_by_either`` query per
+#: recipient for every frame carrying an actor.
+_BLOCKED_MAP_UNSET = object()
+
 
 # Owner-scoped fan-out used to issue one blocking ``HGET conn:<id>:info worker``
 # per recipient (see ``_connection_owner_is_local``). A 200-socket event paid
 # 200 sequential broker round trips before the first frame was sent. Resolve
 # every recipient's owner in ONE script invocation instead; KEYS are prefixed
-# by ValkeyClient.eval_lua exactly as the single-key hget path expects. A
+# by ValkeyClient.eval_lua exactly as the single-key hget path expects, and
+# every info key carries the ``{conn}`` hash tag (CONNECTION_KEY_TAG in
+# session.py) so Redis Cluster keeps the whole multi-key script in one slot. A
 # missing hash yields a false value, which the caller maps to the existing
 # at-least-once "unknown owner -> deliver locally" fallback.
 _CONNECTION_OWNERS_LUA = """
@@ -388,6 +401,90 @@ def _live_dm_blocked(recipient_id: Optional[int], actor_id: Optional[int]) -> bo
         return False
 
 
+def _live_fanout_block_map(actor_id: Optional[int], connections: List[Any]) -> Any:
+    """Resolve two-way block sets for a whole fan-out in one bulk read.
+
+    ``_live_dm_blocked`` issues one uncached ``is_blocked_by_either`` query per
+    recipient for every fan-out frame carrying an actor (message, typing,
+    reaction, read-receipt, ...). The relation is pairwise, but the underlying
+    block sets are per user: one bulk lookup for the actor and every distinct
+    recipient answers every pair -- ``actor`` is blocked with ``recipient``
+    when either appears in the other's two-way set. The relationship manager's
+    bulk helper reads the same authoritative rows through the same cache keys
+    (invalidated by block/unblock), so the verdict is exactly the pairwise one.
+
+    Returns the mapping on success and ``_BLOCKED_MAP_UNSET`` when no bulk
+    authority is available or its answer cannot be trusted (non-mapping,
+    missing key, malformed values). The caller then keeps the existing
+    per-recipient pairwise check, so a stub/legacy authority is never
+    silently weakened.
+    """
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
+        return _BLOCKED_MAP_UNSET
+    recipient_ids = {
+        uid
+        for conn in connections
+        if isinstance((uid := getattr(conn, "user_id", None)), int)
+        and not isinstance(uid, bool)
+    }
+    recipient_ids.discard(actor_id)
+    if not recipient_ids:
+        return _BLOCKED_MAP_UNSET
+    try:
+        import src.api as api
+
+        relationships = api.get_relationships() if api is not None else None
+    except Exception:
+        return _BLOCKED_MAP_UNSET
+    bulk = (
+        getattr(relationships, "get_all_blocked_ids_bulk", None)
+        if relationships is not None
+        else None
+    )
+    if not callable(bulk):
+        return _BLOCKED_MAP_UNSET
+    requested = [actor_id, *sorted(recipient_ids)]
+    try:
+        resolved = bulk(requested)
+    except Exception as e:
+        logger.debug(f"Live fan-out bulk block re-check failed: {e}")
+        return _BLOCKED_MAP_UNSET
+    if not isinstance(resolved, Mapping):
+        return _BLOCKED_MAP_UNSET
+    for uid in requested:
+        values = resolved.get(uid)
+        if not isinstance(values, (list, tuple, set, frozenset)):
+            return _BLOCKED_MAP_UNSET
+        if any(type(value) is not int for value in values):
+            return _BLOCKED_MAP_UNSET
+    return resolved
+
+
+def _live_blocked_by_map(
+    blocked_map: Any, recipient_id: Optional[int], actor_id: Optional[int]
+) -> bool:
+    """Two-way block verdict for one recipient, from the fan-out bulk map.
+
+    Falls back to the authoritative pairwise check whenever the batch cannot
+    prove the pair (no map, or a missing key), preserving the established
+    fail-open-on-unavailable-authority policy. ``recipient == actor`` is never
+    a block, exactly as in ``_live_dm_blocked``.
+    """
+    if blocked_map is _BLOCKED_MAP_UNSET:
+        return _live_dm_blocked(recipient_id, actor_id)
+    if not isinstance(recipient_id, int) or isinstance(recipient_id, bool):
+        return False
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
+        return False
+    if recipient_id == actor_id:
+        return False
+    recipient_blocked = blocked_map.get(recipient_id)
+    actor_blocked = blocked_map.get(actor_id)
+    if recipient_blocked is None or actor_blocked is None:
+        return _live_dm_blocked(recipient_id, actor_id)
+    return actor_id in recipient_blocked or recipient_id in actor_blocked
+
+
 def _frame_event_type_name(event: Optional[Event]) -> Optional[str]:
     """Stable string event type of an Event (``None`` for raw frames)."""
     if event is None:
@@ -691,7 +788,7 @@ class GatewayDispatcher:
             client = get_valkey_client()
             if client is None:
                 return True
-            owner = client.hget(f"conn:{connection_id}:info", "worker")
+            owner = client.hget(connection_info_key(connection_id), "worker")
         except Exception:
             return True
         if isinstance(owner, bytes):
@@ -737,8 +834,12 @@ class GatewayDispatcher:
         if not callable(eval_lua):
             return [c for c in connections if self._connection_owner_is_local(c)]
 
-        connection_ids = [getattr(conn, "connection_id", None) for conn in connections]
-        if not all(connection_ids):
+        connection_ids = [
+            cid
+            for cid in (getattr(conn, "connection_id", None) for conn in connections)
+            if isinstance(cid, str) and cid
+        ]
+        if len(connection_ids) != len(connections):
             # Unidentifiable sockets keep the single-key fallback (which also
             # treats a missing id as locally owned).
             return [c for c in connections if self._connection_owner_is_local(c)]
@@ -747,7 +848,7 @@ class GatewayDispatcher:
         try:
             owners = eval_lua(
                 _CONNECTION_OWNERS_LUA,
-                [f"conn:{cid}:info" for cid in connection_ids],
+                [connection_info_key(cid) for cid in connection_ids],
             )
         except Exception as e:
             logger.debug(f"Batch connection-owner lookup failed: {e}")
@@ -852,13 +953,25 @@ class GatewayDispatcher:
         # per-recipient gate, so a just-blocked party is withheld on every open
         # socket (fail closed when the wired authority raises).
         presence_blocked = _PRESENCE_BLOCK_UNSET
-        if _frame_event_type_name(event) == "PRESENCE_UPDATE":
+        frame_type = _frame_event_type_name(event)
+        if frame_type == "PRESENCE_UPDATE":
             presence_blocked = _live_presence_blocked_ids(live_actor_id)
         # The membership-agnostic channel-existence probe is identical for
         # every recipient. Resolve it once for the whole fan-out instead of
         # once per connection; the viewer-specific get_channel() re-check
         # below still runs for every socket.
         fanout_channel_exists = self._fanout_channel_exists_verdict(live_scope)
+        # Two-way block sets for the WHOLE fan-out in one bulk read. The gate
+        # otherwise runs an uncached ``is_blocked_by_either`` query per
+        # recipient for every frame carrying an actor. Skipped when the gate
+        # cannot reach that arm: NOTIFICATION_UPDATE never consults it, and a
+        # PRESENCE_UPDATE with a conclusive bulk verdict already decided it.
+        fanout_blocked = _BLOCKED_MAP_UNSET
+        if not (
+            frame_type == "NOTIFICATION_UPDATE"
+            or (frame_type == "PRESENCE_UPDATE" and presence_blocked is not None)
+        ):
+            fanout_blocked = _live_fanout_block_map(live_actor_id, connections)
 
         for connection in connections:
             if not filter_event_by_intents(event, connection.intents):
@@ -875,6 +988,7 @@ class GatewayDispatcher:
                 event=event,
                 channel_exists_verdict=fanout_channel_exists,
                 presence_blocked=presence_blocked,
+                blocked_map=fanout_blocked,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -1324,9 +1438,38 @@ class GatewayDispatcher:
             connection.session_id,
             after_sequence,
         )
+        # Stop at the sequence captured when the session was resumed. Frames
+        # recorded after that point were fanned out live on this connection
+        # (``resume_session`` seeds its sequence counter with the same mark),
+        # so replaying them would put the identical ``s`` on the wire twice.
+        # ``None`` for direct replay callers that never resumed.
+        ceiling = getattr(connection, "resume_replay_ceiling", None)
 
         count = 0
+        # Per-replay memo of scope verdicts. One RESUME replays up to
+        # ``max_replay_events`` buffered frames for ONE principal, and most
+        # share a scope (a burst of MESSAGE_CREATEs in one channel); the
+        # unmemoized loop re-ran the authoritative get_channel / get_server /
+        # is_participant lookups once per frame. The verdict for a given
+        # coerced ``(server_id, channel_id)`` scope is invariant within this
+        # single replay call -- same user, same instant -- so cache it for
+        # the duration of the call only. The dict is local (never shared
+        # across connections, users or workers), bounded by the replay
+        # buffer itself, and discarded on return, so a later RESUME always
+        # re-checks against current membership. Denials are cached too:
+        # fail-closed stays fail-closed for the whole burst.
+        scope_cache: Dict[Tuple[Optional[int], Optional[int]], bool] = {}
         for event_payload in events:
+            # A frame above the resume mark was already delivered live on this
+            # connection; never replay it a second time.
+            if ceiling is not None:
+                event_sequence = event_payload.get("s")
+                if (
+                    isinstance(event_sequence, int)
+                    and not isinstance(event_sequence, bool)
+                    and event_sequence > ceiling
+                ):
+                    continue
             # Strip the private replay-scope marker before it can cross the
             # wire, and re-check the resuming principal's CURRENT access to
             # the event's channel/conversation. Membership/permission can be
@@ -1334,14 +1477,33 @@ class GatewayDispatcher:
             # viewer had access must not be delivered after they lost it.
             payload = dict(event_payload)
             scope = payload.pop(REPLAY_SCOPE_KEY, _MISSING)
-            if scope is not _MISSING and not self._replay_scope_authorized(
-                connection.user_id, scope
-            ):
-                logger.debug(
-                    f"Dropping replayed {payload.get('t')} for user "
-                    f"{connection.user_id}: no longer authorized for its scope"
-                )
-                continue
+            if scope is not _MISSING:
+                # Key on the same coerced ids ``_replay_scope_authorized``
+                # branches on, so spellings it treats identically ("7" vs 7,
+                # True vs None) share one verdict instead of forking the
+                # cache. Malformed shapes bypass the memo entirely and keep
+                # the helper's fail-closed answer.
+                if isinstance(scope, (list, tuple)) and len(scope) == 2:
+                    scope_key = (
+                        _replay_scope_id(scope[0]),
+                        _replay_scope_id(scope[1]),
+                    )
+                    authorized = scope_cache.get(scope_key)
+                    if authorized is None:
+                        authorized = self._replay_scope_authorized(
+                            connection.user_id, scope
+                        )
+                        scope_cache[scope_key] = authorized
+                else:
+                    authorized = self._replay_scope_authorized(
+                        connection.user_id, scope
+                    )
+                if not authorized:
+                    logger.debug(
+                        f"Dropping replayed {payload.get('t')} for user "
+                        f"{connection.user_id}: no longer authorized for its scope"
+                    )
+                    continue
             success = await self._send_to_connection(connection, payload)
             if success:
                 count += 1
@@ -1456,6 +1618,7 @@ class GatewayDispatcher:
         event: Optional[Event] = None,
         channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,
         presence_blocked: Any = _PRESENCE_BLOCK_UNSET,
+        blocked_map: Any = _BLOCKED_MAP_UNSET,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1523,7 +1686,9 @@ class GatewayDispatcher:
         # very top of this choke point so every frame carrying an actor is
         # covered. An unwired/raising source keeps the surrounding LIVE
         # fallback policy.
-        if not _skip_pairwise_block and _live_dm_blocked(user_id, actor_id):
+        if not _skip_pairwise_block and _live_blocked_by_map(
+            blocked_map, user_id, actor_id
+        ):
             return False
         if scope is None:
             return True

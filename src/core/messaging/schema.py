@@ -144,6 +144,19 @@ CREATE TABLE IF NOT EXISTS user_bookmarks (
     UNIQUE(user_id, message_id)
 );
 
+-- Per-user message reminders ("remind me about this message"); due_at is
+-- epoch milliseconds and due-ness is computed at read time, never stored.
+CREATE TABLE IF NOT EXISTS user_reminders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    conversation_id INTEGER NOT NULL,
+    due_at INTEGER NOT NULL,
+    channel_id INTEGER,
+    preset TEXT NOT NULL DEFAULT 'custom',
+    created_at INTEGER NOT NULL
+);
+
 -- User profiles (019)
 CREATE TABLE IF NOT EXISTS user_profiles (
     id INTEGER PRIMARY KEY,
@@ -157,6 +170,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     pronouns TEXT,
     location TEXT,
     timezone TEXT,
+    accent_color TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -269,6 +283,13 @@ CREATE INDEX IF NOT EXISTS idx_msg_conversations_type ON msg_conversations(conve
 CREATE INDEX IF NOT EXISTS idx_msg_participants_conv ON msg_participants(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_participants_user ON msg_participants(user_id);
 CREATE INDEX IF NOT EXISTS idx_msg_participants_conv_user ON msg_participants(conversation_id, user_id);
+-- The participant list filters one conversation and orders by join time
+-- (ParticipantRepository.get_all_by_conversation, read on the typing,
+-- presence and broadcast fan-out paths). The equality indexes find the rows
+-- but leave the planner sorting them through a temporary B-tree; this
+-- composite serves the filter and the order in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_msg_participants_conv_joined
+    ON msg_participants(conversation_id, joined_at);
 
 CREATE INDEX IF NOT EXISTS idx_msg_messages_conv ON msg_messages(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_messages_author ON msg_messages(author_id);
@@ -287,11 +308,24 @@ CREATE INDEX IF NOT EXISTS idx_msg_status_user ON msg_message_status(user_id);
 CREATE INDEX IF NOT EXISTS idx_msg_status_message_timestamp ON msg_message_status(message_id, timestamp);
 
 CREATE INDEX IF NOT EXISTS idx_msg_pinned_conv ON msg_pinned(conversation_id);
+-- Message-history hydration, the single-message pin probe and unpin all filter
+-- msg_pinned by message_id alone. UNIQUE(conversation_id, message_id) cannot
+-- serve that predicate (conversation_id is not bound), so without this index
+-- every message page scanned the whole pin table.
+CREATE INDEX IF NOT EXISTS idx_msg_pinned_message ON msg_pinned(message_id);
 
 CREATE INDEX IF NOT EXISTS idx_msg_attachments_message ON msg_attachments(message_id);
 
 CREATE INDEX IF NOT EXISTS idx_msg_edit_history_message ON msg_edit_history(message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_edit_history_editor ON msg_edit_history(editor_id);
+-- Edit-history reads fetch the newest versions of one message with a LIMIT
+-- and the edit path asks for MAX(version_number) per edit. The single-column
+-- message index finds the rows but cannot provide version order, so the
+-- planner sorts the message's whole history into a temporary B-tree before
+-- the LIMIT can apply (and scans it for MAX). The composite index serves the
+-- equality filter and the version order in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_msg_edit_history_message_version
+    ON msg_edit_history(message_id, version_number);
 
 CREATE INDEX IF NOT EXISTS idx_msg_dm_lookup_users ON msg_dm_lookup(user1_id, user2_id);
 
@@ -327,6 +361,8 @@ CREATE INDEX IF NOT EXISTS idx_bookmark_user_created
     ON user_bookmarks(user_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_user_conv_created
     ON user_bookmarks(user_id, conversation_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_reminder_user_due
+    ON user_reminders(user_id, due_at, id);
 CREATE INDEX IF NOT EXISTS idx_profile_user ON user_profiles(user_id);
 """
 

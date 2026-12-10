@@ -17,12 +17,17 @@ from src.api.routes.users.helpers import require_user_token
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.schemas.search import (
     MessageSearchPageResponse,
+    SavedSearchCreateRequest,
     UserSearchPageResponse,
     UserSearchResultResponse,
     ServerSearchPageResponse,
 )
 from src.api.schemas.common import ErrorResponse
 from src.core.search.exceptions import SearchError, SearchBackendError
+from src.core.search.services.saved_searches import (
+    SavedSearchLimitError,
+    SavedSearchesService,
+)
 from src.core.security.hardening import HardeningViolation, parse_id
 
 
@@ -588,6 +593,113 @@ async def get_search_suggestions(
     except Exception as e:
         logger.error(f"Search suggestions failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal search error")
+
+
+# --- Saved searches ------------------------------------------------------
+#
+# Per-user saved message searches. Every handler is scoped to the
+# authenticated human account: listing only ever returns the caller's rows,
+# and deleting somebody else's id answers the same 404 as a missing one.
+
+
+def _saved_searches_service() -> SavedSearchesService:
+    db = api.get_db()
+    if not db:
+        raise HTTPException(status_code=500, detail="Database not available")
+    return SavedSearchesService(db)
+
+
+def _saved_search_bad_request(message: str) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={"error": {"code": 400, "message": message}},
+    )
+
+
+@router.get(
+    "/saved-searches",
+    summary="List your saved searches",
+    responses={
+        401: {"model": ErrorResponse, "description": "Not authenticated"},
+        403: {"model": ErrorResponse, "description": "User token required"},
+    },
+)
+async def list_saved_searches(
+    current_user: TokenInfo = Depends(get_current_user),
+):
+    """List the authenticated user's saved message searches, newest first."""
+    require_user_token(current_user)
+    try:
+        rows = _saved_searches_service().get_all_searches(current_user.user_id)
+    except Exception as e:
+        logger.error(f"List saved searches failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal search error")
+    return {
+        "saved_searches": stringify_snowflake_ids(rows),
+        "max": SavedSearchesService.MAX_SAVED_SEARCHES_PER_USER,
+    }
+
+
+@router.post(
+    "/saved-searches",
+    summary="Save a search",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid search"},
+        401: {"model": ErrorResponse, "description": "Not authenticated"},
+    },
+)
+async def create_saved_search(
+    body: SavedSearchCreateRequest,
+    current_user: TokenInfo = Depends(get_current_user),
+):
+    """Save the current query and scope; a repeated name refreshes that entry."""
+    require_user_token(current_user)
+    try:
+        row = _saved_searches_service().create_search(
+            user_id=current_user.user_id,
+            name=body.name,
+            query=body.query,
+            scope=body.scope,
+        )
+    except SavedSearchLimitError as e:
+        raise _saved_search_bad_request(str(e))
+    except ValueError as e:
+        raise _saved_search_bad_request(str(e))
+    except Exception as e:
+        logger.error(f"Save search failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal search error")
+    return {"success": True, "saved_search": stringify_snowflake_ids(row)}
+
+
+@router.delete(
+    "/saved-searches/{search_id}",
+    summary="Delete one of your saved searches",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid id"},
+        401: {"model": ErrorResponse, "description": "Not authenticated"},
+        404: {"model": ErrorResponse, "description": "Saved search not found"},
+    },
+)
+async def delete_saved_search(
+    search_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+):
+    """Delete a saved search owned by the caller; other owners get 404."""
+    require_user_token(current_user)
+    try:
+        sid = _parse_search_id(search_id, "search_id")
+        removed = _saved_searches_service().delete_search(sid, current_user.user_id)
+    except ValueError:
+        raise _saved_search_bad_request("Invalid request")
+    except Exception as e:
+        logger.error(f"Delete saved search failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal search error")
+    if not removed:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": 404, "message": "Saved search not found"}},
+        )
+    return {"success": True}
 
 
 @router.get(

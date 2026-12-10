@@ -30,6 +30,14 @@ from src.core.events.types import EventType
 SUBJECT = 7
 
 
+@pytest.fixture(autouse=True)
+def _clean_presence_audience_cache():
+    """The cache and its counters are process-wide; start and end empty."""
+    clear_presence_audience_cache()
+    yield
+    clear_presence_audience_cache()
+
+
 class _Relationships:
     """Relationship source with per-call counters and per-user audiences."""
 

@@ -93,6 +93,7 @@ def row_to_rule(row) -> Rule:
         updated_at=row["updated_at"],
         created_by=row["created_by"],
         check_all=bool(row["check_all"]),
+        config_json=(row["config"] if isinstance(row["config"], str) else None),
     )
 
 

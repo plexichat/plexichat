@@ -815,6 +815,10 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         "admin_user.delete",
         "admin_user.toggle_status",
         "force_password_change",
+        # Self-service rotation of an admin credential (it also evicts every
+        # admin session). A stolen admin session must not be able to rotate
+        # the password without the row being forced into the DB audit table.
+        "password_change",
         # Role/privilege changes.
         "role.create",
         "role.update",

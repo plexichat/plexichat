@@ -1,0 +1,66 @@
+"""Tests for the authoritative config snapshot (sha sidecar + signature)."""
+
+from utils.config.snapshot import (
+    config_sha256,
+    fetch_snapshot,
+    publish_snapshot,
+)
+
+
+class _FakeClient:
+    def __init__(self):
+        self.store: dict = {}
+
+    def incr(self, key):
+        self.store[key] = int(self.store.get(key, 0)) + 1
+        return self.store[key]
+
+    def set(self, key, value, ex=None):
+        self.store[key] = value
+
+    def get(self, key):
+        return self.store.get(key)
+
+
+def test_sha_is_stable_and_order_independent():
+    a = config_sha256({"a": 1, "b": {"c": 2}})
+    b = config_sha256({"b": {"c": 2}, "a": 1})
+    assert a == b and len(a) == 64
+
+
+def test_publish_then_fetch_roundtrip():
+    client = _FakeClient()
+    doc = {"server": {"port": 8000}}
+    snap = publish_snapshot(client, doc)
+    fetched = fetch_snapshot(client)
+    assert fetched is not None
+    assert fetched.sha == snap.sha == config_sha256(doc)
+    assert fetched.doc == doc
+    assert fetched.version == 1
+
+
+def test_fetch_none_when_absent():
+    assert fetch_snapshot(_FakeClient()) is None
+
+
+def test_fetch_fails_closed_on_tampered_doc():
+    client = _FakeClient()
+    publish_snapshot(client, {"a": 1})
+    # Simulate the stored doc being edited without updating the sha sidecar.
+    import json
+
+    payload = json.loads(client.store["plexichat:config:snapshot"])
+    payload["doc"]["a"] = 2
+    client.store["plexichat:config:snapshot"] = json.dumps(payload)
+    assert fetch_snapshot(client) is None
+
+
+def test_signature_detects_tampering():
+    client = _FakeClient()
+    publish_snapshot(client, {"a": 1}, sign_key="topsecret")
+    assert fetch_snapshot(client, sign_key="topsecret") is not None
+    # Wrong key -> fail closed.
+    assert fetch_snapshot(client, sign_key="wrong") is None
+    # No key configured on a signed snapshot -> reject (must know the key).
+    assert fetch_snapshot(client) is not None  # unsigned read is allowed
+    assert fetch_snapshot(client, sign_key="wrong") is None

@@ -46,15 +46,43 @@ _INVALIDATE_DELETE_BATCH = 500
 # oversized command on the shared broker. Normal pages still pay one
 # round trip; only large fan-outs are split.
 _MGET_BATCH = 500
-# ``invalidate_pattern`` issues ``KEYS <pattern>`` against the shared Valkey,
-# which is O(keyspace).  Every in-tree caller passes a namespaced prefix
-# (``token_verify:*``, ``api_version*``, ``*messages_api:*``, ...); a bare
-# ``*``, an empty string, or a namespace-free pattern would scan the whole
-# database and block the event loop.  Refuse such patterns before doing any
-# work.  A "namespace" here means at least one literal character that is not
-# a glob wildcard or a separator, so underscore-prefixed namespaces such as
-# ``api_version*`` remain valid.
+# ``invalidate_pattern`` resolves its pattern with a SCAN of the shared
+# Valkey keyspace, which is O(keyspace).  Every in-tree caller passes a
+# namespaced prefix (``token_verify:*``, ``api_version*``,
+# ``*messages_api:*``, ...); a bare ``*``, an empty string, or a
+# namespace-free pattern would scan the whole database and block the event
+# loop.  Refuse such patterns before doing any work.  A "namespace" here means
+# at least one literal character that is not a glob wildcard or a separator,
+# so underscore-prefixed namespaces such as ``api_version*`` remain valid.
 _MIN_INVALIDATE_PATTERN_LEN = 3
+
+# Valkey glob syntax: ``*``, ``?`` and ``[...]`` are wildcards and ``\``
+# escapes the next character. A pattern carrying none of them can only match
+# itself, so invalidation can DEL that one key instead of walking the whole
+# shared keyspace to find it.
+_VALKEY_GLOB_CHARS = frozenset("*?[\\")
+
+# Every cache key is sanitized on write: printable text, at most this many
+# characters (see ``valkey_client.base._sanitize_key``). An exact pattern that
+# is longer, or that carries control characters, does not round-trip through
+# that sanitization, so it must keep the scan-based path: the later DEL would
+# truncate it and could remove a *different* key sharing the first 512 chars.
+_MAX_CACHE_KEY_LEN = 512
+
+
+def _is_exact_key_pattern(pattern: str) -> bool:
+    """True when ``pattern`` names at most one key (no glob syntax).
+
+    Exact patterns are extremely common (per-user, per-server, per-session
+    keys). Resolving them with SCAN walks the entire keyspace on every
+    invalidation -- O(global keyspace) broker round trips per call on every
+    worker -- and SCAN's weak consistency can miss a key a sibling worker
+    wrote after the cursor passed its slot. A direct DEL is O(1) server-side
+    and always sees the key's current state.
+    """
+    if any(c in _VALKEY_GLOB_CHARS for c in pattern):
+        return False
+    return pattern.isprintable() and len(pattern) <= _MAX_CACHE_KEY_LEN
 
 
 class UnsafeCachePatternError(ValueError):
@@ -89,11 +117,14 @@ def cache_get(key: str) -> Optional[Any]:
             # higher-level helper. The shared tier is written by any peer, so
             # nothing from it may reach reconstruct_object or local state
             # until it passes the bounded, fail-closed decoder.
-            raw = client.get(key) if hasattr(client, "get") else None
-            if raw is not None:
+            if hasattr(client, "get"):
                 # Raw text/bytes from GET: parse once under the byte ceiling.
-                had_value = True
-                bounded = decode_cached_value(raw)
+                # A None here is a definitive miss: get_json reads through
+                # get() on the real client, so calling it afterwards would
+                # issue a second identical GET for every miss.
+                raw = client.get(key)
+                had_value = raw is not None
+                bounded = decode_cached_value(raw) if had_value else None
             else:
                 # get_json already decoded the canonical object: only check
                 # its shape, never json.loads a decoded string value again.
@@ -331,7 +362,12 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
     bump_generation_and_clear_flights(pattern)
 
     try:
-        keys = client.keys(pattern)
+        if _is_exact_key_pattern(pattern):
+            # At most one key can match: DEL it directly instead of scanning
+            # the whole shared keyspace to find it (see _is_exact_key_pattern).
+            keys = [pattern]
+        else:
+            keys = client.keys(pattern)
         count = 0
         if keys:
             for start in range(0, len(keys), _INVALIDATE_DELETE_BATCH):

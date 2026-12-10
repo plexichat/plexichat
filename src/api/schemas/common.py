@@ -104,6 +104,13 @@ def validated_json_response(model: BaseModel, status_code: int = 200) -> Respons
 
 T = TypeVar("T")
 
+# Canonical decimal text of the largest snowflake, and its width. Used by the
+# SnowflakeID fast path below to range-check digit text without an int round
+# trip: equal-length decimal strings compare numerically in lexicographic
+# order, so 19 digits are in range iff they are <= this text.
+_SNOWFLAKE_MAX_TEXT = str(SNOWFLAKE_MAX)
+_SNOWFLAKE_MAX_DIGITS = len(_SNOWFLAKE_MAX_TEXT)
+
 
 class SnowflakeID(str):
     """Snowflake ID represented as string for JSON serialization.
@@ -140,6 +147,24 @@ class SnowflakeID(str):
             _check_snowflake_upper_bound(v)
             return cls(str(v))
         if isinstance(v, str):
+            # Fast path: the dominant wire form is already canonical decimal
+            # text (a JSON id field, a cache-reconstructed row). It needs no
+            # normalisation, so a C-speed digit/length check returns it
+            # directly instead of paying the generic path's strip + ASCII
+            # regex + int() -> str() round trip on every id field of every
+            # response model. The accepted grammar is exactly ``bounded_int``'s:
+            # ASCII digits only, no sign/whitespace/leading zero (except "0"),
+            # and 0..SNOWFLAKE_MAX. Anything else falls through unchanged.
+            digits = len(v)
+            if (
+                digits
+                and digits <= _SNOWFLAKE_MAX_DIGITS
+                and v.isascii()
+                and v.isdigit()
+                and (v[0] != "0" or digits == 1)
+                and (digits < _SNOWFLAKE_MAX_DIGITS or v <= _SNOWFLAKE_MAX_TEXT)
+            ):
+                return cls(v)
             numeric = _parse_snowflake_string(v)
             return cls(str(numeric))
         raise ValueError(f"Invalid snowflake ID type: {type(v)}")

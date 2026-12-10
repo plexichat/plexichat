@@ -533,6 +533,15 @@ class ServerManager(
         """Delete a channel."""
         return self.channel_handler.delete_channel(user_id, channel_id)
 
+    def get_channel_topic_history(
+        self,
+        user_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        limit: int = 20,
+    ) -> List[Any]:
+        """Return recent topic changes for a channel the caller can view."""
+        return self.channel_handler.get_topic_history(user_id, channel_id, limit)
+
     def move_channel(
         self, user_id: SnowflakeID, channel_id: SnowflakeID, position: int
     ) -> Channel:

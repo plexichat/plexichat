@@ -4,24 +4,27 @@ This document describes the migration directory layout, schema policy, and file 
 
 ## Overview
 
-The migration directory is intentionally minimal during the current development phase. The initial schema migration creates the full canonical schema, so fresh installations are deterministic.
+The directory holds the ordered migration set `000` through `033`. Migration `000` creates the full canonical schema, so fresh installations are deterministic; the numbered migrations after it upgrade databases that already exist. The sequence currently ends at `033_saved_search_scope.py`:
 
 | Version | File | Purpose |
 |---------|------|---------|
 | `000` | `000_initial_schema.py` | Create the complete canonical schema from module schema definitions. |
 | `001` | `001_selftest_noop.py` | No-op migration for self-tests that exercise apply and rollback behavior. |
+| `002`–`029` | `NNN_*.py` | Ordered schema upgrades (columns, tables and indexes). See `docs/migration-reference.md` for the per-version index. |
+| `030` | `030_edit_history_version_index.py` | Composite index for message edit-history reads and versioning. |
+| `031` | `031_custom_status_bridge.py` | No-op bridge that keeps the sequence contiguous after the custom-status series was pruned; the column lives in `032`. |
+| `032` | `032_custom_status_emoji.py` | Add `pres_custom_status.emoji`. |
+| `033` | `033_saved_search_scope.py` | Add `saved_searches.scope`. |
 
-The migration runner discovers only `000` and `001` in this directory. See `plexichat/src/core/migrations/manager.py:93` and `plexichat/src/core/migrations/validator.py:193`.
+The migration runner discovers every `NNN_*.py` file in this directory except `__init__.py`, sorted by numeric version. See `get_migration_files()` in `plexichat/src/core/migrations/validator.py`.
 
 ## Schema policy
 
-Add schema changes to the module schema definitions that `000_initial_schema.py` imports. Do not add a numbered production migration for each schema adjustment yet.
+Module schema definitions are authoritative for fresh installations: `000_initial_schema.py` imports each module's `create_tables` function and runs them in dependency order.
 
-This keeps the initial schema as the authoritative source of truth for new SQLite and PostgreSQL installations. The module schema definitions include artifact feature settings, authentication hardening columns and indexes, server public visibility, and OAuth token usage timestamps.
+`CREATE TABLE IF NOT EXISTS` does not add columns to a table that already exists, so a schema change that must reach already-deployed databases is also shipped as a numbered migration (for example `032_custom_status_emoji.py` and `033_saved_search_scope.py`). Add the column or index to the module schema file for new databases, and add the guarded `ALTER TABLE ... ADD COLUMN` or `CREATE INDEX IF NOT EXISTS` migration for existing ones.
 
-When the project needs to support upgrades for already-deployed databases, introduce a reviewed, ordered migration strategy instead of restoring deleted files ad hoc.
-
-The authoritative schema creator is `plexichat/src/core/migrations/migrations/000_initial_schema.py:59`. It calls each module's `create_tables` function in dependency order.
+The authoritative schema creator is `plexichat/src/core/migrations/migrations/000_initial_schema.py`; its `up()` calls each module's `create_tables` function in dependency order.
 
 ## Naming and format
 
@@ -32,7 +35,7 @@ Each migration file must export:
 *   `up(db)` — apply the migration.
 *   `down(db)` — roll back the migration.
 
-For irreversible migrations, you may omit `down()`, but you must declare `MIGRATION_METADATA` in the module docstring with `"irreversible": true`. The validator accepts a missing `down()` only in that case. See `plexichat/src/core/migrations/validator.py:280`.
+For irreversible migrations, you may omit `down()`, but you must declare `MIGRATION_METADATA` in the module docstring with `"irreversible": true`. The validator accepts a missing `down()` only in that case. See `validate_migration_file()` in `plexichat/src/core/migrations/validator.py`.
 
 Example for an irreversible migration:
 
@@ -50,25 +53,27 @@ def up(db):
 
 Do not add a fake or destructive no-op `down()` function to satisfy validation.
 
-The runner screens migration SQL before execution and blocks dangerous patterns such as `DROP DATABASE`, `DROP SCHEMA`, and `TRUNCATE migrations_history`. See `plexichat/src/core/migrations/runner.py:62`.
+The runner screens migration SQL before execution and blocks dangerous patterns such as `DROP DATABASE`, `DROP SCHEMA`, and `TRUNCATE migrations_history`. See `MigrationRunner._screen_migration_sql()` in `plexichat/src/core/migrations/runner.py`.
 
 ## Retired versions and stale cache
 
-Versions `002`, `003`, and `004` were consolidated into migration `000` and their source files were deleted. See `RETIRED_MIGRATIONS` in `plexichat/src/core/migrations/validator.py:20`. History rows for those versions remain valid on upgraded databases, and integrity checks treat them as retired rather than missing. See `plexichat/src/core/migrations/manager.py:496`.
+`RETIRED_MIGRATIONS` in `plexichat/src/core/migrations/validator.py` lists `002`, `003` and `004`. Those versions were once consolidated into migration `000` and their source files deleted, so upgraded databases can carry history rows for versions whose files are absent. Integrity checks treat such rows as retired rather than missing.
 
-Compiled artifacts for retired versions can linger in `migrations/__pycache__/`, for example `002_artifact_feature_settings.cpython-313.pyc`. The loader reads only explicit `.py` paths, so these files never execute, but you should remove them to avoid confusion:
+In the committed tree the files are present again (`002_artifact_rev.py`, `003_srv_members_is_temporary.py`, `004_id_identity_defaults.py`) and apply like any other migration; the retired set only keeps older history rows valid.
+
+Compiled artifacts for retired versions can linger in `migrations/__pycache__/`, for example a `002_*.pyc` left over from a deleted module. The loader reads only explicit `.py` paths, so these files never execute, but you should remove them to avoid confusion:
 
 ```bash
 rm -rf src/core/migrations/migrations/__pycache__
 ```
 
-The loader warns about stale artifacts at startup. See `plexichat/src/core/migrations/validator.py:50`.
+The loader warns about stale artifacts at startup via `warn_stale_pycache()` in `plexichat/src/core/migrations/validator.py`.
 
 The `create_migration` helper accounts for retired versions when it computes the next version number, so a new migration never reuses `002` through `004`.
 
 ## Rollback for the initial schema
 
-Rolling back `000` is destructive: it drops all application tables listed in `ROLLBACK_TABLE_ALLOWLIST` at `plexichat/src/core/migrations/migrations/000_initial_schema.py:129`. Migration tracking tables are never dropped.
+Rolling back `000` is destructive: it drops all application tables listed in `ROLLBACK_TABLE_ALLOWLIST` in `plexichat/src/core/migrations/migrations/000_initial_schema.py`. Migration tracking tables are never dropped.
 
 You must set the environment variable `MIGRATIONS_ALLOW_DESTRUCTIVE_ROLLBACK=1` before `down()` runs. Otherwise the rollback is refused. The drop order handles foreign key dependencies on SQLite, and uses `CASCADE` on PostgreSQL.
 

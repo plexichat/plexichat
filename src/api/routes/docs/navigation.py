@@ -10,6 +10,16 @@ from .config import DocsConfig, NavItem
 from .dynamic import get_app_config
 
 
+def _escape_text(value: object) -> str:
+    """Escape a value interpolated into HTML text content."""
+    return html_module.escape("" if value is None else str(value), quote=False)
+
+
+def _escape_attr(value: object) -> str:
+    """Escape a value interpolated into a quoted HTML attribute."""
+    return html_module.escape("" if value is None else str(value), quote=True)
+
+
 # Static documentation navigation data. Neither table depends on the
 # request, the DocsConfig, or any runtime state: rebuilding a few dozen
 # identical NavItem objects and link tuples on every docs request was
@@ -148,7 +158,7 @@ def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
     html = ['<nav class="sidebar" aria-label="Documentation">']
     html.append('<div class="sidebar-header">')
     html.append(
-        f'<a href="{conf.path}" class="brand-mark">'
+        f'<a href="{_escape_attr(conf.path)}" class="brand-mark">'
         '<svg class="brand-logo" viewBox="0 0 128 128" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle;margin-right:6px">'
         '<path d="M64 16 L104 34 V64 C104 94 82 110 64 116 C46 110 24 94 24 64 V34 Z" fill="#6366f1" opacity="0.12"/>'
         '<path d="M32 40 C48 20, 80 20, 96 40" stroke="#6366f1" stroke-width="4.5" fill="none"/>'
@@ -160,8 +170,8 @@ def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
         '<span class="brand-text">Plexichat</span></a>'
     )
     html.append('<span class="sidebar-caption">Documentation</span>')
-    html.append(f"<h3>{conf.title}</h3>")
-    html.append(f'<p class="sidebar-description">{conf.description}</p>')
+    html.append(f"<h3>{_escape_text(conf.title)}</h3>")
+    html.append(f'<p class="sidebar-description">{_escape_text(conf.description)}</p>')
     html.append("</div>")
 
     for category, items in _SIDEBAR_CATEGORIES.items():
@@ -176,7 +186,8 @@ def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
             # screen-reader users which section is the current page.
             aria_current = ' aria-current="page"' if is_active else ""
             html.append(
-                f'<li><a href="{conf.path}{item.path}" class="{active}"{aria_current}>{item.label}</a></li>'
+                f'<li><a href="{_escape_attr(conf.path + item.path)}" class="{active}"'
+                f"{aria_current}>{item.label}</a></li>"
             )
         html.append("</ul>")
 
@@ -218,7 +229,7 @@ def build_surface_nav_html(
                 continue
             active_class = "active" if active else ""
             html.append(
-                f'<a href="{href}" class="surface-link {active_class}">{label}</a>'
+                f'<a href="{_escape_attr(href)}" class="surface-link {active_class}">{label}</a>'
             )
         html.append("</div>")
         return "\n".join(html)
@@ -229,7 +240,7 @@ def build_surface_nav_html(
                 continue
             active_class = "active" if active else ""
             html.append(
-                f'<a href="{href}" class="surface-link {active_class}">{label}</a>'
+                f'<a href="{_escape_attr(href)}" class="surface-link {active_class}">{label}</a>'
             )
         html.append("</nav>")
         return "\n".join(html)
@@ -268,7 +279,7 @@ def build_shell_header_html(
         '<header class="shell-header">'
         '<div class="shell-header-inner">'
         '<div class="shell-brand-block">'
-        f'<a href="{conf.path}" class="brand-mark">'
+        f'<a href="{_escape_attr(conf.path)}" class="brand-mark">'
         '<svg class="brand-logo" viewBox="0 0 128 128" width="28" height="28" fill="none" xmlns="http://www.w3.org/2000/svg">'
         '<path d="M64 16 L104 34 V64 C104 94 82 110 64 116 C46 110 24 94 24 64 V34 Z" fill="#6366f1" opacity="0.12"/>'
         '<path d="M32 40 C48 20, 80 20, 96 40" stroke="#6366f1" stroke-width="4.5" fill="none"/>'
@@ -280,8 +291,8 @@ def build_shell_header_html(
         '<span class="brand-text">Plexichat</span>'
         "</a>"
         f'<span class="surface-badge">{surface_label}</span>'
-        f'<h1 class="shell-title">{page_title}</h1>'
-        f'<p class="shell-summary">{page_summary}</p>'
+        f'<h1 class="shell-title">{_escape_text(page_title)}</h1>'
+        f'<p class="shell-summary">{_escape_text(page_summary)}</p>'
         "</div>"
         f"{build_surface_nav_html(conf, current_surface, in_sidebar=False)}"
         "</div>"
@@ -294,7 +305,7 @@ def build_footer_html(conf: DocsConfig) -> str:
     parts = []
     if conf.features.show_version:
         app_config = get_app_config()
-        parts.append(f"<span>API Version: {app_config['version']}</span>")
+        parts.append(f"<span>API Version: {_escape_text(app_config['version'])}</span>")
     if conf.features.show_last_updated:
         import datetime
 

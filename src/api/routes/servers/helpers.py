@@ -36,10 +36,56 @@ def _server_to_response(server) -> ServerResponse:
     )
 
 
-def _channel_to_response(channel) -> ChannelResponse:
+def _effective_channel_mute(override, now_ms=None):
+    """Resolve a stored channel override to (muted, muted_until_ms).
+
+    An expired timed mute is not effective; an indefinite mute
+    (``muted_until`` null) stays muted until explicitly unmuted.
+    """
+    if override is None:
+        return False, None
+    level = getattr(override, "level", None)
+    level_value = getattr(level, "value", level)
+    if str(level_value) not in ("muted", "nothing"):
+        return False, None
+    muted_until = getattr(override, "muted_until", None)
+    if now_ms is None:
+        import time
+
+        now_ms = int(time.time() * 1000)
+    try:
+        muted_until_int = int(muted_until) if muted_until is not None else None
+    except (TypeError, ValueError):
+        return False, None
+    if muted_until_int is not None and muted_until_int <= now_ms:
+        return False, None
+    return True, muted_until_int
+
+
+def _channel_to_response(
+    channel, notification_override=None, now_ms=None
+) -> ChannelResponse:
     channel_type = getattr(channel, "channel_type", None)
     if channel_type is not None and hasattr(channel_type, "value"):
         channel_type = channel_type.value
+
+    # Fall back to attributes a builder may have stamped on the channel
+    # itself, then to the explicit override passed by the list route.
+    if notification_override is None and (
+        getattr(channel, "notification_muted", None) is not None
+        or getattr(channel, "notification_muted_until", None) is not None
+    ):
+        notification_muted = bool(getattr(channel, "notification_muted", False))
+        notification_muted_until = getattr(channel, "notification_muted_until", None)
+        if notification_muted_until is not None:
+            try:
+                notification_muted_until = int(notification_muted_until)
+            except (TypeError, ValueError):
+                notification_muted_until = None
+    else:
+        notification_muted, notification_muted_until = _effective_channel_mute(
+            notification_override, now_ms=now_ms
+        )
 
     return ChannelResponse(
         id=SnowflakeID(channel.id),
@@ -55,6 +101,8 @@ def _channel_to_response(channel) -> ChannelResponse:
         slowmode_seconds=getattr(channel, "slowmode_seconds", 0),
         read_receipts_enabled=getattr(channel, "read_receipts_enabled", True),
         created_at=channel.created_at,
+        notification_muted=notification_muted,
+        notification_muted_until=notification_muted_until,
         recipient_id=None,
         recipient=None,
     )

@@ -57,8 +57,10 @@ class TestUserSearchBasic:
 
         results = search.search_users(user.id, unique_id)
 
-        if results:
-            assert isinstance(results[0], UserSearchResult)
+        # The fixture indexed exactly one user under the unique token: an empty
+        # result set would make the type check below vacuous.
+        assert len(results) == 1, results
+        assert isinstance(results[0], UserSearchResult)
 
 
 @pytest.mark.search

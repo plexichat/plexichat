@@ -26,13 +26,15 @@ class _DB:
         self.conn.isolation_level = None
         self.conn.executescript(
             """
-            CREATE TABLE auth_users (id INTEGER PRIMARY KEY, account_locked INTEGER DEFAULT 0, locked_until INTEGER, failed_login_attempts INTEGER DEFAULT 0);
+            CREATE TABLE auth_users (id INTEGER PRIMARY KEY, username TEXT, account_locked INTEGER DEFAULT 0, locked_until INTEGER, failed_login_attempts INTEGER DEFAULT 0);
             CREATE TABLE auth_bots (id INTEGER PRIMARY KEY, owner_id INTEGER, disabled INTEGER DEFAULT 0, token_hash TEXT);
             CREATE TABLE app_applications (id INTEGER PRIMARY KEY, owner_id INTEGER, bot_id INTEGER);
             CREATE TABLE app_oauth_tokens (id INTEGER PRIMARY KEY, application_id INTEGER, user_id INTEGER, revoked INTEGER DEFAULT 0, access_token_hash TEXT);
             CREATE TABLE app_oauth_codes (id INTEGER PRIMARY KEY, application_id INTEGER, user_id INTEGER, used INTEGER DEFAULT 0, code_hash TEXT);
             CREATE TABLE auth_email_tokens (id INTEGER PRIMARY KEY, user_id INTEGER, token_type TEXT, used INTEGER DEFAULT 0);
             CREATE TABLE auth_sessions (id INTEGER PRIMARY KEY, user_id INTEGER, revoked INTEGER DEFAULT 0);
+            CREATE TABLE admin_sessions (id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL, token TEXT, created_at INTEGER, expires_at INTEGER);
+            CREATE TABLE admin_users (id INTEGER PRIMARY KEY, username TEXT, password_hash TEXT, role TEXT);
             """
         )
         self.conn.executemany("INSERT INTO auth_users (id) VALUES (?)", [(1,), (2,)])

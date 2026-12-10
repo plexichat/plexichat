@@ -68,4 +68,7 @@ def test_expiry_cleanup_builds_one_generator_for_batch(db, monkeypatch):
         f"SELECT status FROM dsar_requests WHERE id IN ({placeholders})",
         tuple(ids),
     )
+    # Non-vacuity guard: without an exact count, all(...) would pass on
+    # zero rows if the SELECT above returned nothing.
+    assert len(rows) == n, f"expected {n} expired rows, got {len(rows)}"
     assert all(row["status"] == "expired" for row in rows)

@@ -307,6 +307,32 @@ async def admin_change_password(request: Request, body: AdminChangePasswordReque
     success, message = admin.change_password(
         admin_id, body.current_password, body.new_password
     )
+    # A password rotation is a privileged credential mutation (it also revokes
+    # every admin session), so it must leave a queryable operator-trail row --
+    # for the refusal as well as the success, or a stolen admin session could
+    # probe/rotate the credential with nothing in the audit log. Route it
+    # through the shared privileged sink; the sink binds the actor to the
+    # authenticated request identity, and ``password_change`` is in
+    # PRIVILEGE_MUTATING_ACTIONS so the row reaches the DB audit table even
+    # under file-only audit configuration.
+    try:
+        from src.core.admin.permissions import log_admin_action
+        from src.utils.net import get_client_ip
+
+        log_admin_action(
+            api.get_db(),
+            admin_id,
+            "password_change",
+            "admin_user",
+            admin_id,
+            None,
+            get_client_ip(request) or "unknown",
+            status="success" if success else "failed",
+        )
+    except Exception:
+        # Never turn a completed rotation (or its uniform 400) into a 500; the
+        # sink already logs its own write failures.
+        logger.warning("Failed to record admin password-change audit", exc_info=True)
     if not success:
         raise HTTPException(
             status_code=400, detail={"error": {"code": 400, "message": message}}

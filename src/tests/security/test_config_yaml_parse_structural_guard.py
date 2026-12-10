@@ -62,9 +62,17 @@ ROOT = Path(__file__).resolve().parents[3]
 CORE_PATH = "src/utils/common_utils/utils/config/core.py"
 ALLOWLISTS_PATH = "src/utils/common_utils/utils/config/__init__.py"
 ADMIN_HOSTS_PATH = "src/api/routes/admin/utils.py"
+NODE_OVERLAY_PATH = "src/server/config_loader.py"
 
-# The only three production sites allowed to parse YAML, all bounded.
-EXPECTED_READ_SITES = (CORE_PATH, ALLOWLISTS_PATH, ADMIN_HOSTS_PATH)
+# The production sites allowed to parse YAML, all bounded. config_loader reads
+# the per-node overlay through config.safe_load_bounded, the same capped reader
+# the core sites use.
+EXPECTED_READ_SITES = (
+    CORE_PATH,
+    ALLOWLISTS_PATH,
+    ADMIN_HOSTS_PATH,
+    NODE_OVERLAY_PATH,
+)
 
 # Expected literal safety caps introduced by 9dcf23f8.
 EXPECTED_CAPS = {

@@ -893,8 +893,16 @@ def _analyze_source(source, path, scopes=None):
     return findings, stats
 
 
+@lru_cache(maxsize=1)
 def _scan_tree():
-    """Analyse all of src/core and src/api; return (findings, stats)."""
+    """Analyse all of src/core and src/api; return (findings, stats).
+
+    Four real-tree invariants below each need the same sweep of the same
+    working tree, and the tree cannot change under a test run: caching turns
+    four full reads and parses into one (measured 106s -> 32s of call time for
+    the module at ``-n 0`` on a loaded box). Callers treat the result as
+    read-only; do not mutate the returned findings or stats.
+    """
     scopes = catalog_scopes()
     findings = []
     total = Stats()

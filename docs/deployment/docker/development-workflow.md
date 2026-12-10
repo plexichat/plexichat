@@ -21,7 +21,7 @@ docker compose logs -f backend
 
 ## Code changes
 
-The default `docker compose up` stack runs published images from the registry. It mounts only `config/docker-config.yaml` and `docker/runtime/client-config.js`. It does not bind-mount `./src` or the client source, so code changes require a rebuild.
+The default `docker compose up` stack runs published images from the registry. It bind-mounts only the `./config` directory (at `/app/config`, which holds `docker-config.yaml`) and `docker/runtime/client-config.js`. It does not bind-mount `./src` or the client source, so code changes require a rebuild.
 
 ### Edit backend code
 
@@ -174,9 +174,9 @@ cat backup.sql | docker compose exec -T db psql -U plexichat plexichat
 For file and media restores, use the Restic CLI in the backup container:
 
 ```bash
-docker exec backup /scripts/backup.sh list
-docker exec backup /scripts/backup.sh restore-db
-docker exec backup /scripts/backup.sh restore <snapshot>
+docker compose exec backup /scripts/backup.sh list
+docker compose exec backup /scripts/backup.sh restore-db
+docker compose exec backup /scripts/backup.sh restore <snapshot>
 ```
 
 ## Debug
@@ -418,7 +418,7 @@ docker compose exec db pg_isready -U plexichat -d plexichat
 docker compose exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli ping | grep PONG'
 docker compose exec rustfs sh -c 'curl -f http://127.0.0.1:9000/health && curl -f http://127.0.0.1:9001/rustfs/console/health'
 docker compose exec clamav sh -c 'echo PING | nc -w 2 localhost 3310 | grep PONG'
-docker exec backup /scripts/healthcheck.sh
+docker compose exec backup /scripts/healthcheck.sh
 ```
 
 ## Next steps

@@ -22,6 +22,7 @@ from .models import (
     Server,
     Channel,
     ChannelCategory,
+    ChannelTopicHistoryEntry,
     Role,
     Member,
     ChannelOverride,
@@ -96,6 +97,7 @@ from .channels import (
     get_channels_by_conversations,
     get_channels,
     update_channel,
+    get_channel_topic_history,
     delete_channel,
     move_channel,
 )
@@ -209,6 +211,7 @@ __all__ = [
     "update_channel",
     "delete_channel",
     "move_channel",
+    "get_channel_topic_history",
     # Role operations
     "create_role",
     "get_role",
@@ -290,6 +293,7 @@ __all__ = [
     "Server",
     "Channel",
     "ChannelCategory",
+    "ChannelTopicHistoryEntry",
     "Role",
     "Member",
     "ChannelOverride",
@@ -474,6 +478,11 @@ def get_server(server_id: int, user_id: int) -> Optional[Server]:
 def get_servers(user_id: int, limit: int = 100) -> List[Server]:
     """Get all servers a user is a member of."""
     return _get_manager().get_servers(user_id, limit)
+
+
+def get_server_ids(user_id: int, limit: int = 100) -> List[int]:
+    """Get only the ids of the servers a user is a member of."""
+    return _get_manager().get_server_ids(user_id, limit)
 
 
 def server_exists(server_id: int) -> bool:

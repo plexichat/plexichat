@@ -102,6 +102,11 @@ class ValkeyClientBase:
         # resets so no thread can resurrect a dead handle (fail closed).
         self._handle_lock = threading.RLock()
         self._broken = False
+        # Reconnect backoff state: armed when a reconnect fails (see
+        # ``_arm_reconnect_cooldown``) and cleared once a replacement client
+        # connects. Held on the client so each instance backs off on its own.
+        self._reconnect_attempts = 0
+        self._reconnect_not_before = 0.0
         # GLIDE handles belong to the process that created them. Keep
         # the owner pid so a pre-fork singleton is never reused by a
         # child process (its sockets/pool would be shared).
@@ -212,6 +217,26 @@ class ValkeyClientBase:
 
         return kwargs
 
+    @staticmethod
+    def _close_quietly(handle: Any) -> None:
+        """Best-effort close of a GLIDE handle that never became usable."""
+        if handle is None:
+            return
+        try:
+            handle.close()
+        except Exception as close_error:
+            logger.debug(f"Valkey handle close failed: {close_error}")
+
+    @staticmethod
+    async def _aclose_quietly(handle: Any) -> None:
+        """Async counterpart of :meth:`_close_quietly`."""
+        if handle is None:
+            return
+        try:
+            await handle.close()
+        except Exception as close_error:
+            logger.debug(f"Valkey async handle close failed: {close_error}")
+
     def _record_connection_failure(self, exc: Exception) -> None:
         """Record a connection failure as a system alert."""
         try:
@@ -302,19 +327,26 @@ class ValkeyClientBase:
                 "Install with: pip install valkey-glide-sync"
             )
 
+        created = None
         try:
             glide_config = glide_sync.GlideClientConfiguration(
                 **self._config_kwargs(glide_sync)
             )
-            self._client = glide_sync.GlideClient.create(glide_config)
+            created = glide_sync.GlideClient.create(glide_config)
+            self._client = created
 
-            self._client.ping()
+            created.ping()
             self._broken = False
             self._connected = True
             logger.info(f"Connected to Valkey at {self.host}:{self.port}")
             return True
 
         except Exception as e:
+            # The handle was created for this attempt and never became usable.
+            # Close it instead of only dropping the reference: a failed
+            # failover/reconnect otherwise leaks its socket pool, and the
+            # reconnect path may run this many times.
+            self._close_quietly(created)
             logger.error(f"Failed to connect to Valkey: {e}")
             self._client = None
             self._connected = False
@@ -343,17 +375,22 @@ class ValkeyClientBase:
                 "Install with: pip install valkey-glide"
             )
 
+        created = None
         try:
             glide_config = glide.GlideClientConfiguration(**self._config_kwargs(glide))
-            self._aclient = await glide.GlideClient.create(glide_config)
+            created = await glide.GlideClient.create(glide_config)
+            self._aclient = created
 
-            await self._aclient.ping()
+            await created.ping()
             self._broken = False
             self._aconnected = True
             logger.info(f"Connected to Valkey (async) at {self.host}:{self.port}")
             return True
 
         except Exception as e:
+            # See connect(): a handle that failed its handshake must be
+            # closed, not merely forgotten, or every failed attempt leaks.
+            await self._aclose_quietly(created)
             logger.error(f"Failed to connect to Valkey (async): {e}")
             self._aclient = None
             self._aconnected = False

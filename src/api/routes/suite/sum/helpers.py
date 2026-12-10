@@ -82,8 +82,14 @@ def _error(exc: Exception) -> HTTPException:
             status_code=404, detail={"error": {"code": 404, "message": "Not found"}}
         )
     if isinstance(exc, SumPermissionError):
+        # The body below already says 404: a foreign workbook must be
+        # indistinguishable from a missing one. Answering HTTP 403 for an
+        # existing-but-unreadable id while a missing id is 404 turned the
+        # status line into a cross-tenant existence oracle (the same defect
+        # fixed for PlexiStash by-id routes). Capability refusals raise their
+        # own HTTPException(403) before this mapper, so they are unaffected.
         return HTTPException(
-            status_code=403, detail={"error": {"code": 404, "message": "Not found"}}
+            status_code=404, detail={"error": {"code": 404, "message": "Not found"}}
         )
     if isinstance(exc, SumConflictError):
         return HTTPException(

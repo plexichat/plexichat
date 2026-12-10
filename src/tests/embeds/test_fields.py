@@ -396,6 +396,7 @@ class TestFieldInlineLayout:
             ],
         )
 
+        assert len(embed.fields) == 6
         assert all(f.inline for f in embed.fields)
 
     def test_no_inline_fields(self, db, auth_manager):
@@ -421,4 +422,5 @@ class TestFieldInlineLayout:
             ],
         )
 
+        assert len(embed.fields) == 3
         assert all(not f.inline for f in embed.fields)

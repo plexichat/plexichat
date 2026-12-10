@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -307,7 +308,21 @@ class DSARManager:
         # ``cancelled`` while the export stayed on disk forever —
         # users have a GDPR right to deletion and an undeleted file
         # is an active compliance breach.
-        self._scrub_export_files(request)
+        #
+        # ``storage_path`` is untrusted (table shared with other workers) and
+        # the scrub's legacy absolute-path fallback removes the stored path
+        # verbatim. Apply the same confinement + request-id binding the
+        # download and expiry paths apply BEFORE deleting anything: a cancel
+        # must never become an arbitrary host-file delete or remove another
+        # subject's export.
+        if self._download_export_path_is_safe(request):
+            self._scrub_export_files(request)
+        else:
+            logger.warning(
+                f"DSAR: refusing to scrub export for cancelled request "
+                f"{request_id}: storage_path escapes the export root or is "
+                f"not bound to this request id"
+            )
 
         self._db.execute(
             "UPDATE dsar_requests SET status = 'cancelled' WHERE id = ?",
@@ -441,7 +456,21 @@ class DSARManager:
             # Expired DSAR exports accumulate forever on disk and
             # are a compliance time-bomb. We must scrub the file
             # atomically with the status flip.
-            self._scrub_export_files(request)
+            #
+            # ``storage_path`` is untrusted (shared table) and the scrub's
+            # legacy absolute-path fallback removes the stored path
+            # verbatim, so apply the same confinement + id-binding rule the
+            # download itself uses BEFORE deleting anything: an expired row
+            # must never turn a download request into deletion of an
+            # arbitrary host file or of another subject's export.
+            if self._download_export_path_is_safe(request):
+                self._scrub_export_files(request)
+            else:
+                logger.warning(
+                    f"DSAR: refusing to scrub expired export for request "
+                    f"{request_id}: storage_path escapes the export root or "
+                    f"is not bound to this request id"
+                )
             self._db.execute(
                 "UPDATE dsar_requests SET status = 'expired' WHERE id = ?",
                 (request_id,),
@@ -589,10 +618,15 @@ class DSARManager:
         user_id = request["user_id"]
         export_format = request.get("format", "json")
 
+        # The claim carries a lease token (same columns as the expiry sweep):
+        # the harvester reclaims a dead worker's row after a bounded lease,
+        # and the completion writes below only resolve THIS claim.
+        claim_now = int(time.time())
+        claim_token = f"{claim_now}-{uuid.uuid4().hex}"
         cursor = self._db.execute(
-            "UPDATE dsar_requests SET status = 'generating' "
-            "WHERE id = ? AND status = 'approved'",
-            (request_id,),
+            "UPDATE dsar_requests SET status = 'generating', claimed_at = ?, "
+            "claim_token = ? WHERE id = ? AND status = 'approved'",
+            (claim_now, claim_token, request_id),
         )
         if getattr(cursor, "rowcount", 0) == 0:
             raise ValueError(
@@ -645,6 +679,10 @@ class DSARManager:
                 )
 
             generator = ExportFormatGenerator(db=self._db)
+            # Scope the artifact to THIS claim: a sibling that re-claims the
+            # row after our lease lapses must never share our object path
+            # (and our lost-claim cleanup must never delete its artifact).
+            generator._dsar_claim_tag = claim_token
 
             retention_days = effective_config.get("harvester", {}).get(
                 "retention_days", 7
@@ -663,8 +701,9 @@ class DSARManager:
                 )
 
             # SECURITY (M3): conditional completion update. If the user
-            # cancelled while generation ran (rowcount == 0) delete the
-            # artifact instead of resurrecting a revoked export.
+            # cancelled while generation ran -- or this worker's lease
+            # lapsed and a sibling re-claimed the row -- rowcount is 0;
+            # delete the artifact instead of resurrecting a revoked export.
             cursor = self._db.execute(
                 """
                 UPDATE dsar_requests
@@ -676,6 +715,7 @@ class DSARManager:
                     checksum = ?,
                     file_size_bytes = ?
                 WHERE id = ? AND status = 'generating'
+                  AND claim_token = ?
                 """,
                 (
                     int(time.time()),
@@ -685,12 +725,13 @@ class DSARManager:
                     checksum,
                     file_size,
                     request_id,
+                    claim_token,
                 ),
             )
             if getattr(cursor, "rowcount", 0) == 0:
                 logger.warning(
-                    f"DSAR: request {request_id} cancelled during manual "
-                    f"generation; deleting generated artifact"
+                    f"DSAR: request {request_id} cancelled or re-claimed during "
+                    f"manual generation; deleting generated artifact"
                 )
                 generator.delete(storage_path)
                 audit_log = self._get_audit_log()
@@ -737,8 +778,9 @@ class DSARManager:
                 UPDATE dsar_requests
                 SET status = 'failed', error_message = ?
                 WHERE id = ? AND status = 'generating'
+                  AND claim_token = ?
                 """,
-                (str(e), request_id),
+                (str(e), request_id, claim_token),
             )
             # SECURITY: a failed manual generation materialised no artifact,
             # but it is still a privileged action over a user's personal data

@@ -18,6 +18,7 @@ from .hsm import (
     supports_hsm_crypto,
 )
 from .hsm_envelope import parse_hsm_envelope
+from .kms import get_kms_key as _get_kms_key, kms_enabled as _kms_enabled
 from .machine_key import get_machine_key_path
 from .models import HardwareStatus, SourcePolicy
 from .tpm import (
@@ -81,6 +82,19 @@ class HardwareVault:
                 self._source = "env"
                 logger.info("Using environment-provided KEK from %s", self._kek_env_var)
                 return self._master_key
+
+        # KMS-sourced KEK (Vault/AWS/GCP/Azure via the secret layer). Only used
+        # when a hardware root is not required, since KMS is not hardware-bound.
+        if _kms_enabled() and not require_hw:
+            try:
+                kms_key = _get_kms_key()
+                if kms_key:
+                    self._master_key = kms_key
+                    self._source = "kms"
+                    logger.info("Using KMS-sourced encryption key")
+                    return self._master_key
+            except Exception as exc:
+                logger.error("KMS key retrieval failed: %s", exc)
 
         if self._hsm_available:
             try:
@@ -279,7 +293,7 @@ class HardwareVault:
     def is_using_secure_source(self) -> bool:
         if not self._master_key:
             self.get_kek()
-        return self._source in ("env", "hsm", "tpm")
+        return self._source in ("env", "hsm", "tpm", "kms")
 
     def is_using_hardware_source(self) -> bool:
         if not self._master_key:

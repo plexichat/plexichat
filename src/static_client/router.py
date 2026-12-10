@@ -4,7 +4,8 @@ Static client HTTP serving.
 Implements a Starlette-compatible ASGI middleware that:
 
 * Serves files from the on-disk install directory with ETag / 304 / Range
-  support.
+  support, preferring the build-time ``<file>.gz`` twin when the client
+  accepts gzip.
 * Applies per-content-type Cache-Control headers (hashed assets, HTML, other).
 * Adds the configured security headers (CSP, X-Frame-Options, ...).
 * Performs SPA-style fallback: configurable prefix -> html file, plus
@@ -247,6 +248,45 @@ def _scope_header(scope: Scope, name: bytes) -> Optional[str]:
                 return v.decode("latin-1", errors="replace")
             return str(v)
     return None
+
+
+def _accepts_gzip(scope: Scope) -> bool:
+    """Whether the request accepts a gzip-encoded representation.
+
+    A token the client explicitly refused (``gzip;q=0``) must not be served
+    compressed, so the q-value is honoured rather than mere presence of the
+    substring. Duplicate ``Accept-Encoding`` headers are combined per RFC 9110;
+    an unusable q-value fails open to the token being accepted, matching how
+    browsers and proxies treat it.
+    """
+    values = [
+        v
+        for k, v in scope.get("headers") or []
+        if isinstance(k, (bytes, bytearray)) and k.lower() == b"accept-encoding"
+    ]
+    if not values:
+        return False
+    combined = ", ".join(
+        v.decode("latin-1", errors="replace") if isinstance(v, bytes) else str(v)
+        for v in values
+    )
+    best = 0.0
+    for part in combined.split(","):
+        coding, _, params = part.partition(";")
+        if coding.strip().lower() != "gzip":
+            continue
+        quality = 1.0
+        for param in params.split(";"):
+            name, _, value = param.partition("=")
+            if name.strip().lower() != "q":
+                continue
+            try:
+                quality = float(value.strip())
+            except ValueError:
+                quality = 1.0
+        # A coding listed twice is acceptable if any listing accepts it.
+        best = max(best, quality)
+    return best > 0
 
 
 def _is_internal_scope(scope: Scope) -> bool:
@@ -594,14 +634,24 @@ class StaticClientMiddleware:
         await self._send_file(send, resolved, method == "HEAD", scope, outcome)
 
     def _resolve(self, root: Path, path: str) -> Optional[_ResolvedFile]:
+        try:
+            root = root.resolve()
+        except (OSError, RuntimeError):
+            return None
+
         rel = path.lstrip("/")
-        if rel == "":
-            candidate = root / "index.html"
-        else:
-            candidate = (root / rel).resolve()
+        # Resolve EVERY candidate before the confinement check. ``resolve``
+        # follows symlinks, so this is what makes the check below meaningful;
+        # skipping it for the implicit ``index.html`` (``/``) used to serve a
+        # symlink that pointed outside the install root.
+        try:
+            candidate = (root / (rel or "index.html")).resolve()
+        except (OSError, RuntimeError, ValueError):
+            # Symlink loop, unreadable component or embedded NUL byte.
+            return None
 
         try:
-            candidate.relative_to(root.resolve())
+            candidate.relative_to(root)
         except ValueError:
             return None
 
@@ -619,17 +669,24 @@ class StaticClientMiddleware:
             if stat.S_ISREG(candidate_stat.st_mode):
                 return self._classify(candidate)
             if stat.S_ISDIR(candidate_stat.st_mode):
-                index = candidate / "index.html"
+                # The directory itself is confined, but ``index.html`` is a
+                # separate path that may be a symlink out of the root. Resolve
+                # and confine it exactly like a request candidate.
+                try:
+                    index = (candidate / "index.html").resolve()
+                    index.relative_to(root)
+                except (OSError, RuntimeError, ValueError):
+                    return None
                 if index.is_file():
                     return self._classify(index)
                 return None
 
         for matcher, html_file in self._spa_matchers:
             if matcher.match(path):
-                html_path = (root / html_file).resolve()
                 try:
-                    html_path.relative_to(root.resolve())
-                except ValueError:
+                    html_path = (root / html_file).resolve()
+                    html_path.relative_to(root)
+                except (OSError, RuntimeError, ValueError):
                     continue
                 if html_path.is_file():
                     return _ResolvedFile(
@@ -830,7 +887,7 @@ class StaticClientMiddleware:
         rate_limit_outcome: Optional[_RateLimitOutcome] = None,
     ) -> None:
         try:
-            stat = resolved.file_path.stat()
+            file_stat = resolved.file_path.stat()
         except OSError:
             await self._send_not_found(send)
             return
@@ -839,27 +896,68 @@ class StaticClientMiddleware:
         # ``stat()`` here was a wasted syscall on every request (including
         # 304 revalidations) and could observe a different snapshot if the
         # file was rewritten between the two calls.
-        etag = f'"{(stat.st_mtime_ns):x}-{(stat.st_size):x}"'
+        if_none_match = self._header(scope, b"if-none-match")
+        if_range = self._header(scope, b"if-range")
+        range_header = self._header(scope, b"range")
+
+        # Precompressed twin: the client build writes ``<file>.gz`` beside
+        # every compressible asset at level 9, paying the CPU once instead of
+        # on every request. Serving it is both cheaper and smaller than the
+        # level-6 stream the compression middleware would produce. It is only
+        # eligible for a full-body response: a Range is defined against the
+        # identity representation the client computed its offsets from, and a
+        # twin older than its source must never shadow the current bytes.
+        encoded_path: Optional[Path] = None
+        encoded_stat = None
+        if range_header is None and _accepts_gzip(scope):
+            twin = resolved.file_path.with_name(resolved.file_path.name + ".gz")
+            try:
+                twin_stat = twin.stat()
+            except OSError:
+                twin_stat = None
+            if (
+                twin_stat is not None
+                and stat.S_ISREG(twin_stat.st_mode)
+                and twin_stat.st_size > 0
+                and twin_stat.st_mtime_ns >= file_stat.st_mtime_ns
+            ):
+                encoded_path = twin
+                encoded_stat = twin_stat
+
+        # The ETag identifies the representation actually served: a gzip
+        # response carries its own tag so a cache holding the identity bytes
+        # can never be answered with a 304 for the compressed one (or the
+        # reverse) even though both are selected by the same URL.
+        representation_stat = encoded_stat if encoded_stat is not None else file_stat
+        etag = (
+            f'"{(representation_stat.st_mtime_ns):x}-'
+            f"{(representation_stat.st_size):x}"
+            f'{"-gz" if encoded_path is not None else ""}"'
+        )
         etag_bytes = etag.encode()
 
-        if_none_match = self._header(scope, b"if-none-match")
         if if_none_match and self._etag_matches(if_none_match, etag):
+            not_modified_headers: List[Tuple[bytes, bytes]] = [
+                (b"etag", etag_bytes),
+                (b"cache-control", resolved.cache_control.encode()),
+                # A 304 must repeat Vary when the 200 would have sent it, or a
+                # shared cache may reuse the stored variant for the wrong
+                # Accept-Encoding.
+                (b"vary", b"Accept-Encoding"),
+            ]
+            if encoded_path is not None:
+                not_modified_headers.append((b"content-encoding", b"gzip"))
             await send(
                 {
                     "type": "http.response.start",
                     "status": 304,
-                    "headers": [
-                        (b"etag", etag_bytes),
-                        (b"cache-control", resolved.cache_control.encode()),
-                    ],
+                    "headers": not_modified_headers,
                 }
             )
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
-        if_range = self._header(scope, b"if-range")
-        range_header = self._header(scope, b"range")
-        size = stat.st_size
+        size = representation_stat.st_size
         start = 0
         end = size - 1
         is_partial = False
@@ -882,9 +980,14 @@ class StaticClientMiddleware:
         )
         headers = self._build_headers(resolved, content_length, scope, rl_headers)
         headers.append((b"etag", etag_bytes))
-        last_modified = formatdate(timeval=stat.st_mtime, usegmt=True).encode()
+        last_modified = formatdate(
+            timeval=representation_stat.st_mtime, usegmt=True
+        ).encode()
         headers.append((b"last-modified", last_modified))
-        headers.append((b"accept-ranges", b"bytes"))
+        if encoded_path is not None:
+            headers.append((b"content-encoding", b"gzip"))
+        else:
+            headers.append((b"accept-ranges", b"bytes"))
 
         if is_partial:
             headers.append((b"content-range", f"bytes {start}-{end}/{size}".encode()))
@@ -898,8 +1001,9 @@ class StaticClientMiddleware:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
+        body_path = encoded_path if encoded_path is not None else resolved.file_path
         try:
-            with open(resolved.file_path, "rb") as fp:
+            with open(body_path, "rb") as fp:
                 if start > 0:
                     fp.seek(start)
                 remaining = content_length
@@ -916,7 +1020,7 @@ class StaticClientMiddleware:
                         }
                     )
         except OSError as exc:
-            logger.warning(f"static_client: read error {resolved.file_path}: {exc}")
+            logger.warning(f"static_client: read error {body_path}: {exc}")
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     @staticmethod

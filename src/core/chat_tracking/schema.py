@@ -108,6 +108,39 @@ CREATE TABLE IF NOT EXISTS user_recent_chats (
 -- Recent chats indexes
 CREATE INDEX IF NOT EXISTS idx_recent_chats_user ON user_recent_chats(user_id);
 CREATE INDEX IF NOT EXISTS idx_recent_chats_user_conv ON user_recent_chats(user_id, conversation_id);
+
+-- Per-user ordered channel shortcuts ("bookmark a channel"). Kept in
+-- lockstep with migration 026 and src/core/chat_tracking/channel_bookmarks.py:
+-- UNIQUE(user_id, channel_id) makes re-adding idempotent, and position is
+-- the stored display order.
+CREATE TABLE IF NOT EXISTS user_channel_bookmarks (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(user_id, channel_id)
+);
+
+-- Channel shortcuts indexes
+CREATE INDEX IF NOT EXISTS idx_channel_bookmarks_user_position
+    ON user_channel_bookmarks(user_id, position, id);
+
+-- Per-user saved snippets ("quick replies"). Kept in lockstep with
+-- the user_snippets migration and src/core/chat_tracking/snippets.py:
+-- content is private composer text, so every read is scoped by user_id.
+CREATE TABLE IF NOT EXISTS user_snippets (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- Snippet library indexes
+CREATE INDEX IF NOT EXISTS idx_user_snippets_user_name
+    ON user_snippets(user_id, name, id);
 """
 
 

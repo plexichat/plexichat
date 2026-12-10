@@ -60,6 +60,30 @@ class MessageSearchMixin(SearchManagerBase):
         super().clear_cache()
         clear_result_caches(self)
 
+    def _revalidate_cached_results(
+        self, user_id: int, results: List[MessageSearchResult]
+    ) -> List[MessageSearchResult]:
+        """Re-run the live visibility gate on a warm result page.
+
+        The memo key carries the subject and the resolved readable set, but a
+        per-channel permission revocation (a channel override, a role change,
+        or a membership removal whose participant-row cleanup lagged) can
+        leave that set unchanged while ``messages.read`` is withdrawn. The
+        documented contract is that permissions are checked live before a
+        cached answer is served, so cached rows go through the same
+        per-result gate as a cold page; rows it drops are never written back
+        into the memo.
+
+        Hosts that do not compose the access-control mixin keep the previous
+        behaviour: ``_verify_results_visible`` is then an unimplemented stub
+        that does not return a list, and there is no ACL to re-check.
+        """
+        verifier = getattr(self, "_verify_results_visible", None)
+        if not callable(verifier):
+            return results
+        verified = verifier(user_id, list(results))
+        return verified if isinstance(verified, list) else results
+
     def search_messages(
         self,
         user_id: int,
@@ -119,7 +143,15 @@ class MessageSearchMixin(SearchManagerBase):
         )
         cached = cache.get(cache_key)
         if cached is not CACHE_MISS:
-            return cached
+            # The key captures the readable-conversation set, not every ACL
+            # input: re-check the rows against the live gate before serving.
+            verified = self._revalidate_cached_results(user_id, cached)
+            if len(verified) == len(cached):
+                return cached
+            # The warm value no longer satisfies the live ACL: evict it so it
+            # cannot be served (or stay warm) for the rest of the TTL.
+            cache.delete(cache_key)
+            return verified
 
         search_text = parsed.search_text if parsed.search_terms else query
 
@@ -225,7 +257,16 @@ class MessageSearchMixin(SearchManagerBase):
         )
         cached = cache.get(cache_key)
         if cached is not CACHE_MISS:
-            return cached
+            # Same live re-check as the offset path: a permission revocation
+            # that leaves the readable set unchanged must not be served from
+            # the warm page.
+            verified = self._revalidate_cached_results(user_id, cached.results)
+            if len(verified) == len(cached.results):
+                return cached
+            cache.delete(cache_key)
+            return MessageSearchResultPage(
+                results=verified, next_cursor=cached.next_cursor
+            )
 
         search_text = parsed.search_text if parsed.search_terms else query
 

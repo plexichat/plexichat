@@ -257,8 +257,10 @@ def test_credentials_do_not_share_cached_responses(monkeypatch):
     a_again = _call(get_all_settings, current_user=first)
     b_again = _call(get_all_settings, current_user=second)
 
-    assert _field(a, "settings") == {"owner": "A"}
-    assert _field(b, "settings") == {"owner": "B"}
+    # ``daily_digest`` is part of the settings payload every account carries;
+    # the exact match keeps the assertion strict while allowing for it.
+    assert _field(a, "settings") == {"owner": "A", "daily_digest": "false"}
+    assert _field(b, "settings") == {"owner": "B", "daily_digest": "false"}
     assert _jsonable(a_again) == _jsonable(a)
     assert _jsonable(b_again) == _jsonable(b)
 
@@ -274,7 +276,7 @@ def test_invalidation_clears_l1_and_l1_lifetime_is_bounded(monkeypatch, slow_val
     tok = _token(OWNER_ID)
 
     old = _call(get_all_settings, current_user=tok)
-    assert _field(old, "settings") == {"v": "old"}
+    assert _field(old, "settings") == {"v": "old", "daily_digest": "false"}
 
     key = generate_cache_key("user_settings_all_api", current_user=tok)
     expiry, _ = _mem_cache[key]
@@ -282,7 +284,7 @@ def test_invalidation_clears_l1_and_l1_lifetime_is_bounded(monkeypatch, slow_val
 
     invalidate_cached(key)  # what a settings write does
     new = _call(get_all_settings, current_user=tok)
-    assert _field(new, "settings") == {"v": "new"}
+    assert _field(new, "settings") == {"v": "new", "daily_digest": "false"}
 
 
 def test_other_cached_routes_keep_valkey_first(slow_valkey):

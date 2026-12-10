@@ -22,7 +22,7 @@ db = Database()
 reports.setup(db)
 ```
 
-`__init__.py:107` sets the singleton. Call `reports.create_tables(db)` to create tables, which delegates to `schema.py:124` and creates three tables: `reports`, `message_reports`, and `user_reports`. Configuration values are read under the `reports` key via `utils.config` (`__init__.py:143`).
+`setup()` (`__init__.py:290`) stores the database and messaging module and marks the module initialized. Call `reports.create_tables(db)` to create tables, which delegates to `schema.py:238` and creates three tables: `reports`, `message_reports`, and `user_reports`. Configuration values are read under the `reports` key via `utils.config` (`__init__.py:326`).
 
 ## Report a message
 
@@ -41,7 +41,7 @@ report = reports.report_message(
 )
 ```
 
-Full signature (`__init__.py:152`):
+Full signature (`__init__.py:335`):
 
 ```python
 reports.report_message(
@@ -54,7 +54,7 @@ reports.report_message(
 )
 ```
 
-If a messaging module is configured and the message has attachments with checksums, `report_message` also inserts rows into `media_hash_reports` for file-level moderation (`__init__.py:195`).
+If a messaging module is configured and the message has attachments with checksums, `report_message` also inserts rows into `media_hash_reports` for file-level moderation (`__init__.py:421`).
 
 To avoid duplicate moderation queue entries, check for an existing pending report first:
 
@@ -78,7 +78,7 @@ report = reports.report_user(
 )
 ```
 
-Full signature (`__init__.py:455`):
+Full signature (`__init__.py:726`):
 
 ```python
 reports.report_user(
@@ -89,7 +89,7 @@ reports.report_user(
 )
 ```
 
-Evidence IDs are stored as a comma-separated string (`__init__.py:483`) and parsed back on read (`__init__.py:623`).
+Evidence IDs are stored as a comma-separated string (`__init__.py:762`) and parsed back on read (`__init__.py:926`).
 
 Check idempotency the same way as for messages:
 
@@ -137,19 +137,19 @@ reports.review_user_report(
 )
 ```
 
-Action mapping (`__init__.py:367`):
+Action mapping (`__init__.py:667`):
 
 * `action` → `actioned`
 * `dismiss` → `dismissed`
 * Any other value → `reviewed`
 
-The review updates `status`, `reviewed_at`, `reviewed_by`, `admin_notes`, and `action_taken`. The method returns `True` if a row was affected (`__init__.py:382`).
+The review updates `status`, `reviewed_at`, `reviewed_by`, `admin_notes`, and `action_taken`. The method returns `True` if a row was affected (`__init__.py:682`).
 
 ## Data models
 
 ### MessageReport
 
-Defined in `__init__.py:52`:
+Defined in `__init__.py:53`:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -165,11 +165,11 @@ Defined in `__init__.py:52`:
 
 ### UserReport
 
-Defined in `__init__.py:79` with the same review and assignment fields, plus `evidence_message_ids: list[int] | None`.
+Defined in `__init__.py:80` with the same review and assignment fields, plus `evidence_message_ids: list[int] | None`.
 
 ### Status values
 
-Defined in `__init__.py:29`:
+Defined in `__init__.py:30`:
 
 | Status | Description |
 |--------|-------------|
@@ -180,17 +180,17 @@ Defined in `__init__.py:29`:
 
 ### Categories
 
-Defined in `__init__.py:38`:
+Defined in `__init__.py:39`:
 
-`HARASSMENT`, `SPAM`, `INAPPROPRIATE`, `ILLEGAL`, `HATE_SPEECH`, `THREATS`, `IMPERSONATION`, `OTHER`. Pass lower-case strings such as `"harassment"` to `report_message` and `report_user`; the schema defaults to `"other"` (`schema.py:69`).
+`HARASSMENT`, `SPAM`, `INAPPROPRIATE`, `ILLEGAL`, `HATE_SPEECH`, `THREATS`, `IMPERSONATION`, `OTHER`. Pass lower-case strings such as `"harassment"` to `report_message` and `report_user`; the schema defaults to `"other"` (`schema.py:101`, `:177`).
 
 ## Database schema
 
 Defined in `schema.py:15`:
 
-* `reports` — Unified table for the enhanced reports feature (`schema.py:17`). Includes a partial unique index on `(reporter_id, report_type, target_id)` for active statuses to prevent concurrent duplicates (`schema.py:55`).
-* `message_reports` — Per-message reports (`schema.py:61`).
-* `user_reports` — Per-user reports (`schema.py:94`).
+* `reports` — Unified table for the enhanced reports feature (`schema.py:17`). Includes a partial unique index on `(reporter_id, report_type, target_id)` for active statuses to prevent concurrent duplicates (`schema.py:87`).
+* `message_reports` — Per-message reports (`schema.py:93`).
+* `user_reports` — Per-user reports (`schema.py:172`).
 
 Indexes exist on `status`, `reporter_id`, `reported_user_id`, `priority`, and `assigned_to` for admin queue queries.
 

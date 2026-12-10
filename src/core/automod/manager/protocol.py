@@ -18,13 +18,28 @@ class AutoModProtocol:
     def _get_timestamp(self) -> int:
         return cast(AutoModProtocol, super())._get_timestamp()
 
+    def _refresh_config_if_stale(self) -> None:
+        """Hook: reload the global config when the shared source changed.
+
+        ``AutoModManager`` overrides this with a value-keyed check so a change
+        committed by a sibling worker (which cannot call this process's
+        ``reload_config``) is observed on the next evaluation. Lightweight
+        managers assembled from the mixins alone keep the no-op.
+        """
+        return None
+
     def _generate_id(self) -> int:
         return cast(AutoModProtocol, super())._generate_id()
 
     def _get_server_rules(
-        self, server_id: SnowflakeID, enabled_only: bool = False
+        self,
+        server_id: SnowflakeID,
+        enabled_only: bool = False,
+        rule_scope: str = "all",
     ) -> List[Rule]:
-        return cast(AutoModProtocol, super())._get_server_rules(server_id, enabled_only)
+        return cast(AutoModProtocol, super())._get_server_rules(
+            server_id, enabled_only, rule_scope
+        )
 
     def _get_user_role_ids(
         self, server_id: SnowflakeID, user_id: SnowflakeID

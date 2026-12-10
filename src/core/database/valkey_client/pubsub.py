@@ -158,6 +158,46 @@ class PubSubMixin(ValkeyClientBase):
             )
         return accepted
 
+    def inherit_subscriptions_from(self, previous: Any) -> int:
+        """Carry tracked channels over from a retired client.
+
+        A process-wide singleton reset (broker error) or a fork re-init builds
+        a NEW client object; the registry -- the documented source of truth for
+        restoring subscriptions -- lives on the old one. Without this handoff
+        the fresh client has nothing to re-apply, so a worker that subscribed
+        once at startup stays deaf to cross-worker events after the broker
+        returns. Channels are only recorded here: the retired handle stays
+        recorded as their owner so the next ``connect``/``subscribe``
+        re-applies the whole set to a live handle (and retries if the restore
+        failed). Returns the number of channels newly carried.
+        """
+        self._ensure_subscription_state()
+        source = getattr(previous, "_subscriptions", None)
+        if not source:
+            return 0
+        source_lock = getattr(previous, "_subscription_lock", None)
+        if source_lock is None:
+            channels = list(source.keys())
+            previous_owner = getattr(previous, "_subscription_client", None)
+        else:
+            with source_lock:
+                channels = list(source.keys())
+                previous_owner = getattr(previous, "_subscription_client", None)
+        added = 0
+        with self._subscription_lock:
+            for channel in channels:
+                if len(self._subscriptions) >= self._MAX_SUBSCRIPTIONS:
+                    break
+                if channel not in self._subscriptions:
+                    self._subscriptions[channel] = None
+                    added += 1
+            # The tracked channels were last applied to the retired handle,
+            # never to this one. Keeping that owner (rather than clearing it)
+            # makes the next subscribe() retry the restore if connect() could
+            # not re-establish them.
+            self._subscription_client = previous_owner
+        return added
+
     def _refresh_if_client_changed(self, client: Any) -> None:
         """Re-apply tracked channels if the client handle was replaced.
 
@@ -322,19 +362,26 @@ class PubSubMixin(ValkeyClientBase):
             accepted = self._plan_subscribe_locked(full_channels)
             if not accepted:
                 return self._pubsub_handle
+            # Reserve the accepted channels under the same lock that planned
+            # them. Planning and recording in two separate critical sections
+            # let concurrent subscribe() calls both observe the same free
+            # capacity (exceeding the documented hard bound) or both send the
+            # same channel to the broker. The reservation is rolled back if
+            # the broker refuses the call.
+            for c in accepted:
+                self._subscriptions[c] = None
 
         try:
             client.subscribe(set(accepted))
         except Exception as e:
+            with self._subscription_lock:
+                for c in accepted:
+                    self._subscriptions.pop(c, None)
             logger.error(f"GLIDE SUBSCRIBE failed: {e}")
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SUBSCRIBE failed: {e}")
 
-        # Only record channels the client actually accepted, so a failed call
-        # never leaves the registry out of sync with the real subscription.
         with self._subscription_lock:
-            for c in accepted:
-                self._subscriptions[c] = None
             self._subscription_client = client
             self._listening = True
         logger.debug(f"GLIDE SUBSCRIBE: {accepted}")
@@ -354,17 +401,23 @@ class PubSubMixin(ValkeyClientBase):
             accepted = self._plan_subscribe_locked(full_channels)
             if not accepted:
                 return self._pubsub_handle
+            # Reserve under the planning lock (see subscribe): otherwise two
+            # awaitable callers can both pass the cap check or both send the
+            # same channel while the first broker round trip is suspended.
+            for c in accepted:
+                self._subscriptions[c] = None
 
         try:
             await aclient.subscribe(set(accepted))
         except Exception as e:
+            with self._subscription_lock:
+                for c in accepted:
+                    self._subscriptions.pop(c, None)
             logger.error(f"GLIDE SUBSCRIBE (async) failed: {e}")
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SUBSCRIBE failed: {e}")
 
         with self._subscription_lock:
-            for c in accepted:
-                self._subscriptions[c] = None
             self._subscription_client = aclient
             self._listening = True
         logger.debug(f"GLIDE SUBSCRIBE (async): {accepted}")

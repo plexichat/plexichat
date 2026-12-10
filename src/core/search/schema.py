@@ -122,11 +122,14 @@ CREATE TABLE IF NOT EXISTS search_history (
 );
 
 -- Saved searches table
+-- ``scope`` records the message-search scope the query was saved under
+-- (channel, server or global) so re-running it restores the same mode.
 CREATE TABLE IF NOT EXISTS saved_searches (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL,
     name TEXT NOT NULL,
     query TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'global',
     created_at INTEGER NOT NULL,
     FOREIGN KEY (user_id) REFERENCES auth_users(id) ON DELETE CASCADE
 );

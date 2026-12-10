@@ -31,11 +31,34 @@ REPLAY_SCOPE_KEY = "__gateway_authz_scope"
 
 #: Bounded lease (milliseconds converted from seconds) for a connection's
 #: entry in the cross-worker Valkey registry. A live socket refreshes this
-#: lease on every gateway HEARTBEAT. A worker that dies without publishing
-#: an offline/disconnect event stops refreshing it, so sibling workers prune
+#: lease on a gateway HEARTBEAT once the deadline is due (past its
+#: half-life; see ``_valkey_refresh_connection_lease``). A worker that dies
+#: without publishing an offline/disconnect event stops refreshing it, so
+#: sibling workers prune
 #: its ghost member after this window instead of treating it as live for the
 #: whole 24h safety TTL (which also keeps getting pushed out by new adds).
 CONNECTION_LEASE_TTL_S = 120
+
+#: Hash tag shared by every connection-coordination key (info hashes, the
+#: live-socket gauge and the per-user registry). Redis Cluster refuses a
+#: multi-key command or Lua script unless every key hashes to the same slot,
+#: and this family is used that way in two places: the atomic teardown script
+#: (info hash + counter + registry member in one EVAL) and the owner-scan
+#: script (many info hashes in one EVAL). ``{conn}`` pins the whole family to
+#: one slot. This does not lose horizontal scale: the gauge is already a
+#: single hot key on every connect/disconnect, and the number of gateway
+#: connections is bounded by the total-connection ceiling.
+CONNECTION_KEY_TAG = "{conn}"
+
+#: Shared gauge of live gateway sockets, incremented on registration and
+#: decremented by the atomic unregister script. It carried NO TTL, so the
+#: increment of every worker that crashed (or whose registry member was
+#: pruned as a ghost) leaked forever: the counter only ever drifted upward
+#: for the lifetime of the broker. Give it the same 24h safety TTL as the
+#: per-user registry SET below, refreshed on every registration, so a
+#: crashed fleet's leaked increments self-heal instead of accumulating.
+TOTAL_CONNECTIONS_COUNTER_KEY = f"{CONNECTION_KEY_TAG}:stats:total_connections"
+TOTAL_CONNECTIONS_STATS_TTL_S = 86400
 
 #: Upper bound on how many global connection members one count check may
 #: inspect and prune. Keeps orphan cleanup O(bounded) per call.
@@ -71,8 +94,19 @@ _CONNECTION_REGISTRY_SCAN_PAGES = (
 #: the counter decremented while the member survived. One Lua script is atomic
 #: (all keys or none), so a script error can never expose a half-released
 #: connection. KEYS are prefixed by ``eval_lua`` like every other Valkey
-#: command, so the same key shapes are used here as on the read paths.
-_UNREGISTER_CONNECTION_LUA = """
+#: command, so the same key shapes are used here as on the read paths. Every
+#: key in the family carries the ``{conn}`` hash tag (CONNECTION_KEY_TAG), so
+#: Redis Cluster accepts this three-key script: a script may only touch keys
+#: that hash to the slot it runs on.
+#:
+#: The counter's safety TTL is re-armed HERE as well. Registration refreshes it
+#: (TOTAL_CONNECTIONS_STATS_TTL_S), but the teardown used to issue a bare DECR:
+#: on a counter that had already expired -- the safety TTL itself, an eviction
+#: under the documented ``allkeys-lru`` policy, or a broker restart -- DECR
+#: re-creates the key with NO expiry, which is precisely the permanent-key leak
+#: the TTL exists to prevent (and it leaves the live-socket gauge negative).
+_UNREGISTER_CONNECTION_LUA = (
+    """
 -- Owner-token guard: the info hash's ``worker`` field is the lease token and
 -- changes when a cross-worker RESUME hands the socket to a peer. A stale
 -- worker that lost the lease must not tear down the successor's state. Fail
@@ -82,9 +116,28 @@ if not owner or owner ~= ARGV[2] then
     return 0
 end
 redis.call('DEL', KEYS[1])
-redis.call('DECR', KEYS[2])
-return redis.call('SREM', KEYS[3], ARGV[1])
+local remaining = redis.call('DECR', KEYS[2])
+if remaining < 0 then
+    -- A gauge of live sockets can never be negative: DECR just re-created a
+    -- missing counter (expired/evicted), or a ghost member was pruned without
+    -- its matching decrement. Clamp to an honest baseline for the next INCR.
+    redis.call('SET', KEYS[2], '0')
+end
+-- Never leave the counter without an expiry, even when DECR re-created it.
+redis.call('EXPIRE', KEYS[2], %d)
+-- The SREM count is NOT the teardown's success signal. A cross-worker
+-- RESUME (``_valkey_drop_connection_member``), the registry write cap or a
+-- ghost-lease prune can already have removed this member, so SREM returns 0
+-- even though the guard passed and the info hash/counter were just released.
+-- Reporting that 0 as failure made ``remove_connection`` retain local
+-- ownership forever (the info hash is gone, so no retry can ever pass the
+-- guard): the worker's ``_connections`` registry then grew until it hit the
+-- total-connection ceiling. The guard passing means the release is complete.
+redis.call('SREM', KEYS[3], ARGV[1])
+return 1
 """
+    % TOTAL_CONNECTIONS_STATS_TTL_S
+)
 
 
 #: Cross-worker gateway connection registry. This namespace must never begin
@@ -95,12 +148,22 @@ return redis.call('SREM', KEYS[3], ARGV[1])
 #: profile update on any node, dropping the global per-user connection count
 #: (and the bounded ghost-lease bookkeeping) until sockets re-registered.
 #: ``gateway:connections:`` cannot match those globs.
-CONNECTION_REGISTRY_PREFIX = "gateway:connections:"
+CONNECTION_REGISTRY_PREFIX = f"{CONNECTION_KEY_TAG}:gateway:connections:"
 
 
 def connection_registry_key(user_id: int) -> str:
     """Key of the cross-worker gateway connection set for ``user_id``."""
     return f"{CONNECTION_REGISTRY_PREFIX}{user_id}"
+
+
+def connection_info_key(connection_id: str) -> str:
+    """Key of the cross-worker gateway connection record for ``connection_id``.
+
+    Carries the family hash tag so every key touched by the multi-key
+    teardown/owner scripts lands in one cluster slot (see
+    :data:`CONNECTION_KEY_TAG`).
+    """
+    return f"{CONNECTION_KEY_TAG}:conn:{connection_id}:info"
 
 
 def _bounded_registry_members(client: Any, key: str) -> tuple:
@@ -613,6 +676,10 @@ MAX_SHARED_SESSION_NODES = 200_000
 MAX_SHARED_SESSION_KEYS = 2_000
 MAX_SHARED_SESSION_ITEMS = 20_000
 MAX_SHARED_SESSION_KEY_CHARS = 256
+# The owning connection id is a random server-generated token
+# (``secrets.token_hex(16)`` -> 32 chars). Bound it generously before it is
+# installed on a hydrated session; anything longer is corrupt/poisoned.
+MAX_SHARED_CONNECTION_ID_CHARS = 128
 # A single value may be as large as the whole snapshot budget. Capping it at
 # the per-replay-event ceiling made the decoder reject the entire session for
 # one oversized replay frame, defeating the per-event filter that
@@ -837,6 +904,12 @@ class SessionManager:
         return {
             "session_id": session.session_id,
             "user_id": session.user_id,
+            # The socket that currently owns the session. A sibling resuming
+            # this session needs it to MOVE that socket's counted slot (and
+            # drop its registry member) instead of treating the resume as a
+            # brand-new connection. Random server-side token, never a
+            # credential; the reader validates its shape before use.
+            "connection_id": session.connection_id,
             "sequence": session.sequence,
             "intents": session.intents,
             "created_at_epoch": session.created_at_epoch,
@@ -1087,16 +1160,26 @@ class SessionManager:
             return False
         return True
 
-    def _load_shared_session(self, session_id: str) -> Optional[Session]:
-        """Hydrate a session created by another worker, if it is still valid."""
+    def _read_shared_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Read this session's bounded shared snapshot, or ``None``."""
         if not valkey_available():
             return None
         client = get_valkey_client()
         if not client:
             return None
-        payload = _read_shared_session_payload(client, self._session_key(session_id))
+        return _read_shared_session_payload(client, self._session_key(session_id))
+
+    def _load_shared_session(self, session_id: str) -> Optional[Session]:
+        """Hydrate a session created by another worker, if it is still valid."""
+        payload = self._read_shared_session(session_id)
         if payload is None:
             return None
+        return self._decode_shared_session(session_id, payload)
+
+    def _decode_shared_session(
+        self, session_id: str, payload: Dict[str, Any]
+    ) -> Optional[Session]:
+        """Validate one bounded shared snapshot into a ``Session`` (or None)."""
         try:
             # The payload must belong to the key it was read from. Otherwise a
             # stale/mis-keyed record could be resumed under a different id.
@@ -1106,6 +1189,22 @@ class SessionManager:
             user_id = int(payload["user_id"])
             if user_id <= 0:
                 return None
+            # The owning connection id is peer-written and optional (legacy
+            # snapshots predate it). A present but malformed value is corrupt:
+            # fail closed rather than resume with a bogus owner.
+            raw_connection_id = payload.get("connection_id")
+            connection_id: Optional[str] = None
+            if raw_connection_id is not None:
+                if (
+                    not isinstance(raw_connection_id, str)
+                    or not 1 <= len(raw_connection_id) <= MAX_SHARED_CONNECTION_ID_CHARS
+                ):
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid connection id"
+                    )
+                    return None
+                connection_id = raw_connection_id
             # Fail closed on an invalid intent mask instead of applying it to
             # the resumed connection (which would silently blackhole events).
             raw_intents = payload.get("intents", 0)
@@ -1143,6 +1242,7 @@ class SessionManager:
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
+                connection_id=connection_id,
                 replay_events=payload.get("replay_events") or [],
                 shared_version=raw_version,
             )
@@ -1157,6 +1257,78 @@ class SessionManager:
         except Exception as exc:
             logger.debug(f"Valkey session hydration failed: {exc}")
             return None
+
+    def _refresh_local_session(self, session: Session) -> Optional[Session]:
+        """Return the freshest usable state for a locally cached session.
+
+        A gateway session outlives its socket, so a worker keeps its local
+        copy after the client RESUMEs on a sibling. ``get_session`` used to
+        return that copy unconditionally, even when the shared
+        ``gateway:session:<id>`` record had advanced: RESUME replayed the
+        stale buffer, moved ``sequence`` from a stale baseline (dropping the
+        sibling's frames) and its persist could never win the version
+        compare-and-set again. Conversely a locally fresh copy outlived an
+        expired shared record, and a locally timed-out copy hid a live one.
+
+        Only RESUME calls this (the dispatch fast path stays local). Returns
+        the local session when it is current, a merged newer snapshot when
+        the shared record advanced, or ``None`` when the shared record exists
+        but is unusable (expired/corrupt) -- fail closed instead of reviving
+        the stale copy.
+        """
+        payload = self._read_shared_session(session.session_id)
+        if payload is None:
+            # No shared record (single-node mode, broker error, or TTL gone):
+            # keep the existing local-only behaviour.
+            return session
+        raw_version = payload.get("v", -1)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            # Legacy/corrupt peer value: keep local behaviour; the write path
+            # already refuses to publish over it.
+            return session
+        if raw_version <= session.shared_version:
+            # This worker holds the same or a newer (unpublished) snapshot.
+            return session
+        shared = self._decode_shared_session(session.session_id, payload)
+        if shared is None:
+            return None
+        return self._merge_shared_session(session, shared)
+
+    def _merge_shared_session(self, local: Session, shared: Session) -> Session:
+        """Merge a newer shared snapshot over a stale local copy.
+
+        The shared snapshot is authoritative for the persisted window.
+        Frames this worker recorded on top of it (above the shared
+        high-water mark) are appended so a locally sent event is not lost
+        from the replay buffer; sequence numbers are monotonic per session,
+        so frames at or below the watermark are already represented there.
+        """
+        base_sequence = shared.sequence
+        for event in local.replay_events:
+            if not isinstance(event, dict):
+                continue
+            event_sequence = event.get("s")
+            if (
+                isinstance(event_sequence, int)
+                and not isinstance(event_sequence, bool)
+                and event_sequence > base_sequence
+            ):
+                shared.add_replay_event(event)
+        shared.sequence = max(shared.sequence, local.sequence)
+        # Keep the local socket link only while that socket is still live
+        # HERE: RESUME still has to move/close it. A stale local id must not
+        # overwrite the fresher owner recorded by a sibling's resume -- that
+        # would make the next resume chase a dead connection and leave the
+        # sibling's counted slot behind.
+        if local.connection_id and local.connection_id in self._connections:
+            shared.connection_id = local.connection_id
+        shared.last_activity = max(shared.last_activity, local.last_activity)
+        shared.last_activity_epoch = max(
+            shared.last_activity_epoch, local.last_activity_epoch
+        )
+        with self._lock:
+            self._sessions[shared.session_id] = shared
+        return shared
 
     def _bound_connection_registry(
         self, client: Any, user_id: int, reserve: int = 1
@@ -1202,8 +1374,12 @@ class SessionManager:
             return
 
         try:
-            # 1. Increment global connection count
-            client.incr("stats:total_connections")
+            # 1. Increment global connection count, and refresh its safety
+            # TTL on EVERY registration (see TOTAL_CONNECTIONS_STATS_TTL_S):
+            # a worker that dies without unregistering must not leak its
+            # increment for the lifetime of the broker.
+            client.incr(TOTAL_CONNECTIONS_COUNTER_KEY)
+            client.expire(TOTAL_CONNECTIONS_COUNTER_KEY, TOTAL_CONNECTIONS_STATS_TTL_S)
 
             # Bound the SHARED registry before adding: a fan-out across workers
             # otherwise grows this key without limit between counts (each add
@@ -1211,17 +1387,20 @@ class SessionManager:
             # members so one large registration burst cannot bloat every node.
             self._bound_connection_registry(client, user_id)
 
-            # 2. Add to user's global connection set
-            client.sadd(
-                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
-            )
-            client.expire(connection_registry_key(user_id), 86400)  # 24h safety TTL
-
-            # 3. Register worker location for this connection plus a bounded
-            #    lease. HEARTBEAT handling refreshes the lease; a crashed
-            #    worker stops doing so and its ghost member is pruned from the
-            #    global set by the next sibling-worker count.
-            info_key = f"conn:{connection_id}:info"
+            # 2. Register worker location for this connection plus a bounded
+            #    lease BEFORE publishing the registry member. HEARTBEAT
+            #    handling refreshes the lease; a crashed worker stops doing so
+            #    and its ghost member is pruned from the global set by the
+            #    next sibling-worker count.
+            #    Ordering matters: a sibling's count/prune inspects
+            #    ``gateway:connections:<uid>`` members against this info hash.
+            #    Publishing the member first exposed a window where a live
+            #    connection had no lease yet, so the sibling SREM'd it as an
+            #    orphan -- permanently, since only registration (never a
+            #    heartbeat) re-adds the member. The lease is therefore written
+            #    and given its TTL first; a crash in between leaves only an
+            #    unreferenced hash that expires on its own.
+            info_key = connection_info_key(connection_id)
             client.hset(info_key, "worker", self._worker_id)
             client.hset(info_key, "user_id", str(user_id))
             client.hset(
@@ -1230,6 +1409,12 @@ class SessionManager:
                 str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
             )
             client.expire(info_key, 3600)  # 1h safety TTL
+
+            # 3. Add to user's global connection set
+            client.sadd(
+                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
+            )
+            client.expire(connection_registry_key(user_id), 86400)  # 24h safety TTL
         except Exception as e:
             logger.debug(f"Valkey session registration failed: {e}")
 
@@ -1268,8 +1453,8 @@ class SessionManager:
             result = eval_lua(
                 _UNREGISTER_CONNECTION_LUA,
                 [
-                    f"conn:{connection_id}:info",
-                    "stats:total_connections",
+                    connection_info_key(connection_id),
+                    TOTAL_CONNECTIONS_COUNTER_KEY,
                     connection_registry_key(user_id),
                 ],
                 [f"{self._worker_id}:{connection_id}", self._worker_id],
@@ -1310,7 +1495,27 @@ class SessionManager:
         if not client:
             return
         try:
-            info_key = f"conn:{connection_id}:info"
+            info_key = connection_info_key(connection_id)
+            now = _now_ms()
+            ttl_ms = CONNECTION_LEASE_TTL_S * 1000
+            # Due check first: heartbeats arrive far more often than the
+            # lease window, so most frames find the stored deadline more
+            # than half a TTL away. Those frames need no write at all --
+            # only the deadline read below -- instead of an unconditional
+            # HSET+EXPIRE rewrite of a deadline siblings cannot act on yet.
+            # A missing/unreadable deadline cannot prove freshness, so it
+            # is treated as due and falls through to the owner guard.
+            existing_deadline: Optional[int] = None
+            try:
+                raw_deadline = client.hget(info_key, "expires_at")
+                if raw_deadline is not None:
+                    existing_deadline = int(raw_deadline)
+            except (TypeError, ValueError):
+                existing_deadline = None
+            except Exception:
+                existing_deadline = None
+            if existing_deadline is not None and existing_deadline - now > ttl_ms // 2:
+                return
             # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
             # changes when a cross-worker RESUME/re-registration hands the
             # connection to a peer. Extending the lease without re-checking it
@@ -1326,11 +1531,14 @@ class SessionManager:
                     f"{connection_id!r} is not owned by this worker"
                 )
                 return
-            client.hset(
-                info_key,
-                "expires_at",
-                str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
-            )
+            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
+            # deadline already read for the due check (no second HGET) and
+            # never rewrite a lagging worker's shorter candidate over the
+            # shared high-water stamp.
+            deadline = now + ttl_ms
+            if existing_deadline is not None and existing_deadline > deadline:
+                deadline = existing_deadline
+            client.hset(info_key, "expires_at", str(deadline))
             client.expire(info_key, 3600)
         except Exception as e:
             logger.debug(f"Valkey connection lease refresh failed: {e}")
@@ -1365,7 +1573,9 @@ class SessionManager:
             orphan = True
             if sep and conn_id:
                 try:
-                    info = cast(Dict[Any, Any], client.hgetall(f"conn:{conn_id}:info"))
+                    info = cast(
+                        Dict[Any, Any], client.hgetall(connection_info_key(conn_id))
+                    )
                     # Clients differ on whether hash keys are bytes or str.
                     raw_expiry = info.get("expires_at") or info.get(b"expires_at")
                     raw_owner = info.get("worker") or info.get(b"worker")
@@ -1564,11 +1774,20 @@ class SessionManager:
         connection.set_identified(user_id, session_id, intents)
         return session
 
-    def get_session(self, session_id: str) -> Optional[Session]:
-        """Get a local or cross-worker session by ID."""
+    def get_session(
+        self, session_id: str, *, refresh: bool = False
+    ) -> Optional[Session]:
+        """Get a local or cross-worker session by ID.
+
+        ``refresh`` is reserved for RESUME: a worker keeps a session after
+        its socket moves to a sibling, so the local copy can be older than
+        the shared snapshot. The hot dispatch path keeps the local fast path.
+        """
         session = self._sessions.get(session_id)
         if session is not None:
-            return session
+            if not refresh:
+                return session
+            return self._refresh_local_session(session)
         shared = self._load_shared_session(session_id)
         if shared is not None:
             with self._lock:
@@ -1603,7 +1822,7 @@ class SessionManager:
         Returns:
             True if session can be resumed
         """
-        session = self.get_session(session_id)
+        session = self.get_session(session_id, refresh=True)
         if not session:
             return False
 
@@ -1625,6 +1844,51 @@ class SessionManager:
 
         return True
 
+    def _shared_connection_is_live(self, user_id: int, connection_id: str) -> bool:
+        """Whether ``connection_id`` still holds a counted slot in the registry.
+
+        A RESUME moving a session onto another worker must be admitted at the
+        per-user cap exactly like the same-worker move (``old_conn_id in
+        self._connections``). The shared session snapshot names the previous
+        socket, but that socket may live on a sibling: its bounded lease and
+        ``<worker>:<conn>`` registry member are the shared proof that it is
+        still counted. Best effort -- any broker problem reports "not live" so
+        the caller keeps the conservative cap check.
+        """
+        if not valkey_available():
+            return False
+        client = get_valkey_client()
+        if not client:
+            return False
+        try:
+            info = cast(
+                Dict[Any, Any], client.hgetall(connection_info_key(connection_id))
+            )
+        except Exception:
+            return False
+        raw_expiry = info.get("expires_at") or info.get(b"expires_at")
+        raw_owner = info.get("worker") or info.get(b"worker")
+        if raw_expiry is None or raw_owner is None:
+            return False
+        try:
+            if int(raw_expiry) <= _now_ms():
+                return False
+        except (TypeError, ValueError):
+            return False
+        owner = raw_owner
+        if isinstance(owner, bytes):
+            owner = owner.decode("utf-8", "replace")
+        try:
+            return bool(
+                client.sismember(
+                    connection_registry_key(user_id), f"{owner}:{connection_id}"
+                )
+            )
+        except Exception:
+            # A minimal client without SISMEMBER cannot prove the member
+            # exists; fall back to the conservative cap check.
+            return False
+
     def resume_session(
         self,
         connection: Connection,
@@ -1642,7 +1906,7 @@ class SessionManager:
         Returns:
             Resumed session or None
         """
-        session = self.get_session(session_id)
+        session = self.get_session(session_id, refresh=True)
         if not session:
             return None
 
@@ -1657,6 +1921,9 @@ class SessionManager:
         # whose previous socket is still tracked locally only MOVES the slot:
         # resume_session() disconnects that old socket and discards it from the
         # user's set below, so the count does not grow and the resume is safe.
+        # The same holds when the previous socket lives on a SIBLING worker:
+        # the shared snapshot names it and its registry member is dropped
+        # below, so the slot moves instead of multiplying.
         # A session whose old socket is already gone, however, allocates a
         # brand-new counted connection. Without this check a client could churn
         # IDENTIFY/disconnect to accumulate resumable sessions, then resume them
@@ -1665,6 +1932,14 @@ class SessionManager:
         # or Valkey) count read without deadlocking on this lock.
         old_conn_id = session.connection_id
         old_conn_is_live = bool(old_conn_id and old_conn_id in self._connections)
+        if not old_conn_is_live and old_conn_id:
+            # The previous socket may live on a sibling worker. Its slot is
+            # still counted in the shared registry, and this resume MOVES it
+            # (the member is dropped below), so it must not be treated as a
+            # brand-new connection that grows past the cap.
+            old_conn_is_live = self._shared_connection_is_live(
+                session.user_id, old_conn_id
+            )
         if not old_conn_is_live and not self.can_user_connect(session.user_id):
             logger.warning(
                 f"User {session.user_id} exceeded max connections; resume rejected"
@@ -1701,6 +1976,12 @@ class SessionManager:
         session.prune_replay_events_for_intents(resume_intents)
         connection.set_identified(session.user_id, session_id, resume_intents)
         connection.sequence = session.sequence
+        # Everything already recorded in the replay buffer is at or below this
+        # mark and is eligible for RESUME replay. A frame fanned out live on
+        # this connection after the resume gets a strictly higher sequence, so
+        # the replay must stop at the mark instead of re-sending it (the same
+        # frame would reach the client twice: once live, once from the buffer).
+        connection.resume_replay_ceiling = session.sequence
 
         # Valkey I/O outside the lock. The NEW connection id must be
         # registered immediately: without this, get_user_connection_count
@@ -1741,7 +2022,7 @@ class SessionManager:
             # the 24h TTL and inflates get_user_connection_count past the
             # per-user connection cap. Fall back to our own worker id when
             # the info hash has already expired (same-worker case).
-            owner_worker = client.hget(f"conn:{connection_id}:info", "worker")
+            owner_worker = client.hget(connection_info_key(connection_id), "worker")
             if isinstance(owner_worker, bytes):
                 owner_worker = owner_worker.decode("utf-8", "replace")
             if not owner_worker:

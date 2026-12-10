@@ -900,12 +900,28 @@ test:shuffled_order:
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
       when: never
+    # An on-demand serial run (below) covers the same suite in one process,
+    # which subsumes this sharded shape; do not pay for both in one pipeline.
+    - if: $CI_COMMIT_BRANCH && $PLEXICHAT_SHUFFLED_SERIAL == "1"
+      when: never
     # Branch pipelines only: a tag pipeline re-runs the same commit, which
     # already ran this gate on its branch.
     - if: $CI_COMMIT_BRANCH
 
-# The single-process half of the gate above, kept for master for the reason
-# spelled out there.
+# The single-process half of the gate above. Master always runs it; any other
+# branch can run it on demand by starting a pipeline with
+# ``PLEXICHAT_SHUFFLED_SERIAL=1`` (CI/CD > Pipelines > Run pipeline). That is
+# how a branch suspected of order dependence gets the exhaustive shape before
+# it reaches master, without paying its ~13 single-process minutes on every
+# push.
+#
+# A merge request whose *target* is master runs it too. That branch has the
+# release tag's merge request in front of it, and master runs the exhaustive
+# shape after it merges -- so a tree that is only order-dependent in one
+# process used to red master *after* the merge had already happened. Running
+# it on the request catches that while the merge can still be stopped. Other
+# merge requests do not run either shape: their source branch pipeline already
+# ran the four-worker gate.
 test:shuffled_order_serial:
   extends: .python_base
   stage: test
@@ -923,6 +939,8 @@ test:shuffled_order_serial:
   allow_failure: false
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "master"
+    - if: $CI_COMMIT_BRANCH && $PLEXICHAT_SHUFFLED_SERIAL == "1"
 
 # Wall-clock determinism gate. These suites wait on background effects -- a
 # worker thread's first cycle, an executor-driven database update, the pool
@@ -932,6 +950,12 @@ test:shuffled_order_serial:
 # exactly those suites while dummy CPU burners oversubscribe the box, so an
 # under-budgeted wait goes red on the merge request instead of flaking later.
 # The deterministic replacements live in src/tests/_conftest/waiting.py.
+#
+# The selection is not just the suites with ``wait_until``: it also carries
+# every suite that asserts a real elapsed time -- a batching window, a cache
+# fill, a dispatcher hop, a coalescing deadline -- because that is the budget
+# an idle box makes look generous. ``src/tests/unit/test_ci_timing_gate.py``
+# pins the list so a refactor cannot quietly drop a suite from the gate.
 test:timing_under_load:
   extends: .python_base
   stage: stress
@@ -985,7 +1009,15 @@ test:timing_under_load:
         src/tests/voice/test_voice_media_handshake_e2e.py \
         src/tests/voice/test_sfu_aiortc_media.py \
         src/tests/voice/test_sfu_aiortc_fanout_media.py \
-        src/tests/voice/test_sfu_aiortc_degraded_media.py
+        src/tests/voice/test_sfu_aiortc_degraded_media.py \
+        src/tests/notifications/test_background_dispatcher_hardening.py \
+        src/tests/unit/test_gateway_batching_optimization.py \
+        src/tests/unit/test_config_cache_perf_regression.py \
+        src/tests/api/test_capability_catalog_warmup.py \
+        src/tests/api/test_me_hotpath_hardening.py \
+        src/tests/media/test_video_metadata_dedup.py \
+        src/tests/database/test_cache_single_flight_swr.py \
+        src/tests/database/test_cache_l1_hardening.py
       stop_burners
       trap - EXIT
   allow_failure: false

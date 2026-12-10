@@ -6,11 +6,12 @@ File retrieval, deletion, and access-check methods mixed into MediaManager.
 import os
 import time
 import logging
-from typing import Any, Optional, Dict, List, Tuple, BinaryIO
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
 
 from .models import MediaFile
 from .exceptions import MediaError, PermissionDeniedError
 from ._file_meta_cache import FileMeta, FileMetaCache
+from ._like import like_contains, like_suffix
 from src.utils.encryption import decrypt_data
 
 # This module logs through a plain ``logging.getLogger(__name__)`` logger, not
@@ -97,6 +98,32 @@ def _is_local_media_reference(url: Any, filename: str) -> bool:
     if not segments or ".." in segments or "." in segments:
         return False
     return segments[-1] == filename
+
+
+def _missing_relation(error: BaseException, table: str, db: Any) -> bool:
+    """True only when ``error`` proves ``table`` does not exist in ``db``.
+
+    Used to keep optional-module tables (e.g. ``thread_threads``) from turning
+    a partial database into an access outage: a genuinely absent relation means
+    the feature cannot have any rows, while any other failure must stay
+    fail-closed. Prefer the adapter's ``table_exists`` probe when it has one;
+    otherwise only a driver error that names the table and a known
+    missing-relation phrase counts.
+    """
+    checker = getattr(db, "table_exists", None)
+    if callable(checker):
+        try:
+            return not bool(checker(table))
+        except Exception:
+            return False
+    text = str(error).lower()
+    if table.lower() not in text:
+        return False
+    return (
+        "no such table" in text
+        or "does not exist" in text
+        or "undefinedtable" in type(error).__name__.lower()
+    )
 
 
 class _FilesMixin:
@@ -323,14 +350,14 @@ class _FilesMixin:
         attachment_count = self._db.fetch_one(
             "SELECT COUNT(*) AS count FROM msg_attachments WHERE deleted = 0 "
             "AND ((checksum IS NOT NULL AND checksum = ?) OR "
-            "filename = ? OR url LIKE ? OR "
+            "filename = ? OR url LIKE ? ESCAPE '\\' OR "
             "metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR "
             "metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR "
             "metadata LIKE ? OR metadata LIKE ?)",
             (
                 checksum or "",
                 file.filename,
-                f"%{file.filename}",
+                like_suffix(file.filename),
                 f'%"media_file_id": {file_token}%',
                 f'%"media_file_id": "{file_token}"%',
                 f'%"media_file_id":{file_token}%',
@@ -378,8 +405,8 @@ class _FilesMixin:
             if file.filename in str(encrypted_url):
                 return False
         avatar_count = self._db.fetch_one(
-            "SELECT COUNT(*) AS count FROM auth_users WHERE avatar_url LIKE ?",
-            (f"%{file.filename}",),
+            "SELECT COUNT(*) AS count FROM auth_users WHERE avatar_url LIKE ? ESCAPE '\\'",
+            (like_suffix(file.filename),),
         )
         if (
             avatar_count
@@ -392,8 +419,9 @@ class _FilesMixin:
         ):
             return False
         icon_count = self._db.fetch_one(
-            "SELECT COUNT(*) AS count FROM srv_servers WHERE icon_url LIKE ? AND deleted = 0",
-            (f"%{file.filename}",),
+            "SELECT COUNT(*) AS count FROM srv_servers "
+            "WHERE icon_url LIKE ? ESCAPE '\\' AND deleted = 0",
+            (like_suffix(file.filename),),
         )
         if (
             icon_count
@@ -436,8 +464,9 @@ class _FilesMixin:
             return False
         artifact_count = self._db.fetch_one(
             "SELECT COUNT(*) AS count FROM artifacts "
-            "WHERE COALESCE(payload, '') LIKE ? OR COALESCE(payload, '') LIKE ?",
-            (f"%{file_token}%", f"%{file.filename}%"),
+            "WHERE COALESCE(payload, '') LIKE ? ESCAPE '\\' "
+            "OR COALESCE(payload, '') LIKE ? ESCAPE '\\'",
+            (like_contains(file_token), like_contains(file.filename)),
         )
         if (
             artifact_count
@@ -743,9 +772,78 @@ class _FilesMixin:
 
     # ── access control ─────────────────────────────────────────────────────────
 
-    @staticmethod
+    def _private_thread_view_verdict(
+        self, conv_id: int, user_id: int
+    ) -> Optional[bool]:
+        """Private-thread membership gate for a conversation.
+
+        Returns ``True`` when ``user_id`` belongs to the private thread backing
+        ``conv_id``, ``False`` when it does not, and ``None`` when the
+        conversation is not a private thread (the channel/DM rule applies).
+
+        A thread conversation's metadata points at the PARENT channel and
+        ``is_participant`` treats every member of the server as a participant,
+        so the parent-channel view gate alone hands a private thread's
+        attachments to server members the thread was deliberately hidden from
+        (``ThreadPermissionMixin._can_view_thread_row`` gates private threads on
+        ``thread_members`` + live server membership). Mirror that rule here;
+        the same probes are fail-closed, so a lookup error never widens access.
+
+        The membership probe joins ``srv_members`` on purpose: that table is
+        classified as authorization state, so the read bypasses the per-instance
+        query cache and a removal committed by a sibling worker is observed on
+        the very next check rather than after the cache TTL.
+        """
+        try:
+            row = self._db.fetch_one(
+                "SELECT id, server_id, thread_type FROM thread_threads "
+                "WHERE conversation_id = ? ORDER BY deleted ASC LIMIT 1",
+                (int(conv_id),),
+            )
+        except Exception as e:
+            if _missing_relation(e, "thread_threads", self._db):
+                # No threads module in this database: no private thread can
+                # exist, so the channel/DM rule stands.
+                return None
+            logger.warning(
+                f"Thread lookup failed for conversation {conv_id} (failing closed): {e}"
+            )
+            return False
+        if not row:
+            return None
+        if isinstance(row, dict):
+            thread_id = row.get("id")
+            server_id = row.get("server_id")
+            thread_type = row.get("thread_type")
+        else:
+            # SELECT id, server_id, thread_type
+            thread_id, server_id, thread_type = row[0], row[1], row[2]
+        if str(thread_type or "").strip().lower() != "private":
+            # Public threads are visible exactly like their parent channel.
+            return None
+        try:
+            thread_id = int(cast(Any, thread_id))
+            server_id = int(cast(Any, server_id))
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        try:
+            member = self._db.fetch_one(
+                "SELECT 1 FROM thread_members tm "
+                "JOIN srv_members m ON m.user_id = tm.user_id "
+                "WHERE tm.thread_id = ? AND tm.user_id = ? AND m.server_id = ?",
+                (thread_id, uid, server_id),
+            )
+        except Exception as e:
+            logger.warning(
+                f"Private-thread access probe failed for thread {thread_id} "
+                f"(failing closed): {e}"
+            )
+            return False
+        return member is not None
+
     def _conversation_channel_view_granted(
-        conv_id: int, user_id: int, manager: Any
+        self, conv_id: int, user_id: int, manager: Any
     ) -> bool:
         """True only when ``user_id`` may actually view ``conv_id``'s channel.
 
@@ -764,6 +862,14 @@ class _FilesMixin:
         fails closed. A tombstoned conversation is never treated as an
         access-granting DM merely because its message rows are still live.
         """
+        # A private thread's conversation is backed by its PARENT channel, so
+        # the channel-view rule below is not the thread's boundary. Enforce
+        # thread membership first; public threads and non-thread conversations
+        # return None and keep the existing behaviour.
+        thread_verdict = self._private_thread_view_verdict(conv_id, user_id)
+        if thread_verdict is not None:
+            return thread_verdict
+
         channel_id: Optional[int] = None
         backing_row: Any = None
 
@@ -980,7 +1086,7 @@ class _FilesMixin:
                    JOIN msg_attachments a ON m.id = a.message_id
                    WHERE (
                        a.filename = ?
-                       OR a.url LIKE '%' || ?
+                       OR a.url LIKE ? ESCAPE '\\'
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
@@ -990,7 +1096,7 @@ class _FilesMixin:
                    ) AND a.deleted = 0 AND m.deleted = 0 AND m.author_id = ?""",
                 (
                     search_filename,
-                    search_filename,
+                    like_suffix(search_filename),
                     f'"media_file_id": {file_id_token}',
                     f'"media_file_id": "{file_id_token}"',
                     f'"media_file_id":"{file_id_token}"',
@@ -1032,8 +1138,8 @@ class _FilesMixin:
         # abused the same way by flows that store external URLs. Only a local,
         # path-only reference that names the exact file may confer access.
         avatar_rows = self._db.fetch_all(
-            "SELECT id, avatar_url FROM auth_users WHERE avatar_url LIKE '%' || ?",
-            (search_filename,),
+            "SELECT id, avatar_url FROM auth_users WHERE avatar_url LIKE ? ESCAPE '\\'",
+            (like_suffix(search_filename),),
         )
         for row in avatar_rows or ():
             avatar_url = row["avatar_url"] if isinstance(row, dict) else row[1]
@@ -1055,8 +1161,8 @@ class _FilesMixin:
         icon_rows = self._db.fetch_all(
             "SELECT s.icon_url, s.owner_id FROM srv_servers s JOIN srv_members m "
             "ON s.id = m.server_id "
-            "WHERE s.icon_url LIKE '%' || ? AND m.user_id = ? AND s.deleted = 0",
-            (search_filename, user_id),
+            "WHERE s.icon_url LIKE ? ESCAPE '\\' AND m.user_id = ? AND s.deleted = 0",
+            (like_suffix(search_filename), user_id),
         )
         for row in icon_rows or ():
             icon_url = row["icon_url"] if isinstance(row, dict) else row[0]

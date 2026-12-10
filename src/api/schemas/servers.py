@@ -10,6 +10,7 @@ from .url_types import HttpUrl
 from .common import SnowflakeID, _reject_ui_text_chars
 from .users import UserPublicResponse
 from src.core.security.outbound import resolve_outbound_url
+from src.core.servers.slowmode import SLOWMODE_MAX_SECONDS, SLOWMODE_MIN_SECONDS
 
 
 # Bound rule bodies: stored as JSON and replayed into matchers on worker start.
@@ -158,7 +159,10 @@ class ChannelCreateRequest(BaseModel):
     category_id: Optional[SnowflakeID] = Field(None, description="Parent category ID")
     nsfw: bool = Field(False, description="NSFW flag")
     slowmode_seconds: int = Field(
-        0, ge=0, le=21600, description="Slowmode delay in seconds"
+        SLOWMODE_MIN_SECONDS,
+        ge=SLOWMODE_MIN_SECONDS,
+        le=SLOWMODE_MAX_SECONDS,
+        description="Slowmode delay in seconds",
     )
     read_receipts_enabled: bool = Field(
         True, description="Whether to track read receipts in this channel"
@@ -184,6 +188,19 @@ class ChannelResponse(BaseModel):
     )
     created_at: int = Field(..., description="Creation timestamp")
 
+    # Effective per-caller notification mute for this channel (additive).
+    # ``notification_muted_until`` is ms since epoch, or null for an
+    # indefinite mute / no mute; builders that do not know the caller's
+    # override leave the defaults (unmuted).
+    notification_muted: bool = Field(
+        False,
+        description="Whether notifications are muted for the caller in this channel",
+    )
+    notification_muted_until: Optional[int] = Field(
+        None,
+        description="Mute expiry timestamp (ms since epoch), or null when indefinite/unmuted",
+    )
+
     # Optional fields for DM support
     recipient_id: Optional[SnowflakeID] = Field(
         None, description="Recipient user ID (DMs only)"
@@ -205,11 +222,31 @@ class ChannelUpdateRequest(BaseModel):
     position: Optional[int] = Field(None, ge=0, description="Channel position")
     nsfw: Optional[bool] = Field(None, description="NSFW flag")
     slowmode_seconds: Optional[int] = Field(
-        None, ge=0, le=21600, description="Slowmode delay"
+        None,
+        ge=SLOWMODE_MIN_SECONDS,
+        le=SLOWMODE_MAX_SECONDS,
+        description="Slowmode delay",
     )
     read_receipts_enabled: Optional[bool] = Field(
         None, description="Whether to track read receipts"
     )
+
+
+class ChannelTopicHistoryEntryResponse(BaseModel):
+    """One recorded change to a channel's topic."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: SnowflakeID = Field(..., description="Entry ID")
+    channel_id: SnowflakeID = Field(..., description="Channel ID")
+    topic: str = Field(
+        "", description="Topic text at the time (empty when it was cleared)"
+    )
+    changed_by: SnowflakeID = Field(..., description="User who changed the topic")
+    user: Optional[UserPublicResponse] = Field(
+        default=None, description="User information"
+    )
+    changed_at: int = Field(..., description="Change timestamp (ms since epoch)")
 
 
 class PresenceResponse(BaseModel):

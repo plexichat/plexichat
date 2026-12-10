@@ -169,6 +169,12 @@ class Connection:
     # of blanket-closing every socket of the user.
     auth_session_id: Optional[int] = None
     sequence: int = 0
+    # Sequence high-water mark captured when this socket RESUMEd a session.
+    # Everything recorded in the session buffer up to here is replayable;
+    # frames recorded later were fanned out live on THIS connection (its
+    # sequence counter starts at the mark), so replaying them would deliver
+    # the same frame twice. ``None`` until a successful RESUME.
+    resume_replay_ceiling: Optional[int] = None
     intents: int = 0
     compress: bool = False
     last_heartbeat: float = field(default_factory=time.monotonic)

@@ -117,7 +117,7 @@ class Manager(EvaluationMixin, ExemptionMixin):
         self._config = {"enabled": True}
         self._rules = rules
 
-    def _get_server_rules(self, server_id, enabled_only=False):
+    def _get_server_rules(self, server_id, enabled_only=False, rule_scope="all"):
         return list(self._rules)
 
 

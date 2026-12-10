@@ -31,6 +31,7 @@ Ensure you have a connected database instance and, optionally, an initialized au
 | `pronouns` | Up to 40 characters | Empty string clears the field. |
 | `location` | Up to 100 characters | Empty string clears the field. |
 | `timezone` | Up to 64 characters | Empty string clears the field. |
+| `accent_color` | Strict `#RRGGBB` hex | Empty string clears the field. Any other shape is rejected with `ValueError`. |
 | `banner_url` | URL string | Must use `http` or `https`. `javascript:`, `data:`, and `vbscript:` schemes are rejected. |
 
 ## Use `ProfileManager`

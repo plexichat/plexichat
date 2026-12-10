@@ -103,6 +103,8 @@ class TestTransientShaving:
 
     def test_silence_stays_silent(self):
         out = _apply_transient_shaving([0.0] * 64, 0.5, 0.5, 0.3)
+        # Exact-count guard: an empty or truncated output would pass all() vacuously.
+        assert len(out) == 64
         assert all(abs(s) < 1e-9 for s in out)
 
     def test_spike_peak_compressed(self):

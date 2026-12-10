@@ -19,6 +19,31 @@ from .gateway_revocation import close_user_gateway_connections
 # sweep (``DSARHarvester._expired_export_path_is_safe``) applies the same rule.
 _DSAR_EXPORT_NAME = re.compile(r"dsar_(\d+)\.(?:json|zip)\Z")
 
+# Stale auth-session rows are erased only after a grace window: revocation
+# paths capture the ids they just revoked and read them back to close gateway
+# sockets, so a concurrent sweep must never delete a row that a recent
+# revocation is still working with. Seven days also matches the default idle
+# session lifetime (``sessions.expire_hours: 168``), so a row whose expiry is
+# older than this cannot be a live credential under any default.
+_SESSION_CLEANUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+# Bound the work per harvest cycle. On a first run over a large backlog an
+# unbounded DELETE would hold the reaper (and its write lock) for an
+# unpredictable time; later cycles drain the rest.
+_SESSION_CLEANUP_BATCH = 500
+_SESSION_CLEANUP_MAX_BATCHES = 20
+
+# Bounded lease for ONE account's purge. Every API/worker node runs its own
+# reaper against the SAME database, so the due SELECT is only a hint: without
+# an atomic claim two nodes purge the same frozen account concurrently
+# (duplicate PURGE_STARTED/PURGED audit rows, racing media/DSAR scrubs and
+# double deletes). The claim is stamped into ``auth_users.updated_at`` -- a
+# row that is being purged has no other writer -- so no schema change is
+# needed. A node that dies mid-purge leaves the stamp behind; once the lease
+# lapses another node may retry, so an account is never lost.
+_PURGE_LEASE_MS = 60 * 60 * 1000
+_PURGE_LEASE_MIN_MS = 60 * 1000
+_PURGE_LEASE_MAX_MS = 24 * 60 * 60 * 1000
+
 
 def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
     """False when the object name names a request other than this row's own.
@@ -222,6 +247,60 @@ class AccountReaper:
                 return candidate
         return (int(scheduled_at) * 1000) + (int(grace_days) * 86400 * 1000)
 
+    def _purge_lease_ms(self) -> int:
+        """Bounded duration of one worker's claim over an account being purged."""
+        raw = self._reaper_config.get("purge_lease_seconds", _PURGE_LEASE_MS // 1000)
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError):
+            seconds = _PURGE_LEASE_MS // 1000
+        return max(_PURGE_LEASE_MIN_MS, min(seconds * 1000, _PURGE_LEASE_MAX_MS))
+
+    def _claim_for_purge(self, user_id: int, now: int) -> "int | None":
+        """Atomically lease one due frozen account for THIS worker.
+
+        Returns the stamp written to ``auth_users.updated_at`` when this
+        caller won, or ``None`` when a sibling worker already owns the
+        account (its stamp lies in the future) or the account stopped being
+        due (cancelled/delayed) between the due SELECT and this write.
+
+        The conditional UPDATE is the single-winner decision, exactly like the
+        DSAR/scheduled-message/push claims: a driver that cannot report an
+        affected-row count is NOT a winner (fail closed), otherwise every node
+        would purge.
+        """
+        claim_stamp = now + self._purge_lease_ms()
+        cursor = self._db.execute(
+            "UPDATE auth_users SET updated_at = ? "
+            "WHERE id = ? AND deletion_status = 'frozen' AND deletion_at <= ? "
+            "AND COALESCE(updated_at, 0) <= ?",
+            (claim_stamp, user_id, now, now),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            return None
+        return claim_stamp
+
+    def _release_purge_claim(
+        self, user_id: int, claim_stamp: int, prior_updated_at: object
+    ) -> None:
+        """Restore the pre-claim stamp so a failed purge retries next cycle.
+
+        Owner-guarded: only a row still carrying THIS worker's stamp is
+        touched, so a lease that lapsed and was re-claimed by a sibling is
+        never released underneath it. After a successful purge the row is
+        gone and this is a no-op.
+        """
+        restore = prior_updated_at if isinstance(prior_updated_at, int) else 0
+        try:
+            self._db.execute(
+                "UPDATE auth_users SET updated_at = ? WHERE id = ? AND updated_at = ?",
+                (restore, user_id, claim_stamp),
+            )
+        except Exception as exc:
+            # A failed release only delays the retry until the lease lapses.
+            logger.debug(f"Reaper: could not release purge claim for {user_id}: {exc}")
+
     def _run_forever(self):
         interval = self._reaper_config.get("interval_hours", 24) * 3600
         while self._is_running:
@@ -276,12 +355,18 @@ class AccountReaper:
         # Clean up expired auth artifacts and Suite download tickets.
         self._cleanup_passkey_challenges()
         self._cleanup_ws_tickets()
+        self._cleanup_auth_sessions()
         self._cleanup_suite_tickets()
 
-        # Find users ready for purge
+        # Find users ready for purge. A row whose ``updated_at`` is in the
+        # future is leased by another worker's in-flight purge (or a crashed
+        # one whose lease has not lapsed), so it is not selected here; that
+        # keeps a busy batch from starving due rows behind claimed ones.
         purge_list = self._db.fetch_all(
-            "SELECT id, username FROM auth_users WHERE deletion_status = 'frozen' AND deletion_at <= ? LIMIT ?",
-            (now, batch_size),
+            "SELECT id, username, updated_at FROM auth_users "
+            "WHERE deletion_status = 'frozen' AND deletion_at <= ? "
+            "AND COALESCE(updated_at, 0) <= ? LIMIT ?",
+            (now, now, batch_size),
         )
 
         if not purge_list:
@@ -315,6 +400,18 @@ class AccountReaper:
                 # on GDPR erasure). Record the failure as a tamper-evident audit
                 # event naming the account with a fixed reason, then continue.
                 uid = user["id"]
+                # MULTI-WORKER: claim the account before any erasure side
+                # effect. The due SELECT above is shared by every node, so
+                # without this two workers purge the same account at once. A
+                # lost claim means a sibling owns it this cycle; skip it and
+                # never touch its data.
+                claim_stamp = self._claim_for_purge(uid, now)
+                if claim_stamp is None:
+                    logger.debug(
+                        f"Reaper: account {uid} is claimed by another worker; "
+                        "skipping this cycle"
+                    )
+                    continue
                 try:
                     self.purge_user(uid, user["username"])
                 except Exception as exc:
@@ -331,7 +428,12 @@ class AccountReaper:
                         user["username"],
                         exc,
                     )
-                    continue
+                finally:
+                    # Failed purges must be retryable immediately by the next
+                    # cycle; a successful one has already deleted the row (the
+                    # release is then a no-op). Owner-guarded so an expired
+                    # lease re-claimed by a sibling is never released under it.
+                    self._release_purge_claim(uid, claim_stamp, user["updated_at"])
         finally:
             # Direct purge callers must resolve this probe themselves.
             self._batch_audit_has_target_col = None
@@ -356,6 +458,51 @@ class AccountReaper:
             # The table may not exist on older databases; pruning is
             # best-effort and expired tickets are rejected on read anyway.
             logger.debug(f"Reaper: WS ticket cleanup skipped: {e}")
+
+    def _cleanup_auth_sessions(self):
+        """Purge auth-session rows that can no longer authenticate.
+
+        ``auth_sessions`` gains a row per login and nothing ever removes them:
+        logout/revocation and the per-user session cap only set
+        ``revoked = 1``, so expired and revoked rows accumulate for the life
+        of the deployment, together with their encrypted IP/User-Agent. Every
+        consumer already rejects both states (the verifier, refresh, rotation
+        and gateway-ticket paths all re-check expiry and ``revoked``), so the
+        rows are dead weight -- and retaining personal data past its purpose
+        is exactly what the deletion machinery exists to avoid.
+
+        Only rows whose ``expires_at`` is already past the retention window
+        are removed. A row that is merely revoked keeps its (possibly future)
+        expiry until that passes, so a revocation in flight -- which reads the
+        ids back to close cross-worker sockets -- always still sees its rows.
+        """
+        try:
+            cutoff = int(time.time() * 1000) - _SESSION_CLEANUP_RETENTION_MS
+            removed_total = 0
+            for _ in range(_SESSION_CLEANUP_MAX_BATCHES):
+                result = self._db.execute(
+                    "DELETE FROM auth_sessions WHERE id IN ("
+                    "SELECT id FROM auth_sessions WHERE expires_at < ? "
+                    "ORDER BY id LIMIT ?)",
+                    (cutoff, _SESSION_CLEANUP_BATCH),
+                )
+                removed = getattr(result, "rowcount", 0) or 0
+                removed_total += removed
+                # A short batch means the backlog is drained.
+                if removed < _SESSION_CLEANUP_BATCH:
+                    break
+            if removed_total > 0:
+                # A warm ``token_verify`` verdict would otherwise keep a
+                # purged row authenticating for its short TTL: drop it after
+                # the write, like every other session-state change.
+                invalidate_pattern("token_verify:*")
+                logger.debug(
+                    f"Reaper: Cleaned up {removed_total} stale auth session(s)"
+                )
+        except Exception as e:
+            # Best-effort: stale rows are still rejected on read, so a failed
+            # sweep only costs space until the next cycle.
+            logger.debug(f"Reaper: auth session cleanup skipped: {e}")
 
     def _cleanup_suite_tickets(self):
         """Remove redeemed/expired PlexiStash tickets when Suite is installed."""
@@ -806,6 +953,20 @@ class AccountReaper:
                 "DELETE FROM admin_sessions WHERE admin_id = ?",
                 (user_id,),
             )
+            # The admin-panel row is linked to the auth account by USERNAME as
+            # often as by id equality (``admin_users.id`` is minted
+            # independently), and ``validate_session`` accepts a token while no
+            # matching ``auth_users`` row exists -- which is exactly the state
+            # after the erase below. Retire the username-linked sessions too,
+            # before the auth row disappears, so a purged admin's bearer cannot
+            # outlive the account.
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id IN ("
+                "SELECT a.id FROM admin_users a "
+                "JOIN auth_users u ON u.username = a.username "
+                "WHERE u.id = ?)",
+                (user_id,),
+            )
             self._db.execute(
                 "DELETE FROM srv_member_roles WHERE member_id IN (SELECT id FROM srv_members WHERE user_id = ?)",
                 (user_id,),
@@ -896,8 +1057,16 @@ class AccountReaper:
             # through logout_all, so it must clear the verify verdict cache and
             # close live gateway sockets itself. Without both, a socket that
             # authenticated before the purge stays usable server-side, and a
-            # cached verdict can outlive the erased sessions.
+            # cached verdict can outlive the erased sessions. The close below is
+            # worker-local, so also publish the user-wide revocation: every
+            # sibling worker must drop its own sockets for the erased account.
             invalidate_pattern("token_verify:*")
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(user_id, "session_revoked", detail={"revoke": True})
+            except Exception as alert_exc:
+                logger.debug(f"session_revoked alert not emitted: {alert_exc}")
             close_user_gateway_connections(user_id, "Account deleted")
 
             self._log.log_event(user_id, "PURGED", f"user:{user_id}", purged_metadata)

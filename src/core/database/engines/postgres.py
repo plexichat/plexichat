@@ -297,11 +297,25 @@ class PostgresEngine(BaseEngine):
         libpq's fine-grained ``keepalives*``/``tcp_user_timeout`` knobs.
         """
         pg_config = self.config.get("postgres", {})
+        # Re-resolve a ``secretref:`` password on every new connection so a
+        # rotated / short-lived credential (Vault dynamic DB, AWS IAM token) is
+        # picked up when the pool opens a fresh socket, instead of being frozen
+        # into the config dict at startup. A plain literal is used as-is.
+        password = pg_config.get("password", "")
+        if isinstance(password, str) and password.startswith("secretref:"):
+            try:
+                from utils.secretrefs import resolve as _resolve_secret
+
+                password = _resolve_secret(password)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"could not resolve database password secretref: {exc}"
+                ) from exc
         return {
             "host": pg_config.get("host", "localhost"),
             "port": pg_config.get("port", 5432),
             "user": pg_config.get("user", "postgres"),
-            "password": pg_config.get("password", ""),
+            "password": password,
             "database": pg_config.get("dbname", "plexichat"),
             # Bound the socket timeout at the config boundary: an unbounded
             # value parks a worker forever on an unreachable database, and a

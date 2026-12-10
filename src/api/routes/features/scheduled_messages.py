@@ -34,6 +34,47 @@ _SCHED_CONV_CHANNEL_KEY = "sched-live-conv-channel:"
 _SCHED_LIVE_VIEW_KEY = "sched-live-channel-view:"
 
 
+def _resolve_page_channels(servers, rows):
+    """Resolve every row's backing channel in one bulk query when supported.
+
+    ``get_channel_by_conversation`` answers one conversation per call, so a
+    page of N distinct conversations paid N point reads just to learn which
+    rows are channel-backed (and most scheduled rows target DMs/groups, whose
+    answer is "no channel"). The servers module already exposes the bulk
+    reverse resolver used by other page reads
+    (``get_channels_by_conversations``): one ``IN`` query answers the whole
+    page with the same per-id result as the single lookup.
+
+    Returns ``None`` when the bulk resolver is unavailable or fails, so the
+    caller keeps the per-row (coalesced) path and its fail-closed behaviour
+    unchanged.
+    """
+    bulk = getattr(servers, "get_channels_by_conversations", None)
+    if not callable(bulk):
+        return None
+    conversation_ids = []
+    seen = set()
+    for row in rows:
+        conv_id = row.get("conversation_id") if isinstance(row, dict) else None
+        if conv_id is None:
+            continue
+        try:
+            cid = int(conv_id)
+        except Exception:
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        conversation_ids.append(cid)
+    if not conversation_ids:
+        return {}
+    try:
+        resolved = bulk(conversation_ids)
+    except Exception:
+        return None
+    return resolved if isinstance(resolved, dict) else None
+
+
 def _filter_scheduled_by_live_view(rows, user_id):
     """Drop channel-backed rows the caller can no longer view (fail closed).
 
@@ -55,6 +96,11 @@ def _filter_scheduled_by_live_view(rows, user_id):
     if not (callable(lookup) and callable(has_permission)):
         # Without both resolvers no channel-backed row can be proven viewable.
         return []
+    # One bulk reverse lookup for the page when the servers module supports
+    # it; None keeps the per-row path below (old managers, or a failed bulk
+    # read). A requested id missing from a partial answer also falls back, so
+    # a broken resolver can never turn a channel row into a "DM" allow.
+    channel_map = _resolve_page_channels(servers, rows)
     allowed = []
     for row in rows:
         conv_id = row.get("conversation_id") if isinstance(row, dict) else None
@@ -64,16 +110,19 @@ def _filter_scheduled_by_live_view(rows, user_id):
             cid = int(conv_id)
         except Exception:
             continue
-        # The backing-channel lookup has one answer per conversation for the
-        # whole request. Coalesce it in the request-local store; a failed
-        # lookup is not memoized, so the row still fails closed.
-        try:
-            info = coalesced_cache_get(
-                f"{_SCHED_CONV_CHANNEL_KEY}{cid}",
-                loader=lambda: lookup(cid),
-            )
-        except Exception:
-            continue  # unresolvable backing channel: fail closed
+        if channel_map is not None and cid in channel_map:
+            info = channel_map[cid]
+        else:
+            # The backing-channel lookup has one answer per conversation for
+            # the whole request. Coalesce it in the request-local store; a
+            # failed lookup is not memoized, so the row still fails closed.
+            try:
+                info = coalesced_cache_get(
+                    f"{_SCHED_CONV_CHANNEL_KEY}{cid}",
+                    loader=lambda: lookup(cid),
+                )
+            except Exception:
+                continue  # unresolvable backing channel: fail closed
         if not isinstance(info, dict):
             # No backing server channel: genuine DM/group conversation.
             allowed.append(row)

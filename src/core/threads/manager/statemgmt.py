@@ -11,6 +11,14 @@ from .helpers import _get_thread_internal
 from .protocol import ThreadProtocol
 
 
+# Bound the IN (...) lists of the channel-delete cascade. Threads per channel
+# are not capped, and SQLite builds bind as few as 999 variables per
+# statement, so one unbounded cascade DELETE would fail wholesale on a
+# long-lived channel -- after the channel row was already tombstoned. 500
+# matches the sibling bulk helpers.
+_CASCADE_CHUNK = 500
+
+
 # Write-time re-assertion of the authority predicate that authorizes thread
 # management. ``can_manage_thread`` decides from a single read snapshot that
 # the actor is either the thread's owner or holds a server-scoped
@@ -311,22 +319,27 @@ class ThreadStateMixin(ThreadProtocol):
         if not thread_ids:
             return []
 
-        placeholders = ",".join("?" * len(thread_ids))
         self._db.begin_transaction()
         try:
-            self._db.execute(
-                f"DELETE FROM thread_messages WHERE thread_id IN ({placeholders})",
-                tuple(thread_ids),
-            )
-            self._db.execute(
-                f"DELETE FROM thread_members WHERE thread_id IN ({placeholders})",
-                tuple(thread_ids),
-            )
-            self._db.execute(
-                f"UPDATE thread_threads SET deleted = 1, parent_message_id = NULL "
-                f"WHERE id IN ({placeholders})",
-                tuple(thread_ids),
-            )
+            # Chunked so the bind count per statement stays bounded no matter
+            # how many threads the channel accumulated; all chunks still run
+            # in the ONE transaction the docstring promises.
+            for start in range(0, len(thread_ids), _CASCADE_CHUNK):
+                chunk = thread_ids[start : start + _CASCADE_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                self._db.execute(
+                    f"DELETE FROM thread_messages WHERE thread_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                self._db.execute(
+                    f"DELETE FROM thread_members WHERE thread_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                self._db.execute(
+                    f"UPDATE thread_threads SET deleted = 1, parent_message_id = NULL "
+                    f"WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
             self._db.commit()
         except Exception:
             try:

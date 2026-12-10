@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import utils.logger as logger
+from src.utils.subprocess_env import subprocess_env
 
 from ..kek_validation import validate_kek
 from .constants import MACHINE_KEY_DIR, MACHINE_KEY_FILENAME
@@ -151,7 +152,7 @@ def _restrict_machine_key_permissions(key_file: Path) -> None:
             ]
             if current_user:
                 cmd.extend(["/grant:r", f"{current_user}:F"])
-            subprocess.run(cmd, capture_output=True, check=False)
+            subprocess.run(cmd, capture_output=True, check=False, env=subprocess_env())
         except Exception as exc:
             logger.warning("Failed to restrict Windows ACLs for %s: %s", key_file, exc)
         return

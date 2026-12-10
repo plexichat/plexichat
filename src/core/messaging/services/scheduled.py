@@ -531,11 +531,16 @@ class ScheduledMessageService:
     def mark_dispatched(
         self,
         scheduled_id: SnowflakeID,
-        message_id: SnowflakeID,
+        message_id: Optional[SnowflakeID],
         *,
         claim_stamp: Optional[int] = None,
     ) -> None:
         """Mark an already-claimed scheduled message as dispatched.
+
+        ``message_id`` may be ``None`` when the messaging layer accepted the
+        send but returned no id. The row is still resolved: leaving it in
+        'dispatching' would let the lease expire and a sibling node post the
+        same content again.
 
         When ``claim_stamp`` is given, the write is a compare-and-swap on the
         value this worker wrote when it claimed the row. A worker that held a
@@ -589,12 +594,21 @@ class ScheduledMessageService:
                     "Cannot dispatch scheduled messages: messaging module unavailable"
                 )
                 return []
+        if messaging_module is None:
+            # Resolved but absent: never claim a row we have no sender for.
+            # A claim made here would sit in 'dispatching' until its lease
+            # lapsed, wasting a dispatch slot on every cycle.
+            logger.error(
+                "Cannot dispatch scheduled messages: messaging module unavailable"
+            )
+            return []
 
         results = []
         # Cap both the work and the accumulated result list per tick, even if a
         # DB adapter ignores the SQL LIMIT above.
         for scheduled in due_messages[: self.MAX_DISPATCH_PER_TICK]:
             scheduled_id = scheduled["id"]
+            claim_stamp: Optional[int] = None
             try:
                 # Claim before doing any external work: the conditional UPDATE
                 # is what stops two workers (two nodes, or a restart) from
@@ -646,22 +660,27 @@ class ScheduledMessageService:
                         attachments = scheduled["attachments"]
 
                 # Send the actual message
-                if messaging_module is None:
-                    logger.error("Messaging module is None, cannot dispatch message")
-                    continue
                 msg = messaging_module.send_message(
                     user_id=scheduled["author_id"],
                     conversation_id=scheduled["conversation_id"],
                     content=scheduled["content"],
                     attachments=attachments,
                 )
+                if msg is None:
+                    # Contract violation: nothing to link, and silently
+                    # treating it as sent would lose the message. Fail the
+                    # claim so it retries with backoff instead of stranding
+                    # the row in 'dispatching'.
+                    raise RuntimeError("send_message returned no message")
 
-                # Mark as dispatched
-                message_id: Optional[int] = (
-                    msg.id if hasattr(msg, "id") else getattr(msg, "id", None)
-                )
-                if message_id is not None:
-                    self.mark_dispatched(scheduled_id, message_id)
+                # Mark as dispatched. Resolve the claim even when the
+                # transport returned no id: the content WAS accepted, and an
+                # unresolved row is re-claimed after the lease and posted
+                # again by a sibling node.
+                message_id: Optional[int] = getattr(msg, "id", None)
+                if message_id is None and isinstance(msg, dict):
+                    message_id = msg.get("id")
+                self.mark_dispatched(scheduled_id, message_id, claim_stamp=claim_stamp)
 
                 results.append(
                     {
@@ -675,7 +694,12 @@ class ScheduledMessageService:
                 )
 
             except Exception as e:
-                self.mark_failed(scheduled_id, str(e), scheduled.get("attempts") or 0)
+                self.mark_failed(
+                    scheduled_id,
+                    str(e),
+                    scheduled.get("attempts") or 0,
+                    claim_stamp=claim_stamp,
+                )
                 results.append(
                     {
                         "scheduled_id": scheduled_id,
@@ -695,6 +719,8 @@ class ScheduledMessageService:
         scheduled_id: SnowflakeID,
         error: str,
         attempts: Optional[int] = None,
+        *,
+        claim_stamp: Optional[int] = None,
     ) -> None:
         """Record a failed send and schedule a bounded exponential-backoff retry.
 
@@ -704,6 +730,11 @@ class ScheduledMessageService:
         outcome) plus a ``next_retry_at`` backoff, and the due-scan re-queues it
         until ``MAX_DELIVERY_ATTEMPTS`` is exhausted. The attempts value comes
         from the row claimed by this worker, so no separate racy read is needed.
+
+        When ``claim_stamp`` is given the write is a compare-and-swap on the
+        ``updated_at`` this worker wrote at claim time. A worker that ran past
+        its dispatch lease must not re-fail (and therefore re-queue) a row a
+        sibling has already re-claimed and delivered.
         """
         now = self._get_timestamp()
         try:
@@ -718,11 +749,15 @@ class ScheduledMessageService:
         next_retry_at = (
             None if next_attempts >= self.MAX_DELIVERY_ATTEMPTS else now + backoff
         )
-        self._db.execute(
+        query = (
             "UPDATE msg_scheduled SET status = 'failed', attempts = ?, "
-            "next_retry_at = ?, updated_at = ? WHERE id = ?",
-            (next_attempts, next_retry_at, now, scheduled_id),
+            "next_retry_at = ?, updated_at = ? WHERE id = ?"
         )
+        params: list = [next_attempts, next_retry_at, now, scheduled_id]
+        if claim_stamp is not None:
+            query += " AND status = 'dispatching' AND updated_at = ?"
+            params.append(claim_stamp)
+        self._db.execute(query, tuple(params))
         logger.error(f"Scheduled message {scheduled_id} failed: {error}")
 
 

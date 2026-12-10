@@ -7,21 +7,24 @@ custom status, bio, banner images, social links, and more.
 
 import ipaddress
 import json
+import re
 import socket
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
 from src.core.embeds.validator import sanitize_content
 from src.core.embeds.exceptions import EmbedSanitizationError
-from src.core.security.errors import OutboundUrlRejected
+from src.core.security.errors import OutboundUrlRejected, TextRejected
 from src.core.security.hardening import (
     HardeningViolation,
     reject_control_characters,
     require_http_url,
 )
+from src.core.security.policies import check_text
 
 # Bulk profile hydration (fan-out of friend/server/member lists) must never
 # bind an unbounded IN list: SQLite caps variables per statement and a giant
@@ -50,6 +53,90 @@ def _bounded_text(value: Any, field: str, maximum: int) -> str:
     if len(text) > maximum:
         raise HardeningViolation(f"{field} exceeds maximum length of {maximum}")
     return text
+
+
+def _plain_text(value: Any, field: str, maximum: int) -> str:
+    """Bound user text that is re-emitted verbatim and refuse markup.
+
+    ``custom_status_text`` / ``custom_status_emoji`` are served back by the
+    profile API (and mirrored to ``auth_users`` for presence), so length and
+    control characters alone are not enough: ``<img src=x onerror=...>`` would
+    be stored and handed to a client that renders it as HTML. The shared
+    ``ui_text`` policy is the same rule the presence REST schema applies to
+    the same field.
+    """
+    text = _bounded_text(value, field, maximum)
+    try:
+        return check_text("ui_text", text, field)
+    except TextRejected as exc:
+        raise HardeningViolation(str(exc)) from exc
+
+
+#: Punctuation a pronouns string may contain on top of letters: the slash in
+#: "they/them", separators between stacked sets ("she/they"), spaces in
+#: free-form values ("any pronouns"), and the apostrophe/period/parentheses
+#: people use in forms like "she/her (they/them)". Everything else -- markup
+#: metacharacters, quotes, backslashes, digits, emoji -- is refused, so a
+#: stored pronouns value is always plain short text.
+_PRONOUNS_ALLOWED_PUNCTUATION = " /-_'’()."
+
+
+def _validate_pronouns(value: str) -> str:
+    """Validate a non-empty pronouns string against a conservative charset.
+
+    ``value`` has already been stripped, length-capped and control-checked by
+    :func:`_bounded_text`; this adds the character allowlist on top. Raises
+    ``HardeningViolation`` (a ``ValueError``) so both profile-update routes map
+    a refusal to 400. Empty values never reach here: they mean "clear".
+    """
+    if not any(char.isalpha() for char in value):
+        raise HardeningViolation("pronouns must contain at least one letter")
+    if any(
+        not (char.isalpha() or char in _PRONOUNS_ALLOWED_PUNCTUATION) for char in value
+    ):
+        raise HardeningViolation("pronouns contains unsupported characters")
+    return value
+
+
+#: A profile accent color is exactly ``#RRGGBB``: clients paint it into a
+#: scoped inline style (the avatar ring), so anything looser -- named colors,
+#: ``#RGB`` shorthand, ``expression(...)``, a second declaration after ``;`` --
+#: would let a stored profile inject CSS into every viewer's browser. The
+#: strict shape also keeps the value to a fixed 7 characters.
+# \Z, not $: ``$`` also matches before a trailing newline, so "#aabbcc\n"
+# passed the shape check and was stored.
+_ACCENT_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
+
+
+def _validate_accent_color(value: str) -> str:
+    """Validate a non-empty accent color as strict ``#RRGGBB`` hex.
+
+    ``value`` has already been stripped, length-capped and control-checked by
+    :func:`_bounded_text`; this adds the hex shape on top. Raises
+    ``HardeningViolation`` (a ``ValueError``) so both profile-update routes map
+    a refusal to 400. Empty values never reach here: they mean "clear".
+    """
+    if not _ACCENT_COLOR_RE.match(value):
+        raise HardeningViolation("accent color must be a #RRGGBB hex value")
+    return value
+
+
+def _validate_timezone(value: str) -> str:
+    """Validate an IANA time zone name against the system tz database.
+
+    The value is stored verbatim and later handed to client-side date
+    formatting, so it must be a real zone identifier (``Europe/London``), not a
+    fixed offset or a free-form label. ``zoneinfo`` resolves keys relative to
+    ``TZPATH`` and refuses path-like names itself; an unknown zone raises
+    ``ZoneInfoNotFoundError`` (a ``KeyError``), which is normalised to
+    ``ValueError`` so both profile-update routes map the refusal to 400.
+    Empty values never reach here: they mean "clear".
+    """
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Unknown timezone: {value}") from exc
+    return value
 
 
 class _Unset(Enum):
@@ -263,6 +350,7 @@ class ProfileManager:
     MAX_PRONOUNS_LENGTH = 40
     MAX_LOCATION_LENGTH = 100
     MAX_TIMEZONE_LENGTH = 64
+    MAX_ACCENT_COLOR_LENGTH = 7
 
     def __init__(self, db, auth_module=None):
         self._db = db
@@ -340,6 +428,9 @@ class ProfileManager:
                 data["social_links"] = []
         elif not data.get("social_links"):
             data["social_links"] = []
+        # Rows written before the accent_color column existed (or by a
+        # minimal manual schema) have no key; the payload shape stays stable.
+        data.setdefault("accent_color", None)
 
         # A read must not execute UPDATEs. We flag expiry in the returned
         # dict only; the canonical cleanup is owned by ``set_custom_status``
@@ -368,6 +459,7 @@ class ProfileManager:
             "pronouns": None,
             "location": None,
             "timezone": None,
+            "accent_color": None,
             "created_at": now,
             "updated_at": now,
         }
@@ -397,6 +489,7 @@ class ProfileManager:
         pronouns: Optional[str] = None,
         location: Optional[str] = None,
         timezone: Optional[str] = None,
+        accent_color: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Update a user's profile.
 
@@ -464,6 +557,8 @@ class ProfileManager:
 
         if pronouns is not None:
             pronouns = _bounded_text(pronouns, "pronouns", self.MAX_PRONOUNS_LENGTH)
+            if pronouns:
+                pronouns = _validate_pronouns(pronouns)
             pronouns = pronouns if pronouns else None
             if pronouns != current.get("pronouns"):
                 sets.append("pronouns = ?")
@@ -480,10 +575,26 @@ class ProfileManager:
 
         if timezone is not None:
             timezone = _bounded_text(timezone, "timezone", self.MAX_TIMEZONE_LENGTH)
+            if timezone:
+                timezone = _validate_timezone(timezone)
             timezone = timezone if timezone else None
             if timezone != current.get("timezone"):
                 sets.append("timezone = ?")
                 params.append(timezone)
+                changed = True
+
+        if accent_color is not None:
+            # Strict #RRGGBB only: this value is painted into a scoped inline
+            # style by viewers' clients, so it must never carry CSS syntax.
+            accent_color = _bounded_text(
+                accent_color, "accent color", self.MAX_ACCENT_COLOR_LENGTH
+            )
+            if accent_color:
+                accent_color = _validate_accent_color(accent_color)
+            accent_color = accent_color if accent_color else None
+            if accent_color != current.get("accent_color"):
+                sets.append("accent_color = ?")
+                params.append(accent_color)
                 changed = True
 
         if changed:
@@ -532,7 +643,7 @@ class ProfileManager:
         elif text is None:
             new_text = None
         else:
-            stripped = _bounded_text(text, "custom_status", self.MAX_STATUS_LENGTH)
+            stripped = _plain_text(text, "custom_status", self.MAX_STATUS_LENGTH)
             new_text = stripped if stripped else None
 
         if emoji is _UNSET:
@@ -540,7 +651,7 @@ class ProfileManager:
         elif emoji is None:
             new_emoji = None
         else:
-            stripped = _bounded_text(
+            stripped = _plain_text(
                 emoji, "custom_status_emoji", self.MAX_STATUS_EMOJI_LENGTH
             )
             new_emoji = stripped if stripped else None
@@ -654,6 +765,7 @@ class ProfileManager:
                         data["social_links"] = []
                 elif not data.get("social_links"):
                     data["social_links"] = []
+                data.setdefault("accent_color", None)
                 if data.get("custom_status_expires_at"):
                     if data["custom_status_expires_at"] < self._get_timestamp():
                         data["custom_status_text"] = None

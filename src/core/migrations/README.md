@@ -51,10 +51,14 @@ The utility refuses to run if the source and target resolve to the same database
 If you see a log line such as:
 
 ```
-Gap in applied migration versions: missing version between 036 and 038
+Gap in applied migration versions: missing version between 029 and 031
 ```
 
-This message is informational and does not block new migrations. Version `037` exists in the `migrations/` directory as an intentional no-op for self-tests that validate apply and rollback behavior. The tracker detects non-contiguous version numbers and emits this warning, but version `037` is part of the release train and applies normally. See `plexichat/src/core/migrations/validator.py:126`.
+the tracker found non-contiguous version numbers in the applied history. This message is informational and does not block new migrations. A gap between *pending* versions is different: `validate_migration_order()` raises unless the missing version is already applied.
+
+That distinction is why `031_custom_status_bridge.py` exists. The custom-status series was pruned so that version 031 had no file: databases that had already applied it were fine, but every fresh database (and every test fixture that builds one) saw a pending gap between 030 and 032 and refused to migrate. The bridge is a no-op that records 031 and keeps the sequence contiguous; the custom-status column itself is added by 032.
+
+See `validate_migration_order()` in `plexichat/src/core/migrations/validator.py`.
 
 ## Related code
 

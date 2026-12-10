@@ -45,6 +45,11 @@ class ExportFormatGenerator:
     #: generator so ``generate_json`` does not serialize the payload twice.
     _dsar_envelope_bytes: Optional[bytes] = None
 
+    #: Generation-claim tag (the row's ``claim_token``) owning this attempt.
+    #: Set by the caller that won the claim before it writes an artifact, so
+    #: two attempts for the same request can never share one object path.
+    _dsar_claim_tag: Optional[str] = None
+
     def __init__(self, db=None, config_override: Optional[Dict[str, Any]] = None):
         self._db = db
         self._dsar_config = config_override or config.get("dsar", {}) or {}
@@ -127,7 +132,20 @@ class ExportFormatGenerator:
         # allowlisted extension, so it cannot carry traversal components,
         # separators or header/control bytes (filename injection defence).
         date_dir = datetime.now(timezone.utc).strftime("%Y/%m")
-        return f"dsar/{date_dir}/{safe_export_filename(request_id, extension)}"
+        name = safe_export_filename(request_id, extension)
+        # MULTI-NODE: a generation claim can lapse and be re-claimed by
+        # another worker, so two attempts may generate the SAME request at
+        # the same time. The request id alone is therefore not a unique
+        # writer identity: a shared object path lets both attempts truncate
+        # each other's bytes and lets the worker that lost its claim delete
+        # the winner's artifact during cleanup. Scope the object to the
+        # claim; the file name keeps the ``dsar_<id>.<ext>`` shape every
+        # download/expiry confinement check binds to the request id.
+        claim_tag = getattr(self, "_dsar_claim_tag", None)
+        if claim_tag:
+            tag = hashlib.sha256(str(claim_tag).encode("utf-8")).hexdigest()[:16]
+            return f"dsar/{date_dir}/{tag}/{name}"
+        return f"dsar/{date_dir}/{name}"
 
     def _store(
         self,

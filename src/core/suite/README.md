@@ -6,9 +6,10 @@ users, conversations, RBAC, artifact identity, media storage, notifications,
 realtime transport, search, privacy, audit, and administration. The suite apps
 own their product experiences on top of that shared foundation.
 
-These domains register during normal startup. Migration `000` orchestrates their
-schema creators, and the domain `setup()` hooks mount their routers. Capability
-checks (`plexisum` / `plexistash`) gate both surfaces.
+These domains register during normal startup: `src/server/initializer.py` calls
+their `setup()` hooks, and `create_api_router()` mounts their routers
+(`src/api/routes/__init__.py`). Migration `000` orchestrates their schema
+creators. Capability checks (`plexisum` / `plexistash`) gate the domain routes.
 
 ## Packages
 

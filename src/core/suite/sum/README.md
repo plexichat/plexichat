@@ -62,6 +62,14 @@ PlexiSum provides a spreadsheet-like engine with:
 | `sum_cells` | Typed, sparse cell storage |
 | `sum_column_segments` | Packed column segments for viewport reads |
 | `sum_statistics` | Access/filter/sort counters for index promotion |
+| `sum_operations` | Applied operation log stored inside the workbook file |
+| `sum_snapshots` | Snapshot payloads stored inside the workbook file |
+| `sum_indexes` | Managed index definitions promoted from statistics |
+| `sum_index_entries` | Managed index entries for lookup |
+| `sum_validations` | Data validation rules applied to sheet ranges |
+| `sum_conditional_formats` | Conditional formatting rules |
+| `sum_comments` | Cell comments |
+| `sum_freeze` | Per-sheet freeze-pane state |
 
 ## Key files
 
@@ -111,8 +119,8 @@ manager = setup(
 ```python
 manager = get_manager()
 workbook = manager.create_workbook(
+    user_id=user_id,
     title="Sales Q1",
-    owner_id=user_id,
     scope="personal",
 )
 ```
@@ -120,13 +128,14 @@ workbook = manager.create_workbook(
 ### Read cells
 
 ```python
-cells = manager.get_viewport(
+cells = manager.read_viewport(
+    user_id=user_id,
     workbook_id=workbook["id"],
-    sheet_id="sheet-1",
+    sheet_id=sheet_id,
     row_start=0,
     row_end=100,
-    col_start=0,
-    col_end=26,
+    column_start=0,
+    column_end=26,
 )
 ```
 
@@ -134,16 +143,18 @@ cells = manager.get_viewport(
 
 ```python
 manager.apply_operation(
+    user_id=user_id,
     workbook_id=workbook["id"],
-    actor_id=user_id,
+    sheet_id=sheet_id,
+    operation_id="op-1",
     operation_type="set_cell",
-    payload={
-        "sheet_id": "sheet-1",
+    base_revision=workbook["current_revision"],
+    cells=[{
         "row": 0,
         "column": 0,
         "value_type": "text",
         "value": "Hello",
-    },
+    }],
 )
 ```
 
@@ -592,7 +603,7 @@ Key constants in `_shared.py`:
 
 ## Container format
 
-The `.plexisum` binary container (`container.py:1-184`):
+The `.plexisum` binary container (`container.py:1-192`):
 
 ```
 Header (16 bytes):
@@ -804,10 +815,10 @@ nothing and the body answers #VALUE! -- which the client shares.
 ## Related code
 
 - `src/core/suite/sum/__init__.py:25` — `setup()` entry point
-- `src/core/suite/sum/schema.py:37` — Main database DDL
-- `src/core/suite/sum/schema.py:370` — Workbook file DDL
-- `src/core/suite/sum/container.py:91` — `encode_container()` / `decode_container()`
-- `src/core/suite/sum/segments.py:241` — `SegmentEncoder.encode_segment()`
-- `src/core/suite/sum/formulas.py:48` — `compute_value()` top-level entry
+- `src/core/suite/sum/schema.py:40` — Main database DDL
+- `src/core/suite/sum/schema.py:378` — Workbook file DDL
+- `src/core/suite/sum/container.py:91` — `encode_container()` (`decode_container()` at `:138`)
+- `src/core/suite/sum/segments.py:242` — `SegmentEncoder.encode_segment()`
+- `src/core/suite/sum/formulas.py:124` — `compute_value()` top-level entry
 - `src/core/suite/sum/manager.py:73` — `SumManager` class definition
-- `src/core/suite/sum/_shared.py:53` — `_BoundedFileCache` implementation
+- `src/core/suite/sum/_shared.py:96` — `_BoundedFileCache` implementation

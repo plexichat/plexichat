@@ -10,7 +10,11 @@ from typing import List
 from fastapi import APIRouter
 
 from src.api.schemas.auth import UserResponse
-from src.api.schemas.users import UserPublicResponse, UserAvatarResponse
+from src.api.schemas.users import (
+    UserPublicResponse,
+    UserAvatarResponse,
+    PrivateUserNoteResponse,
+)
 from src.api.schemas.channels import DMChannelResponse, NotesChannelResponse
 from src.api.schemas.messages import MessagingSettingsResponse
 from src.api.schemas.common import ErrorResponse, SuccessResponse
@@ -25,6 +29,7 @@ from .avatar import AvatarMixin
 from .channel import ChannelMixin
 from .discovery import DiscoveryMixin
 from .settings import SettingsMixin
+from .notes import PrivateNotesMixin
 from .dsar import DataExportMixin
 
 
@@ -34,6 +39,7 @@ class UsersRouter(
     ChannelMixin,
     DiscoveryMixin,
     SettingsMixin,
+    PrivateNotesMixin,
     DataExportMixin,
     UsersRouterBase,
 ):
@@ -132,6 +138,48 @@ class UsersRouter(
                 500: {"model": ErrorResponse, "description": "Internal server error"},
             },
         )(self.search_user_by_username)
+
+        # Private note about another user (owner-scoped; see notes.py).
+        # Registered before the bare ``/{user_id}`` GET so the more
+        # specific two-segment path is never shadowed by it.
+        router.get(
+            "/{user_id}/note",
+            response_model=PrivateUserNoteResponse,
+            summary="Get your private note about a user",
+            responses={
+                400: {"model": ErrorResponse, "description": "Invalid user ID"},
+                401: {"model": ErrorResponse, "description": "Not authenticated"},
+                404: {"model": ErrorResponse, "description": "User not found"},
+                500: {"model": ErrorResponse, "description": "Internal server error"},
+            },
+        )(self.get_private_user_note)
+
+        router.put(
+            "/{user_id}/note",
+            response_model=PrivateUserNoteResponse,
+            summary="Create or replace your private note about a user",
+            responses={
+                400: {"model": ErrorResponse, "description": "Invalid user ID or note"},
+                401: {"model": ErrorResponse, "description": "Not authenticated"},
+                404: {"model": ErrorResponse, "description": "User not found"},
+                500: {"model": ErrorResponse, "description": "Internal server error"},
+            },
+        )(self.update_private_user_note)
+
+        router.delete(
+            "/{user_id}/note",
+            response_model=SuccessResponse,
+            summary="Delete your private note about a user",
+            responses={
+                400: {"model": ErrorResponse, "description": "Invalid user ID"},
+                401: {"model": ErrorResponse, "description": "Not authenticated"},
+                404: {
+                    "model": ErrorResponse,
+                    "description": "User or note not found",
+                },
+                500: {"model": ErrorResponse, "description": "Internal server error"},
+            },
+        )(self.delete_private_user_note)
 
         router.get(
             "/{user_id}",

@@ -97,6 +97,27 @@ CREATE INDEX IF NOT EXISTS idx_media_file_hashes_phash
 
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_media_files_uploaded_by ON media_files(uploaded_by);
+-- Storage-quota enforcement (and the quota status endpoint) repeatedly runs
+-- SUM(size)/COUNT(*) over a user's live rows: on every upload reservation and
+-- on every quota read. The plain uploaded_by index above still visits every
+-- retained soft-deleted row and reads size from the table for each one, so the
+-- cost grows with lifetime uploads instead of live files. This partial covering
+-- index matches the deleted = 0 predicate exactly and answers both aggregates
+-- from index entries alone.
+CREATE INDEX IF NOT EXISTS idx_media_files_quota_usage
+    ON media_files(uploaded_by, size) WHERE deleted = 0;
+-- Every attachment URL is keyed by the stored object basename, so the serve
+-- path, its per-file access check and batch attachment hydration all resolve
+-- media_files by filename. Without this index each of those lookups scanned
+-- the whole table, which only grows (soft-deleted rows are retained).
+CREATE INDEX IF NOT EXISTS idx_media_files_filename ON media_files(filename);
+-- Deduplication and reference canonicalisation resolve media rows by checksum:
+-- attachment creation maps a client-supplied checksum back to the uploaded
+-- media object, account erasure probes which of a user's checksums another
+-- user still owns, and the reference-guard triggers join on it. media_files
+-- only grows (soft-deleted rows are retained), so every unindexed equality
+-- probe scanned the whole table.
+CREATE INDEX IF NOT EXISTS idx_media_files_checksum ON media_files(checksum);
 CREATE INDEX IF NOT EXISTS idx_media_files_content_type ON media_files(content_type);
 CREATE INDEX IF NOT EXISTS idx_media_files_storage_backend ON media_files(storage_backend);
 CREATE INDEX IF NOT EXISTS idx_media_files_scan_status ON media_files(scan_status);

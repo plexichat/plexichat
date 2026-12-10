@@ -13,6 +13,8 @@ A wrong secret must fail before any revocation (no guess-triggered admin-wide
 logout).
 """
 
+import hashlib
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -139,3 +141,61 @@ def test_authenticated_setup_replay_revokes_admin_session_family(mixin):
     assert "already used" in (replay.error or "")
     assert db.revocations == [(ADMIN_ID,)]
     assert db.sessions == []
+
+
+class _BackupCodeDB:
+    """DB double for the backup-code branch whose consume CAS loses."""
+
+    def __init__(self, backup_codes_hash: str):
+        self.row = {
+            "totp_secret": pyotp.random_base32(),
+            "totp_secret_encrypted": None,
+            "backup_codes": None,
+            "backup_codes_hash": backup_codes_hash,
+            "otp_last_used_code": None,
+            "otp_last_used_at": None,
+        }
+        self.revocations = []
+
+    def fetch_one(self, sql, params=None):
+        return dict(self.row)
+
+    def execute(self, sql, params=None):
+        # The code was verified above, but a concurrent redemption already
+        # consumed it: the compare-and-set matches zero rows.
+        if "SET backup_codes_hash = ?" in sql:
+            return SimpleNamespace(rowcount=0)
+        if sql.startswith("DELETE FROM admin_sessions"):
+            self.revocations.append(tuple(params))
+            return SimpleNamespace(rowcount=1)
+        return SimpleNamespace(rowcount=1)
+
+
+def _backup_blob(code: str) -> str:
+    return json.dumps([hashlib.sha256(code.lower().encode()).hexdigest()])
+
+
+def test_backup_code_replay_revokes_admin_session_family(mixin):
+    code = "ABCD1234"
+    db = _BackupCodeDB(_backup_blob(code))
+    mixin._db = db
+
+    result = mixin.verify_otp(ADMIN_ID, code, "challenge-1")
+
+    assert result.success is False
+    assert "already used" in (result.error or "")
+    # The session minted by the winning redemption is a leaked credential and
+    # must not survive the replay.
+    assert db.revocations == [(ADMIN_ID,)]
+
+
+def test_wrong_backup_code_does_not_revoke(mixin):
+    db = _BackupCodeDB(_backup_blob("ABCD1234"))
+    mixin._db = db
+
+    result = mixin.verify_otp(ADMIN_ID, "FFFFFFFF", "challenge-1")
+
+    assert result.success is False
+    # A guessed code never matched, so it must not trigger an admin-wide
+    # logout primitive.
+    assert db.revocations == []

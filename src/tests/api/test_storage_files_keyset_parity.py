@@ -177,6 +177,9 @@ async def test_keyset_route_rejects_foreign_cursor_without_leak(db, monkeypatch)
     result = await route.list_my_storage_files(
         limit=50, before_id=foreign_cursor, current_user=_user(_USER)
     )
+    # Exact-count guard: the seeded 40 _USER rows all sit below the foreign
+    # cursor, so an empty page must not pass the all() checks below vacuously.
+    assert len(result["files"]) == 40
     assert all(
         f["storage_path"].startswith(f"uploads/{_USER}/") for f in result["files"]
     )

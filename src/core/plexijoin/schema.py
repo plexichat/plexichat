@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS plexijoin_inbound_requests (
 -- PlexiJoin Inbound Requests indexes
 CREATE INDEX IF NOT EXISTS idx_plexijoin_inbound_status ON plexijoin_inbound_requests(status);
 CREATE INDEX IF NOT EXISTS idx_plexijoin_inbound_requested ON plexijoin_inbound_requests(requested_at);
+-- Composite indexes for the admin request list: the keyset seek
+-- ``(requested_at, id) < (?, ?)`` and the status-filtered variant are served
+-- from one index range instead of an OFFSET walk over the whole table.
+CREATE INDEX IF NOT EXISTS idx_plexijoin_inbound_requested_id ON plexijoin_inbound_requests(requested_at, id);
+CREATE INDEX IF NOT EXISTS idx_plexijoin_inbound_status_requested_id ON plexijoin_inbound_requests(status, requested_at, id);
 
 -- PlexiJoin Traffic Log table
 CREATE TABLE IF NOT EXISTS plexijoin_traffic_log (
@@ -109,6 +114,8 @@ def drop_tables(db):
         "idx_plexijoin_connections_last_activity",
         "idx_plexijoin_inbound_status",
         "idx_plexijoin_inbound_requested",
+        "idx_plexijoin_inbound_requested_id",
+        "idx_plexijoin_inbound_status_requested_id",
         "idx_plexijoin_traffic_connection",
         "idx_plexijoin_traffic_recorded",
         "idx_plexijoin_traffic_direction",

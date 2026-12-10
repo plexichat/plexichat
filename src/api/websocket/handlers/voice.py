@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from src.api.websocket.boundaries import parse_snowflake
 from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode, GatewayOpcode
+from src.core.events.recipient_cache import RecipientResolutionCache
 
 if TYPE_CHECKING:
     from src.core.servers.manager import ServerManager
@@ -20,6 +21,32 @@ if TYPE_CHECKING:
 # must NOT trigger a redundant re-resolution, so "not supplied" needs its own
 # marker. See ``handle_voice_speaking``.
 _UNRESOLVED = object()
+
+
+# A channel's voice audience is a per-channel property, not a per-frame one,
+# so ``_get_typing_recipient_ids`` used to list every server member and run a
+# full ``get_channel`` visibility check (channel row + membership +
+# permission) per member on EVERY speaking/state frame. Memoize the resolved
+# *viewer set* — sender-agnostic, keyed by the servers module identity plus
+# (server_id, channel_id) — in the same bounded, short-TTL cache the typing
+# DM-participant path uses, so a burst of speaking frames pays one walk. The
+# current sender is stripped at read time and the two-way block filter still
+# runs on every read, so no sender-specific exclusion is ever baked into a
+# shared entry. A membership/permission change propagates within one TTL
+# window, and the dispatcher's LIVE per-recipient gate re-checks current
+# channel access before either voice frame is sent, so a warm entry can
+# never widen the actual delivery audience.
+_VOICE_AUDIENCE_TTL_S = 10.0
+_MAX_VOICE_AUDIENCE_ENTRIES = 4096
+_voice_audience_cache = RecipientResolutionCache(
+    max_entries=_MAX_VOICE_AUDIENCE_ENTRIES,
+    ttl_seconds=_VOICE_AUDIENCE_TTL_S,
+)
+
+
+def clear_voice_audience_cache() -> None:
+    """Drop memoized voice channel audiences (tests / authority rewire)."""
+    _voice_audience_cache.clear()
 
 
 def _parse_channel_id(value: object) -> Optional[int]:
@@ -781,21 +808,87 @@ class VoiceHandler:
         The two-way block gate is applied here, on the single audience shared
         by the voice-state and speaking dispatches, so neither frame can reach
         a blocked participant merely for sharing the voice channel.
+
+        The viewer set itself is memoized sender-agnostically (see
+        ``_voice_audience_cache``): the full set of members who may view the
+        channel is cached per (servers module, server, channel), and the
+        current sender is removed here at read time when ``include_self`` is
+        false. The block filter below also runs per read, so a block created
+        after the cache warmed still withholds immediately.
         """
         if not self._servers:
             return []
 
-        member_user_ids = self._servers.get_member_user_ids(
-            server_id, exclude_user_id=None if include_self else user_id
-        )
+        # The servers module object itself is part of the key (held in the
+        # key tuple, so its identity cannot be recycled while the entry is
+        # warm): one authority's viewer set must never be served for another.
+        cache_key = (self._servers, server_id, channel_id)
+        viewers = _voice_audience_cache.get(cache_key)
+        if viewers is None:
+            member_user_ids = self._servers.get_member_user_ids(
+                server_id, exclude_user_id=None
+            )
 
-        visible_user_ids: List[int] = []
-        for member_user_id in member_user_ids:
-            try:
-                if self._servers.get_channel(channel_id, member_user_id):
-                    visible_user_ids.append(member_user_id)
-            except Exception as member_error:
-                logger.debug(f"voice state visibility check failed: {member_error}")
-                continue
+            # SECURITY: ``get_member_user_ids`` is the raw
+            # ``srv_members.user_id`` projection with no type filtering, and
+            # downstream gates coerce with ``int()``. A malformed-but-coercible
+            # value ("05"->5, True->1, 5.9->5) must never enter the cached
+            # audience, or a warm read would launder it into a principal that
+            # never proved view rights. ``type()`` also rejects bool; genuine
+            # int ids pass verbatim. Filter ONCE, before either resolver: the
+            # bulk resolver below int()-coerces its inputs, so it must never
+            # see a malformed id in the first place.
+            # (Parity with the typing audience in ``presence.py``.)
+            genuine_member_ids = [
+                member_user_id
+                for member_user_id in member_user_ids or []
+                if type(member_user_id) is int
+            ]
+
+            # PERF: resolving ``channels.view`` with one ``get_channel`` call
+            # per member re-reads the channel row, the membership and the
+            # permission snapshot for every member on every cold audience. The
+            # servers manager exposes a set-based resolver that answers the
+            # exact same per-member verdict with a fixed number of queries
+            # (see ``ServerManager.get_channel_view_user_ids``). Use it when
+            # available; keep the per-member walk for doubles/older
+            # deployments that do not implement it, and fall back to it when
+            # the bulk read raises or returns a non-collection (a mock's
+            # auto-created callable must not be trusted as an empty verdict).
+            viewers = None
+            bulk_resolver = getattr(self._servers, "get_channel_view_user_ids", None)
+            if callable(bulk_resolver):
+                try:
+                    resolved = bulk_resolver(
+                        list(genuine_member_ids), int(server_id), int(channel_id)
+                    )
+                    # Only a real collection is a verdict. Admit genuine int
+                    # ids only: ``True`` compares equal to member 1 and would
+                    # otherwise launder a non-principal into the warm cache.
+                    if isinstance(resolved, (set, frozenset, list, tuple)):
+                        allowed = {uid for uid in resolved if type(uid) is int}
+                        viewers = [uid for uid in genuine_member_ids if uid in allowed]
+                except Exception as bulk_error:
+                    logger.debug(
+                        f"voice audience bulk visibility check failed: {bulk_error}"
+                    )
+                    viewers = None
+            if viewers is None:
+                viewers = []
+                for member_user_id in genuine_member_ids:
+                    try:
+                        if self._servers.get_channel(channel_id, member_user_id):
+                            viewers.append(member_user_id)
+                    except Exception as member_error:
+                        logger.debug(
+                            f"voice state visibility check failed: {member_error}"
+                        )
+                        continue
+
+            _voice_audience_cache.put(cache_key, viewers)
+
+        visible_user_ids = (
+            viewers if include_self else [uid for uid in viewers if uid != user_id]
+        )
 
         return _exclude_blocked_voice_recipients(user_id, visible_user_ids)

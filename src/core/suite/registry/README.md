@@ -4,7 +4,7 @@ Server-authoritative module defining the PlexiSuite app registry: the canonical 
 
 ## Overview
 
-The registry module owns the data shapes, the protocol contract, and the concrete read-only service behind the capability-aware app catalog at `GET /suite/apps` (`src/api/routes/suite/registry.py`). `SUITE_MANIFESTS` in `service.py` is the single source of truth for the launcher-order app catalog; the route serves those manifests verbatim. The registry is intentionally decoupled from mutation domains and does not perform authorization decisions or replace the capability service. The server controls app visibility; the client only renders.
+The registry module owns the data shapes, the protocol contract, and the concrete read-only service behind the capability-aware app catalog at `GET /suite/apps` (`src/api/routes/suite/registry.py`). `SUITE_MANIFESTS` in `service.py` is the single source of truth for the launcher-order app catalog; the route serializes those manifests through `manifest_to_dict`. The registry is intentionally decoupled from mutation domains and does not perform authorization decisions or replace the capability service. The server controls app visibility; the client only renders.
 
 ## Architecture
 

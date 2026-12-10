@@ -584,8 +584,20 @@ async def list_requests(
     ),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
+    before: Annotated[
+        Optional[str],
+        Query(
+            max_length=64,
+            description='Keyset cursor "<requested_at>:<id>" of the last row seen',
+        ),
+    ] = None,
 ):
-    """List inbound federation requests."""
+    """List inbound federation requests.
+
+    ``before`` is optional and additive: the cursor continues from a row the
+    caller already has, replacing the OFFSET walk while leaving the paged
+    contract (and the response shape) exactly as it was.
+    """
     check_host_restriction(request)
     # Scope gate: inbound requests carry remote URLs, notes and requesting-peer
     # identities. Authentication alone must not expose them to an admin who
@@ -594,7 +606,10 @@ async def list_requests(
 
     try:
         manager = _get_plexijoin_manager(request)
-        result = manager.list_requests(status=status, page=page, per_page=per_page)
+        kwargs: Dict[str, Any] = {"status": status, "page": page, "per_page": per_page}
+        if before is not None:
+            kwargs["before"] = before
+        result = manager.list_requests(**kwargs)
 
         requests_data = []
         for req in result["requests"]:
@@ -609,6 +624,15 @@ async def list_requests(
         }
     except HTTPException:
         raise
+    except HardeningViolation as e:
+        # The manager validates the cursor before touching the DB; a bad one is
+        # caller input, not an internal failure. Keep the detail server-side:
+        # ``str(e)`` would echo the raw cursor back in the response body.
+        logger.info("PlexiJoin list requests rejected cursor: %s", e)
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid pagination cursor"}},
+        ) from e
     except Exception as e:
         logger.error(f"PlexiJoin list requests error: {e}", exc_info=True)
         raise HTTPException(

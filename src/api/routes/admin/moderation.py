@@ -520,7 +520,20 @@ async def get_hash_report_counts(request: Request):
     require_admin_permission(request, "reports.read")
     from src.core import admin
 
-    return HashReportCountsResponse(**admin.get_hash_report_counts())
+    # The GROUP BY count scans the whole (unbounded, unretained)
+    # media_hash_reports table, and the moderator queue reloads it alongside
+    # every list page. Serve it through the same short-TTL, single-flight
+    # summary cache as the enhanced-reports counts sibling: the host/scope
+    # gates above run on every request before the cache is consulted, and
+    # the cached payload is a system-wide summary with no per-admin data.
+    return HashReportCountsResponse(
+        **get_or_compute(
+            "hash_report_counts",
+            (),
+            admin.get_hash_report_counts,
+            _REPORTS_TTL_SECONDS,
+        )
+    )
 
 
 @router.post(
@@ -579,6 +592,11 @@ async def get_message_reports(
     status_filter: Optional[str] = Query(None, max_length=32),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1000000),
+    before: Optional[str] = Query(
+        None,
+        max_length=41,
+        description="Keyset cursor: 'reported_at:id' of the last row seen",
+    ),
 ):
     """Retrieve message reports for admin review."""
     check_host_restriction(request)
@@ -586,10 +604,18 @@ async def get_message_reports(
     reports = _get_reports_module()
 
     try:
+        # The legacy call shape is kept when no cursor is supplied, so
+        # existing callers and test doubles see the exact same arguments.
+        cursor = {"before": before} if isinstance(before, str) else {}
         return [
             _message_report_to_response(r)
-            for r in reports.get_message_reports(status_filter, limit, offset)
+            for r in reports.get_message_reports(status_filter, limit, offset, **cursor)
         ]
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": str(exc)}},
+        ) from exc
     except Exception as e:
         logger.error(f"Message reports error: {e}", exc_info=True)
         raise HTTPException(
@@ -611,8 +637,15 @@ async def get_message_report_counts(request: Request):
     """Get message report counts grouped by status."""
     check_host_restriction(request)
     require_admin_permission(request, "reports.read")
+
+    # See get_hash_report_counts: collapse the whole-table GROUP BY count
+    # that every moderator-queue list load re-issues into one short-TTL,
+    # single-flight computation. The scope gate above still runs per request.
+    def _load() -> dict:
+        return _get_reports_module().get_message_report_counts()
+
     return ModerationReportCountsResponse(
-        **_get_reports_module().get_message_report_counts()
+        **get_or_compute("message_report_counts", (), _load, _REPORTS_TTL_SECONDS)
     )
 
 
@@ -652,15 +685,20 @@ async def get_enhanced_reports(
             clauses.append("status = ?")
             params.append(status_filter)
         where = (" AND ".join(clauses)) if clauses else "1=1"
-        # COUNT(*) OVER() gives the full filtered total alongside the page in a
-        # single scan: the window is evaluated over the whole WHERE set before
-        # LIMIT/OFFSET is applied.  This drops the separate COUNT round trip on
-        # the hot path.  The status/created_at composite index (or the created_at
-        # index when unfiltered) keeps the ordered scan index-backed.
+        # The total comes from an uncorrelated scalar subquery, not a
+        # ``COUNT(*) OVER()`` window. Both return the same number in one round
+        # trip, but a window function must materialise (and sort) EVERY matching
+        # row before LIMIT/OFFSET applies -- with ``SELECT *`` that means
+        # dragging the whole filtered table, large text columns included,
+        # through memory for a single page. SQLite evaluates the scalar
+        # aggregate once against the index and then does a bounded, ordered
+        # seek for the page itself (the same fix as the artifacts listing).
+        # The count subquery repeats the same predicates, so its placeholders
+        # are bound first: count params, page params, then LIMIT/OFFSET.
         rows = db.fetch_all(
-            f"SELECT *, COUNT(*) OVER() AS _report_total FROM reports WHERE {where} "
-            "ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            tuple(params + [limit, offset]),
+            f"SELECT *, (SELECT COUNT(*) FROM reports WHERE {where}) AS _report_total "
+            f"FROM reports WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            tuple(params + params + [limit, offset]),
         )
         if rows and isinstance(rows[0], dict):
             total = int(rows[0]["_report_total"] or 0)
@@ -803,6 +841,11 @@ async def get_user_reports(
     status_filter: Optional[str] = Query(None, max_length=32),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1000000),
+    before: Optional[str] = Query(
+        None,
+        max_length=41,
+        description="Keyset cursor: 'reported_at:id' of the last row seen",
+    ),
 ):
     """Retrieve user behavior reports for admin review."""
     check_host_restriction(request)
@@ -810,10 +853,17 @@ async def get_user_reports(
     reports = _get_reports_module()
 
     try:
+        # See get_message_reports: keep the legacy call shape without a cursor.
+        cursor = {"before": before} if isinstance(before, str) else {}
         return [
             _user_report_to_response(r)
-            for r in reports.get_user_reports(status_filter, limit, offset)
+            for r in reports.get_user_reports(status_filter, limit, offset, **cursor)
         ]
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": str(exc)}},
+        ) from exc
     except Exception as e:
         logger.error(f"User reports error: {e}", exc_info=True)
         raise HTTPException(
@@ -835,8 +885,15 @@ async def get_user_report_counts(request: Request):
     """Get user report counts grouped by status."""
     check_host_restriction(request)
     require_admin_permission(request, "reports.read")
+
+    # See get_hash_report_counts: collapse the whole-table GROUP BY count
+    # that every moderator-queue list load re-issues into one short-TTL,
+    # single-flight computation. The scope gate above still runs per request.
+    def _load() -> dict:
+        return _get_reports_module().get_user_report_counts()
+
     return ModerationReportCountsResponse(
-        **_get_reports_module().get_user_report_counts()
+        **get_or_compute("user_report_counts", (), _load, _REPORTS_TTL_SECONDS)
     )
 
 

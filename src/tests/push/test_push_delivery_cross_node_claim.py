@@ -42,9 +42,13 @@ class SharedDB:
                 del self.rows[key]
             return None
         if text.startswith("update push_delivery_claims set delivered_at"):
-            now, expires, key = params
+            now, expires, key, claimed_at = params
             row = self.rows.get(key)
-            if row is not None:
+            if (
+                row is not None
+                and row["claimed_at"] == claimed_at
+                and row["delivered_at"] is None
+            ):
                 row["delivered_at"] = now
                 row["expires_at"] = expires
             return None
@@ -138,6 +142,56 @@ def test_delivered_claim_is_not_reclaimed_by_later_replay():
     db.now_ms += PUSH_DELIVERY_CLAIM_TTL_MS + 1
     assert node_b.send_push(7, "t", "b", _data(9003)) == 0
     assert len(sent) == 1
+
+
+def test_stale_worker_cannot_finalize_a_reclaimed_lease():
+    """A sender that outlived its lease must not mark the successor delivered.
+
+    Otherwise a reclaimer that crashes before sending leaves a claim that is
+    already marked delivered: every retry is suppressed for the retention
+    window and the notification is lost for good.
+    """
+    db = SharedDB()
+    sent = []
+    stale = Worker(db, sent)
+    reclaimer = Worker(db, sent)
+    # The reclaimer wins the expired lease but its transport fails (crash):
+    # it never finalizes the claim itself.
+    reclaimer._send_to_platform = lambda *args, **kwargs: None
+
+    def slow_send(*args, **kwargs):
+        # The stale worker's send outlives its own lease...
+        db.now_ms += PUSH_DELIVERY_CLAIM_TTL_MS + 1
+        assert reclaimer.send_push(7, "t", "b", _data(9101)) == 0
+        return True
+
+    stale._send_to_platform = slow_send
+    assert stale.send_push(7, "t", "b", _data(9101)) == 1
+
+    # ...and its late finalize must be a no-op: the reclaimer's undelivered
+    # lease stays reclaimable instead of being suppressed permanently.
+    row = db.rows["push:7:9101"]
+    assert row["delivered_at"] is None
+
+
+def test_owner_can_finalize_its_own_expired_but_unreclaimed_lease():
+    """The ownership check must not throw away a still-valid dedupe record.
+
+    When no other worker reclaimed the key, a slow sender's late finalize is
+    the only delivery record -- dropping it would let a replay duplicate the
+    push.
+    """
+    db = SharedDB()
+    sent = []
+    node = Worker(db, sent)
+
+    def slow_send(*args, **kwargs):
+        db.now_ms += PUSH_DELIVERY_CLAIM_TTL_MS + 1
+        return True
+
+    node._send_to_platform = slow_send
+    assert node.send_push(7, "t", "b", _data(9102)) == 1
+    assert db.rows["push:7:9102"]["delivered_at"] is not None
 
 
 def test_pushes_without_idempotency_key_are_never_deduped():

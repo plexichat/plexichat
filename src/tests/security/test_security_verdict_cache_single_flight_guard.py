@@ -59,7 +59,8 @@ _TEST_PREFIX = "src/tests/"
 
 # Verdict caches fixed to coalesce cold misses. Each (path, function) must carry
 # single_flight=True at HEAD. These are the tiers whose stampede was measured
-# and repaired in be77d831 / afba24ca / d52a2da5.
+# and repaired in be77d831 / afba24ca / d52a2da5, plus the ip_blocked follow-up
+# that retired its allowlist entry below.
 SINGLE_FLIGHT_REQUIRED: dict[tuple[str, str], str] = {
     (
         "src/core/auth/managers/session/verification.py",
@@ -73,6 +74,10 @@ SINGLE_FLIGHT_REQUIRED: dict[tuple[str, str], str] = {
         "src/core/servers/handlers/roles/permissions.py",
         "_compute_has_permission",
     ): "d52a2da5 (N718): role permission verdict (has_perm)",
+    (
+        "src/core/auth/managers/ip_blacklist.py",
+        "is_ip_blocked",
+    ): "per-request IP-block middleware verdict (ip_blocked)",
 }
 
 # Verdict namespaces by cache-key prefix. A cache in one of these namespaces is
@@ -108,17 +113,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
         "and its cache is never the one cold-missed. Keep both verifier copies "
         "code-parity-pinned by the N712 mirror guard; a future single-flight "
         "fix here must land on both copies."
-    ),
-    (
-        "src/core/auth/managers/ip_blacklist.py",
-        "is_ip_blocked",
-    ): (
-        "Fail-open IP-block verdict (ttl=300), invalidated on every block/"
-        "unblock write. Security-relevant, but the loader is a single blind-"
-        "index SELECT that is cheap and the verdict is fail-open, so cold-miss "
-        "coalescing is an optional hardening rather than a stampede fix. "
-        "Tracked here explicitly; give it single_flight=True in a dedicated "
-        "follow-up and remove this entry rather than adding more exceptions."
     ),
 }
 
@@ -458,16 +452,6 @@ def test_synthetic_allowlisted_cases_pass() -> None:
                 @cached(ttl=10, prefix="token_verify")
                 def _verify_token(self, token):
                     return self.parse_and_check(token)
-                """
-            ),
-        ),
-        Source(
-            "src/core/auth/managers/ip_blacklist.py",
-            textwrap.dedent(
-                """
-                @cached(ttl=300, key_builder=_ip_blocked_cache_key)
-                def is_ip_blocked(self, ip_address):
-                    return False
                 """
             ),
         ),

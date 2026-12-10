@@ -146,7 +146,7 @@ Valid scopes are defined in `src/core/admin/permissions.py` (`PERMISSION_SCOPES`
 | `servers.ban` | `admin.moderation.bans` (ban or unban users platform-wide) |
 | `reports.resolve` | `reports.action` (take action on reports) |
 
-The server returns `400 Invalid or non-delegable permission scope` for unknown scopes.
+The server returns `400 unknown permission scope: <scope>` for unknown scopes, and `400 wildcard permissions cannot be delegated` for `*` or `scope.*`.
 
 ### Manage roles securely
 

@@ -509,6 +509,7 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         # closed (409) before recording history, touching search/cache state,
         # or returning success to a caller that would broadcast a second
         # MESSAGE_UPDATE. Repos without the CAS API keep last-write-wins.
+        updated_row = None
         _cas = getattr(self._repo, "update_content_if_revision", None)
         if callable(_cas):
             applied = _cas(
@@ -524,6 +525,10 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                     expected=expected_revision,
                     actual=None,
                 )
+            # The repository returns the authoritative post-update row; reuse
+            # it below instead of re-reading the same row through get_message.
+            if isinstance(applied, dict):
+                updated_row = applied
         else:
             self._repo.update_content(
                 message_id, final_content, now, content_index=content_idx
@@ -540,7 +545,13 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                     self._participant_svc,
                     encryption_enabled=get_encrypt_messages_default(),
                 )
-                history_svc.record_edit(user_id, message_id, prior_content)
+                # ``msg_row`` was just fetched and fully authorized above
+                # (existence, deletion, authorship, participation, live
+                # channel view). Hand it over instead of making record_edit
+                # repeat the row read and the participant probe.
+                history_svc.record_edit(
+                    user_id, message_id, prior_content, validated_msg_row=msg_row
+                )
             except Exception as exc:
                 logger.debug(f"Failed to record edit history for {message_id}: {exc}")
         # Rebuild the per-word search blind indexes for the new plaintext so
@@ -568,6 +579,21 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
             logger.debug(f"Failed to update search index for message {message_id}: {e}")
 
         cache_delete(f"msg:obj:{message_id}")
+
+        if updated_row is not None:
+            # Hydrate from the row the CAS UPDATE returned. get_message would
+            # re-read that same row and re-run the participation and live
+            # channel-read gates this call already enforced, so only the
+            # edit-independent pin/attachment rows are fetched. The cached
+            # payload and TTL match get_message exactly.
+            pin_info = self._pin_repo.get_by_message(message_id)
+            msg = self._repo.row_to_model(updated_row, pin_info)
+            att_rows = self._attachment_repo.get_by_message(message_id)
+            msg.attachments = [
+                self._attachment_repo.row_to_model(row) for row in att_rows
+            ]
+            cache_set(f"msg:obj:{message_id}", msg, ttl=3600)
+            return msg
 
         msg = self.get_message(user_id, message_id)
         if msg is None:

@@ -8,6 +8,7 @@ import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
 from src.api.routes.users.helpers import require_user_token
+from src.core.servers.slowmode import SLOWMODE_MAX_SECONDS, SLOWMODE_MIN_SECONDS
 from .common import (
     parse_id,
     raise_bad_request,
@@ -18,8 +19,9 @@ from .common import (
 
 router = APIRouter()
 
-# Matches ThreadSlowmode.MAX_INTERVAL_MS (6 hours).
-MAX_SLOWMODE_SECONDS = 21600
+# Backwards-compatible alias for the old module-level cap. The range itself
+# lives in src/core/servers/slowmode.py so the schemas and the handler agree.
+MAX_SLOWMODE_SECONDS = SLOWMODE_MAX_SECONDS
 
 
 class ThreadSlowmodeRequest(BaseModel):
@@ -45,10 +47,10 @@ async def set_channel_slowmode(
     require_user_token(current_user)
     cid = parse_id(channel_id, "channel ID")
 
-    interval_seconds = max(0, body.interval_ms // 1000)
-    if interval_seconds > MAX_SLOWMODE_SECONDS:
+    interval_seconds = max(SLOWMODE_MIN_SECONDS, body.interval_ms // 1000)
+    if interval_seconds > SLOWMODE_MAX_SECONDS:
         raise_bad_request(
-            f"Slowmode interval cannot exceed {MAX_SLOWMODE_SECONDS} seconds"
+            f"Slowmode interval cannot exceed {SLOWMODE_MAX_SECONDS} seconds"
         )
 
     db = api.get_db()

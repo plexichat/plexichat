@@ -47,8 +47,8 @@ a version tag in the scheme above is merged into `master`:
 ```bash
 git checkout dev
 git pull
-git tag -a 1.0.0a243 -m "1.0.0a243"
-git push origin 1.0.0a243
+git tag -a 1.0.0a245 -m "1.0.0a245"
+git push origin 1.0.0a245
 ```
 
 The tag pipeline runs `create_merge_request`, which merges `dev` into `master`
@@ -60,7 +60,7 @@ What each kind of tag does:
 
 | Tag | Pipeline |
 |---|---|
-| `X.Y.Z[aN|bN|rcN]`, e.g. `1.0.0a243` | merges `dev` into `master`, then builds and pushes the backend and backup images, scans the image, and publishes the OpenTimestamp proof |
+| `X.Y.Z[aN|bN|rcN]`, e.g. `1.0.0a245` | merges `dev` into `master`, then builds and pushes the backend and backup images, scans the image, and publishes the OpenTimestamp proof |
 | `X.Y.Z-build<N>`, e.g. `1.0.0-build<n>` | nothing: a marker cut on `master` by `validate_master_and_tag` with `-o ci.skip`, so it starts no pipeline of its own |
 
 Notes:
@@ -132,8 +132,8 @@ You can also view the version in the admin panel and in the server logs at start
 ## When to update
 
 - Use `a` and `b` builds only in test environments.
-- Use `c` (candidate) in staging.
-- Use `r` (release) in production.
+- Use `rc` candidates in staging.
+- Use final releases in production.
 
 Choose an update channel based on your stability needs:
 
@@ -159,7 +159,7 @@ Choose an update channel based on your stability needs:
 sudo systemctl stop plexichat
 cd /opt/plexichat
 git stash
-git pull origin main
+git pull origin master
 source .venv/bin/activate
 pip install --upgrade pip
 pip install --require-hashes -r requirements/base.txt

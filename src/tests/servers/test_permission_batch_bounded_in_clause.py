@@ -70,6 +70,11 @@ class _Manager:
         self._role_rows = [dict(r) for r in role_rows]
         self.warmed = []
 
+    def _is_member(self, server_id, user_id):
+        # The batch now mirrors get_permissions' membership boundary; this
+        # double models a genuine member so the chunking paths still run.
+        return True
+
     def _get_member_role_rows(self, server_id, user_id, member=None):
         return [dict(r) for r in self._role_rows]
 

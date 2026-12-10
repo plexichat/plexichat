@@ -58,14 +58,20 @@ class SessionMixin:
         one row per matching session (NULL permissions for an admin with no
         roles), so the admin id and the exact expiry/hash guard are unchanged.
 
-        A session also stops being valid the moment its account is locked.
-        Locking an admin writes ``auth_users.account_locked = 1`` and revokes
-        ``auth_sessions``, but it never deletes the rows in ``admin_sessions``
-        that this method authenticates against. Without the guard below, a
-        locked/disabled administrator could keep using a previously issued
-        admin bearer token with full privileges. The ``auth_users`` row may
-        legitimately be absent (bootstrap/test installs), so only an explicit
-        lock flag invalidates the session.
+        A session also stops being valid the moment its account is locked or
+        frozen for deletion. Locking an admin writes ``auth_users.account_locked
+        = 1`` and revokes ``auth_sessions``, but it never deletes the rows in
+        ``admin_sessions`` that this method authenticates against. Scheduling
+        an account for deletion writes ``deletion_status = 'frozen'`` (and
+        later purges the auth row), and the row-based revocation there can be
+        raced by a login or skipped by an older worker. Without the guard below,
+        a locked/disabled/deleted administrator could keep using a previously
+        issued admin bearer token with full privileges. The ``auth_users`` row
+        may legitimately be absent (bootstrap/test installs), so only an
+        explicit lock flag or non-active deletion state invalidates the
+        session. The admin row is resolved by BOTH mappings used elsewhere:
+        id equality (``auth_users.id = admin_sessions.admin_id``) and the
+        username link (``admin_users.username = auth_users.username``).
         """
         now = int(time.time())
         token_hash = _hash_admin_token(token)
@@ -73,12 +79,21 @@ class SessionMixin:
             """
             SELECT s.admin_id, r.permissions
             FROM admin_sessions s
+            LEFT JOIN admin_users au ON au.id = s.admin_id
             LEFT JOIN admin_role_assignments a ON a.admin_id = s.admin_id
             LEFT JOIN admin_roles r ON r.id = a.role_id
             WHERE s.token = ? AND s.expires_at > ?
               AND NOT EXISTS (
                   SELECT 1 FROM auth_users u
-                  WHERE u.id = s.admin_id AND COALESCE(u.account_locked, 0) = 1
+                  WHERE (
+                      u.id = s.admin_id
+                      OR (au.username IS NOT NULL AND u.username = au.username)
+                  )
+                  AND (
+                      COALESCE(u.account_locked, 0) = 1
+                      OR LOWER(COALESCE(u.deletion_status, 'active'))
+                          NOT IN ('active', 'none', '')
+                  )
               )
             """,
             (token_hash, now),

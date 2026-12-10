@@ -96,7 +96,7 @@ class MigrationRunner:
             )
 
     def execute_migration_up(
-        self, migration_module, version: str, name: str
+        self, migration_module, version: str, name: str, commit: bool = True
     ) -> Dict[str, Any]:
         """
         Execute migration's up() function.
@@ -105,6 +105,10 @@ class MigrationRunner:
             migration_module: Imported migration module
             version: Migration version
             name: Migration name
+            commit: When False, a real run leaves its transaction open so the
+                caller can commit it together with the migration's history
+                row (or roll it back). Dry runs always roll back and ignore
+                this flag.
 
         Returns:
             Dictionary with execution results including timing and status
@@ -139,7 +143,8 @@ class MigrationRunner:
                 logger.info(f"Executing migration {version} ({name})")
                 self.db.begin_transaction()
                 migration_module.up(self.db)
-                self.db.commit()
+                if commit:
+                    self.db.commit()
                 logger.info(f"Successfully applied migration {version}")
                 execution_time_ms = int((time.time() - start_time) * 1000)
                 return {
@@ -155,13 +160,18 @@ class MigrationRunner:
             logger.error(f"Migration {version} failed: {str(e)}")
             raise
 
-    def execute_migration_down(self, migration_module, version: str) -> Dict[str, Any]:
+    def execute_migration_down(
+        self, migration_module, version: str, commit: bool = True
+    ) -> Dict[str, Any]:
         """
         Execute migration's down() function if it exists.
 
         Args:
             migration_module: Imported migration module
             version: Migration version
+            commit: When False, the transaction is left open for the caller
+                to commit together with the migration's history row (or roll
+                it back).
 
         Returns:
             Dictionary with execution results
@@ -183,7 +193,8 @@ class MigrationRunner:
             logger.info(f"Rolling back migration {version}")
             self.db.begin_transaction()
             migration_module.down(self.db)
-            self.db.commit()
+            if commit:
+                self.db.commit()
             logger.info(f"Successfully rolled back migration {version}")
             execution_time_ms = int((time.time() - start_time) * 1000)
             return {

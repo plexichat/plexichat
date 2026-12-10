@@ -228,6 +228,7 @@ class ProfileMixin:
                 "pronouns",
                 "location",
                 "timezone",
+                "accent_color",
                 "banner_url",
                 "social_links",
             ):

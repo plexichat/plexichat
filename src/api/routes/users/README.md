@@ -15,6 +15,7 @@ users/
 ├── channel.py    # ChannelMixin — GET /@me/notes, GET/POST /@me/channels
 ├── discovery.py  # DiscoveryMixin — GET /search
 ├── settings.py   # SettingsMixin — GET/PATCH /@me/messaging-settings
+├── notes.py      # PrivateNotesMixin — GET/PUT/DELETE /{user_id}/note
 ├── dsar.py       # DataExportMixin — POST/GET /@me/data-export, GET/DELETE /@me/data-export/{request_id}, GET /@me/data-export/{request_id}/download
 ├── composer.py   # UsersRouter — combines all mixins, register_routes()
 ├── helpers.py    # Shared helpers such as _get_user_cached() and _user_to_public_response()
@@ -32,6 +33,7 @@ UsersRouter
   → ChannelMixin
   → DiscoveryMixin
   → SettingsMixin
+  → PrivateNotesMixin
   → DataExportMixin
   → UsersRouterBase
 ```
@@ -50,6 +52,9 @@ All paths are mounted under the users prefix and require authentication through 
 | POST | `/@me/channels` | `create_dm_channel` | `DMChannelResponse` | Body: `DMChannelCreateRequest` (`recipient_id`). Rejects self-DMs with `400`. `channel_type` is `"dm"`. Returns `403 Cannot message this user` for `ConversationAccessDeniedError` and `404 User not found` for `InvalidRecipientError` / `ConversationNotFoundError`. |
 | GET | `/search` | `search_user_by_username` | `UserPublicResponse` | Query by username. Returns `400 Username required` when the query is empty. |
 | GET | `/{user_id}` | `get_user` | `UserPublicResponse` | Validates `user_id` as int64. Cache prefix `user_profile_api` 60s. |
+| GET | `/{user_id}/note` | `get_private_user_note` | `PrivateUserNoteResponse` | Caller's private note about that user via `UserNotesService`; `note: null` when none. `404` when the target user does not exist. Never included in public profile/member/search/DSAR payloads. |
+| PUT | `/{user_id}/note` | `update_private_user_note` | `PrivateUserNoteResponse` | Body: `PrivateUserNoteUpdate` (`note`, 1–10000 chars). Upserts the caller's note about that user. `400` for self-notes/empty text, `404` for a missing target. |
+| DELETE | `/{user_id}/note` | `delete_private_user_note` | `SuccessResponse` | Deletes only the caller's note. `404` when the caller has none about that target (including when the note belongs to another user). |
 | GET | `/@me/messaging-settings` | `get_messaging_settings` | `MessagingSettingsResponse` | |
 | PATCH | `/@me/messaging-settings` | `update_messaging_settings` | `MessagingSettingsResponse` | Body: `MessagingSettingsUpdateRequest`. |
 | DELETE | `/@me` | `schedule_account_deletion` | `SuccessResponse` | Body: `UserDeletionRequest` (`password`, optional `code` when 2FA is enabled). Returns `400 Invalid password or 2FA code`. Starts a 30-day grace period. |

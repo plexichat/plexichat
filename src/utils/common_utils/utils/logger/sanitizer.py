@@ -289,10 +289,35 @@ def _redact_query_secrets(message: str) -> str:
     return _QUERY_PARAM_RE.sub(repl, message)
 
 
+# URL authority userinfo (``scheme://user:password@host``) is a credential with  # pragma: allowlist secret
+# no credential *key* beside it: the keyword patterns below have nothing to
+# anchor on, and the email mask only fires for a dotted host -- even then it
+# leaves all but two characters of the password visible, and a single-label
+# host or an IP keeps the password verbatim. Mask the whole userinfo span while
+# keeping scheme/host/path readable for diagnostics. ``[^\s/?#]+`` cannot cross
+# the authority delimiter and is greedy, so the LAST ``@`` of the authority
+# delimits the host (a raw ``@`` inside a password is treated as part of the
+# userinfo, matching what ``urlparse`` does). Bounded classes, no nested
+# quantifier: the scan stays linear-time.
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)([^\s/?#]+)@")
+
+
+def _mask_url_userinfo(message: str) -> str:
+    """Mask userinfo (embedded credentials) in URL authorities."""
+    return _URL_USERINFO_RE.sub(r"\1***@", message)
+
+
 def sanitize_log_message(message: str) -> str:
     """Sanitizes sensitive information from a log message string."""
     if not isinstance(message, str):
         return _scrub_log_control_characters(message)
+
+    # URL userinfo is not always email-shaped (single-label host, IP host, or
+    # an explicit ``user:password``), so mask it BEFORE the email pass: the
+    # email mask would otherwise rewrite ``password@dotted.host`` and leave
+    # the credential partially readable with no way to recognise it later.
+    if "://" in message and "@" in message:
+        message = _mask_url_userinfo(message)
 
     # Mask emails — skipped entirely when no '@' can match (keeps long
     # non-matching lines linear-time).
@@ -310,6 +335,19 @@ def sanitize_log_message(message: str) -> str:
                 "Authorization: Bearer ********",
             ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer ********"),
+            # The two rules above only know ``Bearer``. Every other scheme
+            # left its credential behind once the key itself was masked:
+            # ``Authorization: Basic <base64 user:password>`` became
+            # ``Authorization: ******** <base64>`` (the whole password stayed
+            # readable) and GitHub-style ``Authorization: token <PAT>`` kept
+            # the PAT. Match a bounded set of real auth schemes so ordinary
+            # prose (``authorization: granted access``) is not over-masked.
+            (
+                r"(?i)\b((?:proxy-)?authorization)([\"'\s]*[:=]\s*[\"']?)"
+                r"(bearer|basic|token|digest|negotiate|ntlm|jwt|oauth|"
+                r"apikey|api-key|sso-key)\s+([^\s\"',}]{4,})",
+                r"\1\2\3 ********",
+            ),
             (
                 r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
                 r"\1: ********",

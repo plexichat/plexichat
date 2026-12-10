@@ -8,12 +8,17 @@ external API response. A public endpoint answering
 turn one approved request into an authenticated request against an internal
 address the SSRF gate never approved.
 
-The fake transport below never touches the network. It emulates the one
-property that matters: ``requests`` auto-follows a 302 (preserving custom
-headers) unless the caller explicitly asks it not to.
+The fake transport below never touches the network. The operator-configured
+listing request still goes through ``requests.get``; every gated asset and
+redirect-hop fetch goes through ``_fetch_pinned``, which records the
+gate-approved hostname/address it was handed -- proving the hop is fetched
+pinned to the approved address, never re-resolved by hostname.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 
@@ -64,77 +69,100 @@ def _gate(monkeypatch, forbidden=()):
     def check(url, field="url"):
         if any(url.startswith(prefix) for prefix in forbidden):
             raise ValueError(f"{field} resolved to a forbidden address")
-        return None
+        return SimpleNamespace(
+            url=url,
+            hostname=urlparse(url).hostname or "",
+            address="93.184.216.34",
+        )
 
     monkeypatch.setattr(fetcher, "parse_outbound_url", check, raising=False)
 
 
 def _transport(monkeypatch, location, final_json=None, final_chunks=(b"payload",)):
-    """Fake ``requests.get`` that follows 302s exactly like requests does."""
-    calls = []
+    """Fake both transports; return ``(api_calls, pinned_calls)`` records.
+
+    ``requests.get`` serves only the operator-configured listing request and
+    always answers the scripted 302 (callers pass ``allow_redirects=False``).
+    ``_fetch_pinned`` serves gated asset/hop fetches: the scripted ``location``
+    answers 200, anything else answers another 302 to it.
+    """
+    api_calls = []
+    pinned_calls = []
 
     def fake_get(url, **kwargs):
-        headers = dict(kwargs.get("headers") or {})
-        calls.append(
+        api_calls.append(
             {
                 "url": url,
-                "headers": headers,
+                "headers": dict(kwargs.get("headers") or {}),
+                "allow_redirects": kwargs.get("allow_redirects", True),
+            }
+        )
+        return _Resp(302, {"Location": location})
+
+    def fake_pinned(url, hostname, address, **kwargs):
+        pinned_calls.append(
+            {
+                "url": url,
+                "hostname": hostname,
+                "address": address,
+                "headers": dict(kwargs.get("headers") or {}),
                 "allow_redirects": kwargs.get("allow_redirects", True),
             }
         )
         if url == location:
             return _Resp(200, json_data=final_json, chunks=final_chunks)
-        # requests' default: follow the redirect and preserve custom headers.
-        if kwargs.get("allow_redirects", True):
-            return fake_get(
-                location, **{**kwargs, "headers": headers, "allow_redirects": True}
-            )
         return _Resp(302, {"Location": location})
 
     monkeypatch.setattr("requests.get", fake_get)
-    return calls
+    monkeypatch.setattr(fetcher, "_fetch_pinned", fake_pinned)
+    return api_calls, pinned_calls
 
 
 def test_release_listing_never_fetches_internal_redirect(monkeypatch):
     monkeypatch.setenv("PLEXICHAT_GITLAB_TOKEN", "super-secret")
     _gate(monkeypatch, forbidden=(INTERNAL,))
-    calls = _transport(monkeypatch, INTERNAL)
+    api_calls, pinned_calls = _transport(monkeypatch, INTERNAL)
 
     client = GitLabReleaseClient(GitLabConfig(project_id=1, api_url=API_BASE))
     with pytest.raises(FetchError):
         client.list_releases()
 
-    assert all(call["url"] != INTERNAL for call in calls)
+    assert all(call["url"] != INTERNAL for call in api_calls + pinned_calls)
     # The approved operator endpoint still gets its token; the refused
     # internal hop never sees a request at all.
-    assert [c["url"] for c in calls] == [PUBLIC_API]
-    assert calls[0]["headers"]["PRIVATE-TOKEN"] == "super-secret"
+    assert [c["url"] for c in api_calls] == [PUBLIC_API]
+    assert api_calls[0]["headers"]["PRIVATE-TOKEN"] == "super-secret"
+    assert pinned_calls == []
 
 
 def test_public_redirect_is_followed_without_forwarding_credentials(monkeypatch):
     monkeypatch.setenv("PLEXICHAT_GITLAB_TOKEN", "super-secret")
     _gate(monkeypatch)
-    calls = _transport(
+    api_calls, pinned_calls = _transport(
         monkeypatch, PUBLIC_CDN, final_json=[{"tag_name": "1.0.0", "assets": {}}]
     )
 
     client = GitLabReleaseClient(GitLabConfig(project_id=1, api_url=API_BASE))
     releases = client.list_releases()
 
-    assert [c["url"] for c in calls] == [PUBLIC_API, PUBLIC_CDN]
+    assert [c["url"] for c in api_calls] == [PUBLIC_API]
+    assert [c["url"] for c in pinned_calls] == [PUBLIC_CDN]
+    assert pinned_calls[0]["hostname"] == "cdn.example.com"
+    assert pinned_calls[0]["address"] == "93.184.216.34"
     assert releases and releases[0]["tag_name"] == "1.0.0"
-    assert calls[0]["headers"]["PRIVATE-TOKEN"] == "super-secret"
+    assert api_calls[0]["headers"]["PRIVATE-TOKEN"] == "super-secret"
     # Credentials must never be replayed to a different origin.
-    assert "PRIVATE-TOKEN" not in calls[1]["headers"]
+    assert "PRIVATE-TOKEN" not in pinned_calls[0]["headers"]
 
 
 def test_asset_download_never_fetches_internal_redirect(monkeypatch, tmp_path):
     _gate(monkeypatch, forbidden=(INTERNAL,))
-    calls = _transport(monkeypatch, INTERNAL)
+    _api_calls, pinned_calls = _transport(monkeypatch, INTERNAL)
 
     target = tmp_path / "dist.zip"
     with target.open("wb") as out:
         with pytest.raises(FetchError):
             _download_to_stream(PUBLIC_CDN, out, timeout=5)
 
-    assert all(call["url"] != INTERNAL for call in calls)
+    assert all(call["url"] != INTERNAL for call in pinned_calls)
+    assert [c["url"] for c in pinned_calls] == [PUBLIC_CDN]

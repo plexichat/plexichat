@@ -271,3 +271,158 @@ async def test_manager_reports_false_without_a_registered_sender(
     _bind(manager, 7, 5)
 
     assert await manager.on_renegotiation_needed("voice_5", "user_7", "<o>") is False
+
+
+@pytest.mark.asyncio
+async def test_manager_reports_false_when_the_sender_raises(monkeypatch) -> None:
+    from src.core.voice import signaling
+
+    async def sender(user_id, channel_id, sdp):
+        raise RuntimeError("gateway socket closed")
+
+    monkeypatch.setattr(signaling, "_offer_sender", sender, raising=False)
+    manager = _manager()
+    _bind(manager, 7, 5)
+
+    assert await manager.on_renegotiation_needed("voice_5", "user_7", "<o>") is False
+
+
+@pytest.mark.asyncio
+async def test_manager_accepts_a_synchronous_sender(monkeypatch) -> None:
+    """The sender may be a plain callable; its result is not awaited."""
+    from src.core.voice import signaling
+
+    calls = []
+    monkeypatch.setattr(
+        signaling,
+        "_offer_sender",
+        lambda *args: calls.append(args),
+        raising=False,
+    )
+    manager = _manager()
+    _bind(manager, 7, 5)
+
+    assert await manager.on_renegotiation_needed("voice_5", "user_7", "<o>") is True
+    assert calls == [(7, 5, "<o>")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "room_id,peer_id",
+    [
+        ("5", "user_7"),  # room without the voice_ prefix
+        ("voice_5", "7"),  # peer without the user_ prefix
+        ("voice_0", "user_7"),  # zero channel id
+        ("voice_5", "user_0"),  # zero user id
+        ("voice_-5", "user_7"),  # negative channel id
+        ("voice_5", "user_-7"),  # negative user id
+    ],
+)
+async def test_manager_ignores_non_canonical_ids(
+    offer_sender, room_id, peer_id
+) -> None:
+    manager = _manager()
+    _bind(manager, 7, 5)
+
+    assert await manager.on_renegotiation_needed(room_id, peer_id, "<o>") is False
+    assert offer_sender == []
+
+
+# ----------------------------------------------------------------------
+# Adapter failure modes
+# ----------------------------------------------------------------------
+
+
+class _ConfigurablePC(_FakePC):
+    """A fake peer connection with one controllable failure mode."""
+
+    def __init__(self, fail=None, install_local=True):
+        super().__init__()
+        self._fail = fail
+        self._install_local = install_local
+
+    async def createOffer(self):
+        if self._fail == "createOffer":
+            raise RuntimeError("createOffer failed")
+        return _Desc("v=0\r\nm=audio 9 ...\r\n")
+
+    async def setLocalDescription(self, desc):
+        if self._fail == "setLocalDescription":
+            raise RuntimeError("setLocalDescription failed")
+        if self._install_local:
+            self.localDescription = desc
+
+
+async def _negotiated_adapter_peer(pc=None):
+    adapter = AiortcAdapter()
+    await adapter.join_room("voice_1", "user_2")
+    peer = adapter._rooms["voice_1"]["user_2"]
+    if pc is not None:
+        peer.pc = pc
+    peer.pc.remoteDescription = _Desc("remote", "offer")
+    return adapter, peer
+
+
+@pytest.mark.asyncio
+async def test_offer_creation_failure_reports_false() -> None:
+    adapter, peer = await _negotiated_adapter_peer(_ConfigurablePC(fail="createOffer"))
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+
+    assert await adapter._request_renegotiation("voice_1", "user_2", peer) is False
+    assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_local_description_failure_reports_false() -> None:
+    adapter, peer = await _negotiated_adapter_peer(
+        _ConfigurablePC(fail="setLocalDescription")
+    )
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+
+    assert await adapter._request_renegotiation("voice_1", "user_2", peer) is False
+    assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_missing_local_description_reports_false() -> None:
+    adapter, peer = await _negotiated_adapter_peer(_ConfigurablePC(install_local=False))
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+
+    assert await adapter._request_renegotiation("voice_1", "user_2", peer) is False
+    assert delivered == []
+
+
+@pytest.mark.asyncio
+async def test_sink_failure_reports_false() -> None:
+    adapter, peer = await _negotiated_adapter_peer()
+
+    def sink(*args):
+        raise RuntimeError("gateway unavailable")
+
+    adapter.set_renegotiation_sink(sink)
+
+    assert await adapter._request_renegotiation("voice_1", "user_2", peer) is False
+
+
+@pytest.mark.asyncio
+async def test_peer_without_a_connection_reports_false() -> None:
+    adapter, peer = await _negotiated_adapter_peer()
+    peer.pc = None
+
+    assert await adapter._request_renegotiation("voice_1", "user_2", peer) is False
+
+
+@pytest.mark.asyncio
+async def test_forwarding_keeps_the_track_when_renegotiation_fails() -> None:
+    adapter, peer = await _negotiated_adapter_peer(_ConfigurablePC(fail="createOffer"))
+
+    await adapter._forward_track_to_peer(
+        _RawVideoTrack(), "producer-1", MagicMock(), peer
+    )
+
+    # The sender stays installed: the track was added before the offer failed,
+    # and dropping it would lose media on the next renegotiation.
+    assert len(peer.pc.senders) == 1

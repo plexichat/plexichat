@@ -39,10 +39,10 @@ import / config / DB) over COMMITTED HEAD blobs:
    accepted; the detector really extracts ``ensure_ascii=False``; a new site
    is flagged; and the committed-tree reader really sweeps HEAD.
 
-Blobs are read from COMMITTED HEAD (``git show HEAD:<path>``), not the working
-tree: many production files are contested by parallel agents whose stale copies
-can mislead a working-tree scan while a whole-file commit could silently revert
-a fix.
+Blobs are read from COMMITTED HEAD (a batched ``git cat-file`` against the
+pinned commit), not the working tree: many production files are contested by
+parallel agents whose stale copies can mislead a working-tree scan while a
+whole-file commit could silently revert a fix.
 """
 
 from __future__ import annotations
@@ -56,9 +56,10 @@ from typing import Callable
 
 import pytest
 
-# Committed-tree sweep: ~5.5k HEAD blobs per test (20-30s here), so the
-# suite-wide per-test timeout is too tight on a loaded runner. Assertions are
-# unchanged; only the wall-clock budget.
+# Committed-tree sweep over ~1.4k production blobs. The blobs are read with a
+# single batched ``git cat-file`` and the AST detection is single-pass, so this
+# is seconds, not minutes; the marker stays as a regression net on a loaded
+# runner.
 pytestmark = [
     pytest.mark.security,
     pytest.mark.unit,
@@ -96,8 +97,48 @@ def commit_sha() -> str:
     return sha
 
 
+@lru_cache(maxsize=None)
+def _production_blobs(commit: str) -> dict[str, str]:
+    """Read the committed production modules with one ``git cat-file --batch``.
+
+    A per-path ``git show`` costs a subprocess per file (~1.4k spawns per
+    sweep), which is what made this scan exceed the CI timeout. Batching
+    exactly the production files keeps the sweep fast without widening it.
+    """
+    paths = _production_files(commit)
+    request = "".join(f"{commit}:{path}\n" for path in paths).encode("utf-8")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=ROOT,
+        input=request,
+        capture_output=True,
+    )
+    assert proc.returncode == 0, f"git cat-file --batch failed: {proc.stderr!r}"
+    data = proc.stdout
+    offset = 0
+    blobs: dict[str, str] = {}
+    for path in paths:
+        newline = data.find(b"\n", offset)
+        assert newline != -1, f"truncated cat-file header for {path}"
+        header = data[offset:newline].split()
+        offset = newline + 1
+        assert len(header) == 3 and header[1] == b"blob", (
+            f"blob missing from {commit}: {path} ({header!r})"
+        )
+        size = int(header[2])
+        raw = data[offset : offset + size]
+        offset += size + 1  # framing newline after the content
+        blobs[path] = raw.decode("utf-8", "replace")
+    return blobs
+
+
 def _make_blob_reader(commit: str) -> Callable[[str], str]:
+    blobs = _production_blobs(commit)
+
     def read(path: str) -> str:
+        cached = blobs.get(path)
+        if cached is not None:
+            return cached
         proc = _git("show", f"{commit}:{path}")
         assert proc.returncode == 0, f"blob missing from {commit}: {path}"
         return proc.stdout
@@ -229,12 +270,28 @@ def _enclosing_function(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
 
 def _find_measurements(source: str, path: str) -> list[Measurement]:
     """Find every ``len(json.dumps(...))``-style size measurement in ``source``."""
+    if "dumps" not in source:
+        # Every call _is_serializer can match spells "dumps" (json.dumps,
+        # _json_dumps, api_json_dumps), so skipping the parse here cannot hide
+        # a measurement; it just avoids parsing the vast majority of modules.
+        return []
     tree = ast.parse(source, filename=path)
-    parents: dict[ast.AST, ast.AST] = {
-        child: parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
-    }
+
+    # A single traversal carrying each node's nearest enclosing function.
+    # Three separate ast.walk passes (plus the parent map they shared) used to
+    # dominate the sweep's runtime.
+    nodes: list[tuple[ast.AST, str]] = []
+    stack: list[tuple[ast.AST, str]] = [(tree, "<module>")]
+    while stack:
+        node, owner = stack.pop()
+        nodes.append((node, owner))
+        child_owner = (
+            node.name
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else owner
+        )
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, child_owner))
 
     # Track simple ``s = json.dumps(...)`` bindings for the two-step idiom,
     # scoped to the enclosing function. A module-wide map would let a
@@ -242,19 +299,18 @@ def _find_measurements(source: str, path: str) -> list[Measurement]:
     # unrelated ``len(text.encode())`` on raw text in another (e.g. the bounded
     # Valkey reader), inventing a measurement site that does not exist.
     stored: dict[tuple[str, str], list[ast.Call]] = {}
-    for node in ast.walk(tree):
+    for node, owner in nodes:
         if (
             isinstance(node, ast.Assign)
             and isinstance(node.value, ast.Call)
             and _is_serializer(node.value)
         ):
-            owner = _enclosing_function(node, parents)
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     stored.setdefault((owner, target.id), []).append(node.value)
 
     found: list[Measurement] = []
-    for node in ast.walk(tree):
+    for node, owner in nodes:
         if not (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -279,15 +335,13 @@ def _find_measurements(source: str, path: str) -> list[Measurement]:
         ):
             inner = inner.func.value
         if isinstance(inner, ast.Name):
-            candidates.extend(
-                stored.get((_enclosing_function(node, parents), inner.id), [])
-            )
+            candidates.extend(stored.get((owner, inner.id), []))
 
         for call in candidates:
             found.append(
                 Measurement(
                     path=path,
-                    function=_enclosing_function(node, parents),
+                    function=owner,
                     call=ast.unparse(call),
                     kwargs=_semantic_kwargs(call),
                 )

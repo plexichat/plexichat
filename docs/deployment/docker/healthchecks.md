@@ -53,13 +53,13 @@ The backend defines the same probe in `plexichat/docker/Dockerfile` and `docker/
 
 ```yaml
 test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/v1/ready"]
-interval: 15s
-timeout: 5s
-retries: 3
-start_period: 10s
+interval: 20s
+timeout: 10s
+retries: 5
+start_period: 20s
 ```
 
-If 3 consecutive checks fail after the 10-second start period, Docker marks the backend as unhealthy.
+If 5 consecutive checks fail after the 20-second start period, Docker marks the backend as unhealthy.
 
 **Manual tests:**
 
@@ -72,7 +72,7 @@ curl -f http://localhost:8000/health | python3 -m json.tool
 # Expected excerpt:
 # {
 #   "status": "healthy",
-#   "version": "1.0.0a243",
+#   "version": "1.0.0a245",
 #   "events_metrics": {},
 #   "is_queue_recreate_pending": false,
 #   "cross_worker_listener": {}
@@ -196,14 +196,14 @@ The script checks that supercronic is running and that a recent successful backu
 **Manual test:**
 
 ```bash
-docker exec backup /scripts/healthcheck.sh; echo $?
-docker exec backup /scripts/backup.sh list
+docker compose exec backup /scripts/healthcheck.sh; echo $?
+docker compose exec backup /scripts/backup.sh list
 ```
 
 ### Client (Nginx) healthcheck
 
 *   **Image:** `nginx:stable-alpine` (built from `plexichat-client/Dockerfile`)
-*   **Docker healthcheck:** None is defined in `docker/docker-compose.yml`.
+*   **Docker healthcheck:** Compose defines none for this service, but the image itself ships one: `curl -kfsS -o /dev/null https://127.0.0.1/health` with a 30s interval, 5s timeout, 3 retries, and 20s start period.
 
 **Manual test:**
 
@@ -215,9 +215,9 @@ docker compose logs client --tail 50
 
 ### Optional services healthchecks
 
-*   **Shieldstral (profile `ai`):** `curl -sf http://localhost:8080/health`, interval 15s, timeout 10s, 10 retries, start period 60s. Image `ghcr.io/ggml-org/llama.cpp:server-b10614`.
-*   **Meilisearch (profiles `search`, `search-meilisearch`):** `wget -qO- http://localhost:7700/health | grep -q ok || curl -sf http://localhost:7700/health`, interval 10s, timeout 5s, 10 retries, start period 15s. Image `getmeili/meilisearch:v1.12`.
-*   **Elasticsearch (profile `search-elastic`):** `curl -sf http://localhost:9200/_cluster/health | grep -q green || curl -sf http://localhost:9200/ | grep -q plexichat || exit 1`, interval 15s, timeout 10s, 10 retries, start period 60s. Image `docker.elastic.co/elasticsearch/elasticsearch:8.15.0`.
+*   **Shieldstral (profile `ai`):** `curl -sf http://localhost:8080/health`, interval 15s, timeout 10s, 10 retries, start period 60s. Image `ghcr.io/ggml-org/llama.cpp:server-b12464`.
+*   **Meilisearch (profiles `search`, `search-meilisearch`):** `curl -sf http://localhost:7700/health | grep -q available || wget -qO- http://localhost:7700/health | grep -q available`, interval 10s, timeout 5s, 10 retries, start period 15s. Image `getmeili/meilisearch:v1.15`.
+*   **Elasticsearch (profile `search-elastic`):** `curl -sf http://localhost:9200/_cluster/health | grep -Eq '"status":"(green|yellow)"'`, interval 15s, timeout 10s, 10 retries, start period 60s. Image `docker.elastic.co/elasticsearch/elasticsearch:8.19.0`.
 
 ## Interpreting failures
 
@@ -341,7 +341,7 @@ Services wait for dependencies before they start:
 ```text
 rustfs-perms (chown) --> rustfs (healthy) --> rustfs-init (completed)
 db (healthy) ─┐
-valkey (healthy) ─┼--> backend (healthy) --> client (started, waits for cert-init completed)
+valkey (healthy) ─┼--> backend (healthy) --> client (started, waits for cert-init completed; client image healthcheck runs independently)
 rustfs-init (completed) ─┤
 clamav (healthy) ─┘
 db (healthy) --> backup
@@ -390,9 +390,9 @@ services:
   backend:
     healthcheck:
       start_period: 60s
-      interval: 15s
-      timeout: 5s
-      retries: 3
+      interval: 20s
+      timeout: 10s
+      retries: 5
 ```
 
 For faster feedback on a quick service, decrease `interval`:
@@ -441,7 +441,7 @@ echo "ClamAV..."
 docker compose exec clamav sh -c 'echo PING | nc -w 2 localhost 3310 | grep -q PONG' || echo "FAILED"
 
 echo "Backup..."
-docker exec backup /scripts/healthcheck.sh || echo "FAILED"
+docker compose exec backup /scripts/healthcheck.sh || echo "FAILED"
 
 echo "Frontend..."
 curl -f http://localhost/ > /dev/null || echo "FAILED"

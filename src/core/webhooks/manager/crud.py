@@ -660,15 +660,36 @@ class WebhookCRUDMixin(WebhookManagerTrait):
                 "Missing permission to manage webhooks", "webhooks.manage"
             )
 
-        now = self._get_timestamp()
-        token_secret = self._generate_token()
-        token_hash = self._hash_token(token_secret)
-        full_token = self._format_webhook_token(webhook_id, token_secret)
+        # SECURITY: the ``webhooks.manage`` verdict above was computed BEFORE
+        # the hash write. Role changes (``update_role``) take advisory
+        # namespaces disjoint from this per-webhook lock, so the actor can
+        # lose the grant in the check->write gap and still rotate the token --
+        # the write invalidates the old credential and hands the caller a
+        # working new one. Re-derive the verdict from authoritative permission
+        # state under the held lock, immediately before the UPDATE, and fail
+        # closed. Same pattern as create/update/rotate_signing_key.
+        from .signature import _signature_lock_for
 
-        self._db.execute(
-            "UPDATE webhook_webhooks SET token_hash = ?, updated_at = ? WHERE id = ?",
-            (token_hash, now, webhook_id),
-        )
+        with _signature_lock_for(webhook_id):
+            if not self._check_manage_webhooks_permission(
+                user_id, row["server_id"], row["channel_id"]
+            ):
+                self._audit_webhook_denial(
+                    user_id, "webhook.regenerate", webhook_id, "not_allowed"
+                )
+                raise PermissionDeniedError(
+                    "Missing permission to manage webhooks", "webhooks.manage"
+                )
+
+            now = self._get_timestamp()
+            token_secret = self._generate_token()
+            token_hash = self._hash_token(token_secret)
+            full_token = self._format_webhook_token(webhook_id, token_secret)
+
+            self._db.execute(
+                "UPDATE webhook_webhooks SET token_hash = ?, updated_at = ? WHERE id = ?",
+                (token_hash, now, webhook_id),
+            )
 
         fresh_row = self._db.fetch_one(
             "SELECT * FROM webhook_webhooks WHERE id = ?", (webhook_id,)

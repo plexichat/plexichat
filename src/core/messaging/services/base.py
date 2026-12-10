@@ -209,6 +209,17 @@ def decode_cached_service_value(raw: Any) -> Optional[Any]:
     return value
 
 
+#: Hard ceiling on how long a value may live in the process-local mirror.
+#: ``_cache`` is an L0 in front of the shared Valkey tier: a sibling worker's
+#: invalidation deletes the shared key but cannot reach this process's dict, so
+#: a local entry is authoritative only to itself until it expires. Keep that
+#: window short (matching the per-instance query cache) while the shared entry
+#: keeps the full ``_cache_ttl``. Without the cap a participant removal on
+#: worker A left worker B's ``is_participant`` verdict cached as True for the
+#: whole 60s shared TTL, so a removed member kept access to the conversation.
+LOCAL_CACHE_TTL_SECONDS = 1.0
+
+
 class BaseService:
     """Base class for all services."""
 
@@ -233,7 +244,11 @@ class BaseService:
         valkey_cfg = config.get("valkey") or config.get("redis") or {}
         max_cache = cache_max_size or valkey_cfg.get("cache_max_items", 1000)
         self._cache: CappedDict = CappedDict(max_size=max_cache)
-        self._cache_ttl = 60.0  # 60 second cache TTL
+        self._cache_ttl = 60.0  # shared-tier TTL
+        # The process-local mirror cannot be invalidated by a sibling worker,
+        # so it expires much sooner than the shared entry (see
+        # LOCAL_CACHE_TTL_SECONDS). Same-worker invalidation is still eager.
+        self._local_cache_ttl = min(self._cache_ttl, LOCAL_CACHE_TTL_SECONDS)
 
         # Snowflake ID generation. The machine id must be unique per replica
         # or scaled workers mint identical IDs in the same millisecond.
@@ -329,7 +344,18 @@ class BaseService:
             return self._compose_id(now, counter)
 
     def _cache_get(self, key: Any, default: Optional[Any] = None) -> Optional[Any]:
-        """Get value from cache (Local memory first, then Valkey)."""
+        """Get value from cache (Local memory first, then Valkey).
+
+        The shared tier is read exactly ONCE. A hit warms only this worker's
+        local mirror (``_cache_set_local``): it must never write the shared key
+        back. Re-setting it on every read resets its TTL (a fixed-TTL entry
+        becomes a never-expiring sliding window) and, when a sibling worker
+        invalidates between our GET and the write-back, resurrects the value it
+        just deleted with a fresh full TTL. A ``None`` raw read is a definitive
+        miss -- ``get_json`` reads through ``get()`` -- so it returns the
+        default instead of issuing a second identical GET and falling back to a
+        process-local copy that a sibling invalidation cannot reach.
+        """
         # 1. Try local memory
         if key in self._cache:
             value, expires = self._cache[key]
@@ -345,33 +371,62 @@ class BaseService:
 
         cache_key = f"msg_cache:{self.__class__.__name__}:{key}"
 
-        # The shared entry is peer-writable: bound the raw payload BEFORE
-        # cache_get feeds it to json.loads/reconstruct_object and before we
-        # install it into self._cache (later reads serve that copy verbatim,
-        # and callers use it as an authz decision). A violation fails closed.
+        # The shared entry is peer-writable: bound the raw payload BEFORE it is
+        # decoded/reconstructed and installed into self._cache (later reads
+        # serve that copy verbatim, and callers use it as an authz decision).
+        # A violation fails closed.
         client = get_valkey_client()
         if client is not None and hasattr(client, "get"):
             try:
                 raw = client.get(cache_key)
             except Exception:
                 raw = None
-            if raw is not None and decode_cached_service_value(raw) is None:
+            if raw is None:
+                # Definitive miss: no second GET through cache_get/get_json.
+                return default
+            value = decode_cached_service_value(raw)
+            if value is None:
                 logger.debug(
                     f"Rejecting unbounded shared messaging cache value for {cache_key}"
                 )
                 return default
+            from src.core.database.cache.serialization import reconstruct_object
+
+            value = reconstruct_object(value)
+            self._cache_set_local(key, value)
+            return value
 
         valkey_val = cache_get(cache_key)
         if valkey_val is not None:
-            # Store back in local memory for even faster subsequent access
-            self._cache_set(key, valkey_val)
+            # Warm only the mirror: the shared copy was just read, never write
+            # it back (see the docstring above).
+            self._cache_set_local(key, valkey_val)
             return valkey_val
 
         return default
 
+    def _cache_set_local(self, key: Any, value: Any) -> None:
+        """Warm only the process-local mirror for ``key``.
+
+        The mirror is bounded by ``_local_cache_ttl``: a sibling worker can
+        only invalidate the shared key, never this dict, so the local copy must
+        expire quickly on its own. Never touches the shared tier.
+        """
+        self._cache[key] = (
+            value,
+            (self._get_timestamp() / 1000.0)
+            + getattr(self, "_local_cache_ttl", LOCAL_CACHE_TTL_SECONDS),
+        )
+
     def _cache_set(self, key: Any, value: Any) -> None:
-        """Set value in cache (Local memory and Valkey)."""
-        self._cache[key] = (value, (self._get_timestamp() / 1000.0) + self._cache_ttl)
+        """Set value in cache (Local memory and Valkey).
+
+        The local mirror is written with the short ``_local_cache_ttl`` while
+        the shared copy keeps the full ``_cache_ttl``: another worker can only
+        invalidate the shared key, never this dict, so the local copy must
+        expire quickly on its own.
+        """
+        self._cache_set_local(key, value)
 
         from src.core.database import cache_set, valkey_available
 

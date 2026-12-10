@@ -364,11 +364,15 @@ class BookmarkService:
         success the map covers every requested strict-int conversation id with
         ``None`` (no backing channel: genuine DM/group), ``False`` (a backing
         row that cannot be proven: fail closed) or ``(channel_id, server_id)``.
-        Ids that are themselves channel ids are deliberately absent: that form
-        is decided by the viewer-scoped ``get_channel`` in the per-row path,
-        which a membership-agnostic bulk read cannot prove. Absent ids always
-        fall back to the per-row gate, so no verdict is widened and row order
-        is untouched.
+        An id that is itself a channel id is bound to that channel directly:
+        ``_conversation_read_allowed`` probes ``channel_exists`` before the
+        conversation link, and server-channel bookmarks are stored under the
+        client-facing channel id, so that form is the common case. The binding
+        is viewer-independent; the viewer-scoped ``messages.read`` verdict is
+        still batched separately. A tombstoned channel row stays absent so the
+        per-row resolver keeps its fail-closed deleted filter. Absent ids
+        always fall back to the per-row gate, so no verdict is widened and row
+        order is untouched.
         """
         if servers is None or getattr(servers, "_setup_complete", True) is False:
             return None
@@ -408,7 +412,7 @@ class BookmarkService:
                     f"OR conversation_id IN ({placeholders})",
                     tuple(chunk) + tuple(chunk),
                 )
-                channel_ids = set()
+                channel_rows: Dict[int, Any] = {}
                 by_conversation = {}
                 deleted_convs = set()
                 for row in rows or []:
@@ -419,7 +423,7 @@ class BookmarkService:
                     except (TypeError, ValueError, KeyError):
                         continue
                     if cid in wanted:
-                        channel_ids.add(cid)
+                        channel_rows[cid] = row
                     raw_conv = row.get("conversation_id")
                     if raw_conv is None:
                         continue
@@ -437,7 +441,27 @@ class BookmarkService:
                         continue
                     by_conversation.setdefault(conv, []).append(row)
                 for conv in chunk:
-                    if conv in channel_ids:
+                    if conv in channel_rows:
+                        # Mirror _conversation_read_allowed's precedence: an
+                        # id that exists as a channel id is resolved through
+                        # get_channel(channel_id), never the conversation
+                        # link. Only the binding is proven here; the live
+                        # messages.read verdict stays viewer-scoped in
+                        # _batch_messages_read_verdicts. A tombstoned row is
+                        # left to the per-row resolver, which applies the
+                        # same deleted filter and denies it.
+                        row = channel_rows[conv]
+                        if row.get("deleted"):
+                            continue
+                        try:
+                            server_id = int(row["server_id"])
+                        except (TypeError, ValueError, KeyError):
+                            bindings[conv] = False  # fail closed
+                            continue
+                        if not server_id:
+                            bindings[conv] = False  # no server: deny
+                            continue
+                        bindings[conv] = (conv, server_id)
                         continue
                     exact = [
                         row

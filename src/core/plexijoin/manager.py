@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -61,17 +62,17 @@ _TRAFFIC_BATCH_SIZE = 64
 _CONNECTION_LOOKUP_CHUNK_SIZE = 500
 
 
-def _parse_connection_cursor(before: Any) -> Tuple[int, int]:
-    """Return ``(created_at, id)`` for a keyset cursor, or raise."""
+def _parse_keyset_cursor(before: Any, kind: str) -> Tuple[int, int]:
+    """Return ``(sort_key, id)`` for a keyset cursor, or raise."""
     if not isinstance(before, str) or len(before) > 64:
-        raise HardeningViolation("invalid connection cursor")
+        raise HardeningViolation(f"invalid {kind} cursor")
     parts = before.split(":")
     if len(parts) != 2 or not all(_CURSOR_PART.fullmatch(p) for p in parts):
-        raise HardeningViolation("invalid connection cursor")
-    created_at, row_id = int(parts[0]), int(parts[1])
-    if created_at > _MAX_CURSOR_COMPONENT or row_id > _MAX_CURSOR_COMPONENT:
-        raise HardeningViolation("invalid connection cursor")
-    return created_at, row_id
+        raise HardeningViolation(f"invalid {kind} cursor")
+    sort_key, row_id = int(parts[0]), int(parts[1])
+    if sort_key > _MAX_CURSOR_COMPONENT or row_id > _MAX_CURSOR_COMPONENT:
+        raise HardeningViolation(f"invalid {kind} cursor")
+    return sort_key, row_id
 
 
 logger.addFilter(SanitizingFilter())
@@ -190,6 +191,79 @@ def _pinned_target(
         return pinned_request_target(url, hostname, resolved_ip)
     except ValueError as exc:
         raise RemoteURLBlockedError(f"remote_url blocked: {exc}") from exc
+
+
+# One connection-pooled AsyncClient per event loop, shared by every outbound
+# federation call. Each call used to build (and tear down) its own client:
+# constructing an ``httpx.AsyncClient`` alone builds an SSL context and loads
+# the CA bundle (~30 ms in the reference environment), and every request then
+# paid a fresh TCP + TLS handshake to the peer only to discard the warm
+# connection. ``AsyncClient`` is safe for concurrent use on its loop, so reuse
+# it. The pool is bound to the loop that created it (asyncio primitives are not
+# thread-safe), so the cache is keyed by the running loop and
+# ``_get_http_client`` never hands a caller a client from another loop.
+_PLEXIJOIN_HTTP_CLIENT: Any = None
+_PLEXIJOIN_HTTP_CLIENT_LOOP: Any = None
+_PLEXIJOIN_HTTP_CLIENT_LOCK = threading.Lock()
+_PLEXIJOIN_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
+
+
+def get_plexijoin_transport_stats() -> Dict[str, int]:
+    """Counters for the shared PlexiJoin transport client (monitoring/tests)."""
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        return dict(_PLEXIJOIN_TRANSPORT_STATS)
+
+
+def _reset_plexijoin_http_client() -> None:
+    """Drop the cached client. Tests use this when swapping in a fake httpx."""
+    global _PLEXIJOIN_HTTP_CLIENT, _PLEXIJOIN_HTTP_CLIENT_LOOP
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_HTTP_CLIENT = None
+        _PLEXIJOIN_HTTP_CLIENT_LOOP = None
+
+
+def _reset_plexijoin_transport_stats() -> None:
+    """Zero the transport counters so a test's delta is its own. Test-only."""
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_TRANSPORT_STATS["client_constructions"] = 0
+        _PLEXIJOIN_TRANSPORT_STATS["sends"] = 0
+
+
+def _get_http_client() -> Any:
+    """Return the pooled federation client bound to the running event loop."""
+    import asyncio
+
+    import httpx
+
+    global _PLEXIJOIN_HTTP_CLIENT, _PLEXIJOIN_HTTP_CLIENT_LOOP
+    loop = asyncio.get_running_loop()
+    client = _PLEXIJOIN_HTTP_CLIENT
+    if (
+        client is not None
+        and _PLEXIJOIN_HTTP_CLIENT_LOOP is loop
+        and not client.is_closed
+    ):
+        return client
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        if (
+            _PLEXIJOIN_HTTP_CLIENT is None
+            or _PLEXIJOIN_HTTP_CLIENT_LOOP is not loop
+            or _PLEXIJOIN_HTTP_CLIENT.is_closed
+        ):
+            _PLEXIJOIN_HTTP_CLIENT = httpx.AsyncClient(
+                timeout=10.0,
+                trust_env=False,
+                verify=_tls_verify(),
+                follow_redirects=False,
+            )
+            _PLEXIJOIN_HTTP_CLIENT_LOOP = loop
+            _PLEXIJOIN_TRANSPORT_STATS["client_constructions"] += 1
+        return _PLEXIJOIN_HTTP_CLIENT
+
+
+def _count_http_send() -> None:
+    with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_TRANSPORT_STATS["sends"] += 1
 
 
 class PlexiJoinManager:
@@ -313,7 +387,7 @@ class PlexiJoinManager:
         params: List[Any] = []
         cursor = None
         if before is not None:
-            cursor = _parse_connection_cursor(before)
+            cursor = _parse_keyset_cursor(before, "connection")
 
         if status:
             where = " WHERE status = ?"
@@ -564,8 +638,6 @@ class PlexiJoinManager:
         The stored remote_url is SSRF-validated (https + public IP) before
         any outbound request is made.
         """
-        import httpx
-
         connection = self.get_connection(connection_id)
         if not connection:
             return {"success": False, "error": "Connection not found"}
@@ -581,28 +653,24 @@ class PlexiJoinManager:
             return {"success": False, "error": str(e)}
 
         try:
-            async with httpx.AsyncClient(
-                timeout=10.0,
-                trust_env=False,
-                verify=_tls_verify(),
-                follow_redirects=False,
-            ) as client:
-                # Connect to the address the validator approved, not the
-                # hostname: a rebinding remote must not be able to answer with
-                # a different (internal) address for the actual request.
-                response = await client.get(
-                    request_url, headers=pin_headers, extensions=extensions
-                )
-                is_reachable = response.status_code == 200
+            client = _get_http_client()
+            # Connect to the address the validator approved, not the
+            # hostname: a rebinding remote must not be able to answer with
+            # a different (internal) address for the actual request.
+            response = await client.get(
+                request_url, headers=pin_headers, extensions=extensions
+            )
+            _count_http_send()
+            is_reachable = response.status_code == 200
 
-                if is_reachable and connection["status"] in ("pending", "broken"):
-                    self.activate_connection(connection_id)
+            if is_reachable and connection["status"] in ("pending", "broken"):
+                self.activate_connection(connection_id)
 
-                return {
-                    "success": is_reachable,
-                    "status_code": response.status_code,
-                    "remote_status": response.json() if is_reachable else None,
-                }
+            return {
+                "success": is_reachable,
+                "status_code": response.status_code,
+                "remote_status": response.json() if is_reachable else None,
+            }
         except Exception as e:
             if connection["status"] == "active":
                 self.db.execute(
@@ -640,26 +708,59 @@ class PlexiJoinManager:
         status: Optional[str] = None,
         page: int = 1,
         per_page: int = 50,
+        *,
+        before: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List inbound federation requests."""
+        """List inbound federation requests.
+
+        ``before`` is an opt-in keyset cursor: the ``"<requested_at>:<id>"``
+        pair of the last row a caller saw. It replaces the OFFSET walk with a
+        single tuple-range seek on the ``(requested_at, id)`` index, so page
+        depth does not change the cost. The OFFSET contract is untouched when
+        it is None; both branches order by ``(requested_at, id)`` so a page
+        boundary is deterministic even when several rows share a timestamp.
+        """
         page, per_page = bound_pagination(page, per_page)
-        query = "SELECT * FROM plexijoin_inbound_requests"
-        params = []
+        where = ""
+        params: List[Any] = []
+        cursor = None
+        if before is not None:
+            cursor = _parse_keyset_cursor(before, "request")
 
         if status:
-            query += " WHERE status = ?"
+            where = " WHERE status = ?"
             params.append(status)
 
-        query += " ORDER BY requested_at DESC"
+        # Count the rows directly. The old code wrapped the full
+        # ``SELECT ... ORDER BY requested_at DESC`` page query in a derived
+        # table, so every page paid for the same ordered scan twice just to
+        # produce the total. The ORDER BY belongs on the page query only.
+        total = self.db.fetch_one(
+            "SELECT COUNT(*) AS total FROM plexijoin_inbound_requests" + where,
+            params,
+        )["total"]
 
-        # Alias required on PostgreSQL; see ``list_connections``.
-        count_query = f"SELECT COUNT(*) as total FROM ({query}) AS sub"
-        total = self.db.fetch_one(count_query, params)["total"]
-
-        query += " LIMIT ? OFFSET ?"
-        params.extend([per_page, (page - 1) * per_page])
-
-        requests = self.db.fetch_all(query, params)
+        if cursor is not None:
+            # Tuple comparison matches the ``(requested_at, id)`` index, so
+            # the seek lands directly on the continuation point.
+            query = (
+                "SELECT * FROM plexijoin_inbound_requests"
+                + (where + " AND " if where else " WHERE ")
+                + "(requested_at, id) < (?, ?)"
+                + " ORDER BY requested_at DESC, id DESC LIMIT ?"
+            )
+            requests = self.db.fetch_all(
+                query, [*params, cursor[0], cursor[1], per_page]
+            )
+        else:
+            query = (
+                "SELECT * FROM plexijoin_inbound_requests"
+                + where
+                + " ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?"
+            )
+            requests = self.db.fetch_all(
+                query, [*params, per_page, (page - 1) * per_page]
+            )
 
         return {
             "requests": requests,
@@ -982,8 +1083,6 @@ class PlexiJoinManager:
         Returns ``{"success": True, "status_code": ...}`` on a 2xx response,
         ``{"success": False, "error": ...}`` otherwise.
         """
-        import httpx
-
         hostname, resolved_ip = resolve_remote_target(remote_url)
         request_url, pin_headers, extensions = _pinned_target(
             remote_url.rstrip("/") + path, hostname, resolved_ip
@@ -1012,18 +1111,14 @@ class PlexiJoinManager:
             shared_key, body, timestamp, nonce
         )
         try:
-            async with httpx.AsyncClient(
-                timeout=10.0,
-                trust_env=False,
-                verify=_tls_verify(),
-                follow_redirects=False,
-            ) as client:
-                response = await client.post(
-                    request_url,
-                    content=body,
-                    headers=headers,
-                    extensions=extensions,
-                )
+            client = _get_http_client()
+            response = await client.post(
+                request_url,
+                content=body,
+                headers=headers,
+                extensions=extensions,
+            )
+            _count_http_send()
             ok = 200 <= response.status_code < 300
             return {
                 "success": ok,

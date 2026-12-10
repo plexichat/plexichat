@@ -39,12 +39,12 @@ chmod 600 .env
 # Edit .env: set strong values for POSTGRES_PASSWORD, VALKEY_PASSWORD,
 # S3_ACCESS_KEY, S3_SECRET_KEY and BACKUP_RESTIC_PASSWORD, and pin
 # BACKEND_VERSION / CLIENT_VERSION to release tags.
-export BACKEND_VERSION=1.0.0a243 CLIENT_VERSION=1.0.0a147
+export BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147
 docker compose up -d
 docker compose logs -f backend    # wait for "Application startup complete"
 ```
 
-`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a243` for the backend and `1.0.0a147` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
+`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a245` for the backend and `1.0.0a147` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
 
 ### Option C — Run from source (development)
 
@@ -63,15 +63,15 @@ python main.py                     # start the server
 
 ### Default paths
 
-On every start the server creates these directories under `~/.plexichat/`: `data`, `logs`, `media`, `temp` and `config` (`src/cli/main.py`). With the defaults, the SQLite database is `~/.plexichat/data/plexichat.db` and the generated admin password is written to `~/.plexichat/admin_credentials.txt` (mode `0600`).
+On every start the server creates the config, data, `data/media`, logs and temp directories resolved by `src/runtime_paths.py`: on a fresh Linux install `$XDG_CONFIG_HOME/plexichat`, `$XDG_DATA_HOME/plexichat` (with `media/`), `$XDG_STATE_HOME/plexichat/logs` and `$XDG_CACHE_HOME/plexichat`; an existing `~/.plexichat` install keeps its legacy layout. With the defaults, the SQLite database is `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy `~/.plexichat/data/plexichat.db`) and the generated admin password is written to `~/.plexichat/admin_credentials.txt` (mode `0600`).
 
 ### Config file resolution
 
 `src/server/config_loader.py` resolves the configuration file in this order:
 
 1. `--config PATH` (global CLI option) or `PLEXICHAT_CONFIG` is used directly.
-2. Otherwise the first existing file of `~/.plexichat/config/config.yaml`, then `<repo>/config/config.yaml`.
-3. If neither exists, `~/.plexichat/config/config.yaml` is the default path; startup does not create that file for you.
+2. Otherwise the first existing file of the user config (`$PLEXICHAT_CONFIG_DIR/config.yaml` when set; otherwise `$XDG_CONFIG_HOME/plexichat/config.yaml`, or `~/.plexichat/config/config.yaml` for a legacy install), then `/etc/plexichat/config.yaml` on Linux, then `<repo>/config/config.yaml`.
+3. If none exists, the user config path is the default; startup does not create that file for you.
 
 The YAML file is deep-merged over the built-in defaults, then environment-variable overrides are applied. To generate a default config:
 
@@ -79,7 +79,7 @@ The YAML file is deep-merged over the built-in defaults, then environment-variab
 python main.py create-config
 ```
 
-It writes to `~/.plexichat/config/config.yaml` (preferred) or `<repo>/config/config.yaml` (fallback) and is a no-op if a file already exists there. See [Configuration overview](configuration.md) and [Default configuration](default-config.md).
+It writes to the user config directory only (never `/etc` or the checkout) and is a no-op if a file already exists there. See [Configuration overview](configuration.md) and [Default configuration](default-config.md).
 
 ### Defaults you will use first
 
@@ -91,7 +91,7 @@ It writes to `~/.plexichat/config/config.yaml` (preferred) or `<repo>/config/con
 | `valkey.enabled` | `false` | Enable for multi-worker deployments |
 | `docs.path` | `/docs/api` | Narrative documentation portal |
 | `api.docs_url` / `redoc_url` / `openapi_url` | `/docs` / `/redoc` / `/openapi.json` | Interactive and machine-readable API docs |
-| `tls.enabled` | `false` | TLS certificate paths default to `~/.plexichat/certs/` |
+| `tls.enabled` | `false` | TLS certificate paths default to `$XDG_CONFIG_HOME/plexichat/certs/` (`~/.plexichat/config/certs/` for a legacy install) |
 | `admin_ui.path` | `/admin` | Admin UI mount path |
 
 These values come from `src/config_defaults.py`.

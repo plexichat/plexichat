@@ -735,10 +735,29 @@ class PasskeyManager:
         new_sign_count = verification.new_sign_count
         now = self._get_timestamp()
 
-        self._db.execute(
-            "UPDATE auth_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
-            (new_sign_count, now, cred_row["id"]),
+        # SECURITY: advance the sign counter as a compare-and-swap on the exact
+        # value this assertion was verified against. The webauthn library only
+        # rejects a counter that is not greater than the value we passed in; an
+        # unconditional write lets two assertions verified against the same
+        # stored counter both commit, and lets a slow request overwrite a newer
+        # counter with an older value. Either one reopens the clone/replay
+        # window the counter check exists to close. Only an affirmative
+        # affected-row count proves this request advanced the counter; anything
+        # else fails closed (bool is an int subclass, and None/-1 are not
+        # counts). Synced passkeys report a constant counter, so the no-op
+        # CAS still matches their row.
+        cursor = self._db.execute(
+            "UPDATE auth_passkeys SET sign_count = ?, last_used_at = ? "
+            "WHERE id = ? AND sign_count = ?",
+            (new_sign_count, now, cred_row["id"], current_sign_count),
         )
+        sign_count_rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(sign_count_rowcount, int)
+            or isinstance(sign_count_rowcount, bool)
+            or sign_count_rowcount < 1
+        ):
+            raise ValueError("Credential counter changed; possible replay")
 
         user_id = cred_row["user_id"]
 
@@ -798,7 +817,20 @@ class PasskeyManager:
             "UPDATE auth_passkeys SET revoked = 1 WHERE id = ? AND user_id = ? AND revoked = 0",
             (passkey_id, user_id),
         )
-        if getattr(cursor, "rowcount", 0) == 0:
+        # Only an affirmative affected-row count proves the credential was
+        # actually revoked. A DB-API driver may report ``None`` or ``-1`` when
+        # it cannot determine the count, and ``bool`` is an ``int`` subclass,
+        # so a wrapper reporting ``True`` is not a row count either:
+        # ``None == 0``, ``-1 == 0`` and ``True == 0`` are all False and used
+        # to fall through as success. That told the caller a lost/stolen key
+        # was removed -- and let the manager revoke every session and clear
+        # ``passkey_enabled`` -- while the credential row could still be live.
+        revoke_rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(revoke_rowcount, int)
+            or isinstance(revoke_rowcount, bool)
+            or revoke_rowcount < 1
+        ):
             return False
 
         remaining = self._db.fetch_one(

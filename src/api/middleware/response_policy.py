@@ -7,7 +7,9 @@ stamping middleware applies to *every* HTTP response:
 * weakened security headers are replaced, not merely "added if absent";
 * duplicates are collapsed and the header count is bounded;
 * HSTS / Permissions-Policy / the path-appropriate CSP are forced to canonical
-  values so a handler cannot downgrade a browser security decision; and
+  values so a handler cannot downgrade a browser security decision;
+* credential-bearing responses (the auth surface and anything that sets a
+  cookie) are forced to ``Cache-Control: no-store``; and
 * CORS response headers are removed unless the reflected origin is on the
   configured allowlist (a handler must never be able to turn an arbitrary
   ``Origin`` into an allowed cross-origin response).
@@ -74,6 +76,44 @@ def _replace_header(
     if not installed:
         result.append((name, value))
     return result
+
+
+# A response that carries a session token, a challenge secret or account data
+# must never be retained by a browser or an intermediary cache.
+NO_STORE = b"no-store"
+
+
+def _is_credential_path(path: str, prefix: str) -> bool:
+    """Whether ``path`` is on the authentication surface.
+
+    ``<prefix>/auth`` and everything below it mints or rotates session
+    tokens, 2FA/passkey challenges, password-reset links and device/session
+    listings. The prefix is compared with a separator so a look-alike such as
+    ``/api/v1/authorization`` is not swept in.
+    """
+    auth_prefix = f"{prefix}/auth"
+    return path == auth_prefix or path.startswith(f"{auth_prefix}/")
+
+
+def _enforce_cache_policy(
+    headers: Iterable[Header], *, path: str, prefix: str
+) -> List[Header]:
+    """Force credential-bearing responses to ``Cache-Control: no-store``.
+
+    Two independent triggers, because either alone misses real responses: the
+    auth surface (whose bodies carry tokens and account data even when no
+    cookie is set) and any response that sets or clears a cookie (admin login
+    lives outside ``/auth``). A handler-supplied ``public``/``max-age`` value
+    is replaced: RFC 9111 would otherwise let a shared cache retain the
+    credential response, and even ``private`` leaves it in the browser cache
+    past the point where the secret is useful.
+    """
+    entries = list(headers)
+    if not _is_credential_path(path, prefix) and not any(
+        name.lower() == b"set-cookie" for name, _ in entries
+    ):
+        return entries
+    return _replace_header(entries, b"cache-control", b"Cache-Control", NO_STORE)
 
 
 def _enforce_cors(
@@ -163,6 +203,7 @@ def enforce_response_policy(
     result = _replace_header(
         result, b"permissions-policy", b"Permissions-Policy", PERMISSIONS_POLICY_VALUE
     )
+    result = _enforce_cache_policy(result, path=path, prefix=prefix)
     result = _enforce_cors(result, cors_origins, cors_allow_credentials)
     return bound_header_count(result)
 

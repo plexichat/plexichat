@@ -102,6 +102,16 @@ class _LeaseDB:
                 )
                 return _Result(1)
             return _Result(0)
+        if "set lease_expires_at = ?" in text and "where id in" in text:
+            lease_until, *rest = params
+            owner = rest[-1]
+            renewed = 0
+            for raw_id in rest[:-1]:
+                row = self.rows.get(int(raw_id))
+                if row and row["status"] == "delivering" and row["claimed_by"] == owner:
+                    row["lease_expires_at"] = lease_until
+                    renewed += 1
+            return _Result(renewed)
         return _Result()
 
 
@@ -155,6 +165,61 @@ def test_stale_owner_ack_cannot_lose_reclaimed_job():
     # The rightful owner can still ack it.
     assert sibling.mark_success(rid, 200) is True
     assert db.rows[rid]["status"] == "delivered"
+
+
+def test_renew_claims_extends_only_rows_still_owned():
+    """Renewal is owner-guarded and only touches still-'delivering' rows."""
+    db = _LeaseDB()
+    worker, sibling = _queue(db), _queue(db)
+    rid = db.enqueue()
+
+    worker.get_pending_retries()
+    db.now_ms += 500
+    assert worker.renew_claims([rid]) == 1
+    assert db.rows[rid]["lease_expires_at"] == db.now_ms + worker.CLAIM_LEASE_MS
+
+    # A worker that does not own the claim can never extend it.
+    assert sibling.renew_claims([rid]) == 0
+    assert db.rows[rid]["lease_expires_at"] == db.now_ms + worker.CLAIM_LEASE_MS
+
+    # Once resolved there is no lease left to renew.
+    assert worker.mark_success(rid, 200) is True
+    assert worker.renew_claims([rid]) == 0
+
+
+def test_long_delivery_batch_renews_claims_before_lease_lapses(monkeypatch):
+    """A batch slower than one lease must not be re-claimed mid-delivery.
+
+    Each POST is bounded, but a batch of slow endpoints is not: three
+    deliveries of 0.6 lease each outlive the single lease the batch was
+    claimed with. Without renewal the sibling re-claims the queued rows while
+    this worker is still POSTing them (duplicate deliveries) and the
+    owner-guarded acks for the delivered rows match nothing.
+    """
+    from src.core.webhooks.delivery import process_due_retries
+
+    monkeypatch.setattr(WebhookRetryQueue, "CLAIM_LEASE_MS", 1000)
+    db = _LeaseDB()
+    worker, sibling = _queue(db), _queue(db)
+    for _ in range(3):
+        db.enqueue()
+
+    class _ClockAdvancingDeliverer:
+        """Advances the shared clock per POST and records sibling claims."""
+
+        def __init__(self):
+            self.sibling_claims = []
+
+        def deliver(self, record):
+            db.now_ms += 600
+            self.sibling_claims.append(sibling.get_pending_retries())
+            return 200
+
+    deliverer = _ClockAdvancingDeliverer()
+    stats = process_due_retries(worker, deliverer)
+
+    assert stats["delivered"] == 3
+    assert [claim for claim in deliverer.sibling_claims if claim] == []
 
 
 class _SchemaDB(_LeaseDB):

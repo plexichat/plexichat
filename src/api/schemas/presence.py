@@ -28,6 +28,14 @@ class PresenceUpdate(BaseModel):
     custom_emoji: Optional[str] = Field(
         None, max_length=16, description="Custom status emoji"
     )
+    custom_status_expiry: Optional[UIText] = Field(
+        None,
+        max_length=64,
+        description=(
+            "How long the custom status lasts: a preset token "
+            "(30m, 1h, 4h, 8h, 1d, 7d) or an ISO-8601 instant, at most 7 days ahead"
+        ),
+    )
 
 
 class PresenceResponse(BaseModel):
@@ -39,6 +47,9 @@ class PresenceResponse(BaseModel):
     status: str = Field(..., description="Current status")
     custom_status: Optional[str] = Field(None, description="Custom status text")
     custom_emoji: Optional[str] = Field(None, description="Custom status emoji")
+    custom_status_expires_at: Optional[int] = Field(
+        None, description="Custom status expiry timestamp (Unix ms)"
+    )
     last_seen: Optional[int] = Field(None, description="Last seen timestamp")
 
 

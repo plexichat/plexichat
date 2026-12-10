@@ -229,6 +229,33 @@ def test_warm_l1_hit_does_not_wait_on_the_writer_lock(offline):
     assert result == [2]
 
 
+def test_warm_l1_hit_without_swr_does_not_wait_on_the_flight_lock(offline):
+    """The global flight lock guards SWR bookkeeping only.
+
+    A plain (non-SWR) L1 hit must not serialise behind a writer or a
+    pattern-invalidation holding it: that lock is process-wide, so blocking on
+    it turns every warm read into a tail-latency spike.
+    """
+
+    @decorators.cached(ttl=60, l1_ttl=60, prefix="flight_free_read_probe")
+    def load(n):
+        return n * 2
+
+    load(1)  # warm the L1
+    result = []
+
+    def reader():
+        result.append(load(1))
+
+    with decorators._flight_lock:
+        worker = threading.Thread(target=reader)
+        worker.start()
+        worker.join(timeout=2.0)
+
+    assert not worker.is_alive(), "warm L1 read blocked on the global flight lock"
+    assert result == [2]
+
+
 def test_expired_entry_cleanup_is_race_free(offline):
     key = "expired_race_probe"
     mem_cache_set(key, {"x": 1}, 0)  # expires immediately

@@ -126,4 +126,8 @@ def test_feed_keeps_per_row_integrity_check(
     notifications = notification_manager.get_notifications(target.id)
     by_id = {n.id: n for n in notifications}
     assert by_id[tampered_id].content_preview == ""
-    assert all(n.content_preview for n in notifications if n.id != tampered_id)
+    untampered = [n for n in notifications if n.id != tampered_id]
+    # Exact count: the all() below is vacuous on an empty list, so prove the
+    # two healthy neighbours really came back before checking them.
+    assert len(untampered) == 2
+    assert all(n.content_preview for n in untampered)

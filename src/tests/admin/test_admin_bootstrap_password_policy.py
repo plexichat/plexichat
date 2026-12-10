@@ -76,6 +76,7 @@ class _FakeDB:
     def __init__(self, existing_admin: bool = False):
         self.existing_admin = existing_admin
         self.executes = []
+        self.insert_or_ignores = []
 
     def fetch_one(self, sql, params=()):
         statement = " ".join(sql.split())
@@ -91,6 +92,10 @@ class _FakeDB:
 
     def execute(self, sql, params=()):
         self.executes.append((" ".join(sql.split()), params))
+
+    def insert_or_ignore(self, table, columns, values):
+        self.insert_or_ignores.append((table, tuple(columns), tuple(values)))
+        return True
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -111,9 +116,9 @@ def test_ensure_admin_user_installs_policy_compliant_credential(monkeypatch, for
     assert PasswordMixin()._validate_password_policy(password)[0]
     # The credential handed to the operator is the one actually persisted.
     inserts = [
-        params
-        for statement, params in db.executes
-        if statement.startswith("INSERT INTO admin_users")
+        values
+        for table, _columns, values in db.insert_or_ignores
+        if table == "admin_users"
     ]
     assert len(inserts) == 1
     assert inserts[0][2]  # non-empty password hash

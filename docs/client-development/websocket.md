@@ -129,7 +129,7 @@ Values are defined in `src/api/websocket/opcodes.py`.
 | 23 | Voice SDP Answer | WebRTC answer | Client or server |
 | 24 | Voice ICE Candidate | ICE candidate exchange | Client or server |
 | 25 | Voice Speaking | Speaking state update | Client or server |
-| 26 | Voice Quality | Quality metrics | Server |
+| 26 | Voice Quality | Quality metrics | Client |
 | 30 | Interaction Create | Application interaction | Server |
 | 31 | Interaction Response | Interaction response | Client |
 | 40 | Typing Start | User started typing | Client |

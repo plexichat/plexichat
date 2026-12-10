@@ -1,9 +1,9 @@
 """
 Messages collector for msg_messages, msg_participants, msg_conversations,
-msg_forwarded, msg_scheduled, msg_edit_history, user_bookmarks tables.
+msg_forwarded, msg_scheduled, msg_edit_history, user_bookmarks, user_reminders tables.
 
 Collects messages authored by user, conversation participation, conversations
-owned, forwarded messages, scheduled messages, edit history, and bookmarks.
+owned, forwarded messages, scheduled messages, edit history, bookmarks, and reminders.
 Redacts encrypted message content.
 """
 
@@ -25,6 +25,7 @@ class MessagesCollector(BaseCollector):
             "scheduled": self._collect_scheduled(user_id),
             "edit_history": self._collect_edit_history(user_id),
             "bookmarks": self._collect_bookmarks(user_id),
+            "reminders": self._collect_reminders(user_id),
         }
 
     def _collect_messages(self, user_id: int) -> List[Dict[str, Any]]:
@@ -136,6 +137,19 @@ class MessagesCollector(BaseCollector):
             import utils.logger as logger
 
             logger.error(f"Failed to collect edit history for user {user_id}: {e}")
+            return []
+
+    def _collect_reminders(self, user_id: int) -> List[Dict[str, Any]]:
+        """Collect user_reminders."""
+        try:
+            rows = self._db.fetch_all(
+                "SELECT * FROM user_reminders WHERE user_id = ?", (user_id,)
+            )
+            return [dict(row) for row in rows]
+        except Exception as e:
+            import utils.logger as logger
+
+            logger.error(f"Failed to collect reminders for user {user_id}: {e}")
             return []
 
     def _collect_bookmarks(self, user_id: int) -> List[Dict[str, Any]]:

@@ -44,9 +44,34 @@ from src.core.media.exceptions import (
     MediaError,
     ProxyError,
     ProxyFetchError,
+    StorageQuotaExceededError,
 )
 
 router = APIRouter(prefix="/media", tags=["Media"])
+
+
+def _tier_upload_limit(user_id: int) -> int:
+    """Per-user upload ceiling for the chunked-upload path.
+
+    Reuses the exact gate the direct attachment route applies so a crafted
+    client cannot choose the chunked endpoints to store a file larger than its
+    account tier allows (the client-side pre-check is advisory only).
+    """
+    from src.api.routes.channels.helpers import _get_upload_limit
+
+    return _get_upload_limit(user_id)
+
+
+def _tier_limit_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail={
+            "error": {
+                "code": 413,
+                "message": "File exceeds the maximum upload size for your account",
+            }
+        },
+    )
 
 
 def _proxy_log_url(url: str) -> str:
@@ -358,6 +383,10 @@ async def check_hash_status(
             "description": "Invalid request or file too large",
         },
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        413: {
+            "model": ErrorResponse,
+            "description": "File exceeds the account tier upload limit",
+        },
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -374,6 +403,15 @@ async def create_upload_session(
     from src.core import media
 
     try:
+        # Per-user tier cap, identical to the direct attachment route. Enforce
+        # it before a session (and its pre-allocated sparse temp file) exists.
+        if session_request.total_size > _tier_upload_limit(user.user_id):
+            logger.warning(
+                f"Chunked upload for user {user.user_id} rejected: "
+                f"{session_request.total_size} bytes exceeds the account tier limit"
+            )
+            raise _tier_limit_error()
+
         session = media.create_upload_session(
             user_id=user.user_id,
             filename=session_request.filename,
@@ -522,6 +560,10 @@ async def upload_chunk(
             "description": "Upload session not complete or not found",
         },
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        413: {
+            "model": ErrorResponse,
+            "description": "File exceeds the account tier upload limit",
+        },
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -553,6 +595,7 @@ async def complete_upload_session(
             )
 
         try:
+            tier_limit = _tier_upload_limit(user.user_id)
 
             def _upload_complete_file():
                 assert session.temp_path is not None
@@ -563,9 +606,26 @@ async def complete_upload_session(
                         filename=session.filename,
                         content_type=session.content_type,
                         size=session.total_size,
+                        # The tier can change between session creation and
+                        # completion (or the session can predate this gate), so
+                        # re-apply the cap against the actual assembled bytes.
+                        tier_limit=tier_limit,
                     )
 
             await run_in_threadpool(_upload_complete_file)
+        except StorageQuotaExceededError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail={
+                    "error": {
+                        "code": 413,
+                        "message": str(exc),
+                        "used_bytes": exc.used_bytes,
+                        "limit_bytes": exc.limit_bytes,
+                        "requested_bytes": exc.requested_bytes,
+                    }
+                },
+            ) from exc
         finally:
             try:
                 media.cancel_upload_session(session_id, user.user_id)

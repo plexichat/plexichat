@@ -88,7 +88,7 @@ docker compose logs -f db
 
 ## Access points
 
-Only the following ports are published to the host by default (`plexichat/docker/docker-compose.yml`, `plexichat/docker/docker-compose.yml`):
+Only the following ports are published to the host by default (`plexichat/docker/docker-compose.yml`):
 
 | Service | Host port | Container port | URL | Purpose |
 |---------|-----------|----------------|-----|---------|
@@ -126,17 +126,13 @@ Direct backend access:
 ## First-time setup
 
 1. Generate a secure `.env` file with the [environment generator](/docs/api/deployment/env-generator) and save it as `.env` in `plexichat/`. See `.env.example:1` for all variables.
-2. Start the stack:
+2. Start the stack with a pinned release pair:
 
    ```bash
-   BACKEND_VERSION=latest CLIENT_VERSION=latest docker compose up -d
+   BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147 docker compose up -d
    ```
 
-   To deploy a pinned version:
-
-   ```bash
-   BACKEND_VERSION=1.0.0a243 CLIENT_VERSION=1.0.0a147 docker compose up -d
-   ```
+   `BACKEND_VERSION` and `CLIENT_VERSION` are required; `latest`/`dev` are refused unless `ALLOW_UNPINNED_IMAGES=1` is set for audited non-production use.
 
 3. Wait until `docker compose ps` shows `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `client`.
 4. Open `https://localhost` (accept the self-signed certificate on first run) or `http://localhost:8000/docs` for the API.
@@ -145,7 +141,7 @@ For detailed steps, see [Quick start](quick-start.md).
 
 ## Startup times
 
-- First build: 2–3 minutes (downloads base images and installs Python 3.14 dependencies from `plexichat/docker/Dockerfile:1`).
+- First build: 2–3 minutes (downloads the `python:3.14.8-slim-trixie` base image and installs dependencies from `plexichat/docker/Dockerfile:46`).
 - Subsequent starts: 10–30 seconds.
 - Database initialization: 5–10 seconds on first run.
 - Backend `healthy` (migrations and module initialization): 15–30 seconds.
@@ -176,7 +172,7 @@ Volumes persist across container restarts. `docker compose down -v` deletes them
 
 ## Networking
 
-`plexichat/docker/docker-compose.yml` creates a single default bridge network. Services reach each other by service name, for example `backend` reaches `db` at `db:5432` and `valkey` at `valkey:6379`. The `client` Nginx reaches the API at `http://backend:8000` (`plexichat-client/docker/nginx/default.conf:53`) and load-balances WebSocket connections with `ip_hash` (`plexichat-client/docker/nginx/default.conf:12`).
+`plexichat/docker/docker-compose.yml` creates a single default bridge network. Services reach each other by service name, for example `backend` reaches `db` at `db:5432` and `valkey` at `valkey:6379`. The `client` Nginx reaches the API at `http://backend:8000` (`plexichat-client/docker/nginx/default.conf.template:134`) and keeps WebSocket sessions sticky with `ip_hash` (`plexichat-client/docker/nginx/default.conf.template:17`).
 
 When you scale the backend (`docker compose up --scale backend=4`), remove the `ports` mapping on `backend` (`plexichat/docker/docker-compose.yml`) and rely on Nginx at `:443`.
 

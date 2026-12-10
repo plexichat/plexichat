@@ -145,7 +145,7 @@ def test_lagging_worker_cannot_shorten_shared_lease(monkeypatch):
     sm = _manager(monkeypatch, fake)
 
     ttl = session_module.CONNECTION_LEASE_TTL_S * 1000
-    key = "conn:conn-hw:info"
+    key = session_module.connection_info_key("conn-hw")
     t0 = 40_000
 
     # node-A (ahead) registers, then a heartbeat pushes the shared deadline

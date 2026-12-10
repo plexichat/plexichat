@@ -42,6 +42,37 @@ def _seed_presence(db, user_ids):
     )
 
 
+def _seed_details(db, user_id, text="busy", emoji=":x:", activity="Playing"):
+    """Insert custom status + activity rows for one user."""
+    now = 1700000000000
+    db.execute(
+        "INSERT OR REPLACE INTO pres_custom_status "
+        "(user_id, text, emoji, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+        (user_id, text, emoji, None, now),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO pres_activity "
+        "(user_id, activity_type, name, details, url, state, start_timestamp, "
+        "end_timestamp, large_image, large_text, small_image, small_text, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            user_id,
+            "playing",
+            activity,
+            "details",
+            None,
+            "state",
+            None,
+            None,
+            "large",
+            "large text",
+            None,
+            None,
+            now,
+        ),
+    )
+
+
 def _count_queries(db):
     return db.get_request_metrics()["query_count"]
 
@@ -72,8 +103,8 @@ def test_bulk_presence_replaces_per_member_queries(db, presence_manager):
         uid: p.status for uid, p in before.items()
     }
 
-    # One chunk, four statements (presence/custom-status cleanup/custom
-    # status/activity) instead of two statements per member.
+    # One chunk, two statements (joined presence/custom-status/activity read
+    # plus the custom-status cleanup) instead of two statements per member.
     assert per_member_queries >= len(ids)
     assert bulk_queries <= 6, f"bulk presence issued {bulk_queries} queries"
     assert bulk_queries < per_member_queries, (
@@ -111,8 +142,10 @@ def test_bulk_presence_in_clauses_are_bounded_to_500(db, presence_manager):
         and "DELETE FROM pres_custom_status" in call.args[0]
     ]
     chunks = math.ceil(len(ids) / _CHUNK)
-    # Three SELECT statements plus one cleanup statement per chunk.
-    assert len(select_sqls) == 3 * chunks
+    # One joined SELECT plus one cleanup statement per chunk. The three
+    # per-table reads (presence / custom status / activity) are one statement:
+    # a remote database would otherwise pay three round trips per chunk.
+    assert len(select_sqls) == chunks
     assert len(cleanup_sqls) == chunks
     for sql in select_sqls + cleanup_sqls:
         placeholders = sql.count("?")
@@ -122,5 +155,40 @@ def test_bulk_presence_in_clauses_are_bounded_to_500(db, presence_manager):
 
     # Constant-query scaling: the bulk read costs one bounded batch per 500
     # ids, never one query per member.
-    expected_queries = 4 * chunks
+    expected_queries = 2 * chunks
     assert _count_queries(db) == expected_queries
+
+
+def test_bulk_read_matches_single_read_for_custom_status_and_activity(
+    db, presence_manager
+):
+    """The joined bulk select hydrates the same presence the single read does.
+
+    Presence, custom status and activity live in three tables keyed by the
+    same ``user_id``; folding their reads into one join must not drop or
+    reorder any field.
+    """
+    ids = [9_800_001, 9_800_002]
+    _seed_presence(db, ids)
+    _seed_details(db, ids[0])
+    _cold(db)
+
+    bulk = {p.user_id: p for p in presence_manager.get_presences(ids)}
+
+    for uid in ids:
+        single = presence_manager.get_presence(uid, use_cache=False)
+        assert bulk[uid].status == single.status
+        assert bulk[uid].last_seen == single.last_seen
+        assert bulk[uid].updated_at == single.updated_at
+        assert (bulk[uid].custom_status is None) == (single.custom_status is None)
+        if single.custom_status is not None:
+            assert bulk[uid].custom_status.text == single.custom_status.text
+            assert bulk[uid].custom_status.emoji == single.custom_status.emoji
+        assert (bulk[uid].activity is None) == (single.activity is None)
+        if single.activity is not None:
+            assert bulk[uid].activity.name == single.activity.name
+            assert bulk[uid].activity.details == single.activity.details
+            assert bulk[uid].activity.state == single.activity.state
+            # ``created_at`` is deliberately not compared: the single read has
+            # never carried it while the bulk read always did. This change
+            # preserves the bulk projection, it does not reconcile the two.

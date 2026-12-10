@@ -76,6 +76,28 @@ class TestSetChannelOverride:
         assert override.level == NotificationLevel.ALL_MESSAGES
 
 
+class TestGetChannelOverridesForUser:
+    """Tests for the bulk per-user override read."""
+
+    def test_returns_only_that_users_overrides(self, notification_manager):
+        notification_manager.set_channel_override(
+            user_id=123, channel_id=456, level=NotificationLevel.MUTED
+        )
+        notification_manager.set_channel_override(
+            user_id=123, channel_id=789, level=NotificationLevel.ONLY_MENTIONS
+        )
+        notification_manager.set_channel_override(
+            user_id=999, channel_id=456, level=NotificationLevel.MUTED
+        )
+
+        rows = notification_manager.get_channel_overrides_for_user(123)
+
+        assert {row.channel_id for row in rows} == {456, 789}
+
+    def test_unknown_user_returns_empty_list(self, notification_manager):
+        assert notification_manager.get_channel_overrides_for_user(424242) == []
+
+
 class TestDeleteChannelOverride:
     """Tests for deleting channel overrides."""
 

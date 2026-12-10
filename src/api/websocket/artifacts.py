@@ -321,99 +321,108 @@ async def relay_artifact_op(
     if exclude_user_id is not None:
         subscribers.discard(exclude_user_id)
 
-    if not subscribers:
-        return 0
+    # Local fan-out is best-effort bookkeeping: an empty recipient set (the
+    # actor's only connection is excluded, or every subscriber lives on a
+    # sibling worker) must NOT short-circuit the federation hook below. The
+    # early returns that used to sit here tied cross-instance delivery to
+    # local presence, so a single-tab actor's ops never reached federated
+    # peers at all.
+    sent = 0
+    connections = []
+    if subscribers:
+        session_manager: SessionManager = dispatcher._session_manager
+        connections = session_manager.get_connections_for_users(list(subscribers))
+        if exclude_connection_id is not None:
+            # Multi-tab: keep the actor's user in the subscriber set so their
+            # OTHER connections still receive the relay; only the originating
+            # connection is filtered out here (it gets the ack echo instead).
+            connections = [
+                conn
+                for conn in connections
+                if conn.connection_id != exclude_connection_id
+            ]
 
-    session_manager: SessionManager = dispatcher._session_manager
-    connections = session_manager.get_connections_for_users(list(subscribers))
-    if exclude_connection_id is not None:
-        # Multi-tab: keep the actor's user in the subscriber set so their
-        # OTHER connections still receive the relay; only the originating
-        # connection is filtered out here (it gets the ack echo instead).
-        connections = [
-            conn for conn in connections if conn.connection_id != exclude_connection_id
-        ]
-    if not connections:
-        return 0
+    if connections:
+        d: Dict[str, object] = {
+            # Snowflake ids exceed 2^53 — serialize as strings so JS clients
+            # JSON.parse them losslessly (matches the REST SnowflakeID convention).
+            "artifact_id": str(artifact_id),
+            "actor_id": str(actor_id),
+            "op": op,
+        }
+        # Carry the server-assigned op sequence so clients can order ops and
+        # acknowledge their own pending edits (OT convergence).
+        if seq is not None:
+            d["seq"] = int(seq)
+        payload = {
+            "op": int(GatewayOpcode.ARTIFACT_OP),
+            # ``connection.send_json`` bypasses the dispatcher backstop, so
+            # stringify the nested ``op`` dict's ids here as well.
+            "d": stringify_snowflake_ids(d),
+        }
 
-    d: Dict[str, object] = {
-        # Snowflake ids exceed 2^53 — serialize as strings so JS clients
-        # JSON.parse them losslessly (matches the REST SnowflakeID convention).
-        "artifact_id": str(artifact_id),
-        "actor_id": str(actor_id),
-        "op": op,
-    }
-    # Carry the server-assigned op sequence so clients can order ops and
-    # acknowledge their own pending edits (OT convergence).
-    if seq is not None:
-        d["seq"] = int(seq)
-    payload = {
-        "op": int(GatewayOpcode.ARTIFACT_OP),
-        # ``connection.send_json`` bypasses the dispatcher backstop, so
-        # stringify the nested ``op`` dict's ids here as well.
-        "d": stringify_snowflake_ids(d),
-    }
+        from src.api.websocket.handlers.artifacts import ArtifactHandler
 
-    from src.api.websocket.handlers.artifacts import ArtifactHandler
-
-    access_checker = ArtifactHandler()
-    # PERF-38: hand the single event-wide verdict to the checker so its
-    # per-viewer scope checks do not re-evaluate it (see note above).
-    access_checker._event_capability_verdict = capability_verdict
-    # L35: the artifact row is already fetched once above; the remaining cost
-    # was a fresh permission check PER CONNECTION even though access is a
-    # property of the USER (one user with three tabs = three module calls per
-    # op). Memoize per user_id so a relay does at most one access check per
-    # distinct user, then filters their connections in memory.
-    access_cache: dict = {}
-    eligible = []
-    for conn in connections:
-        uid = getattr(conn, "user_id", None)
-        if uid in access_cache:
-            allowed = access_cache[uid]
-        else:
-            try:
-                allowed = access_checker._has_artifact_access(
-                    conn, artifact, "artifact.view"
+        access_checker = ArtifactHandler()
+        # PERF-38: hand the single event-wide verdict to the checker so its
+        # per-viewer scope checks do not re-evaluate it (see note above).
+        access_checker._event_capability_verdict = capability_verdict
+        # L35: the artifact row is already fetched once above; the remaining
+        # cost was a fresh permission check PER CONNECTION even though access
+        # is a property of the USER (one user with three tabs = three module
+        # calls per op). Memoize per user_id so a relay does at most one
+        # access check per distinct user, then filters their connections in
+        # memory.
+        access_cache: dict = {}
+        eligible = []
+        for conn in connections:
+            uid = getattr(conn, "user_id", None)
+            if uid in access_cache:
+                allowed = access_cache[uid]
+            else:
+                try:
+                    allowed = access_checker._has_artifact_access(
+                        conn, artifact, "artifact.view"
+                    )
+                except Exception:  # a bad check must deny, not crash the relay
+                    allowed = False
+                access_cache[uid] = allowed
+            if not allowed:
+                continue
+            if not (
+                hasattr(conn, "is_selftest") and conn.is_selftest
+            ) and not conn.check_rate_limit(dispatcher._rate_limit_per_minute):
+                logger.debug(
+                    f"Artifact op rate limited for user {getattr(conn, 'user_id', 'unknown')}, connection {conn.connection_id}"
                 )
-            except Exception:  # a bad check must deny, not crash the relay
-                allowed = False
-            access_cache[uid] = allowed
-        if not allowed:
-            continue
-        if not (
-            hasattr(conn, "is_selftest") and conn.is_selftest
-        ) and not conn.check_rate_limit(dispatcher._rate_limit_per_minute):
-            logger.debug(
-                f"Artifact op rate limited for user {getattr(conn, 'user_id', 'unknown')}, connection {conn.connection_id}"
-            )
-            continue
-        eligible.append(conn)
+                continue
+            eligible.append(conn)
 
-    # PERF: each send is independently bounded by the 5s wait_for. Issuing
-    # them serially made one slow/hung recipient stall the whole fan-out for
-    # up to 5s *per connection* (O(N * 5s)). Start every eligible send at once
-    # so the bound is a single timeout window (O(5s)); a failed send is still
-    # isolated to itself and cannot stop the other recipients.
-    async def _send(conn) -> bool:
-        try:
-            result = await asyncio.wait_for(
-                dispatcher._send_to_connection(conn, payload),
-                timeout=5,
-            )
-            return result is True
-        except Exception as send_error:
-            # One unreachable member must not stop the fan-out.
-            logger.debug(f"artifact broadcast to member failed: {send_error}")
-            return False
+        # PERF: each send is independently bounded by the 5s wait_for.
+        # Issuing them serially made one slow/hung recipient stall the whole
+        # fan-out for up to 5s *per connection* (O(N * 5s)). Start every
+        # eligible send at once so the bound is a single timeout window
+        # (O(5s)); a failed send is still isolated to itself and cannot stop
+        # the other recipients.
+        async def _send(conn) -> bool:
+            try:
+                result = await asyncio.wait_for(
+                    dispatcher._send_to_connection(conn, payload),
+                    timeout=5,
+                )
+                return result is True
+            except Exception as send_error:
+                # One unreachable member must not stop the fan-out.
+                logger.debug(f"artifact broadcast to member failed: {send_error}")
+                return False
 
-    results = await asyncio.gather(*(_send(conn) for conn in eligible))
-    sent = sum(results)
+        results = await asyncio.gather(*(_send(conn) for conn in eligible))
+        sent = sum(results)
 
-    logger.debug(
-        f"Relayed ARTIFACT_OP for artifact {artifact_id} from {actor_id} "
-        f"to {sent}/{len(connections)} connections"
-    )
+        logger.debug(
+            f"Relayed ARTIFACT_OP for artifact {artifact_id} from {actor_id} "
+            f"to {sent}/{len(connections)} connections"
+        )
 
     # Federation hook: after the local fan-out, forward the op to any
     # federation links whose remote server owns this artifact. This must never
@@ -426,10 +435,15 @@ async def relay_artifact_op(
 
             bridge = get_artifact_federation_bridge()
             if bridge is not None:
+                # The artifact was already fetched above for the access
+                # checks; hand its server id over so the bridge does not
+                # issue a second full artifact read (and JSON parse) for the
+                # same op.
                 bridge.forward_artifact_op(
                     artifact_id=artifact_id,
                     op=op,
                     actor_id=actor_id,
+                    server_id=getattr(artifact, "server_id", None),
                 )
         except Exception as e:  # pragma: no cover - federation is best-effort
             logger.debug(

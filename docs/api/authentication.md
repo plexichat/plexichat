@@ -33,10 +33,16 @@ below is relative to `/api/v1`.
 `src/api/schemas/auth.py`)
 
 * **Browser (default)**: a successful auth response sets
-  `Set-Cookie: plexichat_token=<token>; HttpOnly; Secure; SameSite=Lax; Path=/`
+  `Set-Cookie: __Host-plexichat_token=<token>; HttpOnly; Secure; SameSite=Lax; Path=/`
   and the JSON body has `token: null`. The `Secure` flag is on by default and
-  is controlled by `authentication.security.session_cookie_secure`. The
-  cookie is the credential; JavaScript never receives the raw token.
+  is controlled by `authentication.security.session_cookie_secure`; when an
+  operator disables it for plain-HTTP development the cookie keeps the legacy
+  name `plexichat_token` (browsers reject `__Host-` cookies that are not
+  `Secure`). Both names are read and cleared, so existing sessions survive the
+  switch. The `__Host-` prefix makes the browser reject any cookie for this
+  name that carries a `Domain` attribute, closing cookie-tossing/session
+  fixation from sibling subdomains. The cookie is the credential; JavaScript
+  never receives the raw token.
 * **Non-browser clients** that cannot persist cookies (CLI, bots, self-test)
   opt in with `X-Plexichat-Token-Mode: bearer` to receive the raw session
   token in the JSON `token` field. Any other or missing header means cookie
@@ -56,7 +62,7 @@ The middleware parses exactly two `Authorization` schemes
 |---|---|---|
 | User session | `Authorization: Bearer <token>` | Minted by login, registration, 2FA completion, OAuth callback, passkey authentication, and refresh. Carries a `session_id`. |
 | Bot token | `Authorization: Bot <token>` | Bot application token. Its `user_id` is the human owner. |
-| Session cookie | `plexichat_token` | The browser's HttpOnly equivalent of a Bearer session. |
+| Session cookie | `__Host-plexichat_token` (legacy `plexichat_token` when `Secure` is disabled) | The browser's HttpOnly equivalent of a Bearer session. |
 | Gateway ticket | `token` in the WebSocket `IDENTIFY` | Short-lived `wst.*` ticket from `POST /auth/ws-ticket`. |
 
 Token values match `[A-Za-z0-9._-]+`. OAuth application tokens and admin
@@ -299,7 +305,8 @@ untrusting removes that behavior.
 ### POST /auth/logout
 
 Revokes the current session, closes that user's live WebSocket gateway
-connections, and clears the `plexichat_token` cookie.
+connections, and clears the session cookie (`__Host-plexichat_token` and the
+legacy `plexichat_token`).
 
 ```bash
 curl -i -X POST http://localhost:8000/api/v1/auth/logout \

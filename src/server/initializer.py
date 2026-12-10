@@ -201,6 +201,17 @@ def initialize_modules(
                     "(falling back to hostname/PID derivation): %s",
                     e,
                 )
+            # Event-driven config reload: a config write on any worker/node
+            # publishes to the shared epoch channel and every subscriber reloads
+            # immediately (polling remains the fallback). Best effort.
+            try:
+                from src.utils.common_utils.utils.config.epoch_listener import (
+                    start_epoch_listener,
+                )
+
+                start_epoch_listener(client=valkey_client)
+            except Exception as e:
+                logger.debug("Config epoch listener not started: %s", e)
         else:
             logger.warning(
                 "Valkey is enabled but connection failed - continuing without Valkey"

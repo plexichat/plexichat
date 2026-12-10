@@ -16,6 +16,16 @@ import pytest
 from starlette.requests import Request
 
 
+@pytest.fixture(autouse=True)
+def _fresh_cors_allowlist():
+    """Re-read the CORS allowlist so the chosen Origin is the one the app uses."""
+    from src.api.middleware.policy_cache import clear_cors_origins_cache
+
+    clear_cors_origins_cache()
+    yield
+    clear_cors_origins_cache()
+
+
 def _request(path, method="POST", headers=None, client=("1.2.3.4", 1234)):
     scope = {
         "type": "http",
@@ -113,9 +123,12 @@ class TestPreflightSecurityHeaders:
         assert "x-frame-options" in headers
 
     def test_allowed_preflight_carries_security_headers(self, test_client):
-        from src.api.config import get_api_config
+        # The app's CORSMiddleware was built from this same cached snapshot; the
+        # live config object can be a different one when another test patched
+        # it earlier on this worker, which turned the preflight into a 400.
+        from src.api.middleware.policy_cache import get_cors_origins
 
-        origin = next(iter(get_api_config().cors_origins), None)
+        origin = next(iter(get_cors_origins()), None)
         if not origin:
             pytest.skip("no CORS origins configured")
         response = test_client.options(

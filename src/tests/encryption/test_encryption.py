@@ -1198,6 +1198,9 @@ class TestCryptographicEdgeCases:
         for thread in threads:
             thread.join()
 
+        # Non-vacuity guard: all(...) passes on an empty list, so a worker
+        # that died before appending would go unnoticed without an exact count.
+        assert len(results) == 20, "every worker thread must record a result"
         assert all(results)
 
     def test_repeated_password_hashing(self, setup_encryption):

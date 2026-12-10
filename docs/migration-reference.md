@@ -2,7 +2,7 @@
 
 Plexichat keeps table definitions in domain schema modules and applies an ordered set of numbered migrations on top of them. This page documents the migration set and the migration machinery that is actually committed at `HEAD`. Paths are relative to the backend repository root (`plexichat/`), and every source path named here is a link you can follow.
 
-> **Source of truth.** The authoritative material is the migration modules in `src/core/migrations/migrations/`, the orchestration code in [`manager.py`](../src/core/migrations/manager.py), [`runner.py`](../src/core/migrations/runner.py), [`tracker.py`](../src/core/migrations/tracker.py) and [`validator.py`](../src/core/migrations/validator.py), and the SQLite-to-PostgreSQL conversion in [`src/core/database/core/maintenance.py`](../src/core/database/core/maintenance.py). Two prose files in those directories lag behind the code: [`src/core/migrations/migrations/README.md`](../src/core/migrations/migrations/README.md) describes only `000`/`001` and calls `002`–`004` deleted, and [`src/core/migrations/README.md`](../src/core/migrations/README.md) still discusses a version `037` that does not exist in the tree. The committed `.py` files below are the authority.
+> **Source of truth.** The authoritative material is the migration modules in `src/core/migrations/migrations/`, the orchestration code in [`manager.py`](../src/core/migrations/manager.py), [`runner.py`](../src/core/migrations/runner.py), [`tracker.py`](../src/core/migrations/tracker.py) and [`validator.py`](../src/core/migrations/validator.py), and the SQLite-to-PostgreSQL conversion in [`src/core/database/core/maintenance.py`](../src/core/database/core/maintenance.py). The committed `.py` files below are the authority: if a prose description and the code disagree, trust the code.
 
 ## 1. How migrations are discovered and applied
 
@@ -16,7 +16,7 @@ Every migration module must export `up(db)`; reversible ones also export `down(d
 
 ## 2. Migration index
 
-The committed directory contains versions `000` through `015`:
+The committed directory contains versions `000` through `033`:
 
 | Version | File | What it does | Reversible |
 | --- | --- | --- | --- |
@@ -35,7 +35,25 @@ The committed directory contains versions `000` through `015`:
 | `012` | [`012_admin_audit_stats_covering_index.py`](../src/core/migrations/migrations/012_admin_audit_stats_covering_index.py) | Covering `admin_audit_log(created_at, status, action)` index. | Yes |
 | `013` | [`013_message_status_receipt_index.py`](../src/core/migrations/migrations/013_message_status_receipt_index.py) | Composite `msg_message_status(message_id, timestamp)` index. | Yes |
 | `014` | [`014_webhook_listing_indexes.py`](../src/core/migrations/migrations/014_webhook_listing_indexes.py) | Two composite `webhook_webhooks` listing indexes. | Yes |
+| `015` | [`015_session_user_revoked_index.py`](../src/core/migrations/migrations/015_session_user_revoked_index.py) | Composite index for the hot per-user session lookup paths. | Yes |
+| `016` | [`016_srv_channels_position_index.py`](../src/core/migrations/migrations/016_srv_channels_position_index.py) | Composite index for the hot server channel-list query. | Yes |
+| `017` | [`017_saved_searches_user_created_index.py`](../src/core/migrations/migrations/017_saved_searches_user_created_index.py) | Composite index for the hot saved-search list query. | Yes |
+| `018` | [`018_dm_spam_filter_list_index.py`](../src/core/migrations/migrations/018_dm_spam_filter_list_index.py) | Composite index for the hot DM-spam filter-list query. | Yes |
+| `019` | [`019_bookmark_list_indexes.py`](../src/core/migrations/migrations/019_bookmark_list_indexes.py) | Composite indexes for the hot bookmark-list queries. | Yes |
+| `020` | [`020_scheduled_retry_columns.py`](../src/core/migrations/migrations/020_scheduled_retry_columns.py) | Delivery-retry columns and keyset due index for `msg_scheduled`. | Yes |
+| `021` | [`021_sum_operations_actor_bound_idempotency.py`](../src/core/migrations/migrations/021_sum_operations_actor_bound_idempotency.py) | Scope PlexiSum operation-id idempotency to the actor. | Yes |
 | `022` | [`022_admin_audit_target_created_index.py`](../src/core/migrations/migrations/022_admin_audit_target_created_index.py) | Composite `admin_audit_log(target_type, created_at)` index. | Yes |
+| `023` | [`023_legacy_reports_active_unique.py`](../src/core/migrations/migrations/023_legacy_reports_active_unique.py) | One pending legacy report per (reporter, target). | Yes |
+| `024` | [`024_message_reminders.py`](../src/core/migrations/migrations/024_message_reminders.py) | Per-user message reminders table. | Yes |
+| `025` | [`025_profile_accent_color.py`](../src/core/migrations/migrations/025_profile_accent_color.py) | Per-user profile accent color column. | Yes |
+| `026` | [`026_channel_bookmarks.py`](../src/core/migrations/migrations/026_channel_bookmarks.py) | Per-user channel shortcuts ("bookmark a channel"). | Yes |
+| `027` | [`027_participant_list_joined_index.py`](../src/core/migrations/migrations/027_participant_list_joined_index.py) | Composite index for the hot participant-list query. | Yes |
+| `028` | [`028_saved_snippets.py`](../src/core/migrations/migrations/028_saved_snippets.py) | Per-user saved message snippets ("quick replies"). | Yes |
+| `029` | [`029_channel_topic_history.py`](../src/core/migrations/migrations/029_channel_topic_history.py) | Channel topic history. | Yes |
+| `030` | [`030_edit_history_version_index.py`](../src/core/migrations/migrations/030_edit_history_version_index.py) | Composite index for message edit-history reads and versioning. | Yes |
+| `031` | [`031_custom_status_bridge.py`](../src/core/migrations/migrations/031_custom_status_bridge.py) | Custom-status bridge. | No (no-op) |
+| `032` | [`032_custom_status_emoji.py`](../src/core/migrations/migrations/032_custom_status_emoji.py) | Custom-status emoji column. | Yes |
+| `033` | [`033_saved_search_scope.py`](../src/core/migrations/migrations/033_saved_search_scope.py) | Saved-search scope column. | Yes |
 
 ## 3. What each migration does
 
@@ -65,9 +83,9 @@ PostgreSQL only (`db.type == "postgres"`). It queries `information_schema` for s
 
 PostgreSQL only. The approval flow stores a JSON array of admin IDs in `admin_approvals.approved_by`, but the column used to be `BIGINT`, so every vote failed with `invalid input syntax for type bigint`. This migration widens the column to `TEXT USING approved_by::text` after confirming its current type; SQLite is dynamically typed and needs no change. `down(db)` is a no-op because narrowing would discard the vote list.
 
-### `006`–`015` — Index migrations
+### `006`–`019`, `022`, `027`, `030` — Index migrations
 
-Versions `006` through `015` add composite indexes. They all use `CREATE INDEX IF NOT EXISTS`, so they are idempotent on both SQLite and PostgreSQL, and their `down(db)` functions drop only the indexes the migration created. The index sets are:
+The versions in this group add composite indexes. They all use `CREATE INDEX IF NOT EXISTS`, so they are idempotent on both SQLite and PostgreSQL, and their `down(db)` functions drop only the indexes the migration created. The index sets are:
 
 | Version | Indexes (name on table) |
 | --- | --- |
@@ -80,9 +98,16 @@ Versions `006` through `015` add composite indexes. They all use `CREATE INDEX I
 | `012` | `idx_admin_audit_created_status_action` |
 | `013` | `idx_msg_status_message_timestamp` |
 | `014` | `idx_webhook_channel_created`, `idx_webhook_server_created` |
+| `015` | `idx_auth_sessions_user_revoked` |
+| `016` | `idx_srv_channels_server_deleted_position` |
+| `017` | `idx_saved_searches_user_created` |
+| `018` | `idx_dm_spam_filters_user_enabled_created` |
+| `019` | `idx_bookmark_user_created`, `idx_bookmark_user_conv_created` |
 | `022` | `idx_admin_audit_target_created` |
+| `027` | `idx_msg_participants_conv_joined` |
+| `030` | `idx_msg_edit_history_message_version` |
 
-Migrations `008`–`015` pass every index, table and column identifier through `require_identifier()` from [`src/core/security/hardening/identifiers.py`](../src/core/security/hardening/identifiers.py) before interpolating it into DDL. These indexes mirror the authoritative definitions in the domain schemas, so fresh installs and upgraded databases converge on the same shape; the motivation for each is documented in the corresponding migration module docstring.
+Migrations `008`–`020`, `022`, `025`, `027`, `030`, `032` and `033` pass every index, table and column identifier through `require_identifier()` from [`src/core/security/hardening/identifiers.py`](../src/core/security/hardening/identifiers.py) before interpolating it into DDL. These indexes mirror the authoritative definitions in the domain schemas, so fresh installs and upgraded databases converge on the same shape; the motivation for each is documented in the corresponding migration module docstring.
 
 ## 4. Rollback rules
 

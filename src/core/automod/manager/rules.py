@@ -287,7 +287,10 @@ class RuleOpsMixin(AutoModProtocol):
         return result
 
     def _get_server_rules(
-        self, server_id: SnowflakeID, enabled_only: bool = False
+        self,
+        server_id: SnowflakeID,
+        enabled_only: bool = False,
+        rule_scope: str = "all",
     ) -> List[Rule]:
         query = "SELECT * FROM automod_rules WHERE server_id = ?"
         params = [server_id]
@@ -298,6 +301,21 @@ class RuleOpsMixin(AutoModProtocol):
         query += " ORDER BY priority DESC"
 
         rows = self._db.fetch_all(query, tuple(params))
+        if rule_scope in ("fast", "ai"):
+            # The synchronous pre-send pass only runs non-AI rules and the
+            # asynchronous AI pass only runs AI rules, yet both mapped EVERY
+            # enabled row (five JSON column decodes each) and discarded half
+            # of the models afterwards. Every message therefore paid two
+            # full row-mapping passes for one rule set. Filter the rows with
+            # the same coerced type the post-parse filter used, so an
+            # unknown stored type still fails exactly where it did before.
+            want_ai = rule_scope == "ai"
+            rows = [
+                row
+                for row in rows
+                if (coerce_rule_type(row["rule_type"]) is RuleType.AI_MODERATION)
+                == want_ai
+            ]
         return [row_to_rule(row) for row in rows]
 
     def set_rule_enabled(

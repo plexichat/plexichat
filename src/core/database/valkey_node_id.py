@@ -198,6 +198,26 @@ def _unregister(lease: "NodeIdLease") -> None:
     _refresh_wake.set()
 
 
+def release_all() -> int:
+    """Release every live node-id lease while the Valkey handle is open.
+
+    Called from ``PlexichatServer.cleanup`` on graceful shutdown, BEFORE the
+    process-wide Valkey client is closed. Releasing only from ``atexit`` is
+    too late on that path: the client is already gone, ``NodeIdLease.release``
+    fails closed on the broker error, and the slot stays leased for its full
+    TTL -- a sibling worker starting right after this one exited cannot claim
+    it. Returns the number of leases released successfully.
+    """
+    with _refresh_lock:
+        leases = list(_live_leases)
+    released = 0
+    for lease in leases:
+        lease.release()
+        if not lease._active:
+            released += 1
+    return released
+
+
 class NodeIdLease:
     """A claimed Snowflake node id, kept alive by a TTL lease in Valkey."""
 

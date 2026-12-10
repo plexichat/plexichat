@@ -196,6 +196,11 @@ class TestGetChannels:
             owner.id, server.id, channel_type=servers.ChannelType.TEXT
         )
 
+        # Non-vacuity guard: without an exact count, all(...) would pass
+        # on an empty result if the type filter dropped every channel.
+        # The fixture creates exactly three TEXT channels (the default
+        # "general" plus "announcements" and "private").
+        assert len(text_channels) == 3
         assert all(c.channel_type == servers.ChannelType.TEXT for c in text_channels)
 
     def test_get_channels_ordered_by_position(self, server_with_channels):

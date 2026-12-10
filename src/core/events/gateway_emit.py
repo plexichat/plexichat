@@ -615,13 +615,45 @@ def resolve_channel_event_recipients(
             member_ids = servers.get_member_user_ids(int(server_id)) or []
         except Exception:
             member_ids = []
-        recipients = []
-        for uid in member_ids:
+        # One set-based channels.view resolution for the whole roster instead
+        # of one permission check per member. A large server otherwise pays a
+        # full owner/member/role/override read storm for every member: the
+        # per-user verdict is memoised, but a cold channel misses for every
+        # distinct user. The bulk resolver uses the same tables/helpers and
+        # fail-closed rules as the per-user path, so the allowed set is
+        # identical; iterating member_ids keeps the original recipient order.
+        # Objects without the bulk API (fakes, older deployments) keep the
+        # per-member walk, and a failing bulk read falls back to it rather
+        # than widening the audience.
+        get_viewers = getattr(servers, "get_channel_view_user_ids", None)
+        viewers = None
+        if callable(get_viewers):
             try:
-                if has_permission(uid, int(server_id), "channels.view", channel_id):
-                    recipients.append(uid)
+                resolved = get_viewers(list(member_ids), int(server_id), channel_id)
+                # Only a real collection is a verdict: an arbitrary attribute
+                # (e.g. a mock's auto-created callable) must not be trusted as
+                # an authoritative empty audience.
+                if isinstance(resolved, (set, frozenset, list, tuple)):
+                    viewers = set(resolved)
             except Exception:
-                continue
+                viewers = None
+        recipients = []
+        if viewers is not None:
+            for uid in member_ids:
+                try:
+                    if uid in viewers:
+                        recipients.append(uid)
+                except TypeError:
+                    # Unhashable malformed id: the per-member path would also
+                    # fail closed on it.
+                    continue
+        else:
+            for uid in member_ids:
+                try:
+                    if has_permission(uid, int(server_id), "channels.view", channel_id):
+                        recipients.append(uid)
+                except Exception:
+                    continue
         # The viewer walk above is permission-only: a blocked pair can share a
         # server and both retain `channels.view`. These recipients are handed to
         # `dispatch` as an explicit `user_ids` list, so the EventRouter's DM
@@ -936,22 +968,81 @@ def emit_guild_role_delete(server_id: int, role_id: int) -> None:
 # --------------------------------------------------------------------------
 # Server bans
 # --------------------------------------------------------------------------
+def _ban_event_recipients(server_id: int) -> List[int]:
+    """Audience for GUILD_BAN_ADD / GUILD_BAN_REMOVE: members who may read bans.
+
+    A ban record is moderation data: the REST ban list is gated on
+    ``members.ban`` or the dedicated ``bans.view`` grant (see
+    ``core.servers.handlers.members.bans.get_bans``), and GUILD_BAN_ADD also
+    carries the moderator-supplied ``reason``. Dispatching with only a
+    ``server_id`` lets the router widen the frame to every member holding the
+    (default-on) GUILD_BANS intent, disclosing who was sanctioned and why.
+    Resolve an explicit audience with the same permission pair the REST list
+    enforces. Fail closed to nobody when the permission source is unavailable:
+    an explicit empty ``user_ids`` list is never widened by the router.
+    """
+    sid = _coerce_scope_id(server_id)
+    if sid is None:
+        return []
+    try:
+        import src.api as api
+
+        servers = api.get_servers()
+    except Exception:
+        servers = None
+    if servers is None:
+        return []
+    has_permission = getattr(servers, "has_permission", None)
+    if not callable(has_permission):
+        return []
+    try:
+        member_ids = servers.get_member_user_ids(sid) or []
+    except Exception:
+        member_ids = []
+
+    recipients: List[int] = []
+    seen: set = set()
+    for uid in member_ids:
+        # Only genuine ints from the raw member projection are principals.
+        if type(uid) is not int or uid in seen:
+            continue
+        allowed = False
+        try:
+            allowed = bool(has_permission(uid, sid, "members.ban")) or bool(
+                has_permission(uid, sid, "bans.view")
+            )
+        except Exception:
+            allowed = False
+        if allowed:
+            seen.add(uid)
+            recipients.append(uid)
+    return recipients
+
+
 @_non_raising
 def emit_guild_ban_add(
     server_id: int, user_id: int, reason: Optional[str] = None
 ) -> None:
+    # The frame carries the moderator's reason: scope it to members who can
+    # actually read bans instead of letting the router fan it out to everyone.
+    recipients = _ban_event_recipients(server_id)
     _emit(
         EventType.GUILD_BAN_ADD,
         {"guild_id": str(server_id), "user_id": str(user_id), "reason": reason},
+        user_ids=recipients,
         server_id=server_id,
     )
 
 
 @_non_raising
 def emit_guild_ban_remove(server_id: int, user_id: int) -> None:
+    # Who was unbanned is the same moderation record; reuse the ban-list
+    # audience rather than broadcasting it to every member.
+    recipients = _ban_event_recipients(server_id)
     _emit(
         EventType.GUILD_BAN_REMOVE,
         {"guild_id": str(server_id), "user_id": str(user_id)},
+        user_ids=recipients,
         server_id=server_id,
     )
 

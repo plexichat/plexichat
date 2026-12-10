@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Callable, Optional
 
 import utils.logger as logger
@@ -30,6 +31,13 @@ PUSH_DELIVERY_CLAIM_TTL_MS = 60_000
 PUSH_DELIVERY_CLAIM_RETENTION_MS = 24 * 60 * 60 * 1000
 #: Expired rows are swept at most once per this interval.
 _CLAIM_PRUNE_INTERVAL_MS = 300_000
+
+#: Bound on the per-process record of leases this store won but has not
+#: finalized yet. A claim is normally finalized (or abandoned) immediately, so
+#: the working set is tiny; the cap only stops a long stream of failed sends
+#: from retaining entries without bound. Evicting an entry is fail-open: a
+#: later finalize simply cannot prove ownership and leaves the lease to expire.
+_MAX_TRACKED_LEASES = 1024
 
 CLAIM_TABLE = "push_delivery_claims"
 
@@ -121,6 +129,11 @@ class PushDeliveryClaimStore:
         self._ready = False
         self._lock = threading.Lock()
         self._last_prune_ms = 0
+        # ``delivery_key -> claimed_at`` for leases this process won and has
+        # not finalized. ``claimed_at`` identifies the claim row: a worker that
+        # outlived its lease can never finalize a successor's row because the
+        # successor's ``claimed_at`` is later.
+        self._leases: "OrderedDict[str, int]" = OrderedDict()
 
     def _ensure_table(self) -> bool:
         if self._ready:
@@ -171,6 +184,16 @@ class PushDeliveryClaimStore:
                 ["delivery_key", "claimed_at", "expires_at"],
                 (delivery_key, now, now + self._ttl_ms),
             )
+            if claimed:
+                # Remember which lease row we won so ``mark_delivered`` can
+                # prove ownership instead of finalizing whoever holds the key
+                # now. Bounded: a failed send leaves its entry behind, so the
+                # oldest entry is evicted rather than growing without limit.
+                with self._lock:
+                    self._leases[delivery_key] = now
+                    self._leases.move_to_end(delivery_key)
+                    while len(self._leases) > _MAX_TRACKED_LEASES:
+                        self._leases.popitem(last=False)
             self._prune(now)
             return bool(claimed)
         except AttributeError:
@@ -182,16 +205,43 @@ class PushDeliveryClaimStore:
             return True
 
     def mark_delivered(self, delivery_key: Optional[str]) -> bool:
-        """Extend a won claim into a replay-suppressing delivered record."""
+        """Extend a won claim into a replay-suppressing delivered record.
+
+        Only the lease this process actually won may be finalized. A slow
+        sender can outlive its lease while another worker reclaims the key;
+        an unconditional ``UPDATE ... WHERE delivery_key = ?`` from the stale
+        sender would then mark the *successor's* claim delivered. If that
+        successor crashes before delivering, every retry is suppressed for the
+        whole retention window and the notification is lost. Matching on the
+        won ``claimed_at`` makes a stale finalize a no-op, so the successor's
+        bounded lease keeps its reclaim path.
+        """
         if not delivery_key:
+            return False
+        with self._lock:
+            claimed_at = self._leases.pop(delivery_key, None)
+        if claimed_at is None:
+            # No lease won by this process (dedupe disabled/failed open, or the
+            # entry was evicted): never touch a row we cannot prove we own.
             return False
         now = int(self._now_fn())
         try:
-            self._db.execute(
+            cursor = self._db.execute(
                 "UPDATE push_delivery_claims SET delivered_at = ?, expires_at = ? "
-                "WHERE delivery_key = ?",
-                (now, now + self._retention_ms, delivery_key),
+                "WHERE delivery_key = ? AND claimed_at = ? AND delivered_at IS NULL",
+                (now, now + self._retention_ms, delivery_key, claimed_at),
             )
+            rowcount = getattr(cursor, "rowcount", None)
+            try:
+                if cursor is not None:
+                    cursor.close()
+            except Exception:
+                pass
+            # A known row count of 0 means the lease was reclaimed (or already
+            # finalized) under us. An unknown count keeps the historical
+            # optimistic success: callers only use this for logging.
+            if isinstance(rowcount, int) and not isinstance(rowcount, bool):
+                return rowcount > 0
             return True
         except Exception as exc:
             logger.debug(f"push delivery claim finalize failed: {exc}")

@@ -18,6 +18,7 @@ import pytest
 import src.core.database as database_module
 from src.api.websocket import dispatcher as dispatcher_module
 from src.api.websocket.dispatcher import GatewayDispatcher
+from src.api.websocket.session import connection_info_key
 from src.core.events.models import Event
 from src.core.events.types import EventType
 
@@ -107,7 +108,7 @@ def _event() -> Event:
 
 def test_owner_lookup_is_one_batch_call_for_whole_fanout(monkeypatch):
     conns = [_Conn(f"conn-{i}", 7001) for i in range(25)]
-    owners = {f"conn:{c.connection_id}:info": b"worker-A" for c in conns}
+    owners = {connection_info_key(c.connection_id): b"worker-A" for c in conns}
     client = _BatchingValkey(owners)
     dispatcher = _wire(monkeypatch, conns, client)
 
@@ -126,8 +127,8 @@ def test_batch_owner_lookup_still_drops_sibling_owned_sockets(monkeypatch):
     sibling = _Conn("conn-B", 7001)
     client = _BatchingValkey(
         {
-            "conn:conn-A:info": b"worker-A",
-            "conn:conn-B:info": b"worker-B",
+            connection_info_key("conn-A"): b"worker-A",
+            connection_info_key("conn-B"): b"worker-B",
         }
     )
     dispatcher = _wire(monkeypatch, [mine, sibling], client)

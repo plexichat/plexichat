@@ -54,6 +54,21 @@ PROFILE_BULK_L1_TTL_SECONDS = 10
 # chunk results is identical, so callers see byte-identical data.
 _PROFILE_BULK_SQL_CHUNK = 500
 
+# Columns ``_dict_to_user`` populates from non-encrypted storage. The bulk
+# resolver is called by listing/notification paths that render only public
+# identity, so the default projection deliberately omits the encrypted email
+# and date-of-birth columns: selecting them cost a wider row and two AEAD
+# decryptions per user on an uncached read, and no caller consumed the result.
+# ``include_private=True`` keeps the old ``u.*`` behaviour for any caller that
+# genuinely needs the private fields.
+_USER_IDENTITY_COLUMNS = (
+    "u.id, u.account_type, u.username, u.permissions, u.created_at, "
+    "u.updated_at, u.email_verified, u.account_locked, "
+    "u.failed_login_attempts, u.locked_until, u.last_login_at, "
+    "u.totp_enabled, u.age_verified, u.force_username_change, "
+    "u.deletion_status, u.deletion_at"
+)
+
 # Observability counters for the L1 tier (also used by the query-count
 # regression tests).  Never part of the response contract.
 # ``valkey_gets`` counts shared-cache *keys* requested (to show how much the L1
@@ -366,6 +381,29 @@ class ProfileMixin(AuthManagerProtocol):
                     self._db.execute(
                         "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
                         (user_id,),
+                    )
+                    # SECURITY: an admin-privileged account can change its
+                    # recovery address through this user-facing route. Its
+                    # admin-panel sessions live in ``admin_sessions`` and are
+                    # validated only by token hash + expiry (there is no
+                    # address/password-version check), so revoking
+                    # ``auth_sessions`` alone leaves a live admin bearer token
+                    # that keeps working on every worker after the victim
+                    # moved to a new recovery identifier to evict an attacker.
+                    # Password change/reset already retire those rows inside
+                    # their credential-write transaction; the email-change
+                    # path must match. Resolve the matching admin row by
+                    # username -- the same link ``_sync_password_to_auth_users``
+                    # uses when syncing the other direction -- and also match
+                    # the id-equality mapping used by accounts created from
+                    # the admin panel. Inside the SAME transaction as the
+                    # authoritative UPDATE so a failure aborts the transition.
+                    self._db.execute(
+                        "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+                        "SELECT a.id FROM admin_users a "
+                        "JOIN auth_users u ON u.username = a.username "
+                        "WHERE u.id = ?)",
+                        (user_id, user_id),
                     )
                     # A trusted device skips the 2FA challenge with only the
                     # password -- a persistent second-factor bypass that must
@@ -721,7 +759,19 @@ class ProfileMixin(AuthManagerProtocol):
 
         return result
 
-    def get_users_bulk(self, user_ids: List[int]) -> Dict[int, User]:
+    def get_users_bulk(
+        self, user_ids: List[int], include_private: bool = False
+    ) -> Dict[int, User]:
+        """Resolve many users in bounded ``IN`` queries.
+
+        By default only the public identity projection is read: the encrypted
+        email and date-of-birth columns are neither selected nor decrypted.
+        Every in-tree caller renders public identity (username/avatar/badges)
+        or only checks existence, so the two AEAD decryptions per user were
+        pure overhead on an uncached hot path. Callers that actually need the
+        private fields pass ``include_private=True`` (or use the scalar,
+        cached ``get_user``).
+        """
         if not user_ids:
             return {}
 
@@ -729,12 +779,17 @@ class ProfileMixin(AuthManagerProtocol):
         for start in range(0, len(user_ids), _PROFILE_BULK_SQL_CHUNK):
             chunk = user_ids[start : start + _PROFILE_BULK_SQL_CHUNK]
             placeholders = ",".join("?" for _ in chunk)
-            query = f"""
-                SELECT
+            if include_private:
+                columns = """
                     u.*,
                     f.rate_limit_tier AS tier,
                     f.badges,
                     CASE WHEN u.account_type = 'bot' THEN 1 ELSE 0 END AS is_bot
+                """
+            else:
+                columns = f"{_USER_IDENTITY_COLUMNS}, f.badges"
+            query = f"""
+                SELECT {columns}
                 FROM auth_users u
                 LEFT JOIN user_features f ON u.id = f.user_id
                 WHERE u.id IN ({placeholders})
@@ -758,21 +813,22 @@ class ProfileMixin(AuthManagerProtocol):
             else:
                 user_dict["badges_list"] = []
 
-            if user_dict.get("email_encrypted"):
-                try:
-                    user_dict["email"] = self.crypto.decrypt_data(
-                        user_dict["email_encrypted"], context=str(user_id)
-                    )
-                except Exception:
-                    user_dict["email"] = None
+            if include_private:
+                if user_dict.get("email_encrypted"):
+                    try:
+                        user_dict["email"] = self.crypto.decrypt_data(
+                            user_dict["email_encrypted"], context=str(user_id)
+                        )
+                    except Exception:
+                        user_dict["email"] = None
 
-            if user_dict.get("date_of_birth"):
-                try:
-                    user_dict["dob_decrypted"] = self.crypto.decrypt_data(
-                        user_dict["date_of_birth"], context=str(user_id)
-                    )
-                except Exception:
-                    user_dict["dob_decrypted"] = None
+                if user_dict.get("date_of_birth"):
+                    try:
+                        user_dict["dob_decrypted"] = self.crypto.decrypt_data(
+                            user_dict["date_of_birth"], context=str(user_id)
+                        )
+                    except Exception:
+                        user_dict["dob_decrypted"] = None
 
             result[user_id] = self._dict_to_user(user_dict)
 

@@ -521,6 +521,7 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
     ),
     ("src/core/webhooks/delivery.py", "_post_accepts_content"): "bool verdict",
     ("src/static_client/fetcher.py", "read_current_version"): "str version",
+    ("src/utils/secretrefs/registry.py", "resolve_ref"): "str secret",
     # Stable metadata / report data whose live security gate is re-evaluated
     # outside the cache, so mutating the returned object cannot widen a gate.
     ("src/api/media_serving.py", "_load_servable_metadata"): (
@@ -531,6 +532,9 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
     ),
     ("src/core/database/cache/serialization.py", "_enum_fields_for_type"): (
         "type metadata, not a decision verdict"
+    ),
+    ("src/core/database/cache/serialization.py", "_resolved_hints_for_type"): (
+        "type-hint metadata consumed read-only via .get(); not a decision verdict"
     ),
     ("src/core/migrations/manager.py", "validate_migration_integrity"): (
         "admin integrity report returned as a response, not fed into a gate"

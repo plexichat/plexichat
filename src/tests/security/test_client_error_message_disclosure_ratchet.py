@@ -424,6 +424,19 @@ ALLOWED_DYNAMIC_ERROR_MESSAGES: dict[tuple[str, str, str, str], str] = {
         "str(exc)",
     ): "line 103 (message built at 105): shared DSAR mapper whose ValueError param comes from the route's except block; the DSAR core message is fixed ('DSAR request <id> not found') with only a caller-supplied numeric id -- no path, secret or stack frame.",
     (
+        "src/api/routes/admin/moderation.py",
+        "get_message_reports",
+        "400",
+        "str(exc)",
+    ): "line 615: HardeningViolation from the reports module's keyset-cursor validation ('report cursor must be a string' / 'is too long' / "
+    '"must be \'reported_at:id\'" / "cannot be combined with offset"); the raw cursor, a path and a stack frame are never echoed.',
+    (
+        "src/api/routes/admin/moderation.py",
+        "get_user_reports",
+        "400",
+        "str(exc)",
+    ): "line 863: same bounded keyset-cursor HardeningViolation vocabulary on the user-report queue; no cursor value or path is echoed.",
+    (
         "src/api/routes/admin/roles.py",
         "create_role",
         "400",
@@ -525,6 +538,12 @@ ALLOWED_DYNAMIC_ERROR_MESSAGES: dict[tuple[str, str, str, str], str] = {
         "400",
         "str(exc)",
     ): "line 762: HardeningViolation / FederationEndpointRejected from the URL shape + SSRF gate; resolve_remote_endpoint documents that the detail never includes the resolved IP or credentials. File is contested but this line is unchanged in HEAD.",
+    (
+        "src/api/routes/media.py",
+        "complete_upload_session",
+        "status.HTTP_413_CONTENT_TOO_LARGE",
+        "str(exc)",
+    ): "line 617: the raised StorageQuotaExceededError text is a fixed message ('File exceeds the maximum upload size for your account'); used/limit/requested bytes are separate numeric fields, never a path or stack frame.",
     (
         "src/api/routes/servers/channels.py",
         "create_server_channel",

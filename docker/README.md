@@ -7,18 +7,18 @@ This Compose file orchestrates the full Plexichat deployment.
 | Service | Image | Purpose |
 |---|---|---|
 | `backend` | `gitlab.plexichat.com/plexichat/plexichat/backend` | FastAPI server (Python `3.14.8`, see `Dockerfile:1`) |
-| `db` | `postgres:18-alpine` | Primary database (`docker-compose.yml:25`) |
-| `valkey` | `valkey/valkey:9.1.1-alpine` | Cache, sessions, and presence (`docker-compose.yml:43`) |
-| `rustfs` | `rustfs/rustfs:1.0.0-rc.3` | S3-compatible object storage |
+| `db` | `postgres:18-alpine` | Primary database (`docker-compose.yml:76`) |
+| `valkey` | `valkey/valkey:9.1.1-alpine` | Cache, sessions, and presence (`docker-compose.yml:111`) |
+| `rustfs` | `rustfs/rustfs:1.0.0` | S3-compatible object storage |
 | `rustfs-init` | `rustfs/rc:v0.1.30` | One-shot bucket creation |
 | `client` | `gitlab.plexichat.com/plexichat/plexichat-client/nginx` | Nginx for Vite-built assets |
 | `cert-init` | `alpine:3.24` | Self-signed TLS generation |
 | `clamav` | `clamav/clamav:1.5.4` | Malware scanning daemon (TCP `3310`) |
-| `clamav-unofficial-sigs` | `ghcr.io/extremeshok/clamav-unofficial-sigs` | Third-party signature updater |
+| `clamav-unofficial-sigs` | `ghcr.io/extremeshok/clamav-unofficial-sigs:8.0.0` | Third-party signature updater |
 | `backup` | `gitlab.plexichat.com/plexichat/plexichat/backup` | Restic snapshots of DB, `~/.plexichat`, and RustFS |
-| `shieldstral` | `ghcr.io/ggml-org/llama.cpp:server-b10614` | Optional local AI moderation (profile `ai`) |
-| `meilisearch` | `getmeili/meilisearch:v1.12` | Optional search backend (profile `search-meilisearch`) |
-| `elasticsearch` | `docker.elastic.co/elasticsearch/elasticsearch:8.15.0` | Optional search backend (profile `search-elastic`) |
+| `shieldstral` | `ghcr.io/ggml-org/llama.cpp:server-b12464` | Optional local AI moderation (profile `ai`) |
+| `meilisearch` | `getmeili/meilisearch:v1.15` | Optional search backend (profile `search-meilisearch`) |
+| `elasticsearch` | `docker.elastic.co/elasticsearch/elasticsearch:8.19.0` | Optional search backend (profile `search-elastic`) |
 
 ## Deploy quickly
 
@@ -40,11 +40,11 @@ By default the scripts prompt you for values. Use `--non-interactive` (or `-NonI
 
 ## Run from a clone (development)
 
-1. Create `.env`, `config/docker-config.yaml`, and `docker/runtime/client-config.js`. The deploy script generates these for you.
+1. Create `.env` and `config/docker-config.yaml`, and review `docker/runtime/client-config.js`. The deploy script generates the first two and rewrites the client config to match your public URL.
 2. Start the stack:
 
    ```bash
-   BACKEND_VERSION=1.0.0a243 CLIENT_VERSION=1.0.0a147 docker compose up -d
+   BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147 docker compose up -d
    ```
 
 ## Verify the deployment
@@ -58,7 +58,7 @@ curl -k https://127.0.0.1/
 curl -k https://127.0.0.1/docs
 ```
 
-The backend healthcheck is `curl -sf http://localhost:8000/api/v1/ready` (`docker-compose.yml:194`). The gateway lives at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py:261`).
+The backend healthcheck is `curl -sf http://localhost:8000/api/v1/ready` (`docker-compose.yml:344`). The gateway lives at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py:336`).
 
 ## Scale to multiple workers
 
@@ -73,7 +73,7 @@ When you run more than one backend replica, Valkey is required for cross-worker 
    BACKEND_REPLICAS=4 docker compose up --scale backend=4 -d
    ```
 
-The `client` Nginx at `:443` load-balances to `backend:8000` via Docker DNS.
+The `client` Nginx at `:443` proxies to `backend:8000` and keeps WebSocket sessions sticky with `ip_hash`.
 
 Every `deploy.resources.limits` entry is **per replica**: a four-worker fleet needs roughly four times the backend CPU/memory plus the fixed services. Raise or lower the `*_CPU_LIMIT` / `*_MEM_LIMIT` / `BACKEND_*_RESERVATION` variables to fit the host. For Swarm, `deploy.replicas` is controlled by `BACKEND_SWARM_REPLICAS` (default 1) and `deploy.update_config` rolls workers one at a time with `start-first`; plain `docker compose up` ignores both and uses `--scale`.
 
@@ -87,7 +87,7 @@ ClamAV scans uploads in parallel with compression. The `clamav` service loads si
 | `SCANNER_HOST` | `clamav` | ClamAV hostname |
 | `SCANNER_PORT` | `3310` | ClamAV port |
 
-The Compose file sets `SCANNER_ENABLED=true` and `SCANNER_HOST=clamav` for the backend (`docker-compose.yml:171`). Signature updates are automatic and persisted in the `clamav_db` volume.
+The Compose file sets `SCANNER_ENABLED=true` and `SCANNER_HOST=clamav` for the backend (`docker-compose.yml:315`). Signature updates are automatic and persisted in the `clamav_db` volume.
 
 ## Configure backups
 
@@ -141,8 +141,8 @@ Set `BACKUP_SECONDARY_REPO` to replicate snapshots off-site.
 | Profile | Backend | Memory | When to use |
 |---|---|---|---|
 | *(none)* | SQLite `FTS5` / Postgres `tsvector` | ~0 | Default, low-resource |
-| `search-meilisearch` | Meilisearch `v1.12` | ~150 MB | Typo-tolerant search |
-| `search-elastic` | Elasticsearch `8.15.0` | ~1 GB | Full-text at scale |
+| `search-meilisearch` | Meilisearch `v1.15` | ~150 MB | Typo-tolerant search |
+| `search-elastic` | Elasticsearch `8.19.0` | ~1 GB | Full-text at scale |
 
 Start with a profile:
 
@@ -158,13 +158,13 @@ Start Shieldstral with the `ai` profile:
 docker compose --profile ai up -d
 ```
 
-The deploy script downloads the model to `./models/shieldstral` and wires `automod.ai.shieldstral` for you. GPU acceleration uses `docker-compose.gpu.yml` when `nvidia-container-toolkit` is present.
+The deploy script downloads the model to `./models/shieldstral` and wires `automod.ai.shieldstral` for you. GPU acceleration uses a `docker-compose.gpu.yml` override that the deploy script generates when `nvidia-container-toolkit` is present.
 
 ## File locations
 
 * Compose file: `docker-compose.yml`
 * Docker config template: `config/docker-config.yaml`
-* Backup scripts: `docker/backup/`
+* Backup scripts: `docker/backup/scripts/`
 * Client config: `docker/runtime/client-config.js`
 
 For full backup restore procedures, see the backup section in this file and the comments in `docker-compose.yml`.

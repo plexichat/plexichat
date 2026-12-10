@@ -10,12 +10,12 @@ security gates still run for every caller.
 from __future__ import annotations
 
 import threading
-import time
 from unittest.mock import Mock
 
 import pytest
 
 from src.core.embeds.link_preview import LinkPreviewService, PreviewMetadata
+from src.tests._conftest.waiting import wait_until
 
 URL = "https://example.com/page"
 HTML = b"<html><head><title>T</title></head></html>"
@@ -80,7 +80,13 @@ def test_concurrent_identical_previews_resolve_once():
     count = 6
     threads, results, errors = _run_concurrently(service, [URL] * count, count)
     assert started.wait(timeout=2), "leader fetch never started"
-    time.sleep(0.1)
+    # Wait for every follower to actually join the flight instead of guessing
+    # that 100ms is long enough: on a loaded runner the leader can be released
+    # first, and the stragglers then start a second fetch.
+    wait_until(
+        lambda: service.resolution_inflight_stats()["joined"] == count - 1,
+        message="followers did not join the in-flight resolution",
+    )
     release.set()
     for thread in threads:
         thread.join(timeout=5)
@@ -123,7 +129,10 @@ def test_coalesced_failure_is_shared_but_never_cached():
     count = 4
     threads, _results, errors = _run_concurrently(service, [URL] * count, count)
     assert started.wait(timeout=2)
-    time.sleep(0.1)
+    wait_until(
+        lambda: service.resolution_inflight_stats()["joined"] == count - 1,
+        message="waiters did not join the failing in-flight resolution",
+    )
     release.set()
     for thread in threads:
         thread.join(timeout=5)
@@ -160,7 +169,15 @@ def test_inflight_registry_is_bounded():
     count = 6
     urls = [f"https://example.com/page{i}" for i in range(count)]
     threads, results, errors = _run_concurrently(service, urls, count)
-    time.sleep(0.1)
+    # Every caller must have reached the registry before the leaders are
+    # released: two hold the slots, the rest are rejected at the bound.
+    wait_until(
+        lambda: (
+            service.resolution_inflight_stats()["rejected"] == count - 2
+            and service.resolution_inflight_stats()["inflight"] == 2
+        ),
+        message="callers did not reach the bounded in-flight registry",
+    )
     release.set()
     for thread in threads:
         thread.join(timeout=5)

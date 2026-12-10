@@ -74,17 +74,13 @@ def _peer_worker_wins(db, token_id):
         peer.close()
 
 
-def _intercept_claim(monkeypatch, db, *, rowcount=_NO_OVERRIDE, peer_wins=False):
+def _intercept_claim(monkeypatch, db, *, rowcount=_NO_OVERRIDE):
     real_execute = db.execute
     seen = {"n": 0}
 
     def execute(sql, params=()):
         if isinstance(sql, str) and sql.startswith(_CLAIM_SQL) and "token_index" in sql:
             seen["n"] += 1
-            if peer_wins and seen["n"] == 1:
-                # A peer worker wins: it revokes the exact row and mints its own
-                # successor before our guarded claim lands.
-                _peer_worker_wins(db, params[2])
             cursor = real_execute(sql, params)
             if rowcount is not _NO_OVERRIDE:
                 return _CursorProxy(cursor, rowcount)
@@ -93,6 +89,29 @@ def _intercept_claim(monkeypatch, db, *, rowcount=_NO_OVERRIDE, peer_wins=False)
 
     monkeypatch.setattr(db, "execute", execute)
     return seen
+
+
+def _intercept_transaction_start(monkeypatch, db, token_id):
+    """Commit the peer rotation between our snapshot read and our claim.
+
+    SQLite transactions open with ``BEGIN IMMEDIATE`` (the write lock is taken
+    at BEGIN so ``busy_timeout`` applies), so a peer can no longer write while
+    our claim transaction is open -- injecting at the claim deadlocks on the
+    write lock. The reachable race is: we read the authority snapshot, the peer
+    rotates and commits, then our guarded claim lands on the already-revoked
+    row.
+    """
+    real_begin = db.begin_transaction
+    fired = {"n": 0}
+
+    def begin_transaction():
+        if fired["n"] == 0:
+            fired["n"] += 1
+            _peer_worker_wins(db, token_id)
+        return real_begin()
+
+    monkeypatch.setattr(db, "begin_transaction", begin_transaction)
+    return fired
 
 
 def _manager_db(auth_manager):
@@ -105,10 +124,12 @@ def test_rotation_losing_race_is_denied_without_orphan_successor(
 ):
     token = auth_manager.create_api_access_token("sec201-race", created_by=1)
     mgr_db = _manager_db(auth_manager)
-    seen = _intercept_claim(monkeypatch, mgr_db, peer_wins=True)
+    peer = _intercept_transaction_start(monkeypatch, mgr_db, token.id)
+    seen = _intercept_claim(monkeypatch, mgr_db)
 
     rotated = auth_manager.rotate_api_access_token(token.id, rotated_by=2)
 
+    assert peer["n"] == 1, "the peer must win before the guarded claim"
     assert seen["n"] == 1, "the guarded claim must actually be exercised"
     assert rotated is None, "the loser must be denied, not handed an orphan"
     assert mgr_db.fetch_all(

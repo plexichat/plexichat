@@ -184,7 +184,10 @@ class AccessControlMixin(SearchManagerBase):
         return result
 
     def _can_access_channels_bulk(
-        self, user_id: int, channel_ids: Iterable[int]
+        self,
+        user_id: int,
+        channel_ids: Iterable[int],
+        resolved_servers: Optional[Dict[int, int]] = None,
     ) -> Dict[int, bool]:
         """Resolve per-channel ``messages.read`` for many channels at once.
 
@@ -195,6 +198,12 @@ class AccessControlMixin(SearchManagerBase):
         API, with a per-channel fallback for servers/modules that lack it.
         The contract is unchanged: a channel that is missing, has no server,
         or cannot be proven readable resolves to ``False`` (fail closed).
+
+        ``resolved_servers`` lets a caller that already holds the authoritative
+        ``srv_channels`` rows (e.g. ``_get_accessible_conversations``) supply
+        their channel->server mapping, so this method does not re-read the same
+        rows just for ``server_id``. Only entries for requested ids are trusted;
+        every unresolved id still goes through the bounded lookup below.
         """
         result: Dict[int, bool] = {
             parsed: False
@@ -205,7 +214,14 @@ class AccessControlMixin(SearchManagerBase):
             return result
 
         server_for: Dict[int, int] = {}
-        for chunk in self._chunks(result):
+        for cid, sid in (resolved_servers or {}).items():
+            channel_id = self._as_id(cid)
+            server_id = self._as_id(sid)
+            if channel_id in result and server_id is not None:
+                server_for[channel_id] = server_id
+
+        unresolved = [cid for cid in result if cid not in server_for]
+        for chunk in self._chunks(unresolved):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._db.fetch_all(
                 f"SELECT id, server_id FROM srv_channels WHERE id IN ({placeholders})",
@@ -250,9 +266,29 @@ class AccessControlMixin(SearchManagerBase):
         channel_id: Optional[int] = None,
     ) -> List[int]:
         if conversation_id:
-            if self._can_access_conversation(user_id, conversation_id):
-                return [conversation_id]
-            return []
+            if not self._can_access_conversation(user_id, conversation_id):
+                return []
+            # A participant row (or a server-membership fallback) is NOT a
+            # read grant for a server channel: every member of the server is a
+            # participant regardless of the per-channel ``messages.read``
+            # override. Resolve the authoritative backing channel from the
+            # conversation id and require the read grant there before this id
+            # may scope a search (or a memoized result page). Fail closed when
+            # the lookup cannot be proven; a genuine DM/group has no backing
+            # channel and stays gated by participation.
+            scoped_id = self._as_id(conversation_id)
+            if scoped_id is None:
+                return []
+            backing_channel = self._backing_channels_for_conversations([scoped_id]).get(
+                scoped_id
+            )
+            if backing_channel is _UNPROVEN_BACKING_CHANNEL:
+                return []
+            if isinstance(backing_channel, int):
+                readable = self._can_access_channels_bulk(user_id, [backing_channel])
+                if not readable.get(backing_channel, False):
+                    return []
+            return [conversation_id]
 
         if channel_id:
             # One srv_channels point read supplies both the conversation alias
@@ -289,7 +325,7 @@ class AccessControlMixin(SearchManagerBase):
             )
         else:
             rows = self._db.fetch_all(
-                """SELECT c.id AS channel_id, c.conversation_id
+                """SELECT c.id AS channel_id, c.conversation_id, c.server_id
                    FROM srv_channels c
                    JOIN srv_members m ON c.server_id = m.server_id
                    WHERE m.user_id = ? AND c.conversation_id IS NOT NULL""",
@@ -303,8 +339,22 @@ class AccessControlMixin(SearchManagerBase):
         channel_to_conv = {
             int(row["channel_id"]): row["conversation_id"] for row in rows
         }
+        # These rows already carry the authoritative channel->server mapping,
+        # so hand it to the bulk gate instead of letting it re-read the same
+        # srv_channels rows only to obtain server_id (the channel-scoped path
+        # reuses its row the same way via _can_access_channel_row).
+        if server_id:
+            resolved_servers = {cid: server_id for cid in channel_to_conv}
+        else:
+            resolved_servers = {
+                int(row["channel_id"]): row["server_id"]
+                for row in rows
+                if row.get("server_id") is not None
+            }
         if channel_to_conv:
-            readable = self._can_access_channels_bulk(user_id, channel_to_conv)
+            readable = self._can_access_channels_bulk(
+                user_id, channel_to_conv, resolved_servers
+            )
             conversations.extend(
                 channel_to_conv[cid] for cid, allowed in readable.items() if allowed
             )

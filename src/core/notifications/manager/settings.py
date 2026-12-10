@@ -301,6 +301,23 @@ class SettingsMixin(NotificationProtocol):
 
         return row_to_channel_override(row)
 
+    def get_channel_overrides_for_user(
+        self, user_id: SnowflakeID
+    ) -> List[ChannelNotificationOverride]:
+        """All channel overrides stored for one user (one query).
+
+        Used to stamp the effective mute state onto a channel list
+        without a per-channel lookup round-trip.
+        """
+        rows = self._db.fetch_all(
+            "SELECT * FROM notif_channel_overrides WHERE user_id = ? "
+            "ORDER BY channel_id",
+            (user_id,),
+        )
+        if not rows:
+            return []
+        return [row_to_channel_override(row) for row in rows]
+
     def set_channel_override(
         self,
         user_id: SnowflakeID,

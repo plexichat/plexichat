@@ -207,3 +207,35 @@ def test_fail_closed_preserved_with_cached_route():
     # Warm the memo, then check again: still a fail-closed denial.
     rk.canonicalize_route(route)
     assert not worker.check_rate_limit(ip_address="7.7.7.7", route=route).allowed
+
+
+def test_filled_unknown_registry_cannot_poison_canonical_routes(rate_limit_clock):
+    """A full bounded registry must not rewrite an already-canonical route.
+
+    The manager re-canonicalizes the route the ASGI middleware already
+    normalized. Those canonical paths used to enter the unknown-path fallback;
+    once its ``MAX_DISTINCT_UNKNOWN_ROUTES`` registry was full, the next
+    canonical route was hashed into a shared overflow bucket. The strict route
+    config was then missed and a ``POST /channels/{id}/messages`` burst ran on
+    the generic 60/30s default -- never returning 429, exactly the integration
+    failure this pins.
+    """
+    for i in range(mw.MAX_DISTINCT_UNKNOWN_ROUTES):
+        mw.extract_route_info(f"/api/fill/x{i}", "GET")
+    assert len(mw._unknown_routes) == mw.MAX_DISTINCT_UNKNOWN_ROUTES
+
+    route = "POST /channels/{id}/messages"
+    assert rk.canonicalize_route(route) == route
+
+    manager = RateLimitManager(
+        storage_backend=MemoryStorage(), enable_global_limit=False
+    )
+    limit = manager._route_configs[route].effective_limit
+    allowed = [
+        manager.check_rate_limit(
+            ip_address="9.9.9.9", route=route, resource_id=1
+        ).allowed
+        for _ in range(limit + 1)
+    ]
+    assert allowed[:limit] == [True] * limit
+    assert allowed[limit] is False

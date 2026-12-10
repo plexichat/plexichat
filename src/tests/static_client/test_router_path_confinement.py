@@ -105,3 +105,48 @@ def test_legitimate_file_inside_root_still_served(tmp_path: Path) -> None:
     resolved = mw._resolve(install.resolve(), "/app-abc12345.js")
     assert resolved is not None
     assert resolved.file_path == (install / "app-abc12345.js").resolve()
+
+
+@pytest.mark.parametrize("request_path", ["/", "/sub", "/sub/", "/leak.html"])
+def test_symlinked_target_cannot_escape(tmp_path: Path, request_path: str) -> None:
+    """Every served path is realpath-confined, including implicit index.html.
+
+    ``/`` and directory requests are served through ``<dir>/index.html``. That
+    path used to be handed to ``_send_file`` without resolving it, so a
+    symlinked index escaped the install root even though the directory that
+    contains it was confined.
+    """
+    install = tmp_path / "client"
+    install.mkdir()
+    outside = tmp_path / "outside.html"
+    outside.write_text("TOP SECRET", encoding="utf-8")
+    mw = _middleware(install)
+    try:
+        (install / "index.html").unlink()
+        (install / "index.html").symlink_to(outside)
+        sub = install / "sub"
+        sub.mkdir()
+        (sub / "index.html").symlink_to(outside)
+        (install / "leak.html").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+
+    assert mw._resolve(install.resolve(), request_path) is None
+
+
+def test_regular_index_html_still_served(tmp_path: Path) -> None:
+    """Confining index.html must not break regular index serving."""
+    install = tmp_path / "client"
+    install.mkdir()
+    mw = _middleware(install)
+    sub = install / "sub"
+    sub.mkdir()
+    (sub / "index.html").write_text("<html>sub</html>", encoding="utf-8")
+
+    root_index = mw._resolve(install.resolve(), "/")
+    assert root_index is not None
+    assert root_index.file_path == (install / "index.html").resolve()
+
+    sub_index = mw._resolve(install.resolve(), "/sub/")
+    assert sub_index is not None
+    assert sub_index.file_path == (sub / "index.html").resolve()

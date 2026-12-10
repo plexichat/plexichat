@@ -12,12 +12,12 @@ import time
 from types import SimpleNamespace
 
 from src.api.websocket import session as session_module
-from src.api.websocket.session import SessionManager
+from src.api.websocket.session import SessionManager, connection_info_key
 
 USER_ID = 7
 CONN_ID = "conn-1"
 MEMBER = "worker-a:conn-1"
-INFO_KEY = "conn:conn-1:info"
+INFO_KEY = connection_info_key(CONN_ID)
 
 
 class _StubValkey:
@@ -37,7 +37,7 @@ class _StubValkey:
         self.delete_calls = 0
         self.local_at_delete = []
         self.manager = None
-        self.counters = {"stats:total_connections": 1}
+        self.counters = {session_module.TOTAL_CONNECTIONS_COUNTER_KEY: 1}
 
     def eval_lua(self, script, keys=None, args=None):
         """Model the one-script atomic teardown used by production.

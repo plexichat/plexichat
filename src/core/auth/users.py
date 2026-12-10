@@ -19,9 +19,19 @@ def get_user_by_username(username: str) -> Optional[User]:
     return _get_auth_manager().get_instance().get_user_by_username(username)
 
 
-def get_users_bulk(user_ids: List[int]) -> Dict[int, User]:
-    """Get multiple users by ID in a single query."""
-    return _get_auth_manager().get_instance().get_users_bulk(user_ids)
+def get_users_bulk(
+    user_ids: List[int], include_private: bool = False
+) -> Dict[int, User]:
+    """Get multiple users by ID in bounded bulk queries.
+
+    Only public identity fields are populated by default; pass
+    ``include_private=True`` to also decrypt email and date of birth.
+    """
+    return (
+        _get_auth_manager()
+        .get_instance()
+        .get_users_bulk(user_ids, include_private=include_private)
+    )
 
 
 def get_user_profiles_bulk(user_ids: List[int]) -> Dict[str, Any]:

@@ -4,14 +4,19 @@
 per message, paying a DELETE + INSERT round trip (connection checkout,
 monitoring, commit) for every row. Reindex feeds it thousands of messages, so
 those round trips dominated wall time. The batch path now collapses them into
-one ``execute_many`` for the DELETEs and one for the INSERTs.
+one ``execute_many`` for the INSERTs.
+
+The DELETE cannot stay a per-id ``WHERE message_id = ?`` executemany either:
+``message_id`` is an UNINDEXED FTS5 column, so each bound id scans the whole
+FTS table (FTS5 only optimizes MATCH and rowid). The batch path now discovers
+the rows to drop with one SELECT and deletes them by rowid.
 
 These tests pin the observable behaviour that must not change: one row per id
-holding the latest content (including duplicate ids in a single batch),
-identical field conversion to the single-row path, an empty-batch no-op, and a
-per-row fallback when the backend refuses a batched statement. They also
-assert the round-trip reduction itself, so a regression back to per-row writes
-fails loudly.
+holding the latest content (including duplicate ids in a single batch, and
+pre-existing duplicate rows for one id), identical field conversion to the
+single-row path, an empty-batch no-op, and a per-row fallback when the backend
+refuses a batched statement. They also assert the round-trip reduction itself,
+so a regression back to per-row writes (or per-id delete scans) fails loudly.
 """
 
 import sqlite3
@@ -100,11 +105,23 @@ def test_batch_uses_executemany_and_preserves_rows():
         for i in range(1, 6)
     ]
 
+    # Nothing exists yet: the DELETE half is skipped entirely (the old code
+    # still scanned the FTS table once per id just to delete nothing).
     assert indexer.index_messages_batch(messages) == 5
+    assert len(db.execute_manies) == 1
+    assert "INSERT INTO search_messages_fts" in db.execute_manies[0][0]
+    assert len(db.execute_manies[0][1]) == 5
+    assert db.executes == []
 
-    # One batched DELETE and one batched INSERT, no per-row execute calls.
+    # Re-indexing the same ids must delete the old rows -- by rowid, in one
+    # executemany, never by rescanning the table per message_id.
+    db.reset_calls()
+    assert indexer.index_messages_batch(messages) == 5
     assert len(db.execute_manies) == 2
-    assert [len(params) for _sql, params in db.execute_manies] == [5, 5]
+    delete_sql, delete_params = db.execute_manies[0]
+    assert delete_sql == "DELETE FROM search_messages_fts WHERE rowid = ?"
+    assert len(delete_params) == 5
+    assert "INSERT INTO search_messages_fts" in db.execute_manies[1][0]
     assert db.executes == []
 
     rows = db.rows()
@@ -114,6 +131,35 @@ def test_batch_uses_executemany_and_preserves_rows():
     # The documents are actually searchable end-to-end.
     hits = indexer.search_messages("regressionuniqueword3")
     assert [str(h.message_id) for h in hits] == ["3"]
+
+
+def test_batch_removes_every_pre_existing_row_for_an_id():
+    """The rowid discovery must drop all legacy duplicates, not just one."""
+    indexer, db = _indexer()
+    params = indexer._message_insert_params(_message(7, "stalefirst"))
+    db.execute(
+        "INSERT INTO search_messages_fts "
+        "(message_id, content, author_id, author_username, conversation_id, "
+        "server_id, channel_id, created_at, has_attachments, has_embeds, "
+        "has_links, mentions, is_pinned, attachment_types) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params,
+    )
+    db.execute(
+        "INSERT INTO search_messages_fts "
+        "(message_id, content, author_id, author_username, conversation_id, "
+        "server_id, channel_id, created_at, has_attachments, has_embeds, "
+        "has_links, mentions, is_pinned, attachment_types) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        indexer._message_insert_params(_message(7, "stalelast")),
+    )
+    assert len(db.rows()) == 2
+
+    assert indexer.index_messages_batch([_message(7, "freshcontent")]) == 1
+
+    rows = db.rows()
+    assert len(rows) == 1
+    assert rows[0]["content"] == "freshcontent"
 
 
 def test_batch_update_replaces_content_without_duplicate_rows():

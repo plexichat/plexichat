@@ -2,7 +2,15 @@
 Mixin providing WebSocket documentation page route handlers.
 """
 
-from fastapi import Request
+import re
+
+from fastapi import HTTPException, Request
+
+# A page name selects a markdown file and is interpolated into the page title
+# and header. Accept only the shapes the documentation files use, exactly like
+# the reference/features/deployment handlers: ``..``, separators and markup
+# characters are a 404 rather than a filename probe or an HTML injection.
+_PAGE_NAME = re.compile(r"[a-z0-9-]+")
 
 
 class WebSocketPagesMixin:
@@ -20,6 +28,8 @@ class WebSocketPagesMixin:
         )
 
     async def docs_websocket_page(self, request: Request, page: str):
+        if not _PAGE_NAME.fullmatch(page):
+            raise HTTPException(404, detail="Page not found")
         return await self._serve_page(
             request,
             self._doc_path(f"websocket/{page}.md"),

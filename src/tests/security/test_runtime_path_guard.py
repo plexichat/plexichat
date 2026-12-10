@@ -97,3 +97,84 @@ def test_harden_loaded_config_resolves_and_guards(monkeypatch, tmp_path):
     repo = Path(__file__).resolve().parents[3]
     with pytest.raises(rp.RuntimePathError, match="media.local_path"):
         rp.harden_loaded_config({"media": {"local_path": str(repo)}})
+
+
+def _checkout(tmp_path):
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    return checkout
+
+
+def test_is_inside_source_tree_classifies_nested_and_unrelated_paths(
+    monkeypatch, tmp_path
+):
+    _isolated(monkeypatch, tmp_path)
+    checkout = _checkout(tmp_path)
+
+    assert rp.is_inside_source_tree(checkout)
+    assert rp.is_inside_source_tree(checkout / "nested" / "deeper" / "file.txt")
+    assert not rp.is_inside_source_tree(tmp_path / "sibling" / "file.txt")
+
+
+def test_symlink_resolution_into_checkout_is_rejected(monkeypatch, tmp_path):
+    _isolated(monkeypatch, tmp_path)
+    checkout = _checkout(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "link").symlink_to(checkout)
+
+    assert rp.is_inside_source_tree(outside / "link" / "file.txt")
+    with pytest.raises(rp.RuntimePathError, match="media.local_path"):
+        rp.guard_path("media.local_path", outside / "link" / "uploads")
+
+
+def test_relative_path_anchored_into_checkout_is_rejected(monkeypatch, tmp_path):
+    _isolated(monkeypatch, tmp_path)
+    checkout = _checkout(tmp_path)
+
+    monkeypatch.setenv("PLEXICHAT_DATA_DIR", str(checkout))
+    with pytest.raises(rp.RuntimePathError, match="media.local_path"):
+        rp.resolve_config_path("media.local_path", "uploads")
+
+    monkeypatch.setenv("PLEXICHAT_CONFIG_DIR", str(checkout))
+    with pytest.raises(rp.RuntimePathError, match="tls.cert_path"):
+        rp.resolve_config_path("tls.cert_path", "cert.pem")
+
+
+def test_runtime_dirs_rejects_checkout_base(monkeypatch, tmp_path):
+    _isolated(monkeypatch, tmp_path)
+    monkeypatch.setenv("PLEXICHAT_DATA_DIR", str(_checkout(tmp_path)))
+
+    with pytest.raises(rp.RuntimePathError, match="runtime.data_dir"):
+        rp.runtime_dirs()
+
+
+def test_harden_loaded_config_covers_sections_and_skips_non_strings(
+    monkeypatch, tmp_path
+):
+    _isolated(monkeypatch, tmp_path)
+    monkeypatch.setenv("PLEXICHAT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PLEXICHAT_CONFIG_DIR", str(tmp_path / "cfg"))
+    provider = {
+        "media": {"local_path": "uploads", "media_dir": 7, "logs_dir": None},
+        "database": {"path": "db.sqlite"},
+        "tls": {"cert_path": "cert.pem"},
+        "other": {"path": "untouched"},
+    }
+
+    rp.harden_loaded_config(provider)
+
+    assert provider["media"]["local_path"] == str(
+        (tmp_path / "data" / "uploads").resolve()
+    )
+    assert provider["media"]["media_dir"] == 7
+    assert provider["media"]["logs_dir"] is None
+    assert provider["database"]["path"] == str(
+        (tmp_path / "data" / "db.sqlite").resolve()
+    )
+    assert provider["tls"]["cert_path"] == str(
+        (tmp_path / "cfg" / "cert.pem").resolve()
+    )
+    assert provider["other"]["path"] == "untouched"
+    # A config without guarded sections is a no-op.
+    rp.harden_loaded_config({})

@@ -149,7 +149,7 @@ class _Messaging:
         self.search_calls += 1
         return list(self.messages)
 
-    def get_pinned_messages(self, user_id, conversation_id):
+    def get_pinned_messages(self, user_id, conversation_id, limit=200):
         self.pin_calls += 1
         return list(self.messages)
 

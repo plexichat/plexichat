@@ -73,37 +73,32 @@ class UnreadMixin(NotificationProtocol):
     def _decrement_mention_count(
         self, user_id: SnowflakeID, conversation_id: SnowflakeID, amount: int = 1
     ):
-        # Clamp in Python. The previous ``MAX(0, mention_count - ?)`` is the
-        # SQLite two-argument scalar max; PostgreSQL parses ``max`` as the
-        # one-argument aggregate and rejects it (``function max(integer,
-        # integer) does not exist``), which made mark-read/delete 500 on a
-        # Postgres deployment after the row had already changed. Every other
-        # counter in the codebase clamps the same way.
-        row = self._db.fetch_one(
-            "SELECT id, mention_count FROM notif_unread WHERE user_id = ? AND conversation_id = ?",
-            (user_id, conversation_id),
-        )
-        if not row:
-            return
+        # ``CASE WHEN col > ? THEN col - ? ELSE 0 END`` clamps at zero without
+        # SQLite's two-argument ``MAX()`` (which PostgreSQL rejects as an
+        # aggregate) AND applies the subtraction to the row's CURRENT value in
+        # the same statement. The old SELECT-then-absolute-UPDATE was a
+        # read-modify-write across workers: a sibling worker's increment that
+        # landed between our read and our write was overwritten by the stale
+        # absolute value (a lost update on the shared badge). Owner scoping
+        # stays in the predicate, so a row reassigned between statements can
+        # never be touched cross-user.
         self._db.execute(
-            "UPDATE notif_unread SET mention_count = ? WHERE id = ?",
-            (max(0, row["mention_count"] - amount), row["id"]),
+            "UPDATE notif_unread SET mention_count = "
+            "CASE WHEN mention_count > ? THEN mention_count - ? ELSE 0 END "
+            "WHERE user_id = ? AND conversation_id = ?",
+            (amount, amount, user_id, conversation_id),
         )
 
     def _decrement_unread_count(
         self, user_id: SnowflakeID, conversation_id: SnowflakeID, amount: int = 1
     ):
-        # See ``_decrement_mention_count``: clamp in Python so the statement is
-        # portable to PostgreSQL.
-        row = self._db.fetch_one(
-            "SELECT id, unread_count FROM notif_unread WHERE user_id = ? AND conversation_id = ?",
-            (user_id, conversation_id),
-        )
-        if not row:
-            return
+        # See ``_decrement_mention_count``: relative, portable clamp instead of
+        # a read-modify-write that loses a sibling worker's increment.
         self._db.execute(
-            "UPDATE notif_unread SET unread_count = ? WHERE id = ?",
-            (max(0, row["unread_count"] - amount), row["id"]),
+            "UPDATE notif_unread SET unread_count = "
+            "CASE WHEN unread_count > ? THEN unread_count - ? ELSE 0 END "
+            "WHERE user_id = ? AND conversation_id = ?",
+            (amount, amount, user_id, conversation_id),
         )
 
     def _decrement_unread_conversation_counts(
@@ -126,9 +121,12 @@ class UnreadMixin(NotificationProtocol):
         ``user_id`` (so a foreign conversation can never be read), and every
         UPDATE carries ``AND user_id = ?`` as well as the row id (so a row
         reassigned between the read and the write is a no-op). A caller can
-        therefore only ever adjust counts for its own conversations. Values are
-        clamped in Python, matching the single-row helpers and staying portable
-        to PostgreSQL (which rejects SQLite's two-argument ``MAX``).
+        therefore only ever adjust counts for its own conversations. The
+        subtraction is relative (``CASE WHEN col > ? THEN col - ? ELSE 0 END``)
+        so a sibling worker's increment that lands between the read and the
+        write is not overwritten by a stale absolute value, and the CASE clamp
+        stays portable to PostgreSQL (which rejects SQLite's two-argument
+        ``MAX``).
         """
         if not conversation_amounts:
             return
@@ -140,7 +138,7 @@ class UnreadMixin(NotificationProtocol):
             conv_ids = [conversation_id for conversation_id, _ in chunk]
             placeholders = ",".join("?" for _ in conv_ids)
             rows = self._db.fetch_all(
-                "SELECT id, conversation_id, mention_count, unread_count "
+                "SELECT id, conversation_id "
                 f"FROM notif_unread WHERE user_id = ? AND conversation_id IN ({placeholders})",
                 (user_id, *conv_ids),
             )
@@ -151,8 +149,10 @@ class UnreadMixin(NotificationProtocol):
                     continue
                 updates.append(
                     (
-                        max(0, row["mention_count"] - mention_amount),
-                        max(0, row["unread_count"] - unread_amount),
+                        mention_amount,
+                        mention_amount,
+                        unread_amount,
+                        unread_amount,
                         row["id"],
                         user_id,
                     )
@@ -160,7 +160,9 @@ class UnreadMixin(NotificationProtocol):
 
         if updates:
             self._db.execute_many(
-                "UPDATE notif_unread SET mention_count = ?, unread_count = ? "
+                "UPDATE notif_unread SET "
+                "mention_count = CASE WHEN mention_count > ? THEN mention_count - ? ELSE 0 END, "
+                "unread_count = CASE WHEN unread_count > ? THEN unread_count - ? ELSE 0 END "
                 "WHERE id = ? AND user_id = ?",
                 updates,
             )
@@ -176,17 +178,26 @@ class UnreadMixin(NotificationProtocol):
         the same read-state counters, so one grouped SELECT is enough. Keeping
         the scope predicate identical to the legacy helpers is what prevents a
         batched read from leaking another user's counters.
+
+        Rows are kept after their counters reach zero (the decrements clamp,
+        they do not delete), so the user's row set grows with every
+        conversation ever seen. The ``> 0`` predicate contributes nothing to
+        either SUM but lets the partial ``idx_notif_unread_user_nonzero``
+        covering index serve the read, keeping the badge aggregate
+        proportional to the live unread set instead of that whole history.
         """
         if server_id:
             row = self._db.fetch_one(
                 """SELECT COALESCE(SUM(unread_count), 0) as total, COALESCE(SUM(mention_count), 0) as mentions
-                   FROM notif_unread WHERE user_id = ? AND server_id = ?""",
+                   FROM notif_unread WHERE user_id = ? AND server_id = ?
+                   AND (unread_count > 0 OR mention_count > 0)""",
                 (user_id, server_id),
             )
         else:
             row = self._db.fetch_one(
                 """SELECT COALESCE(SUM(unread_count), 0) as total, COALESCE(SUM(mention_count), 0) as mentions
-                   FROM notif_unread WHERE user_id = ?""",
+                   FROM notif_unread WHERE user_id = ?
+                   AND (unread_count > 0 OR mention_count > 0)""",
                 (user_id,),
             )
 

@@ -11,6 +11,23 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cors_allowlist():
+    """Re-read the CORS allowlist for every test.
+
+    ``get_cors_origins`` serves a cached snapshot: a module that patches the
+    config and warms it leaves this test judging ``Origin`` against another
+    test's allowlist when both share an xdist worker.
+    """
+    from src.api.middleware.policy_cache import clear_cors_origins_cache
+
+    clear_cors_origins_cache()
+    yield
+    clear_cors_origins_cache()
+
 
 def _run(extra_headers, method="POST", path="/api/v1/foo"):
     from src.api.middleware.authentication import AuthenticationMiddleware

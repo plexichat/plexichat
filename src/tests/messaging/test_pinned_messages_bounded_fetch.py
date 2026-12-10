@@ -134,6 +134,36 @@ class _SQLiteDB:
         return dict(row) if row is not None else None
 
 
+def _pin_plan(db, sql, params):
+    return "\n".join(
+        row[3] for row in db.conn.execute("EXPLAIN QUERY PLAN " + sql, params)
+    )
+
+
+@pytest.mark.parametrize(
+    "sql,params",
+    [
+        # Batched page enrichment issued by every message-history read.
+        ("SELECT * FROM msg_pinned WHERE message_id IN (?, ?)", (1, 2)),
+        # Single-message hydration and pin-state probes.
+        ("SELECT * FROM msg_pinned WHERE message_id = ?", (1,)),
+        ("SELECT 1 FROM msg_pinned WHERE message_id = ?", (1,)),
+        # Unpin.
+        ("DELETE FROM msg_pinned WHERE message_id = ?", (1,)),
+    ],
+)
+def test_message_scoped_pin_reads_use_the_message_index(sql, params):
+    """These predicates bind message_id alone.
+
+    ``UNIQUE(conversation_id, message_id)`` cannot serve them because its
+    leading column is absent, so without ``idx_msg_pinned_message`` the
+    planner scanned the whole pin table for every message page.
+    """
+    plan = _pin_plan(_SQLiteDB(), sql, params)
+    assert "idx_msg_pinned_message" in plan, plan
+    assert "SCAN msg_pinned" not in plan, plan
+
+
 def test_real_db_read_is_bounded_and_keeps_newest_first():
     db = _SQLiteDB()
     now = 1_700_000_000_000

@@ -70,11 +70,19 @@ def export_env(tmp_path, monkeypatch):
             return default
 
     monkeypatch.setattr(config_mod, "get", fake_get)
+    # The hourly budget is a shared counter now (not derived from the local
+    # registry), so reset it between tests to keep each one's limit isolated.
+    from src.core.database import reset_rate_limit
+
+    for uid in ("42", "84", "99"):
+        reset_rate_limit(f"transcript_export:{uid}")
     TranscriptExportService._exports.clear()
     TranscriptExportService._hydrated = True
     yield state
     TranscriptExportService._exports.clear()
     TranscriptExportService._hydrated = False
+    for uid in ("42", "84", "99"):
+        reset_rate_limit(f"transcript_export:{uid}")
 
 
 def _make_svc(allowed=True, n_msgs=3):

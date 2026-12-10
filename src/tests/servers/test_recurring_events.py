@@ -214,6 +214,9 @@ class TestRecurringEventInstances:
 
         instances = servers.generate_recurring_instances(event.id, owner.id, count=2)
 
+        # Non-vacuity guard: the loop below must check every requested instance,
+        # not pass silently on an empty result.
+        assert len(instances) == 2
         for instance in instances:
             instance_duration = instance.end_time - instance.start_time
             assert instance_duration == duration

@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple, cast
 
-from src.core.config.snapshot import VersionedConfigSnapshot, file_version
+from src.core.config.snapshot import VersionedConfigSnapshot, config_source_version
 
 _DEFAULT_PREFIX = "/api/v1"
 
@@ -46,29 +46,30 @@ def _api_config():
 
 
 def _config_version():
-    """Cheap token that changes whenever any policy input changes."""
-    loader = None
-    path = None
-    try:
-        import utils.config as config
+    """Cheap token that changes whenever any policy input changes.
 
-        loader = getattr(config, "_config_instance", None)
-        path = getattr(loader, "config_path", None)
-    except Exception:
-        pass
+    Folds in the shared config epoch (via ``config_source_version``) as
+    well as this worker's loader id + file metadata: a change committed by
+    a sibling worker/node (``config.set()``, which bumps the shared epoch)
+    must retire every derived snapshot here -- the rate-limit bypass
+    secret, the CORS allowlist, the admin-path candidates and the static
+    routing policy -- even when this worker's own file copy and the
+    ``api`` section are unchanged.  Keying only on the local loader/file
+    (plus ``repr(api_cfg)``, which does not cover e.g. a revoked
+    ``rate_limiting.bypass_secret``) served the revoked values on sibling
+    workers until restart.  On a broker read failure the epoch token
+    never repeats, so the snapshots fail closed and rebuild instead of
+    replaying a stale gate.
+    """
     try:
         api_cfg = _api_config()
     except Exception:
         api_cfg = None
-    return (
-        id(loader),
-        file_version(path),
-        # Value-based, not identity-based: get_api_config() hands out a
-        # detached copy on every read, so id(api_cfg) would differ on each
-        # version check and force a needless rebuild even with no config
-        # change. repr() is stable for equal APIConfig values.
-        repr(api_cfg),
-    )
+    # Value-based, not identity-based: get_api_config() hands out a
+    # detached copy on every read, so id(api_cfg) would differ on each
+    # version check and force a needless rebuild even with no config
+    # change. repr() is stable for equal APIConfig values.
+    return config_source_version(repr(api_cfg))
 
 
 def _build_policy() -> StaticPolicy:
@@ -113,6 +114,12 @@ def _build_policy() -> StaticPolicy:
         f"{prefix}/auth/password-reset/confirm",
         f"{prefix}/status",
         f"{prefix}/health",
+        f"{prefix}/ready",
+        # Public QR rendering: the handler never reads request.state.user and
+        # carries a strict per-IP cap. Resolving an attached bearer token here
+        # keyed that cap per account, so rotating throwaway accounts multiplied
+        # the brute-force/DoS budget (same class as the auth routes above).
+        f"{prefix}/qr",
         f"{prefix}/capabilities",
         f"{prefix}/version",
         f"{prefix}/auth/password-requirements",

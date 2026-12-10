@@ -191,10 +191,13 @@ def test_committed_tree_refresh_owner_guard_present(commit_sha: str) -> None:
 def test_pin_is_falsifiable(commit_sha: str) -> None:
     """A synthetic revert of the guard must be caught by the evaluator."""
     flows = _committed(commit_sha, _FLOWS_PATH)
-    reverted = flows.replace(
-        '        _require_code_owner_active(self._db, token_record["user_id"])\n',
-        "",
-        1,
+    # ``refresh_token`` guards more than one exit path (the 8-space
+    # pre-consume check and the 12-space re-check under the held transaction),
+    # so a synthetic revert has to drop every copy at any indentation:
+    # stripping only the first left the evaluator satisfied.
+    needle = '_require_code_owner_active(self._db, token_record["user_id"])'
+    reverted = "".join(
+        line for line in flows.splitlines(keepends=True) if needle not in line
     )
     assert reverted != flows, "owner-gate revert fixture no longer matches source"
     ok, _ = _evaluate_sources(reverted)

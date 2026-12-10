@@ -6,10 +6,10 @@ This guide covers day-to-day operation of a Plexichat deployment: health checks,
 
 - Use an admin account with the permissions the task needs. Admin API routes also enforce host restriction, so call them from an allowed host (see the [RBAC guide](rbac.md) and the [security guide](security.md)).
 - Keep these references handy: [versioning and updates](../deployment/versioning.md), [disaster recovery](../deployment/disaster-recovery.md), [migration management](../migrations.md), and [troubleshooting](troubleshooting.md).
-- Know where state lives. Defaults from `src/config_defaults.py`:
-  - Config: `~/.plexichat/config/config.yaml` (or `./config/config.yaml`; override with `python main.py --config PATH`).
+- Know where state lives. Defaults from `src/config_defaults.py` and `src/runtime_paths.py`:
+  - Config: `$XDG_CONFIG_HOME/plexichat/config.yaml` (legacy `~/.plexichat/config/config.yaml`; override with `python main.py --config PATH`).
   - Logs: `$XDG_STATE_HOME/plexichat/logs` (legacy installs keep `~/.plexichat/logs`; `media.logs_dir`).
-  - Data, media, temp: `~/.plexichat/data`, `~/.plexichat/media`, `~/.plexichat/temp`.
+  - Data, media, temp: `$XDG_DATA_HOME/plexichat`, `$XDG_DATA_HOME/plexichat/media`, `$XDG_CACHE_HOME/plexichat` (legacy `~/.plexichat/data`, `~/.plexichat/data/media`, `~/.plexichat/temp`).
   - In Docker the config is `/app/config/docker-config.yaml`; the backup container sees `~/.plexichat` as `/plexichat-home` and RustFS storage as `/rustfs-data`.
 - Know the API shape: the API prefix is `/api/v1` by default (`config.api_prefix`), and both `GET /api/v1/health` and `GET /health` are served (`src/api/routes/health.py`, `src/api/app.py`).
 
@@ -180,7 +180,7 @@ docker compose exec backend python main.py migrate-db --dry-run
 - Each migration has a recorded checksum; a changed file blocks the run unless a valid emergency override token (`EMERGENCY_MIGRATION_OVERRIDE`, minted by `POST /api/v1/admin/migrations/emergency-override`) is consumed. Do not delete rows from `migrations_history` to skip a version.
 - Irreversible migrations honour `database.migrations.irreversible_migration_delay_days` (default `7`) via an uptime gate. There is no `migrations.minimum_uptime_hours` key.
 - Destructive rollback of migration `000` is refused unless `MIGRATIONS_ALLOW_DESTRUCTIVE_ROLLBACK=1` and should only be used on disposable databases.
-- A "gap in applied migration versions" warning is informational: version `037` is an intentional no-op used by self-tests.
+- A "gap in applied migration versions" warning is informational. A gap between *pending* versions is an error unless the missing version is already applied; `031_custom_status_bridge.py` is a no-op that keeps the pruned custom-status sequence contiguous.
 - Moving from SQLite to PostgreSQL is a separate procedure: see [Migrate a SQLite database to PostgreSQL](../deployment/postgres-migration.md) and `src/core/migrations/README.md` (`python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db`).
 
 ## Automatic maintenance sweeps

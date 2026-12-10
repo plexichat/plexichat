@@ -63,15 +63,17 @@ class ConversationRepository(BaseRepository[Conversation]):
         conversation_type: Optional[ConversationType] = None,
     ) -> List[Dict[str, Any]]:
         """Get conversations for a user with pagination."""
+        # Participant count is a correlated COUNT over the page rows only
+        # (idx_msg_participants_conv), mirroring get_by_id above. The old
+        # LEFT JOIN (SELECT ... FROM msg_participants GROUP BY
+        # conversation_id) aggregated EVERY conversation's participants in
+        # the whole table on every list read, even though the user filter
+        # and LIMIT clamp the result to at most one small page.
         query = """
-            SELECT c.*, counts.participant_count
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM msg_participants WHERE conversation_id = c.id) AS participant_count
             FROM msg_conversations c
             INNER JOIN msg_participants p ON c.id = p.conversation_id
-            LEFT JOIN (
-                SELECT conversation_id, COUNT(*) as participant_count 
-                FROM msg_participants 
-                GROUP BY conversation_id
-            ) counts ON c.id = counts.conversation_id
             WHERE p.user_id = ? AND c.deleted = 0
         """
         params: List[Any] = [user_id]
@@ -85,10 +87,41 @@ class ConversationRepository(BaseRepository[Conversation]):
             )
 
         if before_id:
-            query += " AND c.id < ?"
-            params.append(before_id)
+            # The listing is ordered by last activity, not by id: the row a
+            # cursor points at may have a small id but the newest activity (or
+            # the reverse), and ``last_message_at`` is rewritten by whichever
+            # worker delivers a message. Filtering on ``c.id < ?`` alone is a
+            # boundary in a different order than the page, so an unseen
+            # conversation with a larger id is skipped and an already-seen one
+            # with a smaller id is repeated. Resolve the anchor row's sort key
+            # under the SAME viewer predicate as the page (a cursor must never
+            # position the boundary on somebody else's conversation) and
+            # continue strictly after it in the (activity, id) order below.
+            anchor = self._fetch_one(
+                "SELECT COALESCE(a.last_message_at, a.created_at) AS sort_ts "
+                "FROM msg_conversations a "
+                "INNER JOIN msg_participants ap ON a.id = ap.conversation_id "
+                "WHERE a.id = ? AND ap.user_id = ? AND a.deleted = 0 LIMIT 1",
+                (before_id, user_id),
+            )
+            if anchor is None:
+                # Stale/foreign cursor: fail closed instead of restarting the
+                # listing (which would silently re-serve page one).
+                return []
+            query += (
+                " AND (COALESCE(c.last_message_at, c.created_at) < ?"
+                " OR (COALESCE(c.last_message_at, c.created_at) = ?"
+                " AND c.id < ?))"
+            )
+            params.extend([anchor["sort_ts"], anchor["sort_ts"], before_id])
 
-        query += " ORDER BY COALESCE(c.last_message_at, c.created_at) DESC LIMIT ?"
+        # ``c.id`` is the tiebreaker: without it rows sharing a sort value
+        # have no stable order between two page queries, so a page boundary
+        # landing inside a tie can drop or repeat rows even with no writes.
+        query += (
+            " ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC"
+            " LIMIT ?"
+        )
         params.append(limit)
 
         return self._fetch_all(query, tuple(params))

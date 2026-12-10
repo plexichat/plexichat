@@ -399,6 +399,22 @@ DEFAULT_ROUTE_LIMITS: Dict[str, RateLimitConfig] = {
         scope=BucketType.USER,
         hourly_limit=20,
     ),
+    # Account deletion is the password + TOTP step-up on the same /users/@me
+    # path as PATCH, and its handler verifies the password BEFORE any shared
+    # attempt budget is charged. Without a strict route cap it inherited only
+    # the generic 60/30s default (and the very loose per-user layer), leaving
+    # a stolen session an online password oracle at ~2 attempts/second; only
+    # the TOTP half was charged to the shared 2FA budget. Mirror the PATCH
+    # envelope so both methods of this credential-verifying path are bounded:
+    # 2/min plus 20/hour per user.
+    "DELETE /users/@me": RateLimitConfig(
+        requests=2,
+        window_seconds=60.0,
+        burst=0,
+        algorithm=RateLimitAlgorithm.FIXED_WINDOW,
+        scope=BucketType.USER,
+        hourly_limit=20,
+    ),
     "POST /servers": RateLimitConfig(
         requests=10,
         window_seconds=60.0,

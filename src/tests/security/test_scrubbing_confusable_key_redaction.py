@@ -126,6 +126,32 @@ def test_benign_unicode_free_text_is_preserved():
     assert "user 7" in clean
 
 
+def test_ascii_fast_path_is_equivalent_to_the_folding_path():
+    """The ASCII shortcut must not change the scan view or the key verdicts.
+
+    Audit text is overwhelmingly ASCII.  For it the confusable table and the
+    format-character strip are identities, so the inline view is the text
+    itself (identity offsets) and the structured-key passes can be skipped.
+    """
+    from src.core.telemetry.scrubbing import _folded_scan_view, _is_sensitive_key
+
+    text = "user 7 banned reason=spam ip=10.0.0.1"
+    view, offsets = _folded_scan_view(text)
+    assert view == text
+    assert offsets is None
+
+    for key in (
+        "access_token",
+        "apiKey",
+        "clientSecret",
+        "t\u043eken",
+        "\uff54\uff4f\uff4b\uff45\uff4e",
+    ):
+        assert _is_sensitive_key(key), key
+    for key in ("author", "request_id", "caf\u00e9"):
+        assert not _is_sensitive_key(key), key
+
+
 def test_dsar_audit_write_redacts_confusable_credential_keys(tmp_path):
     """Real DSAR writer: both free-text and dict confusables must not leak."""
     from src.core.dsar.audit_log import DSARLog

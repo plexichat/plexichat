@@ -39,6 +39,12 @@ class ServerMixin:
         """Get all servers a user is a member of."""
         return self._manager.get_servers(user_id, limit)
 
+    def get_server_ids(
+        self, user_id: SnowflakeID, limit: int = 100
+    ) -> List[SnowflakeID]:
+        """Get only the ids of the servers a user is a member of."""
+        return self._manager.get_server_ids(user_id, limit)
+
     def server_exists(self, server_id: SnowflakeID) -> bool:
         """Check if a server exists by ID (without permission check)."""
         return self._manager.server_exists(server_id)

@@ -30,14 +30,14 @@ chmod 600 plexichat/.env
 # S3_ACCESS_KEY, S3_SECRET_KEY, and BACKUP_RESTIC_PASSWORD.
 ```
 
-The Compose file fails fast if any required password is empty (`plexichat/docker/docker-compose.yml`, `plexichat/docker/docker-compose.yml`). Do not commit `.env` to version control.
+The Compose file fails fast if any required password is empty (`plexichat/docker/docker-compose.yml`). Do not commit `.env` to version control.
 
 ## Step 2: Start services
 
 From the `plexichat/` directory, set pinned release tags and run:
 
 ```bash
-export BACKEND_VERSION=1.0.0a243 CLIENT_VERSION=1.0.0a147
+export BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147
 docker compose up -d
 ```
 
@@ -51,7 +51,7 @@ ALLOW_UNPINNED_IMAGES=1 BACKEND_VERSION=latest CLIENT_VERSION=latest docker comp
 This command does the following:
 
 - Pulls images from `gitlab.plexichat.com` (or builds `backend` from `plexichat/docker/Dockerfile:1` which uses `python:3.14.8-slim-trixie`).
-- Starts `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `client`.
+- Starts `db`, `valkey`, `rustfs` (with the `rustfs-perms` and `rustfs-init` one-shots), `cert-init`, `clamav` (with `clamav-unofficial-sigs`), `backend`, `client`, and `backup`.
 - Applies the settings from `.env` and `plexichat/config/docker-config.yaml`.
 
 The first run takes 2–3 minutes to download images, install dependencies, and initialize the database.
@@ -84,23 +84,23 @@ plexichat-db-1      postgres:18-alpine                 Up 2 minutes (healthy)
 plexichat-valkey-1  valkey/valkey:9.1.1-alpine          Up 2 minutes (healthy)
 plexichat-rustfs-1  rustfs/rustfs:1.0.0             Up 2 minutes (healthy)
 plexichat-clamav-1  clamav/clamav:1.5.4                 Up 2 minutes (healthy)
-plexichat-backend-1 plexichat:dev                      Up 1 minute (healthy)   0.0.0.0:8000->8000/tcp, 0.0.0.0:30000-30100->30000-30100/udp
-plexichat-client-1  nginx:stable-alpine                Up 1 minute (healthy)   0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp
+plexichat-backend-1 gitlab.plexichat.com/plexichat/plexichat/backend:1.0.0a245 Up 1 minute (healthy) 0.0.0.0:8000->8000/tcp, 0.0.0.0:30000-30100->30000-30100/udp
+plexichat-client-1  gitlab.plexichat.com/plexichat/plexichat-client/nginx:1.0.0a147 Up 1 minute (healthy) 0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp
 ```
 
-`valkey`, `db`, `rustfs`, `clamav`, `backend`, and `client` all report `healthy`. Only `client` (80/443) and `backend` (8000/TCP, 30000–30100/UDP) publish host ports. `rustfs` (9000/9001), `valkey` (6379), and `db` (5432) are internal-only (`plexichat/docker/docker-compose.yml`, `plexichat/docker/docker-compose.yml`) unless you add a `ports` override.
+`valkey`, `db`, `rustfs`, `clamav`, `backend`, and `client` all report `healthy`. Only `client` (80/443) and `backend` (8000/TCP, 30000–30100/UDP) publish host ports. `rustfs` (9000/9001), `valkey` (6379), and `db` (5432) are internal-only (`plexichat/docker/docker-compose.yml`) unless you add a `ports` override.
 
 ## Step 4: Access Plexichat
 
 | Resource | URL | Notes |
 |----------|-----|-------|
-| Web client | https://localhost | Self-signed cert on first run; `http://localhost` redirects to HTTPS (`plexichat-client/docker/nginx/default.conf:1`) |
+| Web client | https://localhost | Self-signed cert on first run; `http://localhost` redirects to HTTPS (`plexichat-client/docker/nginx/default.conf.template:8`) |
 | API through Nginx | https://localhost/api/v1 | Proxied to `backend:8000` |
 | API directly | http://localhost:8000/api/v1 | Requires `backend` port 8000 published (default) |
 | Swagger UI | https://localhost/docs | Proxied from `backend` |
 | ReDoc | https://localhost/redoc | Proxied from `backend` |
 | OpenAPI spec | https://localhost/openapi.json | Proxied from `backend` |
-| Health (readiness) | http://localhost:8000/api/v1/ready | Used by Docker health check (`plexichat/docker/Dockerfile:43`) |
+| Health (readiness) | http://localhost:8000/api/v1/ready | Used by Docker health check (`plexichat/docker/Dockerfile:88`) |
 | Health (deep) | http://localhost:8000/api/v1/health | Includes `cross_worker_listener` status |
 
 For RustFS console (9001) or direct Valkey/Postgres access, use `docker compose exec`:
@@ -154,9 +154,10 @@ This command runs automated checks for authentication, messaging, and server man
    docker compose logs -f backend
    ```
 
-3. Run tests:
+3. Run tests (the runtime image ships no test framework, so install the dev lock first):
 
    ```bash
+   docker compose exec backend pip install --require-hashes -r requirements/dev.txt
    docker compose exec backend pytest
    ```
 
@@ -233,8 +234,8 @@ The default stack uses:
 - PostgreSQL 18 (`postgres:18-alpine` at `plexichat/docker/docker-compose.yml`)
 - Valkey 9.1 (`valkey/valkey:9.1.1-alpine` at `plexichat/docker/docker-compose.yml`)
 - RustFS 1.0 (`rustfs/rustfs:1.0.0`) for S3-compatible storage
-- Backend on 8000/TCP and 30000–30100/UDP (`plexichat/docker/Dockerfile:40`)
-- Frontend on 80/443 (`plexichat-client/Dockerfile:16`)
+- Backend on 8000/TCP and 30000–30100/UDP (`plexichat/docker/Dockerfile:80`)
+- Frontend on 80/443 (`plexichat-client/Dockerfile:79`)
 
 To customize settings, see [Configuration](configuration.md).
 

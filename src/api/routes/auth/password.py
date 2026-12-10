@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 import src.api as api
 import utils.logger as logger
@@ -109,7 +109,9 @@ async def get_password_requirements() -> PasswordRequirementsResponse:
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def request_password_reset(body: PasswordResetRequest) -> SuccessResponse:
+async def request_password_reset(
+    body: PasswordResetRequest, background_tasks: BackgroundTasks
+) -> SuccessResponse:
     auth = api.get_auth()
     if not auth:
         raise HTTPException(
@@ -117,22 +119,25 @@ async def request_password_reset(body: PasswordResetRequest) -> SuccessResponse:
             detail={"error": {"code": 500, "message": "Auth module not available"}},
         )
 
-    try:
-        from fastapi.concurrency import run_in_threadpool
+    def _request_reset_with_cleanup(email_str: str) -> None:
+        # Runs AFTER the response has been sent. The address lookup, token
+        # mint, DB writes and the synchronous SMTP send all take different
+        # amounts of time for an existing address than the dummy-KDF-only
+        # path for a missing one; doing them inline made the uniform 200
+        # body meaningless because response time still revealed whether the
+        # address exists. Off the response path, every request answers at
+        # once and the outcome is only visible in the server log.
+        db = api.get_db()
+        try:
+            auth.request_password_reset(email_str)
+        except Exception as e:  # noqa: BLE001 - must never fail the response
+            logger.error(f"Password reset request failed: {e}", exc_info=True)
+        finally:
+            if db:
+                db.close()
 
-        def _request_reset_with_cleanup(email_str):
-            db = api.get_db()
-            try:
-                return auth.request_password_reset(email_str)
-            finally:
-                if db:
-                    db.close()
-
-        await run_in_threadpool(_request_reset_with_cleanup, body.email)
-        return SuccessResponse(success=True, message=None)
-    except Exception as e:
-        logger.error(f"Password reset request failed: {e}", exc_info=True)
-        return SuccessResponse(success=True, message=None)
+    background_tasks.add_task(_request_reset_with_cleanup, body.email)
+    return SuccessResponse(success=True, message=None)
 
 
 @router.post(

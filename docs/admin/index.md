@@ -61,9 +61,11 @@ The API prefix is `/api/v1` by default. This is controlled by `api.api_prefix` i
 
 Admin features are configured under `admin_ui` in your configuration file. The server looks for configuration in this order:
 
-1. `./config/config.yaml`
-2. `~/.plexichat/config/config.yaml`
-3. Built-in defaults in `src/config_defaults.py`
+1. `--config PATH` or `PLEXICHAT_CONFIG` (explicit)
+2. `$PLEXICHAT_CONFIG_DIR/config.yaml`, otherwise `$XDG_CONFIG_HOME/plexichat/config.yaml` (legacy `~/.plexichat/config/config.yaml`)
+3. `/etc/plexichat/config.yaml` (read-only system config, Linux only)
+4. `<repo>/config/config.yaml` (development fallback)
+5. Built-in defaults in `src/config_defaults.py`
 
 If no file is present, the server runs with built-in defaults and logs a warning. For details, see [Configuration overview](../configuration.md).
 

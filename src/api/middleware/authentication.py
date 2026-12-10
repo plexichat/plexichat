@@ -78,18 +78,23 @@ class AuthenticationMiddleware:
         if "state" not in scope:
             scope["state"] = {}
 
-        # 1. Check for Internal Service / Self-Test Authentication (HTTP only for now)
-        if scope["type"] == "http":
-            # Create request from scope ONLY to avoid consuming the 'receive' stream
-            request = Request(scope)
-            path = scope.get("path", "")
-            # SECURITY: AuthenticationMiddleware runs before routing, so
-            # scope["route"] is absent here. _safe_log_path still fails closed
-            # for credential-bearing paths (webhook token, invite code, push
-            # token) by masking the secret segment. Use this for ALL path
-            # logs below; never interpolate the raw resolved ``path``.
-            log_path = _safe_log_path(scope, path)
+        # Both HTTP stages below (the self-test probe, then bearer/cookie
+        # resolution) inspect the same scope. Build the Request wrapper and the
+        # sanitized log path once: a second Request rebuilt its Headers from
+        # the raw header list, and _safe_log_path rescanned the path segments
+        # for a byte-identical answer. Request(scope) never consumes 'receive'.
+        #
+        # SECURITY: AuthenticationMiddleware runs before routing, so
+        # scope["route"] is absent here. _safe_log_path still fails closed
+        # for credential-bearing paths (webhook token, invite code, push
+        # token) by masking the secret segment. Use this for ALL path
+        # logs below; never interpolate the raw resolved ``path``.
+        request = Request(scope) if scope["type"] == "http" else None
+        path = scope.get("path", "")
+        log_path = _safe_log_path(scope, path) if request is not None else ""
 
+        # 1. Check for Internal Service / Self-Test Authentication (HTTP only for now)
+        if request is not None:
             # Use centralized self-test validation which enforces:
             # 1. Request originates from localhost (127.0.0.1 or ::1)
             # 2. X-Plexichat-Internal-Secret matches via hmac.compare_digest
@@ -154,16 +159,7 @@ class AuthenticationMiddleware:
 
         # 2. Extract and Verify Bearer Token (HTTP only)
         # WebSockets handle their own auth during the handshake or via subprotocol
-        if scope["type"] == "http":
-            request = Request(scope)
-            path = scope.get("path", "")
-            # SECURITY: AuthenticationMiddleware runs before routing, so
-            # scope["route"] is absent here. _safe_log_path still fails closed
-            # for credential-bearing paths (webhook token, invite code, push
-            # token) by masking the secret segment. Use this for ALL path
-            # logs below; never interpolate the raw resolved ``path``.
-            log_path = _safe_log_path(scope, path)
-
+        if request is not None:
             # Derived routing policy (prefix, public endpoints, docs path) is
             # static until configuration changes. Build it once and cache it
             # with safe invalidation instead of rebuilding per request. The
@@ -206,11 +202,38 @@ class AuthenticationMiddleware:
                 and path_parts[-1] != "regenerate-token"
             )
 
+            # Anonymous OAuth login-entry routes carry a provider path
+            # segment (``/auth/oauth/{provider}/login|callback``), so they
+            # cannot be listed in the exact-path public set. Neither handler
+            # reads request.state.user: login mints a state and callback
+            # exchanges the body code/state. Without this exclusion an
+            # attached bearer token or session cookie was resolved and the
+            # rate limiter keyed the strict per-route cap on that account
+            # instead of the trusted client IP, so rotating throwaway
+            # tokens from one source minted a fresh budget per account
+            # (the same class as the login / 2FA / passkey-authenticate
+            # public listings).
+            _oauth_prefix = f"{api_prefix}/auth/oauth/"
+            _oauth_parts = (
+                path[len(_oauth_prefix) :].split("/")
+                if path.startswith(_oauth_prefix)
+                else []
+            )
+            is_oauth_auth_endpoint = (
+                len(_oauth_parts) == 2
+                and bool(_oauth_parts[0])
+                and (
+                    (scope.get("method") == "GET" and _oauth_parts[1] == "login")
+                    or (scope.get("method") == "POST" and _oauth_parts[1] == "callback")
+                )
+            )
+
             is_public_endpoint = (
                 path in policy.public_endpoints
                 or is_docs_path
                 or path.startswith(policy.password_requirements_prefix)
                 or is_webhook_execute
+                or is_oauth_auth_endpoint
             )
 
             if (
@@ -466,7 +489,11 @@ class AuthenticationMiddleware:
                         csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
                         if csrf_ok and not self._origin_allowed(request):
                             csrf_ok = False
-                cookie_token = request.cookies.get("plexichat_token")
+                from src.api.routes.auth.cookies import (
+                    get_session_token_from_cookies,
+                )
+
+                cookie_token = get_session_token_from_cookies(request.cookies)
                 if cookie_token:
                     mutating = self._csrf_mutating(scope)
                     if mutating and not csrf_ok:
@@ -586,9 +613,41 @@ class AuthenticationMiddleware:
         if isinstance(cors_origins, str):
             cors_origins = [cors_origins]
 
-        origin = request.headers.get("Origin")
-        referer = request.headers.get("Referer")
-        if not origin and not referer:
+        # Read every presented value, not ``headers.get``: ``get`` returns
+        # only the first duplicate, and an empty value is falsy -- so a
+        # duplicated Origin (allowlisted first, hostile second) was judged
+        # on the first value alone, and a present-but-empty Origin/Referer
+        # collapsed into the absent-header allow below. This middleware
+        # already fails closed on duplicated Sec-Fetch-Site/Authorization;
+        # Origin/Referer get the same treatment. A browser never sends an
+        # empty or duplicated Origin/Referer on a mutating request, so
+        # either anomaly is a smuggling shape, not a client to preserve.
+        # Genuinely absent headers keep the non-browser contract.
+        _headers = request.headers
+        _getlist = getattr(_headers, "getlist", None)
+        if _getlist is not None:
+            try:
+                origins = list(_getlist("Origin"))
+                referers = list(_getlist("Referer"))
+            except Exception:
+                return False
+        else:
+            # Plain mappings (unit-test doubles) carry at most one value;
+            # presence is still distinguishable via ``in``.
+            try:
+                origins = [_headers.get("Origin")] if "Origin" in _headers else []
+                referers = [_headers.get("Referer")] if "Referer" in _headers else []
+            except Exception:
+                return False
+        if len(origins) > 1 or len(referers) > 1:
+            return False
+        origin = origins[0] if origins else None
+        referer = referers[0] if referers else None
+        if origins and (not isinstance(origin, str) or not origin.strip()):
+            return False
+        if referers and (not isinstance(referer, str) or not referer.strip()):
+            return False
+        if not origins and not referers:
             # Non-browser client or privacy-stripping proxy: the marker
             # header requirement remains the only browser-agnostic gate.
             return True
@@ -627,13 +686,14 @@ class AuthenticationMiddleware:
         send: Send, token_value: str, expires_at_ms: Optional[int] = None
     ) -> Send:
         from src.api.routes.auth.cookies import (
-            SESSION_COOKIE_NAME,
             session_cookie_max_age,
+            session_cookie_name,
+            session_cookie_names,
             session_cookie_secure,
         )
 
         parts = [
-            f"{SESSION_COOKIE_NAME}={token_value}",
+            f"{session_cookie_name()}={token_value}",
             f"Max-Age={session_cookie_max_age(expires_at_ms)}",
             "Path=/",
             "HttpOnly",
@@ -642,7 +702,9 @@ class AuthenticationMiddleware:
         if session_cookie_secure():
             parts.append("Secure")
         cookie_header = "; ".join(parts)
-        cookie_name = f"{SESSION_COOKIE_NAME}=".encode()
+        # A route may set or clear either the host-locked or the legacy name;
+        # detect both so this re-issue never shadows it.
+        cookie_names = tuple(f"{name}=".encode() for name in session_cookie_names())
 
         async def wrapped_send(message) -> None:
             if message["type"] == "http.response.start":
@@ -655,7 +717,7 @@ class AuthenticationMiddleware:
                 # last Set-Cookie — so every later request 401'd until sign-in.
                 already_issued = any(
                     key.lower() == b"set-cookie"
-                    and value.lstrip().startswith(cookie_name)
+                    and any(value.lstrip().startswith(name) for name in cookie_names)
                     for key, value in (message.get("headers") or [])
                 )
                 if 200 <= status < 400 and not already_issued:

@@ -4,6 +4,7 @@ Gateway endpoint - WebSocket endpoint handler.
 
 import asyncio
 import json
+import time
 from typing import Tuple, Optional, Any, Dict, TYPE_CHECKING
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -38,6 +39,31 @@ router = APIRouter()
 # alongside the per-connection heartbeat/cleanup tasks.
 VOICE_SWEEP_INTERVAL_SECONDS = 60.0
 _voice_sweeper_task: Optional[asyncio.Task] = None
+
+#: Upper bound on how long an accepted socket may stay unauthenticated.
+#:
+#: The pre-authentication connection cap (``SessionManager``) only bounds how
+#: MANY anonymous sockets exist; it does not bound how LONG one is held. An
+#: unauthenticated peer that never sends IDENTIFY/RESUME can keep a socket
+#: alive forever by answering heartbeats, pinning a ``Connection``, its batch
+#: queue and its heartbeat task, and permanently consuming worker capacity.
+#: The gateway protocol makes IDENTIFY/RESUME the first real frame after
+#: HELLO, so this window is far above any legitimate handshake.
+IDENTIFY_TIMEOUT_SECONDS = 60.0
+
+
+def _identify_deadline_exceeded(
+    connection: Connection, now: Optional[float] = None
+) -> bool:
+    """Whether a still-unauthenticated socket has outlived its IDENTIFY window.
+
+    Only the pre-auth hold is bounded: an authenticated (READY) socket is a
+    legitimate long-lived session and is never closed by this deadline.
+    """
+    if connection.is_authenticated:
+        return False
+    current = time.monotonic() if now is None else now
+    return current - connection.connected_at >= IDENTIFY_TIMEOUT_SECONDS
 
 
 async def _voice_stale_connection_sweeper() -> None:
@@ -267,7 +293,20 @@ async def _dispatch_offline_presence(
                 "custom_emoji": None,
             },
         )
-        await dispatcher.dispatch_event(event, list(target_user_ids))
+        # Cross-node fan-out: EventManager.dispatch() is the ONLY path that
+        # publishes to the cross-worker Valkey channel. The direct dispatcher
+        # call reached just this process's sockets, so a friend connected to
+        # a sibling node kept seeing the disconnected user as online. The
+        # gateway dispatcher is registered as a critical subscriber, so
+        # routing via the manager still delivers locally exactly once.
+        from src.core import events as events_module
+
+        if events_module.is_setup():
+            events_module.dispatch(event, user_ids=list(target_user_ids))
+        else:
+            # Standalone/test scaffolding without the events manager keeps
+            # the historical local-only behaviour.
+            await dispatcher.dispatch_event(event, list(target_user_ids))
         logger.debug(
             f"Dispatched offline presence for user {user_id} to {len(target_user_ids)} users"
         )
@@ -417,14 +456,23 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
         # tabs closing concurrently both counted each other, both observed
         # count > 1 and neither marked the user offline. Removing first makes
         # the last real disconnect always see a zero remaining count.
+        #
+        # Capture the identified identity BEFORE the state transition.
+        # ``is_authenticated`` requires ``state == READY``, so evaluating it
+        # after ``set_disconnected()`` (or after ``_close_connection`` already
+        # set DISCONNECTING on a timeout/protocol close) was ALWAYS false:
+        # voice cleanup and the offline presence transition never ran for any
+        # disconnect. ``user_id`` is only ever set by a successful
+        # IDENTIFY/RESUME, so it is the durable fact the cleanup needs.
+        disconnect_user_id = connection.user_id
         connection.set_disconnected()
         session_manager.remove_connection(connection_id)
 
         # Clean up voice connection when WebSocket disconnects
-        if connection.is_authenticated and connection.user_id:
-            await _cleanup_voice_connection(connection.user_id)
+        if disconnect_user_id:
+            await _cleanup_voice_connection(disconnect_user_id)
             await _dispatch_offline_presence(
-                connection.user_id,
+                disconnect_user_id,
                 presence_module,
                 dispatcher,
                 session_manager=session_manager,
@@ -647,7 +695,24 @@ async def _heartbeat_monitor(
         ConnectionState.DISCONNECTING,
         ConnectionState.DISCONNECTED,
     ):
-        await asyncio.sleep(interval)
+        # An unauthenticated socket is also on an IDENTIFY deadline: wake at
+        # whichever comes first so a peer that keeps heartbeating cannot hold
+        # a pre-auth slot forever.
+        delay = interval
+        if not connection.is_authenticated:
+            remaining = IDENTIFY_TIMEOUT_SECONDS - (
+                time.monotonic() - connection.connected_at
+            )
+            delay = min(interval, max(remaining, 0.1))
+        await asyncio.sleep(delay)
+
+        if _identify_deadline_exceeded(connection):
+            logger.debug(
+                f"Connection {connection.connection_id} did not authenticate "
+                f"within {IDENTIFY_TIMEOUT_SECONDS:.0f}s, disconnecting"
+            )
+            await _close_connection(connection, GatewayCloseCode.NOT_AUTHENTICATED)
+            return
 
         if not connection.is_alive:
             connection.missed_heartbeats += 1

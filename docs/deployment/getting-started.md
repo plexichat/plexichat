@@ -66,7 +66,7 @@ The Compose file uses `${VAR:?...}` for these, so startup fails immediately rath
 ### Step 2: Start the stack with pinned images
 
 ```bash
-export BACKEND_VERSION=1.0.0a243
+export BACKEND_VERSION=1.0.0a245
 export CLIENT_VERSION=1.0.0a147
 docker compose up -d
 ```
@@ -120,7 +120,7 @@ docker compose exec backend python main.py self-test --status
 `docker compose ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `backup`; the `client` container has no Docker healthcheck, so verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
 
 ```json
-{"status":"ok","version":"1.0.0a243"}
+{"status":"ok","version":"1.0.0a245"}
 ```
  `self-test --status` is a read-only set of liveness checks that is safe to run against a live deployment.
 
@@ -181,11 +181,12 @@ Plexichat loads a YAML or JSON file, deep-merges it over built-in defaults, reso
 | --- | --- |
 | `--config PATH` | Explicit path; must appear before the subcommand |
 | `PLEXICHAT_CONFIG` | Explicit path from the environment |
-| Auto-detected, home | `~/.plexichat/config/config.yaml` (checked first) |
+| Auto-detected, user | `$PLEXICHAT_CONFIG_DIR/config.yaml`, otherwise `$XDG_CONFIG_HOME/plexichat/config.yaml` (legacy `~/.plexichat/config/config.yaml`); checked first |
+| Auto-detected, system | `/etc/plexichat/config.yaml` (read-only, Linux only) |
 | Auto-detected, project | `<project_root>/config/config.yaml` |
 | Docker `backend` | `PLEXICHAT_CONFIG=/app/config/docker-config.yaml` (host path `./config/docker-config.yaml`) |
 
-At startup the server also creates `~/.plexichat/data`, `logs`, `media`, `temp`, and `config`. In Docker those live in the `plexichat_home` volume at `/home/plexichat/.plexichat`. The root `config.yaml` file checked into the repository is a minimal artifacts example, not a complete default file; generate a full file with `python main.py create-config`.
+At startup the server creates the config, data, `data/media`, logs, and temp directories from `src/runtime_paths.py` (XDG bases on a fresh Linux install, the legacy `~/.plexichat` layout when that directory exists). In Docker those live in the `plexichat_home` volume at `/home/plexichat/.plexichat`. The root `config.yaml` file checked into the repository is a minimal artifacts example, not a complete default file; generate a full file with `python main.py create-config`.
 
 A minimal production-oriented file looks like this:
 
@@ -270,7 +271,7 @@ Generate and check the configuration, then start the server:
 
 ```bash
 python main.py create-config
-# Edit ~/.plexichat/config/config.yaml (or ./config/config.yaml) as shown above
+# Edit $XDG_CONFIG_HOME/plexichat/config.yaml (legacy ~/.plexichat/config/config.yaml) as shown above
 python main.py pre-flight
 python main.py --host 0.0.0.0 --port 8000 start
 ```
