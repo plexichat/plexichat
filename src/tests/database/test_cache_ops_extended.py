@@ -153,6 +153,84 @@ def test_mem_clear_pattern(pattern, keys, expected_matches):
     assert mem_cache_clear_pattern(pattern) == expected_matches
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*",
+        "**",
+        "msg:obj:*",
+        "msg:**",
+        "*:1",
+        "*obj:1*",
+        "msg:*:7",
+        "msg:obj:*7",
+        "a*a",
+        "*a*a*",
+        "msg:obj:1?3",
+        "presence:user[0-9]",
+        "token_verify:str:4?",
+        "presence:user7",
+        "missing",
+    ],
+)
+def test_mem_matching_keys_star_fast_path_matches_fnmatch(pattern):
+    """Star-only patterns take the regex-free path; the matched set must
+    stay identical to ``fnmatch`` (incl. non-overlap, e.g. ``a*a``)."""
+    from src.core.database.cache.base import _mem_cache, mem_cache_matching_keys
+
+    for key in [
+        "a",
+        "aa",
+        "aba",
+        "msg:obj:1",
+        "msg:obj:12",
+        "msg:obj:123",
+        "msg:obj:7",
+        "presence:user7",
+        "presence:user0",
+        "token_verify:str:49",
+        "session:1",
+    ]:
+        _mem_cache[key] = (9_999_999_999, 1)
+    expected = [k for k in list(_mem_cache) if fnmatch.fnmatch(str(k), pattern)]
+    assert mem_cache_matching_keys(pattern) == expected
+
+
+def test_clear_flights_for_pattern_uses_matching_keys():
+    """SWR/flight cleanup must drop exactly the pattern-matching entries."""
+    from src.core.database.cache import decorators
+    from src.core.database.cache.decorators import _clear_flights_for_pattern_locked
+
+    saved = (
+        dict(decorators._swr_meta),
+        dict(decorators._sync_inflight),
+        dict(decorators._async_inflight),
+    )
+    try:
+        decorators._swr_meta.update(
+            {
+                "presence:user1": (0.0, 0.0),
+                "presence:user2": (0.0, 0.0),
+                "session:1": (0.0, 0.0),
+            }
+        )
+        decorators._sync_inflight["presence:user1"] = object()  # type: ignore[assignment]
+        decorators._sync_inflight["session:1"] = object()  # type: ignore[assignment]
+        _clear_flights_for_pattern_locked("presence:*")
+        assert "presence:user1" not in decorators._swr_meta
+        assert "presence:user2" not in decorators._swr_meta
+        assert "session:1" in decorators._swr_meta
+        assert "presence:user1" not in decorators._sync_inflight
+        assert "session:1" in decorators._sync_inflight
+    finally:
+        decorators._swr_meta.clear()
+        decorators._swr_meta.update(saved[0])
+        decorators._sync_inflight.clear()
+        decorators._sync_inflight.update(saved[1])
+        decorators._async_inflight.clear()
+        decorators._async_inflight.update(saved[2])
+
+
 # ---------------------------------------------------------------------------
 # cache_set / cache_get with valkey unavailable -> mem tier
 # ---------------------------------------------------------------------------

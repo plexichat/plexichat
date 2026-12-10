@@ -328,8 +328,62 @@ def _glob_matcher(normalized_pattern: str):
     return re.compile(fnmatch.translate(normalized_pattern)).match
 
 
-def _matching_mem_keys_locked(pattern: str) -> List[Any]:
-    """Keys matching ``pattern`` in ONE pass. Caller holds ``_mem_cache_lock``.
+def _simple_star_matches(keys: Iterable[Any], pattern: str) -> List[Any]:
+    """Regex-free match for a star-only glob (no ``?``/``[``) over str keys.
+
+    ``*`` is the only metacharacter, so matching reduces to C-level
+    ``startswith``/``endswith``/``in``/``find`` over the literal segments
+    between stars -- no regex compile or per-candidate match at all. This is
+    the overwhelmingly common invalidation shape (``prefix:*``, ``*``,
+    ``*:suffix``). One segment on a leading star is a suffix test, on a
+    trailing star a prefix test, on both a substring test; more segments are
+    matched in order, never overlapping. Assumes ``keys`` are strings (the
+    caller falls back to the ``str()``-converting scan on ``AttributeError``/
+    ``TypeError``); matched set equals ``fnmatch`` for star-only patterns.
+    """
+    segments = [seg for seg in pattern.split("*") if seg]
+    if not segments:
+        return list(keys)
+    if len(segments) == 1:
+        seg = segments[0]
+        if pattern.startswith("*"):
+            if pattern.endswith("*"):
+                return [k for k in keys if seg in k]
+            return [k for k in keys if k.endswith(seg)]
+        return [k for k in keys if k.startswith(seg)]
+
+    starts_star = pattern.startswith("*")
+    ends_star = pattern.endswith("*")
+    lo = 0 if starts_star else 1
+    hi = len(segments) if ends_star else len(segments) - 1
+    middle = segments[lo:hi]
+    min_len = sum(len(seg) for seg in segments)
+    out: List[Any] = []
+    for key in keys:
+        if len(key) < min_len:
+            continue
+        pos = 0
+        end = len(key)
+        if not starts_star:
+            if not key.startswith(segments[0]):
+                continue
+            pos = len(segments[0])
+        if not ends_star:
+            if not key.endswith(segments[-1]):
+                continue
+            end -= len(segments[-1])
+        for seg in middle:
+            idx = key.find(seg, pos, end)
+            if idx < 0:
+                break
+            pos = idx + len(seg)
+        else:
+            out.append(key)
+    return out
+
+
+def _matching_keys(keys: Iterable[Any], pattern: str) -> List[Any]:
+    """Keys from ``keys`` matching glob ``pattern``, in ONE pass.
 
     The old code scanned the whole tier up to twice per invalidation: a
     ``normcase``+``startswith`` precheck pass, then ``fnmatch.fnmatch`` (per-key
@@ -340,7 +394,9 @@ def _matching_mem_keys_locked(pattern: str) -> List[Any]:
     all), and on POSIX (identity ``normcase``) the per-key normcase call
     disappears too. The matched set is identical to ``fnmatch.fnmatch`` on
     every platform: on a case-folding ``normcase`` both pattern and keys are
-    still normalized before matching.
+    still normalized before matching. Star-only patterns on the identity
+    path skip the regex entirely (see :func:`_simple_star_matches`); the
+    ``keys`` argument is normally a dict, whose exact-pattern case stays O(1).
     """
     import os
 
@@ -349,11 +405,33 @@ def _matching_mem_keys_locked(pattern: str) -> List[Any]:
     # POSIX normcase is the identity; the ntpath one lowercases and maps
     # ``/`` to ``\\``. Probe once instead of assuming the platform.
     identity_normcase = os.path.normcase("AaZz09") == "AaZz09"
-    if not has_metachars and identity_normcase:
-        # No metacharacters: fnmatch matches only the exact string, O(1).
-        return [literal] if literal in _mem_cache else []
-
     normcase = os.path.normcase
+
+    if not has_metachars:
+        # No metacharacters: fnmatch matches only the exact string.
+        if identity_normcase and isinstance(keys, (dict, set, frozenset)):
+            return [literal] if literal in keys else []
+        wanted = literal if identity_normcase else normcase(literal)
+        out: List[Any] = []
+        for key in keys:
+            text = key if isinstance(key, str) else str(key)
+            if not identity_normcase:
+                text = normcase(text)
+            if text == wanted:
+                out.append(key)
+        return out
+
+    if (
+        identity_normcase
+        and "*" in pattern_str
+        and "?" not in pattern_str
+        and "[" not in pattern_str
+    ):
+        try:
+            return _simple_star_matches(keys, pattern_str)
+        except (AttributeError, TypeError):
+            pass  # non-str key: fall through to the str()-converting scan
+
     if identity_normcase:
         prefix = literal
         normalized_pattern = pattern_str
@@ -374,7 +452,7 @@ def _matching_mem_keys_locked(pattern: str) -> List[Any]:
     suffix = tail
 
     candidates: List[Tuple[Any, str]] = []
-    for key in _mem_cache:
+    for key in keys:
         text = key if isinstance(key, str) else str(key)
         if not identity_normcase:
             text = normcase(text)
@@ -389,6 +467,11 @@ def _matching_mem_keys_locked(pattern: str) -> List[Any]:
         return []
     matcher = _glob_matcher(normalized_pattern)
     return [key for key, text in candidates if matcher(text)]
+
+
+def _matching_mem_keys_locked(pattern: str) -> List[Any]:
+    """Keys of ``_mem_cache`` matching ``pattern``. Caller holds the lock."""
+    return _matching_keys(_mem_cache, pattern)
 
 
 def mem_cache_clear_pattern(pattern: str) -> int:

@@ -33,6 +33,7 @@ from ..valkey_client import (
     JsonSerializable,
 )
 from .base import (
+    _matching_keys,
     mem_cache_clear_pattern,
     mem_cache_get,
     mem_cache_set,
@@ -343,10 +344,14 @@ def clear_flight_for_key(key: str) -> None:
 
 
 def _clear_flights_for_pattern_locked(pattern: str) -> None:
-    """Drop in-flight/SWR refresh state for ``pattern``. Caller holds the lock."""
-    import fnmatch
+    """Drop in-flight/SWR refresh state for ``pattern``. Caller holds the lock.
 
-    for key in [k for k in _swr_meta if fnmatch.fnmatch(str(k), pattern)]:
+    Reuses the mem tier's single-pass matcher (:func:`base._matching_keys`)
+    instead of a per-key ``fnmatch.fnmatch`` over every SWR entry (up to
+    ``_SWR_META_MAX_ENTRIES`` keys, regex + normcase + translate lookup each)
+    on every pattern invalidation; the matched set is unchanged.
+    """
+    for key in _matching_keys(_swr_meta, pattern):
         _swr_meta.pop(key, None)
         _async_inflight.pop(key, None)
         _sync_inflight.pop(key, None)
