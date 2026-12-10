@@ -65,7 +65,7 @@ def _interaction_rate_limit_key(client_ip: object) -> str:
             "hashlib": hashlib,
             "normalise_ip_address": normalise_ip_address,
         }
-        exec(
+        exec(  # sec100: allow -- the repo's own helper, extracted from source, not input
             compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"),
             namespace,
         )
