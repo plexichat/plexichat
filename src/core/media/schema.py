@@ -127,6 +127,14 @@ CREATE INDEX IF NOT EXISTS idx_media_proxy_cache_expires ON media_proxy_cache(ex
 """
 
 
+# Stored filenames are attacker-influenced and form the pattern side of
+# the ``LIKE '%' || <filename>`` suffix/contains matches in the guard
+# triggers below. Escape LIKE metacharacters in SQL (backslash first)
+# and pair each use with an explicit ESCAPE clause, otherwise
+# a name such as ``a_b.png`` matches ``axb.png`` and a legacy ``%``
+# name matches arbitrary middles -- falsely pinning a media object as
+# referenced, or falsely rejecting a new reference to a different,
+# live object because it resembles a tombstoned one.
 def create_reference_guards(db) -> None:
     """Install the authoritative cross-domain media reference protocol.
 
@@ -175,17 +183,17 @@ def create_reference_guards(db) -> None:
                     (TG_TABLE_NAME = 'msg_attachments' AND (
                         (new_data->>'checksum' IS NOT NULL AND f.checksum = new_data->>'checksum')
                         OR f.filename = new_data->>'filename'
-                        OR COALESCE(new_data->>'url', '') LIKE '%' || f.filename
+                        OR COALESCE(new_data->>'url', '') LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                         OR COALESCE(new_data->>'metadata', '') LIKE '%' || f.id::text || '%'
                     ))
                     OR (TG_TABLE_NAME IN ('stash_items', 'stash_versions') AND (
                         new_data->>'media_object_id' IN (f.id::text, f.filename)
                     ))
                     OR (TG_TABLE_NAME = 'auth_users' AND (
-                        COALESCE(new_data->>'avatar_url', '') LIKE '%' || f.filename
+                        COALESCE(new_data->>'avatar_url', '') LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                     ))
                     OR (TG_TABLE_NAME = 'srv_servers' AND (
-                        COALESCE(new_data->>'icon_url', '') LIKE '%' || f.filename
+                        COALESCE(new_data->>'icon_url', '') LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                     ))
                     OR (TG_TABLE_NAME = 'artifacts' AND (
                         COALESCE(new_data->>'payload', '') LIKE '%' || f.id::text || '%'
@@ -199,21 +207,21 @@ def create_reference_guards(db) -> None:
                             (TG_TABLE_NAME = 'msg_attachments' AND (
                                 (new_data->>'checksum' IS NOT NULL AND f.checksum = new_data->>'checksum')
                                 OR f.filename = new_data->>'filename'
-                                OR COALESCE(new_data->>'url', '') LIKE '%' || f.filename
+                                OR COALESCE(new_data->>'url', '') LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                                 OR COALESCE(new_data->>'metadata', '') LIKE '%' || f.id::text || '%'
                             ))
                             OR (TG_TABLE_NAME IN ('stash_items', 'stash_versions') AND new_data->>'media_object_id' IN (f.id::text, f.filename))
-                            OR (TG_TABLE_NAME = 'auth_users' AND COALESCE(new_data->>'avatar_url', '') LIKE '%' || f.filename)
-                            OR (TG_TABLE_NAME = 'srv_servers' AND COALESCE(new_data->>'icon_url', '') LIKE '%' || f.filename)
+                            OR (TG_TABLE_NAME = 'auth_users' AND COALESCE(new_data->>'avatar_url', '') LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\')
+                            OR (TG_TABLE_NAME = 'srv_servers' AND COALESCE(new_data->>'icon_url', '') LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\')
                             OR (TG_TABLE_NAME = 'artifacts' AND COALESCE(new_data->>'payload', '') LIKE '%' || f.id::text || '%')
                         )
                     )
                 ) OR EXISTS (
                     SELECT 1 FROM media_file_deletion_tombstones t
                     WHERE (TG_TABLE_NAME IN ('stash_items', 'stash_versions') AND new_data->>'media_object_id' IN (t.media_file_id::text, t.filename))
-                       OR (TG_TABLE_NAME = 'msg_attachments' AND (new_data->>'filename' = t.filename OR COALESCE(new_data->>'url', '') LIKE '%' || t.filename OR COALESCE(new_data->>'metadata', '') LIKE '%' || t.media_file_id::text))
-                       OR (TG_TABLE_NAME = 'auth_users' AND COALESCE(new_data->>'avatar_url', '') LIKE '%' || t.filename)
-                       OR (TG_TABLE_NAME = 'srv_servers' AND COALESCE(new_data->>'icon_url', '') LIKE '%' || t.filename)
+                       OR (TG_TABLE_NAME = 'msg_attachments' AND (new_data->>'filename' = t.filename OR COALESCE(new_data->>'url', '') LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\' OR COALESCE(new_data->>'metadata', '') LIKE '%' || t.media_file_id::text))
+                       OR (TG_TABLE_NAME = 'auth_users' AND COALESCE(new_data->>'avatar_url', '') LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\')
+                       OR (TG_TABLE_NAME = 'srv_servers' AND COALESCE(new_data->>'icon_url', '') LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\')
                        OR (TG_TABLE_NAME = 'artifacts' AND COALESCE(new_data->>'payload', '') LIKE '%' || t.media_file_id::text)
                 ) THEN
                     RAISE EXCEPTION 'media object is being permanently deleted';
@@ -231,7 +239,7 @@ def create_reference_guards(db) -> None:
                     WHERE a.deleted = 0 AND (
                         (OLD.checksum IS NOT NULL AND a.checksum = OLD.checksum)
                         OR a.filename = OLD.filename
-                        OR a.url LIKE '%' || OLD.filename
+                        OR a.url LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                         OR a.metadata LIKE '%' || OLD.id::text || '%'
                     )
                 ) OR EXISTS (
@@ -246,13 +254,13 @@ def create_reference_guards(db) -> None:
                 ) OR EXISTS (
                     SELECT 1 FROM artifacts a
                     WHERE COALESCE(a.payload, '') LIKE '%' || OLD.id::text || '%'
-                       OR COALESCE(a.payload, '') LIKE '%' || OLD.filename || '%'
+                       OR COALESCE(a.payload, '') LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'
                 ) OR EXISTS (
                     SELECT 1 FROM auth_users u
-                    WHERE u.avatar_url LIKE '%' || OLD.filename
+                    WHERE u.avatar_url LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                 ) OR EXISTS (
                     SELECT 1 FROM srv_servers s
-                    WHERE s.deleted = 0 AND s.icon_url LIKE '%' || OLD.filename
+                    WHERE s.deleted = 0 AND s.icon_url LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                 ) THEN
                     RAISE EXCEPTION 'media object is still referenced';
                 END IF;
@@ -335,12 +343,12 @@ def create_reference_guards(db) -> None:
                     JOIN media_files f ON f.id = l.media_file_id
                     WHERE (NEW.checksum IS NOT NULL AND f.checksum = NEW.checksum)
                        OR f.filename = NEW.filename
-                       OR NEW.url LIKE '%' || f.filename
+                       OR NEW.url LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        OR NEW.metadata LIKE '%' || f.id
                        OR EXISTS (
                            SELECT 1 FROM media_file_deletion_tombstones t
                            WHERE t.filename = NEW.filename
-                              OR NEW.url LIKE '%' || t.filename
+                              OR NEW.url LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                               OR NEW.metadata LIKE '%' || t.media_file_id
                        )
                 ) THEN RAISE(ABORT, 'media object is being permanently deleted') END;
@@ -383,10 +391,10 @@ def create_reference_guards(db) -> None:
                 SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM media_file_deletion_locks l
                     JOIN media_files f ON f.id = l.media_file_id
-                    WHERE NEW.avatar_url LIKE '%' || f.filename
+                    WHERE NEW.avatar_url LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        OR EXISTS (
                            SELECT 1 FROM media_file_deletion_tombstones t
-                           WHERE NEW.avatar_url LIKE '%' || t.filename
+                           WHERE NEW.avatar_url LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        )
                 ) THEN RAISE(ABORT, 'media object is being permanently deleted') END;
             END
@@ -398,10 +406,10 @@ def create_reference_guards(db) -> None:
                 SELECT CASE WHEN EXISTS (
                     SELECT 1 FROM media_file_deletion_locks l
                     JOIN media_files f ON f.id = l.media_file_id
-                    WHERE NEW.icon_url LIKE '%' || f.filename
+                    WHERE NEW.icon_url LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        OR EXISTS (
                            SELECT 1 FROM media_file_deletion_tombstones t
-                           WHERE NEW.icon_url LIKE '%' || t.filename
+                           WHERE NEW.icon_url LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        )
                 ) THEN RAISE(ABORT, 'media object is being permanently deleted') END;
             END
@@ -414,11 +422,11 @@ def create_reference_guards(db) -> None:
                     SELECT 1 FROM media_file_deletion_locks l
                     JOIN media_files f ON f.id = l.media_file_id
                     WHERE NEW.payload LIKE '%' || f.id
-                       OR NEW.payload LIKE '%' || f.filename
+                       OR NEW.payload LIKE '%' || replace(replace(replace(f.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        OR EXISTS (
                            SELECT 1 FROM media_file_deletion_tombstones t
                            WHERE NEW.payload LIKE '%' || t.media_file_id
-                              OR NEW.payload LIKE '%' || t.filename
+                              OR NEW.payload LIKE '%' || replace(replace(replace(t.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                        )
                 ) THEN RAISE(ABORT, 'media object is being permanently deleted') END;
             END
@@ -432,7 +440,7 @@ def create_reference_guards(db) -> None:
                     WHERE a.deleted = 0 AND (
                         (OLD.checksum IS NOT NULL AND a.checksum = OLD.checksum)
                         OR a.filename = OLD.filename
-                        OR a.url LIKE '%' || OLD.filename
+                        OR a.url LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                         OR a.metadata LIKE '%' || OLD.id
                     )
                 ) OR EXISTS (
@@ -446,14 +454,14 @@ def create_reference_guards(db) -> None:
                       AND v.media_object_id IN (CAST(OLD.id AS TEXT), OLD.filename)
                 ) OR EXISTS (
                     SELECT 1 FROM auth_users u
-                    WHERE u.avatar_url LIKE '%' || OLD.filename
+                    WHERE u.avatar_url LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                 ) OR EXISTS (
                     SELECT 1 FROM srv_servers s
-                    WHERE s.deleted = 0 AND s.icon_url LIKE '%' || OLD.filename
+                    WHERE s.deleted = 0 AND s.icon_url LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                 ) OR EXISTS (
                     SELECT 1 FROM artifacts a
                     WHERE a.payload LIKE '%' || OLD.id
-                       OR a.payload LIKE '%' || OLD.filename
+                       OR a.payload LIKE '%' || replace(replace(replace(OLD.filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_') ESCAPE '\\'
                 ) THEN RAISE(ABORT, 'media object is still referenced') END;
             END
             """,
