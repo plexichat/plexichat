@@ -5,6 +5,7 @@ Supports both SQLite and PostgreSQL via the Database abstraction.
 
 # pyright: reportAttributeAccessIssue=false
 # Database class uses mixins which pyright's protocol checking doesn't fully recognize
+import asyncio
 import time
 import json
 import math
@@ -671,6 +672,252 @@ class DatabaseStorage(RateLimitStorage):
 
         # CAS contention did not settle after retries: fail closed.
         raise RuntimeError(f"token bucket CAS did not converge for key {key!r}")
+
+    def eval_token_bucket_with_secondary(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: int = 86400,
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]] = None,
+    ) -> tuple:
+        """Spend a token AND apply hourly/daily quotas in ONE CAS pass.
+
+        This backend was the last one still on the composing fallback in
+        :class:`~.base.RateLimitStorage`: the relative-update token spend
+        (insert + SELECT + refill UPDATE + SELECT + spend UPDATE), then a
+        second ``update_bucket`` CAS pass (insert + SELECT + UPDATE) for
+        the quota counters in the ``data`` blob -- eight statements and
+        two cap-prune counts per check under the default configs, which
+        always carry both quotas. One read-modify-write here computes
+        refill/spend, runs the secondary callback on the same snapshot
+        (it may refund the token in place), and lands a single UPDATE
+        guarded by the exact ``tokens``/``last_update``/``data`` read --
+        the CAS ``update_bucket`` already uses, so a concurrent writer
+        forces a re-read/recompute and no spend or quota unit is lost
+        or doubled. ``remaining`` is taken before any refund, exactly
+        as the composing path reports it; a missing callback fails
+        closed with ``applied=False`` (spend still installed, as the
+        composing path leaves it), and a raising callback installs
+        nothing (mirroring MemoryStorage's fused pass). Transient
+        ``database is locked`` errors retry like ``eval_token_bucket``;
+        other errors propagate for the manager to fail closed on, as
+        the composing secondary pass already did.
+        """
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            try:
+                result = self._eval_token_bucket_with_secondary_once(
+                    key,
+                    capacity,
+                    refill_rate,
+                    cost,
+                    hourly_limit,
+                    daily_limit,
+                    unix_now,
+                    effective_limit,
+                    ttl,
+                    apply_secondary,
+                )
+            except Exception as exc:
+                self._rollback_safely()
+                if attempt + 1 < max_attempts and _is_lock_error(exc):
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
+            # F8: bound table growth on the write path (never raises),
+            # once per check -- the composing path paid it twice.
+            self._maybe_enforce_cap()
+            return result
+        raise RateLimitStoreUnavailable(
+            f"could not atomically update rate-limit bucket {key!r}"
+        )
+
+    def _eval_token_bucket_with_secondary_once(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: Optional[int],
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]],
+    ) -> tuple:
+        """Perform a single fused token-bucket + secondary evaluation."""
+        ttl_seconds = float(ttl) if ttl is not None else self.DEFAULT_BUCKET_TTL
+        has_secondary = bool(hourly_limit or daily_limit)
+        for attempt in range(self.MAX_CAS_ATTEMPTS):
+            now = time.time()
+            expires_at = now + ttl_seconds
+
+            # Ensure the row exists as a fresh FULL bucket (the token
+            # spend's insert, not update_bucket's zeroed one).
+            self._db.insert_or_ignore(
+                "ratelimit_buckets",
+                ["key", "tokens", "last_update", "expires_at"],
+                (key, float(capacity), float(now), float(expires_at)),
+            )
+            row = self._db.fetch_one(
+                "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
+                (key,),
+            )
+            if not row:
+                # Vanished between insert and select (cleanup race): retry.
+                continue
+
+            old_tokens = row["tokens"]
+            old_last_update = row["last_update"]
+            old_data = row["data"]
+            if old_tokens is None or old_last_update is None:
+                # Normalize legacy NULL clocks under an exact-key guard, then
+                # retry so the CAS compares concrete values (portable COALESCE).
+                self._db.execute(
+                    """UPDATE ratelimit_buckets
+                       SET tokens = COALESCE(tokens, 0), last_update = COALESCE(last_update, ?)
+                       WHERE key = ?""",
+                    (now, key),
+                )
+                continue
+
+            try:
+                stored = float(old_tokens)
+            except (TypeError, ValueError):
+                stored = float(capacity)
+            try:
+                last_update = float(old_last_update)
+            except (TypeError, ValueError):
+                last_update = now
+
+            elapsed = max(0.0, now - last_update)
+            refilled = min(float(capacity), stored + elapsed * refill_rate)
+
+            where = "key = ? AND tokens = ? AND last_update = ?"
+            where_params: List[Any] = [key, old_tokens, old_last_update]
+            if old_data is None:
+                where += " AND data IS NULL"
+            else:
+                where += " AND data = ?"
+                where_params.append(old_data)
+
+            if refilled < cost:
+                # Denied: secondary quotas are not consulted (composing
+                # contract). Persist refill accrual only -- the relative
+                # spend path does the same -- leaving ``data`` untouched.
+                if refilled > stored:
+                    stamp = max(last_update, now)
+                    cursor = self._db.execute(
+                        """UPDATE ratelimit_buckets
+                           SET tokens = ?, last_update = ?, expires_at = ?
+                           WHERE """
+                        + where,
+                        tuple([refilled, stamp, expires_at] + where_params),
+                    )
+                    if cursor.rowcount == 0:
+                        time.sleep(min(0.005, 0.0005 * (attempt + 1)))
+                        continue
+                remaining = int(refilled)
+                if refill_rate > 0:
+                    reset_after = max(0.0, (cost - refilled) / refill_rate)
+                else:
+                    reset_after = ttl_seconds
+                return False, remaining, reset_after, True
+
+            try:
+                data = (
+                    decode_database_bucket_state(old_data)
+                    if old_data is not None and str(old_data).strip()
+                    else {}
+                ) or {}
+            except (TypeError, ValueError):
+                data = {}
+            state: Dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+            spent = refilled - cost
+            # ``remaining`` is reported before any secondary refund.
+            remaining = max(0, int(spent))
+            state["tokens"] = spent
+            # Greatest clock: the quota clock must read the same
+            # high-water mark the composing second pass would have read.
+            state["last_update"] = max(last_update, now)
+
+            applied = True
+            denied_reset: Optional[float] = None
+            if has_secondary:
+                if apply_secondary is None:
+                    # Cannot verify the quota mutation -> fail closed,
+                    # as the composing implementation does. The spend
+                    # below is still installed, matching it.
+                    applied = False
+                else:
+                    # A raising callback propagates before any write:
+                    # nothing is installed.
+                    denied_reset = apply_secondary(state)
+
+            tokens_after = float(state.pop("tokens", spent))
+            last_after = float(state.pop("last_update", max(last_update, now)))
+            last_after = max(last_after, last_update)
+            bucket_type = state.get("bucket_type", "route")
+            new_data = json.dumps(state)
+
+            cursor = self._db.execute(
+                """UPDATE ratelimit_buckets
+                   SET tokens = ?, last_update = ?, expires_at = ?, bucket_type = ?, data = ?
+                   WHERE """
+                + where,
+                tuple(
+                    [tokens_after, last_after, expires_at, bucket_type, new_data]
+                    + where_params
+                ),
+            )
+            if cursor.rowcount == 0:
+                # Another worker changed this bucket after our read: re-read
+                # and recompute rather than clobber its deduction/quota.
+                time.sleep(min(0.005, 0.0005 * (attempt + 1)))
+                continue
+
+            allowed = denied_reset is None
+            reset_after = float(denied_reset) if denied_reset is not None else 0.0
+            return allowed, remaining, max(0.0, reset_after), applied
+
+        raise RateLimitStoreUnavailable(
+            f"could not atomically update rate-limit bucket {key!r}"
+        )
+
+    async def aeval_token_bucket_with_secondary(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: int = 86400,
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]] = None,
+    ) -> tuple:
+        """Awaitable counterpart: one thread hop for the whole fused pass
+        (the inherited composing form hops twice -- spend, then quota)."""
+        return await asyncio.to_thread(
+            self.eval_token_bucket_with_secondary,
+            key,
+            capacity,
+            refill_rate,
+            cost,
+            hourly_limit,
+            daily_limit,
+            unix_now,
+            effective_limit,
+            ttl,
+            apply_secondary,
+        )
 
     def _rollback_safely(self) -> None:
         """Roll back any open transaction without masking the original error."""
