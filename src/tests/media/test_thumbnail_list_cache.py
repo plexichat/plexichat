@@ -35,6 +35,7 @@ class _StubDB:
         self.fetch_all_calls = 0
         self.fetch_one_calls = 0
         self.batches = []
+        self.fail_sizes = set()
 
     def fetch_all(self, query, params=()):
         self.fetch_all_calls += 1
@@ -52,6 +53,8 @@ class _StubDB:
 
     def execute_many(self, query, params_list, auto_commit=True):
         params_list = list(params_list)
+        if any(row[2] in self.fail_sizes for row in params_list):
+            raise RuntimeError("batch boom")
         self.batches.append(params_list)
         for row in params_list:
             self.rows.setdefault(row[1], []).append(
@@ -61,6 +64,12 @@ class _StubDB:
     def execute(self, query, params=(), auto_commit=True):
         # Mirror a single-row thumbnail INSERT so create_thumbnail's new-size
         # path leaves faithful rows behind; other statements are no-ops.
+        if (
+            "INSERT INTO media_thumbnails" in query
+            and len(params) == 7
+            and params[2] in self.fail_sizes
+        ):
+            raise RuntimeError("duplicate thumbnail row")
         if "INSERT INTO media_thumbnails" in query and len(params) == 7:
             self.rows.setdefault(params[1], []).append(
                 {"size": params[2], "storage_path": params[5]}
@@ -108,17 +117,77 @@ def test_get_thumbnails_returns_copy_not_cache_alias():
 
 
 @pytest.mark.media
-def test_batched_insert_invalidates_cached_listing():
-    manager = _make_manager()
-    manager._db.rows[4242] = manager._db.rows[4242][:2]
+def test_batched_insert_patches_warmed_listing_without_requery():
+    """Fan-out inserts patch a warmed listing instead of invalidating it.
+
+    Before the fix the next listing re-ran the SELECT plus one ``get_url``
+    per row (``fetch_all_calls`` 1 -> 2); only the inserted size needs its
+    URL resolved now.
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _make_manager(db)
     assert set(manager.get_thumbnails(4242)) == {64, 128}
+    url_calls_before = manager._storage.url_calls
 
     manager._insert_thumbnail_rows(
         [(99, 4242, 256, 8, 8, "thumbnails/4242/256.jpg", 1700000000000)]
     )
 
     assert set(manager.get_thumbnails(4242)) == {64, 128, 256}
-    assert manager._db.fetch_all_calls == 2
+    assert db.fetch_all_calls == 1, "warmed listing patched, not re-queried"
+    assert manager._storage.url_calls == url_calls_before + 1
+
+
+@pytest.mark.media
+def test_batched_insert_cold_cache_installs_no_partial_listing():
+    """With no warmed entry the fan-out resolves no URLs and installs none.
+
+    A fan-out knows only its own sizes, so installing them as the listing
+    would drop sizes it did not regenerate; the next listing populates
+    the cache from the DB exactly once.
+    """
+    db = _StubDB()
+    db.rows[7777] = []
+    manager = _make_manager(db)
+
+    manager._insert_thumbnail_rows(
+        [(99, 7777, 256, 8, 8, "thumbnails/7777/256.jpg", 1700000000000)]
+    )
+
+    assert manager._storage.url_calls == 0, "cold insert must not resolve urls"
+    assert manager.get_thumbnails(7777) == {256: "/media/thumbnails/7777/256.jpg"}
+    assert db.fetch_all_calls == 1
+
+
+@pytest.mark.media
+def test_batched_insert_partial_failure_invalidates_warmed_listing():
+    """A failed row (e.g. a peer's duplicate) must not be masked by patching.
+
+    Successful rows could patch the warmed listing, but the failed size
+    may already exist in the DB (peer insert) while missing from the
+    warmed entry, so the entry is invalidated and the next listing
+    re-queries instead of serving a listing that hides that size.
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _make_manager(db)
+    assert set(manager.get_thumbnails(4242)) == {64, 128}
+    db.rows[4242].append(
+        {"size": 512, "storage_path": "thumbnails/4242/512.jpg"}
+    )  # peer row the warmed listing lacks
+    db.fail_sizes = {512}
+    fetch_all_before = db.fetch_all_calls
+
+    manager._insert_thumbnail_rows(
+        [
+            (99, 4242, 256, 8, 8, "thumbnails/4242/256.jpg", 1700000000000),
+            (100, 4242, 512, 8, 8, "thumbnails/4242/512.jpg", 1700000000000),
+        ]
+    )
+
+    assert set(manager.get_thumbnails(4242)) == {64, 128, 256, 512}
+    assert db.fetch_all_calls == fetch_all_before + 1, "partial failure re-queries"
 
 
 @pytest.mark.media
@@ -228,6 +297,49 @@ def test_soft_delete_invalidates_cached_thumbnail_listing():
 
     assert manager.get_thumbnails(4242) == {}
     assert db.fetch_all_calls == fetch_all_before + 1, "delete must invalidate"
+
+
+class _ScanDB(_StubDB):
+    """Stub DB answering the infected-file handler's lookups."""
+
+    def __init__(self):
+        super().__init__()
+        self.executed = []
+
+    def execute(self, query, params=(), auto_commit=True):
+        self.executed.append((query, params))
+
+    def fetch_one(self, query, params=()):
+        if "SELECT filename FROM media_files" in query:
+            return {"filename": "4242.jpg"}
+        return super().fetch_one(query, params)
+
+    def fetch_all(self, query, params=()):
+        if "msg_attachments" in query:
+            return []
+        return super().fetch_all(query, params)
+
+
+@pytest.mark.media
+def test_infected_soft_delete_invalidates_cached_thumbnail_listing():
+    """Quarantining an infected file must drop its warmed thumbnail listing.
+
+    ``_handle_infected_file`` soft-deletes the file and invalidates the
+    file-meta cache; without the matching thumbnail invalidation the
+    warmed listing kept serving URLs for the quarantined file until TTL.
+    """
+    db = _ScanDB()
+    manager = _make_manager(db)
+    manager._invalidate_file_meta = lambda **kwargs: None
+    manager._get_timestamp = lambda: 1700000000000
+    assert set(manager.get_thumbnails(4242)) == set(SIZES)  # warm
+    fetch_all_before = db.fetch_all_calls
+
+    manager._handle_infected_file(4242, 7)
+    db.rows[4242] = []  # rows gone (cascade) once the quarantine completes
+
+    assert manager.get_thumbnails(4242) == {}
+    assert db.fetch_all_calls == fetch_all_before + 1, "quarantine must invalidate"
 
 
 @pytest.mark.media

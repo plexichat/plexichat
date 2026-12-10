@@ -37,8 +37,9 @@ class _ThumbnailsMixin:
     # ``get_thumbnails`` used to run a SELECT (and per-row ``get_url``) on
     # every call even though a file's thumbnail set only changes when this
     # process inserts rows for it. Cache the resolved {size: url} dict per
-    # file_id in a bounded LRU with a TTL; the insert paths invalidate the
-    # affected file so fan-out completion is visible immediately. Callers
+    # file_id in a bounded LRU with a TTL; the insert paths patch a warmed
+    # listing (or invalidate it on partial failure) and the delete paths
+    # invalidate it, so same-node changes are visible immediately. Callers
     # always receive a copy, so mutating a result cannot poison the cache.
 
     def _thumbnail_cache_state(self):
@@ -133,6 +134,7 @@ class _ThumbnailsMixin:
                 logger.warning(
                     f"Batched thumbnail insert failed ({e}); retrying per row"
                 )
+        failed_file_ids = set()
         if inserted is None:
             inserted = []
             for row in rows:
@@ -140,11 +142,36 @@ class _ThumbnailsMixin:
                     self._db.execute(_THUMBNAIL_INSERT_SQL, row)
                     inserted.append(row)
                 except Exception as e:
+                    failed_file_ids.add(row[1])
                     logger.warning(
                         f"Failed to store thumbnail size {row[2]}: {e}"
                     )
-        for inserted_file_id in {row[1] for row in inserted}:
-            self._invalidate_thumbnail_urls(inserted_file_id)
+        # Keep a warmed listing current in place instead of invalidating
+        # it: the next ``get_thumbnails`` used to re-run the SELECT plus
+        # one ``get_url`` per row, where patching resolves a URL only for
+        # each inserted size. With no live entry there is nothing to
+        # patch (and a fan-out's sizes alone must never be installed as a
+        # partial listing), so the next listing populates from the DB.
+        # A failed row may be a peer-inserted duplicate the warmed entry
+        # lacks, so any failure for a file invalidates it conservatively.
+        inserted_file_ids = {row[1] for row in inserted}
+        for file_id in inserted_file_ids | failed_file_ids:
+            if (
+                file_id in failed_file_ids
+                or self._get_cached_thumbnail_urls(file_id) is None
+            ):
+                self._invalidate_thumbnail_urls(file_id)
+                continue
+            try:
+                for row in inserted:
+                    if row[1] != file_id:
+                        continue
+                    if not self._record_thumbnail_url(
+                        file_id, row[2], self._storage.get_url(row[5])
+                    ):
+                        break
+            except Exception:
+                self._invalidate_thumbnail_urls(file_id)
         return inserted
 
     # ── sync generation (legacy paths) ─────────────────────────────────────────
