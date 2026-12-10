@@ -103,12 +103,22 @@ _FAIL_CLOSED_KEY_PREFIXES += ("token_verify:",)
 # fallback would give every worker its own full flood budget under
 # --scale backend=N.
 _FAIL_CLOSED_KEY_PREFIXES += ("websocket:handshake:",)
+# The interaction-callback route is anonymous: the interaction token in the
+# path is the only credential presented, and its per-source budget
+# (``applications:interaction-callback:ip:<principal>``) is the sole bound on
+# callback floods / token guessing there -- there is no account-scoped budget
+# behind it to fall back on, unlike admin login. Unregistered, a Valkey fault
+# plus the global ``fail_open_on_backend_error`` override would hand back an
+# allowance on every anonymous callback and reopen unlimited floods. Keep the
+# whole namespace fail-closed like the other bearer-token budgets.
+_FAIL_CLOSED_KEY_PREFIXES += ("applications:interaction-callback:",)
 
 # A deployment that never configured a shared store may use the documented
 # single-instance in-process counter, but that exception is deliberately
 # limited to the admin PASSWORD account budget: without it a fresh install
 # cannot authenticate at all. Every other bearer-credential budget (invite /
-# ticket guesses, admin 2FA, token verification, websocket handshakes) must
+# ticket guesses, admin 2FA, token verification, websocket handshakes,
+# interaction callbacks) must
 # keep its fail-closed guarantee even with no shared store -- a per-process
 # dict would multiply those budgets by the worker count, and the global
 # fail-open override would remove the bound entirely.
