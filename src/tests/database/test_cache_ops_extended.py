@@ -231,6 +231,48 @@ def test_clear_flights_for_pattern_uses_matching_keys():
         decorators._async_inflight.update(saved[2])
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "presence:*",
+        "presence:user:12",
+        "presence:user:1?",
+        "presence:user:[0-9]",
+        "*:42",
+        "missing:*",
+        "*",
+    ],
+)
+def test_clear_shared_backed_pattern_matches_fnmatch(pattern):
+    """Shared-backed provenance cleanup must drop exactly the matches.
+
+    ``_clear_shared_backed_pattern`` reuses the regex-free
+    ``base._matching_keys`` matcher; the surviving registry must equal the
+    old per-key ``fnmatch.fnmatch`` result for every pattern shape (star,
+    exact, ``?``/``[...]``, leading-star and no-match).
+    """
+    saved = dict(operations._shared_backed_keys)
+    keys = [
+        "presence:user:1",
+        "presence:user:12",
+        "presence:user:42",
+        "session:1",
+        "msg:obj:42",
+    ]
+    try:
+        operations._shared_backed_keys.clear()
+        for key in keys:
+            operations._shared_backed_keys[key] = None
+        operations._clear_shared_backed_pattern(pattern)
+        expected = [
+            k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern
+        ]
+        assert list(operations._shared_backed_keys) == expected
+    finally:
+        operations._shared_backed_keys.clear()
+        operations._shared_backed_keys.update(saved)
+
+
 # ---------------------------------------------------------------------------
 # cache_set / cache_get with valkey unavailable -> mem tier
 # ---------------------------------------------------------------------------

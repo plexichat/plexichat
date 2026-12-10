@@ -4,7 +4,6 @@ Direct cache operations for the cache module.
 Provides cache_get, cache_set, cache_delete, invalidate_pattern functions.
 """
 
-import fnmatch
 import json
 import threading
 from typing import Any, Optional
@@ -17,6 +16,7 @@ from ..valkey_client import (
 )
 from ..valkey_client.base import EnhancedJSONEncoder
 from .base import (
+    _matching_keys,
     mem_cache_get,
     mem_cache_set,
     mem_cache_delete,
@@ -110,8 +110,18 @@ def _is_shared_backed(key: str) -> bool:
 
 
 def _clear_shared_backed_pattern(pattern: str) -> None:
+    """Drop shared-backed provenance for ``pattern`` under the lock.
+
+    Reuses the mem tier's single-pass matcher (:func:`base._matching_keys`)
+    instead of a per-key ``fnmatch.fnmatch`` over every provenance entry
+    (up to ``_SHARED_BACKED_MAX_KEYS`` keys, regex + normcase + translate
+    lookup each) on every pattern invalidation. Star-only globs match via
+    C-level ``startswith``/``endswith``/``in`` and exact patterns stay O(1)
+    dict lookups, so the lock is held for a fraction of the old scan; the
+    matched set is unchanged.
+    """
     with _shared_backed_lock:
-        for key in [k for k in _shared_backed_keys if fnmatch.fnmatch(k, pattern)]:
+        for key in _matching_keys(_shared_backed_keys, pattern):
             _shared_backed_keys.pop(key, None)
         _shared_backed_keys.pop(pattern, None)
 
