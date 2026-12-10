@@ -83,7 +83,7 @@ You pass a `channel_id` path parameter for every endpoint. The handlers:
 2. Fall back to treating `channel_id` as a direct `conversation_id` for DM or group conversations.
 3. Return `404 Channel not found` when neither resolution succeeds.
 
-This fallback is implemented in `messages_list.py:93`, `read_receipts.py:68`, and `messages_crud/base.py:130`.
+This fallback is implemented in `messages_list.py:96`, `read_receipts.py:57`, and `messages_crud/base.py:42`.
 
 ## Error handling
 

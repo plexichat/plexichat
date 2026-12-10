@@ -59,7 +59,7 @@ Image-processing limits are also enforced in code — see `plexichat/src/core/av
 
 Health and gateway paths for client integration:
 
-*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:261`.
+*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:378`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
 *   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46`.
 

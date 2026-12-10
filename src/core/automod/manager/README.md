@@ -6,7 +6,7 @@ The AutoMod manager evaluates messages against configured rules and applies mode
 
 This module is server-side. It does not expose the WebSocket gateway or health endpoints directly, but it operates alongside them.
 
-*   WebSocket gateway: ` /gateway` — see `plexichat/src/api/websocket/gateway.py:261`. Use `/gateway`, not `/ws`.
+*   WebSocket gateway: ` /gateway` — see `plexichat/src/api/websocket/gateway.py:378`. Use `/gateway`, not `/ws`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
 *   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with a root alias at `GET /health` — see `plexichat/src/api/app.py:574`.
 

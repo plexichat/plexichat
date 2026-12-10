@@ -6,7 +6,7 @@ Database core is the central abstraction layer over SQLite and PostgreSQL. It ha
 
 Related platform endpoints:
 
-*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:261`. Use `/gateway`, not `/ws`.
+*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:378`. Use `/gateway`, not `/ws`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
 *   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with root alias at `GET /health` — see `plexichat/src/api/app.py:574`.
 

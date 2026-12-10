@@ -80,7 +80,7 @@ info = auth_mgr.verify_token("session_token_here", ip_address="192.168.1.1")
 # info is a TokenInfo with account_id, permissions, and rate_limit_tier
 ```
 
-OAuth login respects 2FA. If the user has TOTP enabled, `oauth_login` returns `TWO_FACTOR_REQUIRED` instead of a session. PKCE is enforced at the API layer: `GET /api/v1/auth/oauth/{provider}/login` requires `code_challenge` with `code_challenge_method=S256` (`src/api/routes/auth/oauth.py:122`).
+OAuth login respects 2FA. If the user has TOTP enabled, `oauth_login` returns `TWO_FACTOR_REQUIRED` instead of a session. PKCE is enforced at the API layer: `GET /api/v1/auth/oauth/{provider}/login` requires `code_challenge` with `code_challenge_method=S256` (`src/api/routes/auth/oauth.py:991`).
 
 ### 4. Manage sessions and passwords
 
