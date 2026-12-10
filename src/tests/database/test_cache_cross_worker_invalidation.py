@@ -158,3 +158,47 @@ def test_own_delete_clears_provenance(valkey_on):
     assert operations.cache_delete("k") is True
     assert operations._is_shared_backed("k") is False
     assert operations.cache_get("k") is None
+
+
+def test_cache_get_many_evicts_only_the_sibling_deleted_key(valkey_on):
+    """Bulk reads evict the deleted shared-backed key, keep its siblings."""
+    assert operations.cache_set("keep", {"n": 1}) is True
+    assert operations.cache_set("gone", {"n": 2}) is True
+
+    _sibling_delete(valkey_on, "gone")
+
+    assert operations.cache_get_many(["keep", "gone", "never-seen"]) == {
+        "keep": {"n": 1}
+    }
+    assert mem_cache_get("gone") is None
+    assert mem_cache_get("keep") == {"n": 1}
+    assert operations._is_shared_backed("gone") is False
+    assert operations._is_shared_backed("keep") is True
+
+    # A sibling republishes the key: the next bulk read sees and re-marks it,
+    # so a second sibling invalidation evicts it again.
+    valkey_on.store["gone"] = {"n": 3}
+    assert operations.cache_get_many(["gone"]) == {"gone": {"n": 3}}
+    assert operations._is_shared_backed("gone") is True
+
+    _sibling_delete(valkey_on, "gone")
+    assert operations.cache_get_many(["gone"]) == {}
+    assert mem_cache_get("gone") is None
+
+
+def test_sibling_pattern_invalidation_not_served_from_l1(valkey_on):
+    """A sibling namespace wipe leaves this worker serving nothing stale."""
+    assert operations.cache_set("sess:1", {"user_id": 1}) is True
+    assert operations.cache_set("sess:2", {"user_id": 2}) is True
+    assert operations.cache_set("other:1", {"user_id": 3}) is True
+
+    # Sibling invalidates the whole namespace in the shared tier only.
+    valkey_on.delete(*valkey_on.keys("sess:*"))
+
+    assert operations.cache_get_many(["sess:1", "sess:2", "other:1"]) == {
+        "other:1": {"user_id": 3}
+    }
+    assert mem_cache_get("sess:1") is None
+    assert mem_cache_get("sess:2") is None
+    assert mem_cache_get("other:1") == {"user_id": 3}  # untouched namespace
+    assert operations.cache_get("sess:1") is None
