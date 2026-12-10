@@ -196,6 +196,13 @@ class Database(
                             getattr(pool, "_by_id", {}).clear()
                             getattr(pool, "_checked_out", {}).clear()
                             pool._total_created = 0
+                            # Mark the drained pool closed (parity with the
+                            # PostgreSQL branch's ``pool.close()`` below):
+                            # this manual drain bypasses ``close()``, so
+                            # without the flag a stale holder of the old pool
+                            # could resurrect connections on it via
+                            # ``get_connection`` after reset.
+                            pool._closed = True
                             # Wake threads blocked in ``get_connection`` on
                             # this pool (e.g. a worker mid-query during
                             # shutdown). Without a notify they sleep the full

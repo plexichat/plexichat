@@ -159,6 +159,8 @@ class ConnectionPool:
     def get_connection(self, timeout: float = 30.0) -> Any:
         deadline = time.monotonic() + _bounded_acquire_timeout(timeout)
         with self._condition:
+            if self._closed:
+                raise RuntimeError(f"{self._label} connection pool is closed")
             if not self._available and self._total_created >= self._max_size:
                 # Exhausted: before blocking for the connect timeout, reclaim
                 # checked-out connections that have gone idle (the thread-local
@@ -176,6 +178,14 @@ class ConnectionPool:
 
             try:
                 while True:
+                    if self._closed:
+                        # close() woke us: fail instead of resurrecting a
+                        # pool the operator believes is drained (close()
+                        # zeroed the counters, so capacity checks alone
+                        # would happily create fresh connections).
+                        raise RuntimeError(
+                            f"{self._label} connection pool is closed"
+                        )
                     has_capacity = (
                         bool(self._available) or self._total_created < self._max_size
                     )
