@@ -79,6 +79,27 @@ _PRESENCE_BLOCK_FAIL_CLOSED = object()
 #: recipient for every frame carrying an actor.
 _BLOCKED_MAP_UNSET = object()
 
+#: Sentinel for ``_live_dispatch_authorized``'s fan-out-supplied frame type:
+#: distinguishes "not supplied, derive from the event" from a supplied
+#: ``None`` (a raw frame with no event type).
+_FRAME_TYPE_UNSET = object()
+
+#: Sentinel for the gate's fan-out-supplied invite channel id: distinguishes
+#: "not supplied, derive from ``d`` per recipient" from a supplied ``None``
+#: (invite frames without a channel scope).
+_INVITE_CHANNEL_UNSET = object()
+
+#: Sentinel for a bundle field whose authority resolution raised. Each gate
+#: arm maps it to exactly the fallback it already applied when the same
+#: resolution raised per recipient (fail-open LIVE fallback, or no pairwise
+#: block verdict), so hoisting the resolution cannot change a verdict.
+_AUTHZ_UNRESOLVED = object()
+
+#: Sentinel for ``_live_blocked_by_map``'s pre-resolved checker parameter and
+#: for a bundle's not-precomputed server-channel verdict.
+_CHECKER_UNSET = object()
+_BUNDLE_UNSET = object()
+
 
 # Owner-scoped fan-out used to issue one blocking ``HGET conn:<id>:info worker``
 # per recipient (see ``_connection_owner_is_local``). A 200-socket event paid
@@ -460,18 +481,150 @@ def _live_fanout_block_map(actor_id: Optional[int], connections: List[Any]) -> A
     return resolved
 
 
+def _checker_blocked(
+    checker: Any, recipient_id: Optional[int], actor_id: Optional[int]
+) -> bool:
+    """Pairwise two-way block verdict via a pre-resolved checker.
+
+    ``checker`` is the fan-out-resolved ``is_blocked_by_either`` callable (or
+    ``None`` when no usable authority exists). The type/self guards and the
+    raising-checker fallback are byte-for-byte ``_live_dm_blocked``'s, minus
+    its per-recipient ``import src.api`` + ``get_relationships()`` resolution:
+    a fan-out resolves the authority ONCE (see ``_resolve_live_authz_bundle``)
+    instead of once per socket.
+    """
+    if not isinstance(recipient_id, int) or isinstance(recipient_id, bool):
+        return False
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
+        return False
+    if recipient_id == actor_id:
+        return False
+    if checker is None:
+        return False
+    try:
+        return bool(checker(recipient_id, actor_id))
+    except Exception as e:
+        logger.debug(
+            f"Live dispatch DM block re-check failed for user {recipient_id}: {e}"
+        )
+        return False
+
+
+class _LiveAuthzBundle:
+    """Fan-out-invariant authorizations for ``_live_dispatch_authorized``.
+
+    The gate re-resolves the same authorities for EVERY recipient of one
+    fan-out: ``import src.api`` + ``get_servers()`` / ``get_messaging()`` /
+    ``get_relationships()``, attribute lookups for the bound methods, scope-id
+    coercions, the frame-type name and (for the bulk-less fallback) the
+    pairwise block checker. None of those vary per recipient -- only the
+    viewer-specific verdict calls (``get_channel`` / ``is_participant`` /
+    ``get_server`` / pairwise block query) do. Resolving them once per fan-out
+    and handing the bundle to the gate removes that repeated resolution from
+    the hot loop (measured: the gate's per-recipient resolution dominated
+    ``dispatch_event``'s own time on a 300-socket fan-out).
+
+    Fallback semantics are preserved per field: a resolution that raises is
+    recorded as ``_AUTHZ_UNRESOLVED`` (servers/messaging) or ``None``
+    (checker), and each gate arm maps that to the exact fallback it applied
+    when the same resolution raised per recipient. A bundle is built for one
+    scope and only applied to that scope (``bundle.scope == scope`` guard).
+    """
+
+    __slots__ = (
+        "scope",
+        "server_id",
+        "channel_id",
+        "servers",
+        "messaging",
+        "get_channel",
+        "is_participant",
+        "get_server",
+        "checker",
+        "is_server_channel",
+    )
+
+    def __init__(self, scope: Any) -> None:
+        self.scope = scope
+        self.server_id: Any = _AUTHZ_UNRESOLVED
+        self.channel_id: Any = _AUTHZ_UNRESOLVED
+        self.servers: Any = _AUTHZ_UNRESOLVED
+        self.messaging: Any = _AUTHZ_UNRESOLVED
+        self.get_channel: Any = None
+        self.is_participant: Any = None
+        self.get_server: Any = None
+        self.checker: Any = None
+        self.is_server_channel: Any = _BUNDLE_UNSET
+
+
+def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
+    """Resolve every fan-out-invariant gate input once (see the bundle)."""
+    bundle = _LiveAuthzBundle(scope)
+    if isinstance(scope, (list, tuple)) and len(scope) == 2:
+        bundle.server_id = _replay_scope_id(scope[0])
+        bundle.channel_id = _replay_scope_id(scope[1])
+    api = None
+    try:
+        import src.api as api
+
+        bundle.servers = api.get_servers()
+    except Exception:
+        bundle.servers = _AUTHZ_UNRESOLVED
+    try:
+        messaging = api.get_messaging() if api is not None else _AUTHZ_UNRESOLVED
+    except Exception:
+        messaging = _AUTHZ_UNRESOLVED
+    bundle.messaging = messaging
+    servers = bundle.servers
+    if servers is not _AUTHZ_UNRESOLVED and servers:
+        bundle.get_channel = getattr(servers, "get_channel", None)
+        bundle.get_server = getattr(servers, "get_server", None)
+    if messaging is not _AUTHZ_UNRESOLVED and messaging:
+        bundle.is_participant = getattr(messaging, "is_participant", None)
+    # Pairwise block checker, resolved once for the bulk-less fallback arm.
+    # ``api`` is bound by the servers try above unless THAT import raised, in
+    # which case ``_live_dm_blocked`` also failed closed-open per recipient.
+    try:
+        relationships = api.get_relationships() if api is not None else None
+    except Exception:
+        relationships = None
+    checker = (
+        getattr(relationships, "is_blocked_by_either", None)
+        if relationships is not None
+        else None
+    )
+    bundle.checker = checker if callable(checker) else None
+    # The membership-agnostic "is this a server channel" verdict is scope-
+    # invariant; precompute it only for the arm that consults it (a scope
+    # with no server id but a channel id).
+    if (
+        bundle.server_id is None
+        and bundle.channel_id is not None
+        and servers is not _AUTHZ_UNRESOLVED
+    ):
+        bundle.is_server_channel = _is_server_channel_scope(servers, bundle.channel_id)
+    return bundle
+
+
 def _live_blocked_by_map(
-    blocked_map: Any, recipient_id: Optional[int], actor_id: Optional[int]
+    blocked_map: Any,
+    recipient_id: Optional[int],
+    actor_id: Optional[int],
+    checker: Any = _CHECKER_UNSET,
 ) -> bool:
     """Two-way block verdict for one recipient, from the fan-out bulk map.
 
     Falls back to the authoritative pairwise check whenever the batch cannot
     prove the pair (no map, or a missing key), preserving the established
     fail-open-on-unavailable-authority policy. ``recipient == actor`` is never
-    a block, exactly as in ``_live_dm_blocked``.
+    a block, exactly as in ``_live_dm_blocked``. When the fan-out supplied a
+    pre-resolved ``checker`` the fallback uses it directly instead of
+    re-resolving the relationships authority per recipient.
     """
     if blocked_map is _BLOCKED_MAP_UNSET:
-        return _live_dm_blocked(recipient_id, actor_id)
+        if checker is _CHECKER_UNSET:
+            return _live_dm_blocked(recipient_id, actor_id)
+        return _checker_blocked(checker, recipient_id, actor_id)
     if not isinstance(recipient_id, int) or isinstance(recipient_id, bool):
         return False
     if not isinstance(actor_id, int) or isinstance(actor_id, bool):
@@ -481,7 +634,9 @@ def _live_blocked_by_map(
     recipient_blocked = blocked_map.get(recipient_id)
     actor_blocked = blocked_map.get(actor_id)
     if recipient_blocked is None or actor_blocked is None:
-        return _live_dm_blocked(recipient_id, actor_id)
+        if checker is _CHECKER_UNSET:
+            return _live_dm_blocked(recipient_id, actor_id)
+        return _checker_blocked(checker, recipient_id, actor_id)
     return actor_id in recipient_blocked or recipient_id in actor_blocked
 
 
@@ -969,6 +1124,28 @@ class GatewayDispatcher:
         ):
             fanout_blocked = _live_fanout_block_map(live_actor_id, connections)
 
+        # Resolve the gate's fan-out-invariant inputs ONCE (authorities,
+        # bound methods, pairwise checker, coerced scope ids, invite channel)
+        # instead of per recipient inside ``_live_dispatch_authorized``. The
+        # viewer-specific verdict calls still run per socket; only the
+        # resolution is hoisted. Skipped when the gate cannot reach those
+        # arms (no scope and no actor-driven block arm).
+        authz_bundle = None
+        if live_scope is not None or (
+            live_actor_id is not None
+            and frame_type != "NOTIFICATION_UPDATE"
+            and not (frame_type == "PRESENCE_UPDATE" and presence_blocked is not None)
+        ):
+            authz_bundle = _resolve_live_authz_bundle(live_scope)
+        fanout_invite_channel: Any = _INVITE_CHANNEL_UNSET
+        if frame_type in _INVITE_PERMISSION_FRAMES and isinstance(event.data, dict):
+            _invite = event.data.get("invite")
+            fanout_invite_channel = (
+                _coerce_envelope_scope_id(_invite.get("channel_id"))
+                if isinstance(_invite, dict)
+                else None
+            )
+
         for connection in connections:
             if not filter_event_by_intents(event, connection.intents):
                 logger.debug(
@@ -985,6 +1162,9 @@ class GatewayDispatcher:
                 channel_exists_verdict=fanout_channel_exists,
                 presence_blocked=presence_blocked,
                 blocked_map=fanout_blocked,
+                authz_bundle=authz_bundle,
+                frame_type=frame_type,
+                invite_channel=fanout_invite_channel,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -1282,6 +1462,12 @@ class GatewayDispatcher:
                 if live_actor_id is not None:
                     break
 
+        # Resolve gate-invariant authorities once for the fan-out (see
+        # ``dispatch_event``); the per-recipient verdict calls still run.
+        authz_bundle = None
+        if live_scope is not None or live_actor_id is not None:
+            authz_bundle = _resolve_live_authz_bundle(live_scope)
+
         tasks = []
         # One structural freeze for the whole fan-out (see dispatch_event).
         data_key = None
@@ -1308,6 +1494,8 @@ class GatewayDispatcher:
                 live_scope,
                 live_actor_id,
                 thread_members=live_thread_members,
+                authz_bundle=authz_bundle,
+                frame_type=None,
             ):
                 logger.debug(
                     f"Dropping live raw opcode {int(opcode)} for connection "
@@ -1615,6 +1803,9 @@ class GatewayDispatcher:
         channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,
         presence_blocked: Any = _PRESENCE_BLOCK_UNSET,
         blocked_map: Any = _BLOCKED_MAP_UNSET,
+        authz_bundle: Any = None,
+        frame_type: Any = _FRAME_TYPE_UNSET,
+        invite_channel: Any = _INVITE_CHANNEL_UNSET,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1648,7 +1839,13 @@ class GatewayDispatcher:
         # block (or an unavailable authority, fail closed) withholds the
         # actor's private presence frame from every open socket.
         _skip_pairwise_block = False
-        _frame_type = _frame_event_type_name(event)
+        # A fan-out supplies the frame type it already derived once; direct
+        # callers derive it from the event exactly as before.
+        _frame_type = (
+            frame_type
+            if frame_type is not _FRAME_TYPE_UNSET
+            else _frame_event_type_name(event)
+        )
         if _frame_type == "PRESENCE_UPDATE":
             verdict = presence_blocked
             if verdict is _PRESENCE_BLOCK_UNSET:
@@ -1683,15 +1880,30 @@ class GatewayDispatcher:
         # covered. An unwired/raising source keeps the surrounding LIVE
         # fallback policy.
         if not _skip_pairwise_block and _live_blocked_by_map(
-            blocked_map, user_id, actor_id
+            blocked_map,
+            user_id,
+            actor_id,
+            checker=authz_bundle.checker
+            if authz_bundle is not None
+            else _CHECKER_UNSET,
         ):
             return False
         if scope is None:
             return True
         if not isinstance(scope, (list, tuple)) or len(scope) != 2:
             return False
-        server_id = _replay_scope_id(scope[0])
-        channel_id = _replay_scope_id(scope[1])
+        # Coerced ids are scope-invariant: a fan-out bundle carries them so
+        # the gate does not re-coerce (try/int) the same pair per recipient.
+        if (
+            authz_bundle is not None
+            and authz_bundle.scope == scope
+            and authz_bundle.server_id is not _AUTHZ_UNRESOLVED
+        ):
+            server_id = authz_bundle.server_id
+            channel_id = authz_bundle.channel_id
+        else:
+            server_id = _replay_scope_id(scope[0])
+            channel_id = _replay_scope_id(scope[1])
 
         def _thread_ok() -> bool:
             """Per-recipient private-thread membership check at the final gate."""
@@ -1725,13 +1937,20 @@ class GatewayDispatcher:
             # rather than silencing every guild frame.
             if not isinstance(user_id, int) or isinstance(user_id, bool):
                 return False
-            try:
-                import src.api as api
+            if authz_bundle is not None:
+                # Resolved once per fan-out; unresolved keeps the same
+                # fail-open LIVE fallback as a raising per-recipient import.
+                if authz_bundle.servers is _AUTHZ_UNRESOLVED:
+                    return True
+                get_server = authz_bundle.get_server
+            else:
+                try:
+                    import src.api as api
 
-                servers = api.get_servers() if api is not None else None
-            except Exception:
-                return True
-            get_server = getattr(servers, "get_server", None) if servers else None
+                    servers = api.get_servers() if api is not None else None
+                except Exception:
+                    return True
+                get_server = getattr(servers, "get_server", None) if servers else None
             if not callable(get_server):
                 return True
             try:
@@ -1747,33 +1966,47 @@ class GatewayDispatcher:
             # member whose invites.create / invites.manage grant was revoked
             # after that snapshot must not receive the code on an open socket.
             if event is not None:
-                etype = getattr(event.event_type, "value", event.event_type)
-                if etype in _INVITE_PERMISSION_FRAMES:
-                    invite_channel = None
-                    if isinstance(event.data, dict):
-                        invite = event.data.get("invite")
-                        if isinstance(invite, dict):
-                            invite_channel = _coerce_envelope_scope_id(
-                                invite.get("channel_id")
-                            )
-                    if not _live_invite_authorized(user_id, server_id, invite_channel):
+                # ``_frame_type`` is this same derivation, hoisted by fan-outs.
+                if _frame_type in _INVITE_PERMISSION_FRAMES:
+                    chan = invite_channel
+                    if chan is _INVITE_CHANNEL_UNSET:
+                        chan = None
+                        if isinstance(event.data, dict):
+                            invite = event.data.get("invite")
+                            if isinstance(invite, dict):
+                                chan = _coerce_envelope_scope_id(
+                                    invite.get("channel_id")
+                                )
+                    if not _live_invite_authorized(user_id, server_id, chan):
                         return False
             return True
         if not isinstance(user_id, int) or isinstance(user_id, bool):
             return True
 
-        try:
-            import src.api as api
+        if authz_bundle is not None:
+            # Both resolutions happen once per fan-out; either raising keeps
+            # the same fail-open fallback as the combined try below.
+            if (
+                authz_bundle.servers is _AUTHZ_UNRESOLVED
+                or authz_bundle.messaging is _AUTHZ_UNRESOLVED
+            ):
+                return True
+            servers = authz_bundle.servers
+            get_channel = authz_bundle.get_channel
+            is_participant = authz_bundle.is_participant
+        else:
+            try:
+                import src.api as api
 
-            servers = api.get_servers()
-            messaging = api.get_messaging()
-        except Exception:
-            return True
+                servers = api.get_servers()
+                messaging = api.get_messaging()
+            except Exception:
+                return True
 
-        get_channel = getattr(servers, "get_channel", None) if servers else None
-        is_participant = (
-            getattr(messaging, "is_participant", None) if messaging else None
-        )
+            get_channel = getattr(servers, "get_channel", None) if servers else None
+            is_participant = (
+                getattr(messaging, "is_participant", None) if messaging else None
+            )
         if not callable(get_channel) and not callable(is_participant):
             return True
 
@@ -1785,7 +2018,21 @@ class GatewayDispatcher:
         # Probe membership-agnostically first and use the authoritative
         # channel-view gate for server channels. Fail open only when the gate
         # itself is unavailable, matching the surrounding fallback policy.
-        if server_id is None and _is_server_channel_scope(servers, channel_id) is True:
+        _scope_is_server_channel = None
+        if server_id is None:
+            # Only this arm consults the verdict; probing it unconditionally
+            # would add a (never-cached-on-failure) existence query to every
+            # server-scoped call.
+            _scope_is_server_channel = (
+                authz_bundle.is_server_channel
+                if (
+                    authz_bundle is not None
+                    and authz_bundle.scope == scope
+                    and authz_bundle.is_server_channel is not _BUNDLE_UNSET
+                )
+                else _is_server_channel_scope(servers, channel_id)
+            )
+        if server_id is None and _scope_is_server_channel is True:
             if not callable(get_channel):
                 return True
             try:
@@ -2064,6 +2311,10 @@ class GatewayDispatcher:
         # The replay verdict is derived from the event alone (identical for
         # every member), so resolve it once instead of once per recipient.
         replay_scope = _event_replay_scope(event)
+        # One gate-bundle resolution for the whole broadcast (see
+        # ``dispatch_event``) instead of one authority resolution per socket.
+        broadcast_scope = (server_id, None)
+        authz_bundle = _resolve_live_authz_bundle(broadcast_scope)
         for conn in connections:
             if not conn.is_authenticated:
                 continue
@@ -2081,7 +2332,9 @@ class GatewayDispatcher:
             # withholds the frame; an authority that cannot be consulted
             # keeps the established LIVE fallback policy.
             if not self._live_dispatch_authorized(
-                getattr(conn, "user_id", None), (server_id, None)
+                getattr(conn, "user_id", None),
+                broadcast_scope,
+                authz_bundle=authz_bundle,
             ):
                 logger.debug(
                     f"Dropping live server broadcast for connection "
@@ -2243,6 +2496,10 @@ class GatewayDispatcher:
             **dict(update_data),
         }
         data_key = freeze_payload(ratchet_data)
+        # One gate-bundle resolution for the whole broadcast (see
+        # ``dispatch_event``) instead of one authority resolution per socket.
+        ratchet_scope = (None, conversation_id)
+        authz_bundle = _resolve_live_authz_bundle(ratchet_scope)
 
         for conn in connections:
             if not conn.is_authenticated:
@@ -2259,7 +2516,9 @@ class GatewayDispatcher:
             # authority keeps the established LIVE fallback. A ratchet frame
             # has no actor, so only the membership arms apply.
             if not self._live_dispatch_authorized(
-                getattr(conn, "user_id", None), (None, conversation_id)
+                getattr(conn, "user_id", None),
+                ratchet_scope,
+                authz_bundle=authz_bundle,
             ):
                 logger.debug(
                     f"Dropping live RATCHET_UPDATE for connection "

@@ -117,6 +117,89 @@ async def test_burst_fanout_coalesces_writes_without_losing_frames(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_fanout_resolves_live_gate_authorities_once_not_per_recipient(
+    monkeypatch,
+):
+    """One fan-out resolves gate authorities O(1) times, not once per socket.
+
+    ``_live_dispatch_authorized`` used to re-run ``import src.api`` +
+    ``get_servers()`` / ``get_messaging()`` / ``get_relationships()`` (and the
+    bound-method lookups) for EVERY recipient. The fan-out now resolves that
+    invariant bundle once and hands it to the gate; the viewer-specific
+    verdict calls (``get_channel`` here, the pairwise block query) must still
+    run per recipient so the live re-check is not weakened.
+    """
+    import src.api as api
+
+    counts = {"servers": 0, "messaging": 0, "relationships": 0}
+    checker_calls = []
+    get_channel_calls = []
+
+    class _Servers:
+        def channel_exists(self, channel_id):
+            return True
+
+        def get_channel(self, channel_id, user_id):
+            get_channel_calls.append((channel_id, user_id))
+            return object()
+
+    class _Messaging:
+        def is_participant(self, channel_id, user_id):
+            return True
+
+    class _Relationships:
+        # Deliberately no ``get_all_blocked_ids_bulk``: the fan-out falls back
+        # to the pairwise checker, which the bundle must resolve once.
+        def is_blocked_by_either(self, recipient_id, actor_id):
+            checker_calls.append((recipient_id, actor_id))
+            return False
+
+    def _counted(name, value):
+        def _getter():
+            counts[name] += 1
+            return value
+
+        return _getter
+
+    monkeypatch.setattr(api, "get_servers", _counted("servers", _Servers()))
+    monkeypatch.setattr(api, "get_messaging", _counted("messaging", _Messaging()))
+    monkeypatch.setattr(
+        api, "get_relationships", _counted("relationships", _Relationships())
+    )
+
+    connections = []
+    for i in range(6):
+        conn = Connection(
+            websocket=AsyncMock(), connection_id=f"authz-{i}", intents=ALL_INTENTS
+        )
+        conn.state = ConnectionState.READY
+        conn.user_id = 1000 + i
+        conn.is_selftest = True
+        connections.append(conn)
+
+    dispatcher = GatewayDispatcher(cast(SessionManager, _SessionManager(connections)))
+    event = Event(
+        event_type=EventType.MESSAGE_CREATE,
+        data={"author_id": 555, "channel_id": 99, "content": "hi"},
+        server_id=700,
+        channel_id=99,
+    )
+
+    sent = await dispatcher.dispatch_event(event, [1000, 1001, 1002, 1003, 1004, 1005])
+
+    assert sent == 6
+    # Authority resolution is fan-out-level work: the existence verdict and
+    # the gate bundle each resolve once; the bulk-block probe resolves the
+    # relationships authority once more. None of them scale with recipients.
+    assert counts["servers"] <= 2
+    assert counts["messaging"] <= 1
+    assert counts["relationships"] <= 2
+    # The per-viewer verdicts still run for every socket (authz intact).
+    assert get_channel_calls == [(99, uid) for uid in range(1000, 1006)]
+    assert checker_calls == [(uid, 555) for uid in range(1000, 1006)]
+
+
+@pytest.mark.asyncio
 async def test_slow_consumer_queue_is_bounded_and_counts_shedding():
     conn = _connection("slow", queue_size=8, max_batch=4)
     await _pause_auto_flush(conn)
