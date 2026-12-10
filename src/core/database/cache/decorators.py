@@ -556,11 +556,32 @@ def cached(
             whose invalidation raced or failed would serve stale data fleet-wide
             forever. The shared TTL is absolute -- installed only by a real
             (re)compute write.
+
+            Every L1 copy this helper installs also records shared-backed
+            provenance in ``operations`` (the registry ``cache_get`` /
+            ``cache_get_many`` consult), exactly as ``cache_set`` /
+            ``cache_set_many`` do for their writes and hits: a real compute
+            write that landed shared marks the key, a shared-hit warm
+            (``write_shared=False``) marks it too (the value definitively
+            came from the shared tier), and a compute write that never
+            reached the shared tier (no client, unavailable, or broker
+            error) clears any earlier mark because the L1 copy is
+            local-only. Without this, a sibling worker invalidating the
+            shared key could not evict this worker's decorator-mirrored L1
+            copy through the ``cache_get`` fall-through.
             """
+            # Lazy import: operations imports this module at its top level,
+            # so the provenance registry cannot be imported here at module
+            # load. Resolved before any lock is taken (and re-resolved per
+            # call, so test doubles patching operations see the current
+            # functions).
+            from .operations import _clear_shared_backed, _mark_shared_backed
+
             with _flight_lock:
                 if gen != _invalidation_generation:
                     return False
 
+            stored_shared = False
             cache_ttl = ttl if ttl is not None else default_cache_ttl()
             if write_shared:
                 # Resolve the backend here rather than capturing wrapper
@@ -576,6 +597,7 @@ def cached(
                             cast(JsonSerializable, serializable),
                             ttl=cache_ttl,
                         )
+                        stored_shared = True
                     except ValkeyOperationError as e:
                         _cache_stats["errors"] += 1
                         logger.warning(f"Failed to cache result for {cache_key}: {e}")
@@ -594,6 +616,14 @@ def cached(
                 if gen != _invalidation_generation:
                     return False
                 mem_cache_set(cache_key, serializable, local_expiry)
+                # Provenance for the L1 copy just installed (see docstring):
+                # shared-backed when the value landed shared or was read
+                # from shared; local-only (clear any earlier mark) when a
+                # compute write never reached the shared tier.
+                if stored_shared or not write_shared:
+                    _mark_shared_backed(cache_key)
+                else:
+                    _clear_shared_backed(cache_key)
                 if stale_while_revalidate:
                     # Refresh recency, then enforce the secondary registry cap
                     # on the write path (same discipline as the L1 tier and the
