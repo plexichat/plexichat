@@ -19,6 +19,7 @@ class SignalingManagerBase:
     _mediasoup_origin: str
     _sfu_config: Dict[str, Any]
     _sfu: Optional[SFUAdapter]
+    _closed: bool
     _ice_builder: Any
     _ice_manager: Any
     _sdp_manipulator: Any
@@ -116,6 +117,7 @@ class SignalingManagerBase:
             }
 
         self._sfu = None
+        self._closed = False
         self._ice_builder = ICEServerBuilder(
             stun_urls=stun_urls,
             turn_urls=turn_urls,
@@ -178,6 +180,13 @@ class SignalingManagerBase:
 
     def _get_sfu(self) -> SFUAdapter:
         """Get or create SFU adapter."""
+        if getattr(self, "_closed", False):
+            # close() dropped the adapter (``_sfu is None`` below); without
+            # this latch the lazy-create branch would resurrect a fresh
+            # SFU client -- HTTP/websocket sessions included -- on a
+            # manager operators believe is shut down. Re-opening goes
+            # through ``signaling.setup()``, which builds a new manager.
+            raise RuntimeError("Signaling manager is closed")
         if self._sfu is None:
             sfu_kwargs = dict(self._sfu_config)
             if self._acoustic_defense_config:
@@ -212,6 +221,9 @@ class SignalingManagerBase:
         active connection references so garbage collection can reclaim them
         without triggering ResourceWarning.
         """
+        # Latch closed first so a concurrent ``_get_sfu()`` cannot create
+        # a new adapter while the old one is being torn down.
+        self._closed = True
         if self._sfu is not None:
             try:
                 await self._sfu.close()
