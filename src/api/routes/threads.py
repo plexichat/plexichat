@@ -652,6 +652,12 @@ async def add_thread_member(
     user_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's thread membership / threads.manage authority to add
+    # members. Mirror the join/leave and send guards in this module
+    # before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
@@ -695,6 +701,12 @@ async def remove_thread_member(
     user_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id), so without this gate the caller would wield the
+    # owner's thread membership / threads.manage authority to remove
+    # members. Mirror the join/leave and send guards in this module
+    # before any backend lookup.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
