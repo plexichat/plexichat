@@ -209,8 +209,10 @@ class MessagesCRUDBase:
             callable(get_channel) and callable(timed_out) and callable(has_permission)
         ):
             raise _deny()
+        backing_channel = None
         try:
-            if get_channel(int(channel_id), user_id) is None:
+            backing_channel = get_channel(int(channel_id), user_id)
+            if backing_channel is None:
                 raise _deny()
             if timed_out(user_id, int(server_id)):
                 raise _deny()
@@ -230,9 +232,19 @@ class MessagesCRUDBase:
         # so its only slowmode check would have been there. Apply the same
         # gate to the real backing channel instead. Fail closed: view/send
         # grants alone must not let a member ignore a slow channel simply by
-        # addressing it through its linked conversation id.
+        # addressing it through its linked conversation id. Hand the gate the
+        # backing channel resolved by the live view check above: without it
+        # the slowmode checker re-probes get_channel (membership + view) for
+        # the same channel on every alias send. The checker still validates
+        # the object's id and re-resolves authoritatively on any mismatch,
+        # and _enforce_channel_slowmode retries without the keyword for
+        # managers whose checker predates it.
         self._enforce_channel_slowmode(
-            int(channel_id), user_id, servers_mod, fail_closed=True
+            int(channel_id),
+            user_id,
+            servers_mod,
+            fail_closed=True,
+            channel=backing_channel,
         )
 
     async def _send_message_with_fallback(

@@ -4,8 +4,14 @@ A conversation-id alias send resolved ``get_channel_by_conversation`` twice in
 one request: once in the alias automod gate and again in the fail-closed
 ``messages.send`` gate. The per-request channel context now carries that
 static mapping through. The live view/timeout/permission checks still run on
-every send, so the deny path stays fail closed. These tests pin call counts
-and values, not timings.
+every send, so the deny path stays fail closed.
+
+The same send also re-probed ``get_channel`` inside its slowmode gate: the
+alias gate had just resolved the backing channel for its live view check but
+discarded it, so ``check_channel_slowmode`` re-ran that membership/view probe.
+The resolved channel is now handed to the slowmode gate (which still
+authoritatively re-resolves any absent/mismatched object, as the real manager
+does). These tests pin call counts and values, not timings.
 """
 
 import pytest
@@ -37,6 +43,8 @@ class _Servers:
         self.permission_calls = 0
         self.timeout_calls = 0
         self.slowmode_calls = 0
+        self.slowmode_channel_ids = []
+        self.slowmode_retry = 0
         self._setup_complete = True
         self.channel = _Channel(10, 5, 777)
 
@@ -63,7 +71,13 @@ class _Servers:
 
     def check_channel_slowmode(self, user_id, channel_id, channel=None):
         self.slowmode_calls += 1
-        return 0
+        self.slowmode_channel_ids.append(getattr(channel, "id", None))
+        # Mirror the real manager: an absent/mismatched channel object
+        # triggers an authoritative get_channel re-probe (membership +
+        # view check); a trusted same-id object skips it.
+        if getattr(channel, "id", None) is None or int(channel.id) != int(channel_id):
+            self.get_channel(channel_id, user_id)
+        return self.slowmode_retry
 
 
 class _DmServers(_Servers):
@@ -135,6 +149,9 @@ async def test_alias_send_reuses_reverse_lookup_and_keeps_live_authz():
     assert servers.permission_calls == 1
     assert servers.timeout_calls == 1
     assert servers.slowmode_calls == 1
+    # The channel the alias gate just live-resolved is handed to slowmode,
+    # so slowmode does not re-probe get_channel a second time for id 10.
+    assert servers.slowmode_channel_ids == [10]
     assert messaging.send_calls[0]["conversation_id"] == alias
 
 
@@ -158,6 +175,29 @@ async def test_cached_alias_mapping_does_not_weaken_denial():
     assert exc.value.status_code == 403
     assert servers.by_conv_calls == [alias]
     assert servers.permission_calls == 1
+    assert messaging.send_calls == []
+
+
+@pytest.mark.asyncio
+async def test_alias_slowmode_still_enforced_with_reused_channel():
+    # Reusing the resolved channel for slowmode must not weaken it: a
+    # nonzero retry still denies the alias send before publishing.
+    router = MessagesCRUDRouter()
+    servers = _Servers()
+    servers.slowmode_retry = 5
+    messaging = _Messaging()
+    ctx = {}
+
+    router._enforce_alias_automod(
+        777, "hello", 2, servers, messaging, _Automod(), _channel_ctx=ctx
+    )
+    with pytest.raises(HTTPException) as exc:
+        await router._send_message_with_fallback(
+            777, 2, "hello", None, None, None, servers, messaging, ctx
+        )
+
+    assert exc.value.status_code == 429
+    assert servers.slowmode_channel_ids == [10]
     assert messaging.send_calls == []
 
 
