@@ -50,13 +50,21 @@ class FilterProcessor:
         for query_filter in parsed_query.filters:
             filtered = self._apply_single_filter(filtered, query_filter, user_id)
 
-        # Case-folding the phrase is invariant across every result in the
-        # comprehension below. Fold each phrase once up front instead of once
-        # per (phrase, result) pair; the predicate and results are otherwise
-        # untouched.
-        phrase_lowers = [phrase.lower() for phrase in parsed_query.exact_phrases]
-        for phrase_lower in phrase_lowers:
-            filtered = [r for r in filtered if phrase_lower in r.content.lower()]
+        # Case-folding a phrase is invariant across every result, and
+        # case-folding a result's content is invariant across phrases.
+        # Fold each phrase once up front and each content once per result
+        # in a single pass, instead of re-lowering surviving contents once
+        # per phrase (the previous per-phrase comprehensions). ``all()``
+        # short-circuits on the first missing phrase, so the kept set and
+        # its order are identical to the sequential filtering.
+        if parsed_query.exact_phrases:
+            phrase_lowers = [phrase.lower() for phrase in parsed_query.exact_phrases]
+            kept = []
+            for result in filtered:
+                content_lower = result.content.lower()
+                if all(phrase_lower in content_lower for phrase_lower in phrase_lowers):
+                    kept.append(result)
+            filtered = kept
 
         return filtered
 
