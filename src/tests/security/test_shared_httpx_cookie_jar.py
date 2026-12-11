@@ -95,3 +95,152 @@ def test_plexijoin_owned_client_uses_discarding_jar():
             pj_manager._reset_plexijoin_http_client()
 
     assert asyncio.run(scenario()) is True
+
+
+# --- Remaining shared clients audited after the transports above -----------
+#
+# Two clients the earlier audit left on httpx's default jar DO cross hosts
+# under one parent domain, with a per-request bearer credential on the
+# second request:
+#
+# * APNs: ONE process-wide pooled client serves both
+#   api.push.apple.com and api.development.push.apple.com, each POST
+#   carrying its own ``authorization: bearer <jwt>``. A
+#   ``Domain=.push.apple.com`` cookie planted by one environment replays
+#   to the other.
+# * OAuth callback: ONE per-callback client posts client_secret to the
+#   token host, then GETs the userinfo host with ``Authorization: Bearer
+#   <access_token>``. For GitHub (github.com -> api.github.com) and Google
+#   (oauth2.googleapis.com -> www.googleapis.com) a parent-domain cookie
+#   from the token response replays to the userinfo request.
+#
+# The SFU adapters (per-instance single configured api_url, no cross-host
+# reuse) and the Azure transcription fetch (fresh client per single
+# request, discarded immediately) cannot cross hosts and keep the default.
+
+
+def _cross_host_pair(first_url, second_url, cookie_header):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("cookie"))
+        if len(seen) == 1:
+            return httpx.Response(
+                200, headers={"Set-Cookie": cookie_header}, text="ok"
+            )
+        return httpx.Response(200, text="ok")
+
+    client = _planted_client(handler)
+    try:
+        client.post(first_url, data={"k": "v"})
+        client.get(
+            second_url,
+            headers={"Authorization": "Bearer access-token"},
+        )
+    finally:
+        client.close()
+    return seen
+
+
+def test_oauth_token_to_userinfo_shape_does_not_replay_parent_domain_cookie():
+    seen = _cross_host_pair(
+        "https://github.com/login/oauth/access_token",
+        "https://api.github.com/user",
+        "session=planted; Domain=.github.com; Path=/",
+    )
+    assert seen == [None, None]
+
+
+def test_apns_prod_to_sandbox_shape_does_not_replay_parent_domain_cookie():
+    seen = _cross_host_pair(
+        "https://api.push.apple.com/3/device/AAA",
+        "https://api.development.push.apple.com/3/device/BBB",
+        "session=planted; Domain=.push.apple.com; Path=/",
+    )
+    assert seen == [None, None]
+
+
+def test_apns_owned_client_uses_discarding_jar():
+    from src.core.push.manager import apns as apns_mod
+
+    apns_mod._reset_apns_http_client()
+    try:
+        client = apns_mod._get_apns_client()
+        assert isinstance(client.cookies.jar, DiscardingCookieJar)
+    finally:
+        apns_mod._reset_apns_http_client()
+
+
+def test_oauth_callback_client_uses_discarding_jar():
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from src.api.routes.auth import oauth as oauth_mod
+    from src.api.schemas.auth import OAuthCallbackRequest
+    from src.core.auth.models import AuthResult, AuthStatus
+
+    captured = {}
+
+    def spy_client(*args, **kwargs):
+        captured.update(kwargs)
+        client = MagicMock()
+        token_response = MagicMock()
+        token_response.raise_for_status = lambda: None
+        token_response.json = lambda: {"access_token": "access-token"}
+        user_response = MagicMock()
+        user_response.raise_for_status = lambda: None
+        user_response.json = lambda: {
+            "sub": "ext-1",
+            "email": "v@example.com",
+            "email_verified": True,
+            "name": "victim",
+        }
+        client.post = AsyncMock(return_value=token_response)
+        client.get = AsyncMock(return_value=user_response)
+        ctx = MagicMock()
+        ctx.__aenter__ = AsyncMock(return_value=client)
+        ctx.__aexit__ = AsyncMock(return_value=None)
+        return ctx
+
+    auth = MagicMock()
+    auth.oauth_login.return_value = AuthResult(
+        status=AuthStatus.FAILED, message="nope"
+    )
+    state = SimpleNamespace(
+        nonce=None, nonce_value=None, cookie_issued=False, pkce_challenge=None
+    )
+    request = SimpleNamespace(
+        cookies={}, client=("1.2.3.4", 1), headers={"User-Agent": "test-agent"}
+    )
+    body = OAuthCallbackRequest(
+        code="code", state="state", redirect_uri="http://x/cb"
+    )
+
+    def _config_get(key, default=None):
+        if key == "oauth":
+            return {
+                "google": {
+                    "client_id": "client-id",
+                    "client_secret": "client-secret",
+                }
+            }
+        return default
+
+    with (
+        patch.object(oauth_mod, "_redirect_uri_is_allowed", return_value=True),
+        patch.object(
+            oauth_mod, "verify_oauth_state", return_value=(True, state, None)
+        ),
+        patch.object(oauth_mod.httpx, "AsyncClient", side_effect=spy_client),
+        patch.object(oauth_mod.api, "get_auth", return_value=auth),
+        patch.object(oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"),
+        patch.object(oauth_mod.config_util, "get", side_effect=_config_get),
+    ):
+        with pytest.raises(HTTPException):
+            asyncio.run(
+                oauth_mod.oauth_callback(request, MagicMock(), "google", body)
+            )
+
+    assert isinstance(captured.get("cookies"), DiscardingCookieJar)

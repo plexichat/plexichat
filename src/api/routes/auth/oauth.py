@@ -37,6 +37,7 @@ from src.core.auth.oauth import (
     verify_pkce,
 )
 from src.core.database.cache.request_local import coalesced_cache_get
+from src.utils.security import DiscardingCookieJar
 
 try:
     import jwt as _jwt  # PyJWT -- pinned ID-token signature verification
@@ -1270,7 +1271,15 @@ async def oauth_callback(
     provider_info = OAUTH_PROVIDERS[provider]
     token_url = require_https_url(provider_info["token_url"], "OAuth token URL")
 
-    async with httpx.AsyncClient() as client:
+    # Discarding cookie jar: this one client posts to the provider's token
+    # host, then GETs the userinfo host carrying the Bearer access token.
+    # Those are different hosts under one parent domain for some providers
+    # (github.com -> api.github.com, oauth2.googleapis.com ->
+    # www.googleapis.com), so a Domain-scoped Set-Cookie planted by the
+    # token response would otherwise replay to the userinfo request below
+    # every header gate. The token exchange is a one-shot machine POST,
+    # never a browser session.
+    async with httpx.AsyncClient(cookies=DiscardingCookieJar()) as client:
         token_data = {
             "client_id": client_id,
             "client_secret": client_secret,

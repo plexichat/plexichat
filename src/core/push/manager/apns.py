@@ -1,6 +1,7 @@
 """Apple Push Notification service transport (HTTP/2, token-based auth)."""
 
 from src.core.security.hardening import require_https_url
+from src.utils.security import DiscardingCookieJar
 
 import json
 import re
@@ -47,7 +48,16 @@ def _get_apns_client():
             if client is None:
                 import httpx
 
-                client = httpx.Client(http2=True, timeout=10.0)
+                # Pooled across the prod and sandbox APNs hosts, each send
+                # carrying its own per-request bearer JWT: never store or
+                # replay a Set-Cookie (e.g. Domain=.push.apple.com) from one
+                # environment's endpoint to the other. APNs is a one-shot
+                # machine POST, never a cookie session.
+                client = httpx.Client(
+                    http2=True,
+                    timeout=10.0,
+                    cookies=DiscardingCookieJar(),
+                )
                 _APNS_HTTP_CLIENT = client
                 _APNS_TRANSPORT_STATS["client_constructions"] += 1
     return client
