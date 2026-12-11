@@ -441,11 +441,33 @@ class OTPSetupMixin:
         # above (the user-facing regenerate_backup_codes got the same CAS in
         # SEC-173): a concurrent password rotation or OTP disable must make
         # this a no-op instead of minting fresh second factors under the new
-        # credential from an old authorization.
+        # credential from an old authorization. Re-assert BOTH secret
+        # columns too, mirroring begin_otp_setup / the login-path install:
+        # a sibling that disables and re-confirms a NEW TOTP secret (enabled
+        # is 1 again, password unchanged) between the verify read and this
+        # write must not have its recovery codes replaced -- and disclosed
+        # to this stale caller -- under the new second factor. The password
+        # predicate stays last so existing fake-DB doubles keyed on the
+        # final parameter keep working.
+        if isinstance(row, dict):
+            snapshot_secret = row.get("totp_secret") or ""
+            snapshot_encrypted_secret = row.get("totp_secret_encrypted") or ""
+        else:
+            snapshot_secret = (row[8] or "") if len(row) > 8 else ""
+            snapshot_encrypted_secret = (row[9] or "") if len(row) > 9 else ""
         cursor = self._db.execute(
             "UPDATE admin_users SET backup_codes = NULL, backup_codes_hash = ? "
-            "WHERE id = ? AND totp_enabled = 1 AND COALESCE(password_hash, '') = ?",
-            (json.dumps(hashed_codes), admin_id, password_hash or ""),
+            "WHERE id = ? AND totp_enabled = 1 "
+            "AND COALESCE(totp_secret_encrypted, '') = ? "
+            "AND COALESCE(totp_secret, '') = ? "
+            "AND COALESCE(password_hash, '') = ?",
+            (
+                json.dumps(hashed_codes),
+                admin_id,
+                snapshot_encrypted_secret,
+                snapshot_secret,
+                password_hash or "",
+            ),
         )
         if not _conditional_update_consumed(cursor):
             return False, [], "OTP state changed concurrently; retry"
