@@ -36,8 +36,7 @@ def test_verify_rejects_wrong_key_and_signature():
 def test_verify_payload_signature_non_ascii_fails_closed():
     """Non-ASCII presented credential material returns False, never raises.
 
-    ``hmac.compare_digest`` raises TypeError on non-ASCII str operands and
-    the signed envelope encodes timestamp/nonce as ASCII, so a
+    ``hmac.compare_digest`` raises TypeError on non-ASCII str operands, so a
     peer-controlled non-ASCII signature/timestamp/nonce must fail closed
     instead of escaping as a crash (same class as the TURN credential fix).
     """
@@ -54,6 +53,46 @@ def test_verify_payload_signature_non_ascii_fails_closed():
     # Non-string inputs likewise fail closed rather than raising.
     assert verify_payload_signature("correct-key", body, 123) is False
     assert verify_payload_signature(123, body, sig) is False
+
+
+def test_sign_payload_non_ascii_envelope_does_not_crash():
+    """Signer must not raise UnicodeEncodeError on non-ASCII envelope fields.
+
+    ``_signature_material`` encoded timestamp/nonce as ASCII, so signing a
+    non-ASCII envelope escaped as ``UnicodeEncodeError`` (and non-string
+    input as ``AttributeError``), unlike the UTF-8 already used for the
+    shared key and the PlexiJoin manager signer. UTF-8 keeps ASCII
+    envelopes byte-identical; the verifier above still rejects non-ASCII
+    envelopes outright, so this does not widen acceptance.
+    """
+    body = b"payload"
+    ascii_sig = _sign_payload("correct-key", body, "1700000000", "nonce-1")
+    assert _sign_payload("correct-key", body, "é" * 10, "nonce-1") != ascii_sig
+    assert _sign_payload("correct-key", body, "1700000000", "éé") != ascii_sig
+    # Deterministic: same non-ASCII envelope, same signature.
+    assert _sign_payload(
+        "correct-key", body, "é" * 10, "nonce-1"
+    ) == _sign_payload("correct-key", body, "é" * 10, "nonce-1")
+    # Verifier still fails closed, so a non-ASCII-signed envelope is not
+    # accepted even though the signer can now produce it deterministically.
+    non_ascii_sig = _sign_payload("correct-key", body, "é" * 10, "nonce-1")
+    assert (
+        verify_payload_signature("correct-key", body, non_ascii_sig, "é" * 10, "nonce-1")
+        is False
+    )
+    # Non-string inputs are a TypeError, not a bare AttributeError.
+    for bad_args in (
+        (None, body, "1700000000", "nonce-1"),
+        (123, body, "1700000000", "nonce-1"),
+        ("correct-key", body, 123, "nonce-1"),
+        ("correct-key", body, "1700000000", 123),
+    ):
+        try:
+            _sign_payload(*bad_args)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"expected TypeError for {bad_args!r}")
 
 
 class _FakePlexiJoin:
