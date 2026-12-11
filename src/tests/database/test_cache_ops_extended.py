@@ -271,6 +271,115 @@ def test_clear_shared_backed_pattern_matches_fnmatch(pattern):
         operations._shared_backed_keys.update(saved)
 
 
+@pytest.fixture
+def _shared_backed_saved():
+    saved_keys = dict(operations._shared_backed_keys)
+    saved_index = {
+        name: set(bucket)
+        for name, bucket in operations._shared_backed_prefix_index.items()
+    }
+    saved_total = operations._shared_backed_index_total
+    try:
+        yield
+    finally:
+        operations._shared_backed_keys.clear()
+        operations._shared_backed_keys.update(saved_keys)
+        operations._shared_backed_prefix_index.clear()
+        operations._shared_backed_prefix_index.update(saved_index)
+        operations._shared_backed_index_total = saved_total
+
+
+def _assert_shared_backed_index_consistent():
+    assert operations._shared_backed_index_total == len(
+        operations._shared_backed_keys
+    )
+    for key in operations._shared_backed_keys:
+        bucket = operations._shared_backed_prefix_index[
+            key.partition(":")[0]
+        ]
+        assert key in bucket
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "presence:*",
+        "presence:user:1*",
+        "presence:user:1?",
+        "presence:user:[0-9]",
+        "presence:user:12",
+        "pres*",
+        "*:42",
+        "user_api:*:TokenInfo:42",
+        "missing:*",
+        "*",
+    ],
+)
+def test_clear_shared_backed_pattern_bucket_index(_shared_backed_saved, pattern):
+    """Namespaced clears match only their bucket, with fnmatch survivors.
+
+    Keys are registered through ``_mark_shared_backed`` (the production
+    path that maintains ``_shared_backed_prefix_index``); a pattern with a
+    literal first segment must drop exactly the ``fnmatch`` matches and
+    leave the index consistent with the surviving registry.
+    """
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_index_total = 0
+    keys = [
+        "presence:user:1",
+        "presence:user:12",
+        "presence:user:42",
+        "presence:other:42",
+        "session:1",
+        "msg:obj:42",
+        "user_api:current_user:TokenInfo:42",
+        "user_api:bot:7:42",
+    ]
+    for key in keys:
+        operations._mark_shared_backed(key)
+    operations._clear_shared_backed_pattern(pattern)
+    expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+    assert list(operations._shared_backed_keys) == expected
+    _assert_shared_backed_index_consistent()
+
+
+def test_clear_shared_backed_pattern_rebuilds_after_direct_mutation(
+    _shared_backed_saved,
+):
+    """Direct dict edits (white-box tests) must not strand the index.
+
+    A fixture-style ``clear()`` plus direct insertion leaves the indexed
+    count disagreeing with the registry size, so the next pattern clear
+    rebuilds the bucket index before matching.
+    """
+    operations._shared_backed_keys.clear()
+    for key in ("presence:user:1", "session:1"):
+        operations._shared_backed_keys[key] = None
+    operations._clear_shared_backed_pattern("presence:*")
+    assert list(operations._shared_backed_keys) == ["session:1"]
+    _assert_shared_backed_index_consistent()
+
+
+def test_shared_backed_index_fifo_eviction_and_single_clear(
+    _shared_backed_saved, monkeypatch
+):
+    """FIFO eviction and single-key clears keep buckets in sync."""
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_index_total = 0
+    monkeypatch.setattr(operations, "_SHARED_BACKED_MAX_KEYS", 3)
+    for key in ("a:1", "b:1", "a:2", "b:2"):
+        operations._mark_shared_backed(key)
+    # Oldest mark (a:1) was evicted from both structures.
+    assert operations._is_shared_backed("a:1") is False
+    assert list(operations._shared_backed_keys) == ["b:1", "a:2", "b:2"]
+    _assert_shared_backed_index_consistent()
+    operations._clear_shared_backed("a:2")
+    assert operations._is_shared_backed("a:2") is False
+    _assert_shared_backed_index_consistent()
+
+
 # ---------------------------------------------------------------------------
 # cache_set / cache_get with valkey unavailable -> mem tier
 # ---------------------------------------------------------------------------

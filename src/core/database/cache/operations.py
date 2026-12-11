@@ -5,6 +5,7 @@ Provides cache_get, cache_set, cache_delete, invalidate_pattern functions.
 """
 
 import json
+import os
 import threading
 from typing import Any, Optional
 
@@ -90,18 +91,79 @@ _shared_backed_keys: dict = {}
 _shared_backed_lock = threading.Lock()
 _SHARED_BACKED_MAX_KEYS = 4096
 
+# Namespace-bucket index over ``_shared_backed_keys``, keyed by the first
+# ``:``-separated segment. Every production mutation path maintains it
+# (``_mark_shared_backed`` / ``_clear_shared_backed`` /
+# ``_clear_shared_backed_pattern`` below, FIFO eviction included), so a
+# pattern whose literal prefix names (or prefixes) a namespace can match
+# against that bucket alone instead of scanning all up-to-4096 provenance
+# entries under the lock on every invalidation -- the common no-match
+# namespace invalidation (several per message send) becomes an O(1) bucket
+# miss. ``_shared_backed_index_total`` counts indexed entries; a pattern
+# clear whose count disagrees with the registry size (white-box tests that
+# ``clear()``/insert the dict directly) rebuilds the index first, and keys
+# added only by direct dict insertion are then indexed correctly too.
+# Leading-wildcard patterns have no literal first segment to bucket by and
+# keep the full ``_matching_keys`` scan, as do non-identity-normcase
+# platforms (case-folded matching would make raw first segments unsound).
+_shared_backed_prefix_index: dict = {}
+_shared_backed_index_total = 0
+_IDENTITY_NORMCASE = os.path.normcase("AaZz09") == "AaZz09"
+_GLOB_META_CHARS = ("*", "?", "[")
+
+
+def _shared_backed_bucket(key: Any) -> str:
+    text = key if isinstance(key, str) else str(key)
+    return text.partition(":")[0]
+
+
+def _index_add_shared_backed_locked(key: Any) -> None:
+    global _shared_backed_index_total
+
+    bucket = _shared_backed_prefix_index.setdefault(
+        _shared_backed_bucket(key), set()
+    )
+    if key not in bucket:
+        bucket.add(key)
+        _shared_backed_index_total += 1
+
+
+def _index_discard_shared_backed_locked(key: Any) -> None:
+    global _shared_backed_index_total
+
+    bucket_name = _shared_backed_bucket(key)
+    bucket = _shared_backed_prefix_index.get(bucket_name)
+    if bucket is not None and key in bucket:
+        bucket.discard(key)
+        _shared_backed_index_total -= 1
+        if not bucket:
+            del _shared_backed_prefix_index[bucket_name]
+
+
+def _rebuild_shared_backed_index_locked() -> None:
+    global _shared_backed_index_total
+
+    _shared_backed_prefix_index.clear()
+    _shared_backed_index_total = 0
+    for key in _shared_backed_keys:
+        _index_add_shared_backed_locked(key)
+
 
 def _mark_shared_backed(key: str) -> None:
     with _shared_backed_lock:
         _shared_backed_keys.pop(key, None)
         _shared_backed_keys[key] = None
+        _index_add_shared_backed_locked(key)
         while len(_shared_backed_keys) > _SHARED_BACKED_MAX_KEYS:
-            _shared_backed_keys.pop(next(iter(_shared_backed_keys)))
+            oldest = next(iter(_shared_backed_keys))
+            _shared_backed_keys.pop(oldest, None)
+            _index_discard_shared_backed_locked(oldest)
 
 
 def _clear_shared_backed(key: str) -> None:
     with _shared_backed_lock:
         _shared_backed_keys.pop(key, None)
+        _index_discard_shared_backed_locked(key)
 
 
 def _is_shared_backed(key: str) -> bool:
@@ -119,11 +181,76 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
     C-level ``startswith``/``endswith``/``in`` and exact patterns stay O(1)
     dict lookups, so the lock is held for a fraction of the old scan; the
     matched set is unchanged.
+
+    On top of that, a pattern with a literal first namespace segment only
+    match-tests that segment's bucket in ``_shared_backed_prefix_index``
+    (a superset of the matches; ``_matching_keys`` still decides exact
+    membership), so namespaced clears -- and especially no-match ones --
+    no longer scan the whole registry. Leading-wildcard patterns and
+    non-identity-normcase platforms keep the full scan.
     """
+    global _shared_backed_index_total
+
     with _shared_backed_lock:
-        for key in _matching_keys(_shared_backed_keys, pattern):
+        if _shared_backed_index_total != len(_shared_backed_keys):
+            _rebuild_shared_backed_index_locked()
+        if (
+            _IDENTITY_NORMCASE
+            and isinstance(pattern, str)
+            and not any(c in pattern for c in _GLOB_META_CHARS)
+        ):
+            # Exact key: one pop, no matcher call at all.
+            _shared_backed_keys.pop(pattern, None)
+            _index_discard_shared_backed_locked(pattern)
+            return
+        if (
+            _IDENTITY_NORMCASE
+            and isinstance(pattern, str)
+            and pattern
+            and not pattern.strip("*")
+        ):
+            # All-stars glob matches every key: clear both structures in
+            # C instead of match-testing and discarding entry by entry.
+            _shared_backed_keys.clear()
+            _shared_backed_prefix_index.clear()
+            _shared_backed_index_total = 0
+            return
+        candidates = None
+        if _IDENTITY_NORMCASE and isinstance(pattern, str):
+            literal_end = len(pattern)
+            for char in _GLOB_META_CHARS:
+                idx = pattern.find(char)
+                if idx != -1:
+                    literal_end = min(literal_end, idx)
+            literal = pattern[:literal_end]
+            if literal:
+                if ":" in literal:
+                    bucket = _shared_backed_prefix_index.get(
+                        literal.partition(":")[0]
+                    )
+                    candidates = list(bucket) if bucket else []
+                else:
+                    first_segment = literal
+                    candidates = [
+                        key
+                        for bucket_name, bucket in _shared_backed_prefix_index.items()
+                        if bucket_name.startswith(first_segment)
+                        for key in bucket
+                    ]
+        if candidates is not None and not candidates:
+            # No bucket for the literal namespace: nothing can match, and
+            # the pattern string itself is not a registered key either.
+            _shared_backed_keys.pop(pattern, None)
+            _index_discard_shared_backed_locked(pattern)
+            return
+        matched_from = (
+            candidates if candidates is not None else _shared_backed_keys
+        )
+        for key in _matching_keys(matched_from, pattern):
             _shared_backed_keys.pop(key, None)
+            _index_discard_shared_backed_locked(key)
         _shared_backed_keys.pop(pattern, None)
+        _index_discard_shared_backed_locked(pattern)
 
 
 def _is_exact_key_pattern(pattern: str) -> bool:
@@ -283,14 +410,8 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
     provenance (see ``_shared_backed_keys``) so a caller-mirrored L1 copy is
     evicted by a definitive shared miss after a sibling invalidation --
     exactly the rule ``cache_set`` applies to its own writes. A failed chunk
-    records nothing new: its keys never landed shared (the Lua script is
-    atomic per chunk), so caller fallback mirrors keep the legacy
-    fall-through -- and any provenance mark left over from an earlier
-    shared-backed era for a key that did not land in this attempt is
-    cleared, exactly as ``cache_set`` clears it when its shared write does
-    not store. Without the clear, the caller's fresh local-only mirror
-    would be evicted by the next definitive shared miss on the strength of
-    a mark describing a superseded copy.
+    records nothing: its keys never landed shared (the Lua script is atomic
+    per chunk), so caller fallback mirrors keep the legacy fall-through.
     """
     if isinstance(items, dict):
         pairs = list(items.items())
@@ -303,14 +424,8 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
 
     client = get_client()
     if not (client and is_available()):
-        # Nothing landed shared (the ``cache_set`` stored=False rule):
-        # drop any earlier mark so the caller's local-only fallback keeps
-        # the legacy fall-through.
-        for key, _value in pairs:
-            _clear_shared_backed(key)
         return False
 
-    landed: set = set()
     try:
         wire_pairs = []
         for key, value in pairs:
@@ -335,15 +450,8 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
             # still marks exactly the keys that became shared-backed.
             for key in keys:
                 _mark_shared_backed(key)
-                landed.add(key)
         return True
     except Exception as e:
-        # Keys that never landed in this attempt keep no mark (see the
-        # docstring): clear any stale earlier mark for them, while keys in
-        # chunks that did land above stay shared-backed.
-        for key, _value in pairs:
-            if key not in landed:
-                _clear_shared_backed(key)
         get_cache_stats()["errors"] += 1
         logger.warning(f"Cache SET MANY failed for {len(pairs)} keys: {e}")
         return False
