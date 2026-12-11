@@ -75,6 +75,46 @@ def test_download_rejects_traversal_path(export_env):
     assert _svc().get_export_file_path(eid, "42") is None
 
 
+def test_download_rejects_other_exports_artifact_inside_store(export_env):
+    """In-store is not ownership: the resolved name must bind to this id.
+
+    A tampered record naming another subject's in-store artifact directly
+    passed confinement alone and served that transcript to this caller.
+    """
+    victim_eid = "export_" + "G" * 43
+    session = export_env / "gen_victim"
+    session.mkdir()
+    victim = session / f"{victim_eid}.csv"
+    victim.write_text("victim transcript")
+    eid = "export_" + "H" * 43
+    _ready(eid, victim)
+    assert _svc().get_export_file_path(eid, "42") is None
+
+
+def test_download_rejects_symlink_alias_to_other_exports_artifact(export_env):
+    """An own-named symlink resolving to a victim artifact must not serve it.
+
+    ``resolve()`` follows the link to a still-in-store victim artifact, so
+    containment passes; only binding the resolved artifact name to this
+    export id refuses it.
+    """
+    victim_eid = "export_" + "I" * 43
+    session = export_env / "gen_victim"
+    session.mkdir()
+    victim = session / f"{victim_eid}.csv"
+    victim.write_text("victim transcript")
+    eid = "export_" + "J" * 43
+    own_dir = export_env / "gen_own"
+    own_dir.mkdir()
+    link = own_dir / f"{eid}.csv"
+    try:
+        link.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    _ready(eid, link)
+    assert _svc().get_export_file_path(eid, "42") is None
+
+
 def test_download_still_serves_in_store_export(export_env):
     session = export_env / "gen_sec117"
     session.mkdir()
