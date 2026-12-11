@@ -2,7 +2,8 @@
 Filter processor - Apply parsed filters to search results.
 """
 
-from typing import List, Optional, Callable
+import time
+from typing import Callable, Dict, List, Optional
 from datetime import datetime, timezone
 
 import utils.config as config
@@ -11,19 +12,87 @@ from src.core.security.hardening import HardeningViolation, parse_id
 from ..models import ParsedQuery, QueryFilter, FilterType, MessageSearchResult
 
 
+# A username/channel-name -> id resolution is a database fact, not a pure
+# function of its key: a peer worker can rename the user or channel, delete
+# it, or free the name for a new row (new snowflake id) at any time. This
+# processor is a process-lifetime singleton (held by the search manager), and
+# ``_user_cache``/``_channel_cache`` were size-capped ``CappedDict`` instances with no
+# expiry, so a warm name->id mapping was served until size eviction -- in
+# practice for the life of the process. ``from:<old-name>`` kept resolving to
+# the previous owner's id (returning their messages, and missing the new
+# owner's), and ``in:#general`` kept resolving to a renamed/deleted channel.
+# Bound both caches with the same 30s TTL as the discovery category cache
+# (``CategoryManager``): within one window the warm copy is served, past it
+# the name is re-resolved against the database, so a peer rename, delete or
+# name reuse is observed within one window. Negative results stay uncached
+# (a peer-created user/channel is therefore visible immediately), and a
+# canonical numeric id simply re-parses on expiry with no database hit.
+NAME_CACHE_TTL_SECONDS = 30.0
+
+_NAME_CACHE_MISS = object()
+
+
 class FilterProcessor:
     """Process and apply search filters to results."""
 
-    def __init__(self, db=None, auth_module=None, servers_module=None):
+    def __init__(
+        self,
+        db=None,
+        auth_module=None,
+        servers_module=None,
+        clock: Optional[Callable[[], float]] = None,
+    ):
         self._db = db
         self._auth = auth_module
         self._servers = servers_module
+        self._clock = clock or time.monotonic
 
         # Cache size limit from config
         max_cache = config.get("search.cache_max_items", 1000)
 
         self._user_cache = CappedDict(max_size=max_cache)
         self._channel_cache = CappedDict(max_size=max_cache)
+        # Monotonic deadlines for the name caches above, keyed by the
+        # same identifiers. A missing deadline means the entry was
+        # seeded by hand (tests pre-populate the dicts directly); such
+        # entries keep the historical never-expire behaviour. Entries
+        # stored through ``_store_name_cache`` always carry a deadline.
+        self._user_cache_expires: Dict[str, float] = {}
+        self._channel_cache_expires: Dict[str, float] = {}
+
+    def _lookup_name_cache(self, cache, expires, key):
+        """Return the live id for ``key``, or ``_NAME_CACHE_MISS``.
+
+        An entry past its TTL deadline is dropped and reported as a
+        miss so the caller re-resolves the name against the database:
+        a peer rename/delete/name-reuse then replaces the stale id
+        (or yields ``None``) instead of being masked indefinitely.
+        """
+        if key not in cache:
+            return _NAME_CACHE_MISS
+        deadline = expires.get(key)
+        if deadline is None or self._clock() < deadline:
+            return cache[key]
+        del cache[key]
+        expires.pop(key, None)
+        return _NAME_CACHE_MISS
+
+    def _store_name_cache(self, cache, expires, key, value):
+        """Store ``key -> value`` with a ``NAME_CACHE_TTL_SECONDS`` deadline."""
+        cache[key] = value
+        expires[key] = self._clock() + NAME_CACHE_TTL_SECONDS
+        # ``CappedDict`` evicts silently, so its deadline side-table can
+        # outgrow it. Prune dead/orphaned deadlines opportunistically
+        # once the side-table is well past the value cap; correctness
+        # never depends on this (lookup checks the value cache first
+        # and re-stamps on every store).
+        cap = 2 * getattr(cache, "max_size", 0)
+        if cap and len(expires) > cap:
+            now = self._clock()
+            for stale in [
+                k for k, deadline in expires.items() if deadline <= now or k not in cache
+            ]:
+                expires.pop(stale, None)
 
     def apply_filters(
         self,
@@ -177,8 +246,11 @@ class FilterProcessor:
         if alias == "me":
             return caller_id
 
-        if identifier in self._user_cache:
-            return self._user_cache[identifier]
+        cached_user_id = self._lookup_name_cache(
+            self._user_cache, self._user_cache_expires, identifier
+        )
+        if cached_user_id is not _NAME_CACHE_MISS:
+            return cached_user_id
 
         # Numeric identifiers must pass the same ASCII-only, snowflake-bounded
         # gate as every other id in the API. A bare ``int()`` accepted Unicode
@@ -192,7 +264,9 @@ class FilterProcessor:
         except HardeningViolation:
             pass
         else:
-            self._user_cache[identifier] = user_id
+            self._store_name_cache(
+                self._user_cache, self._user_cache_expires, identifier, user_id
+            )
             return user_id
 
         if self._db:
@@ -201,7 +275,9 @@ class FilterProcessor:
                 (identifier,),
             )
             if row:
-                self._user_cache[identifier] = row["id"]
+                self._store_name_cache(
+                    self._user_cache, self._user_cache_expires, identifier, row["id"]
+                )
                 return row["id"]
 
         return None
@@ -222,8 +298,11 @@ class FilterProcessor:
         if not identifier:
             return None
 
-        if identifier in self._channel_cache:
-            return self._channel_cache[identifier]
+        cached_channel_id = self._lookup_name_cache(
+            self._channel_cache, self._channel_cache_expires, identifier
+        )
+        if cached_channel_id is not _NAME_CACHE_MISS:
+            return cached_channel_id
 
         # Same canonical id boundary as _resolve_user.
         try:
@@ -231,7 +310,9 @@ class FilterProcessor:
         except HardeningViolation:
             pass
         else:
-            self._channel_cache[identifier] = channel_id
+            self._store_name_cache(
+                self._channel_cache, self._channel_cache_expires, identifier, channel_id
+            )
             return channel_id
 
         if self._db:
@@ -240,7 +321,9 @@ class FilterProcessor:
                 (identifier,),
             )
             if row:
-                self._channel_cache[identifier] = row["id"]
+                self._store_name_cache(
+                    self._channel_cache, self._channel_cache_expires, identifier, row["id"]
+                )
                 return row["id"]
 
         return None
