@@ -166,6 +166,14 @@ class TypingWriteCoalescer:
         a live Valkey member without its backing DB row.
         """
         with self._lock:
+            if key is not None and user_id is None:
+                # Single-pair invalidation is the hot stop path (every
+                # ``stop_typing``): pop that key directly instead of
+                # scanning the whole bounded LRU under the lock. Semantics
+                # are identical to the scan below for a lone ``key`` --
+                # at most the one matching entry is removed.
+                single = (int(key[0]), int(key[1]))
+                return 1 if self._entries.pop(single, None) is not None else 0
             if key is None and user_id is None:
                 doomed = list(self._entries)
             else:
