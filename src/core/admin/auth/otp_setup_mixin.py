@@ -92,16 +92,55 @@ class OTPSetupMixin:
         username = row["username"] if isinstance(row, dict) else row[0]
         qr_uri = totp.provisioning_uri(name=username, issuer_name="Plexichat Admin")
         encrypted_secret = _encrypt(secret, context=f"admin_totp:{admin_id}")
-        self._db.execute(
+        # SECURITY: installing a new pending OTP secret is a credential
+        # generation authorized against the password-verified snapshot read
+        # above, so bind the write to that exact snapshot. Without the CAS a
+        # sibling worker that rotates the password (the compromise response
+        # to a stolen session), confirms setup, disables OTP, or installs a
+        # different pending secret between the verify and this write is
+        # silently overwritten: the account ends up disabled/must-setup on
+        # THIS caller's just-minted secret, handing the new second factor to
+        # whoever held only the stale snapshot. Mirror disable_otp /
+        # regenerate_backup_codes: re-assert password, both secret columns
+        # and the enabled/must-setup state, and fail closed (disclosing no
+        # secret, minting no challenge) on zero or unreportable rowcount.
+        if isinstance(row, dict):
+            snapshot_password_hash = row.get("password_hash") or ""
+            snapshot_totp_enabled = 1 if row.get("totp_enabled") else 0
+            snapshot_must_setup_otp = 1 if row.get("must_setup_otp") else 0
+            snapshot_secret = row.get("totp_secret") or ""
+            snapshot_encrypted_secret = row.get("totp_secret_encrypted") or ""
+        else:
+            snapshot_password_hash = (row[2] or "") if len(row) > 2 else ""
+            snapshot_totp_enabled = 1 if len(row) > 5 and row[5] else 0
+            snapshot_must_setup_otp = 1 if len(row) > 6 and row[6] else 0
+            snapshot_secret = (row[8] or "") if len(row) > 8 else ""
+            snapshot_encrypted_secret = (row[9] or "") if len(row) > 9 else ""
+        cursor = self._db.execute(
             """
             UPDATE admin_users
             SET totp_secret = NULL, totp_secret_encrypted = ?, totp_enabled = 0, must_setup_otp = 1,
                 backup_codes = NULL, backup_codes_hash = NULL,
                 otp_last_used_code = NULL, otp_last_used_at = NULL
-            WHERE id = ?
+            WHERE id = ? AND COALESCE(password_hash, '') = ?
+              AND COALESCE(totp_secret_encrypted, '') = ?
+              AND COALESCE(totp_secret, '') = ?
+              AND COALESCE(totp_enabled, 0) = ? AND COALESCE(must_setup_otp, 0) = ?
             """,
-            (encrypted_secret, admin_id),
+            (
+                encrypted_secret,
+                admin_id,
+                snapshot_password_hash,
+                snapshot_encrypted_secret,
+                snapshot_secret,
+                snapshot_totp_enabled,
+                snapshot_must_setup_otp,
+            ),
         )
+        if not _conditional_update_consumed(cursor):
+            return AdminLoginResult(
+                success=False, error="OTP setup changed concurrently; retry"
+            )
         return AdminLoginResult(
             success=True,
             user_id=admin_id,
@@ -267,10 +306,10 @@ class OTPSetupMixin:
                 hashed_list = []
             if verified_backup_index >= len(hashed_list):
                 return False, "Invalid OTP or backup code"
-            remaining = (
-                hashed_list[:verified_backup_index]
-                + hashed_list[verified_backup_index + 1 :]
-            )
+            # Burn every copy of the matched digest, not just the matched
+            # slot, so a duplicated stored digest cannot be redeemed twice.
+            matched_hash = hashed_list[verified_backup_index]
+            remaining = [entry for entry in hashed_list if entry != matched_hash]
             cursor = self._db.execute(
                 "UPDATE admin_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
                 (json.dumps(remaining), admin_id, backup_codes_hashed),
@@ -281,7 +320,9 @@ class OTPSetupMixin:
             codes = [item for item in str(backup_codes_plaintext).split(",") if item]
             if verified_backup_index >= len(codes):
                 return False, "Invalid OTP or backup code"
-            codes.pop(verified_backup_index)
+            # Burn every copy of the matched plaintext code (see above).
+            matched_code = codes[verified_backup_index]
+            codes = [entry for entry in codes if entry != matched_code]
             cursor = self._db.execute(
                 "UPDATE admin_users SET backup_codes = ?, backup_codes_hash = NULL "
                 "WHERE id = ? AND backup_codes = ?",
@@ -374,7 +415,22 @@ class OTPSetupMixin:
 
         from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
 
-        backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
+        # Backup codes are single-use: a duplicated code would hash to two
+        # identical digests, and consuming one copy would leave the other
+        # redeemable. Mint distinct codes only (bounded retries fail closed
+        # rather than looping on a broken RNG).
+        backup_codes: List[str] = []
+        _seen_backup_codes = set()
+        _backup_code_attempts = 0
+        while len(backup_codes) < 10:
+            _backup_code_attempts += 1
+            if _backup_code_attempts > 1000:
+                return False, [], "OTP unavailable"
+            _candidate = secrets.token_hex(4).upper()
+            if _candidate in _seen_backup_codes:
+                continue
+            _seen_backup_codes.add(_candidate)
+            backup_codes.append(_candidate)
         hashed_codes = _hash_backup_codes(backup_codes)
         password_hash = (
             row.get("password_hash")
@@ -385,11 +441,33 @@ class OTPSetupMixin:
         # above (the user-facing regenerate_backup_codes got the same CAS in
         # SEC-173): a concurrent password rotation or OTP disable must make
         # this a no-op instead of minting fresh second factors under the new
-        # credential from an old authorization.
+        # credential from an old authorization. Re-assert BOTH secret
+        # columns too, mirroring begin_otp_setup / the login-path install:
+        # a sibling that disables and re-confirms a NEW TOTP secret (enabled
+        # is 1 again, password unchanged) between the verify read and this
+        # write must not have its recovery codes replaced -- and disclosed
+        # to this stale caller -- under the new second factor. The password
+        # predicate stays last so existing fake-DB doubles keyed on the
+        # final parameter keep working.
+        if isinstance(row, dict):
+            snapshot_secret = row.get("totp_secret") or ""
+            snapshot_encrypted_secret = row.get("totp_secret_encrypted") or ""
+        else:
+            snapshot_secret = (row[8] or "") if len(row) > 8 else ""
+            snapshot_encrypted_secret = (row[9] or "") if len(row) > 9 else ""
         cursor = self._db.execute(
             "UPDATE admin_users SET backup_codes = NULL, backup_codes_hash = ? "
-            "WHERE id = ? AND totp_enabled = 1 AND COALESCE(password_hash, '') = ?",
-            (json.dumps(hashed_codes), admin_id, password_hash or ""),
+            "WHERE id = ? AND totp_enabled = 1 "
+            "AND COALESCE(totp_secret_encrypted, '') = ? "
+            "AND COALESCE(totp_secret, '') = ? "
+            "AND COALESCE(password_hash, '') = ?",
+            (
+                json.dumps(hashed_codes),
+                admin_id,
+                snapshot_encrypted_secret,
+                snapshot_secret,
+                password_hash or "",
+            ),
         )
         if not _conditional_update_consumed(cursor):
             return False, [], "OTP state changed concurrently; retry"

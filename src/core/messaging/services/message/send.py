@@ -53,11 +53,6 @@ class SendMixin(BaseService, MessageServiceProtocol):
         webhook_id: Optional[SnowflakeID] = None,
     ) -> Message:
         """Send a message to a conversation."""
-        if not self._participant_svc.is_participant(conversation_id, user_id):
-            raise ConversationAccessDeniedError(
-                "Not a participant in this conversation"
-            )
-
         # Both send-time DM gates below need the same conversation row and the
         # same set of other participants. Resolve them once per message (this
         # hot path also feeds the DM-spam check) rather than re-reading the
@@ -67,7 +62,23 @@ class SendMixin(BaseService, MessageServiceProtocol):
         # across them as well.
         dm_ctx: Dict[str, Any] = {}
         conv_row = self._conversation_repo.get_by_id(conversation_id)
-        other_ids = self._dm_send_other_ids(conversation_id, user_id, conv_row)
+        other_ids, sender_is_participant = self._dm_send_snapshot(
+            conversation_id, user_id, conv_row
+        )
+        # For a DM-shaped conversation the snapshot's participant set already
+        # attests a participant sender (``get_by_id`` filters deleted rows),
+        # so the separate ``is_participant`` probe -- its own conversation-row
+        # read plus participant-row exists check -- is redundant on that happy
+        # path and is skipped. Every other case keeps the full probe: a
+        # non-member sender (server-membership fallback may still grant), a
+        # server channel, a thread, or a missing/deleted row (channel-id
+        # alias may still grant).
+        if not sender_is_participant and not self._participant_svc.is_participant(
+            conversation_id, user_id
+        ):
+            raise ConversationAccessDeniedError(
+                "Not a participant in this conversation"
+            )
         self._enforce_dm_block_rules(
             conversation_id,
             user_id,
@@ -477,7 +488,16 @@ class SendMixin(BaseService, MessageServiceProtocol):
     def _dm_send_other_ids(
         self, conversation_id: SnowflakeID, user_id: SnowflakeID, conv_row: Any
     ) -> Optional[List[SnowflakeID]]:
-        """Other participants of a DM-shaped conversation, resolved once.
+        """Other participants of a DM-shaped conversation, resolved once."""
+        other_ids, _sender_is_participant = self._dm_send_snapshot(
+            conversation_id, user_id, conv_row
+        )
+        return other_ids
+
+    def _dm_send_snapshot(
+        self, conversation_id: SnowflakeID, user_id: SnowflakeID, conv_row: Any
+    ):
+        """Resolve the DM send snapshot once: ``(other_ids, sender_member)``.
 
         Both fail-closed send gates need this same set: the block-state gate
         and the recipient relationship (``allow_dms_from``) gate. ``None``
@@ -485,9 +505,15 @@ class SendMixin(BaseService, MessageServiceProtocol):
         a server-channel GROUP row), so no participant lookup is paid. A
         failed lookup denies the send: neither gate may be reopened with a
         stale or empty participant set.
+
+        ``sender_member`` is ``True`` only when the sender appeared in the
+        fetched participant set, proving direct participation from the same
+        single lookup the gates consume; it is ``False`` for a DM-shaped row
+        the sender is not in, and ``None`` when no participant set was
+        resolved (the caller then keeps the full ``is_participant`` probe).
         """
         if not conv_row or conv_row.get("deleted"):
-            return None
+            return None, None
         conv_type = conv_row.get("conversation_type")
         if isinstance(conv_type, str):
             conv_type = conv_type.lower()
@@ -499,16 +525,16 @@ class SendMixin(BaseService, MessageServiceProtocol):
         elif conv_type == ConversationType.GROUP.value:
             metadata = self._conversation_repo._json_loads(conv_row.get("metadata"))
             if isinstance(metadata, dict) and metadata.get("server_id"):
-                return None
+                return None, None
         else:
-            return None
+            return None, None
 
         try:
-            return [
-                pid
-                for pid in self._participant_svc.get_participant_ids(conversation_id)
-                if int(pid) != int(user_id)
-            ]
+            participant_ids = self._participant_svc.get_participant_ids(conversation_id)
+            sender_is_participant = any(
+                int(pid) == int(user_id) for pid in participant_ids
+            )
+            other_ids = [pid for pid in participant_ids if int(pid) != int(user_id)]
         except Exception as e:
             logger.warning(
                 f"DM participant lookup failed for conversation "
@@ -517,6 +543,7 @@ class SendMixin(BaseService, MessageServiceProtocol):
             raise ConversationAccessDeniedError(
                 "Cannot send messages in this conversation"
             ) from e
+        return other_ids, sender_is_participant
 
     def _enforce_dm_recipient_privacy(
         self,

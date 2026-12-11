@@ -427,6 +427,18 @@ class OAuth2Flow:
         # A suspended/disabled application must not mint a NEW bearer code at
         # all: retire-on-disable only burns rows that existed at that moment.
         _require_app_backing_bot_active(self._db, application_id)
+        # SECURITY: minting is itself a credential-minting write, so the code
+        # owner's LIVE account state gates it exactly as it gates redemption
+        # in ``exchange_code`` (``_require_code_owner_active``). Without this
+        # a code minted for a locked or being-deleted owner -- e.g. a lock
+        # landing between the authorize-route auth check and the mint -- is a
+        # fresh bearer secret that revives the moment the lockout lapses or
+        # a deletion is cancelled inside the code TTL, and exchanging it then
+        # mints a long-lived token pair the transition revokes never saw.
+        # Fail closed (missing/malformed/locked/frozen owner) with the
+        # exchange path's own ``InvalidGrantError`` contract. Mirrors the
+        # app-bot gate above and the WS-ticket mint gate.
+        _require_code_owner_active(self._db, user_id)
         try:
             allowed_uris = json.loads(app_row["redirect_uris"])
         except (KeyError, IndexError, TypeError, ValueError) as exc:

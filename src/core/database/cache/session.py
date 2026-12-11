@@ -131,16 +131,22 @@ return 1
 
 def _add_user_session_index_member_atomic(
     client: Any, user_id: int, session_id: str, ttl: int
-) -> bool:
+) -> Optional[bool]:
     """Prune + cap + SADD + EXPIRE the shared index in one atomic round trip.
 
-    Returns ``False`` only when the client exposes no script surface, so the
-    caller can degrade to the legacy sequence. Broker failures also return
-    ``False`` (the script is atomic, so no partial mutation survives); the
-    caller's legacy path then raises on a failed SADD and stays fail-closed.
+    Tri-state: ``True`` on script success; ``False`` ONLY when the client
+    exposes no script surface, so the caller may degrade to the legacy
+    sequence; ``None`` when a script surface exists but the script failed.
+    ``None`` is the no-fallback signal: the caller must not run the trailing
+    non-atomic prune/cap/SADD/EXPIRE after a failed script, because that
+    sequence decides from a stale SMEMBERS snapshot -- a sibling's fresh
+    atomic member could be SREM'd as surplus (or a stale member kept) in the
+    gap, reintroducing exactly the race the atomic script exists to close.
+    Conflating "script failed" with "no script surface" was the same
+    trailing-write race fixed for the recent-messages list rebuild.
     """
     eval_lua = getattr(client, "eval_lua", None)
-    if eval_lua is None:
+    if not callable(eval_lua):
         return False
     try:
         eval_lua(
@@ -156,7 +162,7 @@ def _add_user_session_index_member_atomic(
         )
     except Exception as e:
         logger.debug(f"Atomic session-index add failed for user {user_id}: {e}")
-        return False
+        return None
     return True
 
 
@@ -274,13 +280,28 @@ def cache_session(
             # expire. Refreshed on every write, so an active user keeps
             # their live index.
             index_ttl = int(max(1, session_ttl)) * _USER_SESSION_INDEX_TTL_FACTOR
-            if not _add_user_session_index_member_atomic(
+            added = _add_user_session_index_member_atomic(
                 client, user_id, session_id, index_ttl
-            ):
-                # Degrade safely for clients with no script surface (or a
-                # rejected script). The legacy read-then-write can overshoot
-                # the cap under concurrent writers, but keeps lightweight
-                # test doubles and single-node deployments working.
+            )
+            if added is None:
+                # Script surface exists but the atomic script failed: leave
+                # the shared index exactly as the sibling workers left it.
+                # The trailing legacy prune/cap would decide from a stale
+                # snapshot taken after the failure and could SREM a fresh
+                # sibling member as surplus. Report failure (as a failed
+                # legacy SADD did) so the caller knows the index member was
+                # not recorded; the payload TTL still bounds the session
+                # and a later cache_session retries the atomic add.
+                logger.debug(
+                    f"Session index add script failed for user {user_id}; "
+                    "leaving shared index untouched"
+                )
+                return False
+            if added is False:
+                # Degrade safely only for clients with no script surface.
+                # The legacy read-then-write can overshoot the cap under
+                # concurrent writers, but keeps lightweight test doubles
+                # and single-node deployments working.
                 _bound_user_session_index(client, user_id)
                 client.sadd(f"user_sessions:{user_id}", session_id)
                 try:
@@ -365,7 +386,14 @@ def invalidate_user_sessions(user_id: int) -> int:
             return 0
 
     invalidated = len(session_ids)
-    invalidated += _invalidate_mem_user_sessions(user_id)
+    if broker:
+        # Every L1 session entry is a mirror of a shared payload (cache_set
+        # always writes both tiers), so the local sweep only clears them.
+        # Counting them would report one logout as several invalidated
+        # sessions and inflate a "had sessions" verdict.
+        _invalidate_mem_user_sessions(user_id, count=False)
+    else:
+        invalidated += _invalidate_mem_user_sessions(user_id)
     # Mirror cache_delete's generation/SWR bump without touching the shared
     # tier again (already torn down above).
     for sid in session_ids:
@@ -377,8 +405,13 @@ def invalidate_user_sessions(user_id: int) -> int:
     return invalidated
 
 
-def _invalidate_mem_user_sessions(user_id: int) -> int:
+def _invalidate_mem_user_sessions(user_id: int, count: bool = True) -> int:
     """Clear the user's session entries from the in-memory fallback tier.
+
+    Without a shared tier this tier *is* the store, so its removals are
+    counted. With a healthy broker the caller has already counted the live
+    shared payloads and asks for ``count=False``; the mirrors are still
+    evicted but not added to the total.
 
     Returns the number of memory-tier sessions invalidated. The shared
     ``user_sessions`` index is deleted wholesale by the caller's authoritative
@@ -386,14 +419,14 @@ def _invalidate_mem_user_sessions(user_id: int) -> int:
     SREM *after* the local pop reintroduced exactly the local/broker divergence
     this path is meant to prevent.
     """
-    count = 0
+    counted = 0
     for key in mem_cache_matching_keys("session:*"):
         entry = mem_cache_get(key)
         if not isinstance(entry, dict) or entry.get("user_id") != user_id:
             continue
-        if mem_cache_delete(key):
-            count += 1
-    return count
+        if mem_cache_delete(key) and count:
+            counted += 1
+    return counted
 
 
 def invalidate_user_servers(user_id: int) -> int:

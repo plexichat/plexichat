@@ -74,6 +74,10 @@ def _body(user_id: int) -> SimpleNamespace:
 
 
 def _patch(monkeypatch, db, core, actor_id):
+    # The route also enforces the fresh-password step-up (pinned separately in
+    # test_admin_unlock_user_stepup.py); stub it here so these tests isolate
+    # the hierarchy gate, mirroring the lock-user hierarchy tests.
+    monkeypatch.setattr(security, "_require_admin_reauth", lambda *a, **k: None)
     monkeypatch.setattr(security, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(
         security, "require_admin_permission", lambda request, perm: actor_id

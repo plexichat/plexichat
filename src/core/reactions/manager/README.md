@@ -21,7 +21,7 @@ The manager is composed from mixins combined through multiple inheritance in `ba
 | `reactions.py` | `ReactionOpsMixin` | Add, remove, and query reactions; batch operations |
 | `emojis.py` | `EmojiOpsMixin` | Custom emoji CRUD, image upload, table migration |
 
-All mixins combine into `ReactionManager` in `base.py:118`. `ReactionBase:21` runs `_migrate_emoji_table` once at construction to add columns (`url`, `size`, `width`, `height`, `created_by`, `available`) to legacy `react_custom_emoji` tables.
+All mixins combine into `ReactionManager` in `base.py:238`. `ReactionBase:21` runs `_migrate_emoji_table` once at construction to add columns (`url`, `size`, `width`, `height`, `created_by`, `available`) to legacy `react_custom_emoji` tables.
 
 ## Before you begin
 
@@ -99,7 +99,7 @@ total = manager.get_reaction_count(message_id=42, viewer_id=1)
 by_emoji = manager.get_reaction_count_by_emoji(message_id=42, emoji="🎉", viewer_id=1)
 ```
 
-`get_reactions` (`reactions.py:340`) and `get_reaction_users` (`reactions.py:395`) exclude reactions from users you have blocked. `get_reaction_users` returns an empty list for invalid emoji instead of raising, to preserve read compatibility with legacy data (`reactions.py:414`).
+`get_reactions` (`reactions.py:658`) and `get_reaction_users` (`reactions.py:714`) exclude reactions from users you have blocked. `get_reaction_users` returns an empty list for invalid emoji instead of raising, to preserve read compatibility with legacy data (`reactions.py:414`).
 
 ## Manage custom emoji
 
@@ -127,7 +127,7 @@ updated = manager.update_custom_emoji(user_id=1, emoji_id=5, name="blob_excited"
 manager.delete_custom_emoji(user_id=1, emoji_id=5)
 ```
 
-`update_custom_emoji` (`emojis.py:217`) and `delete_custom_emoji` (`emojis.py:266`) require `server.manage` and raise `CustomEmojiNotFoundError` or `EmojiNameExistsError` as appropriate.
+`update_custom_emoji` (`emojis.py:391`) and `delete_custom_emoji` (`emojis.py:459`) require `server.manage` and raise `CustomEmojiNotFoundError` or `EmojiNameExistsError` as appropriate.
 
 ### List and inspect emoji
 
@@ -182,7 +182,7 @@ Configure reactions through `utils.config` under the `reactions` and `emojis` ke
 |-----|---------|-------------|
 | `max_reactions_per_message` | `20` | Maximum distinct emoji per message. Overridden per server by `srv_servers.max_reactions_per_message` (`reactions.py:73`). |
 | `max_unique_reactions_per_user` | `50` | Maximum distinct emoji a single user can add to a message (`reactions.py:81`). |
-| `max_users_per_reaction_page` | `100` | Maximum users returned by `get_reaction_users` (`reactions.py:417`). |
+| `max_users_per_reaction_page` | `100` | Maximum users returned by `get_reaction_users` (`reactions.py:714`). |
 | `max_emoji_size` | `262144` (256 KiB) | Maximum image bytes for custom emoji (`emojis.py:94`). |
 | `emoji_allowed_formats` | `["image/png", "image/gif", "image/webp"]` | Allowed MIME types (`emojis.py:102`). |
 | `emoji_min_name_length` | `2` | Minimum emoji name length. |

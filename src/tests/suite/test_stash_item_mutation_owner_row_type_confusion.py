@@ -25,6 +25,11 @@ class _DB:
 
     def execute(self, query, params=None):
         self.restored = True
+        # The restore UPDATE is guarded on ``deleted = 1`` and counts its
+        # win from ``rowcount``; report one affected row like a real backend.
+        from types import SimpleNamespace
+
+        return SimpleNamespace(rowcount=1)
 
 
 class _Service(ItemMutationMixin):

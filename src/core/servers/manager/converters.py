@@ -135,28 +135,84 @@ def _server_to_dict(server: Server) -> Dict[str, Any]:
 
 
 def _dict_to_server(data: Dict[str, Any]) -> Server:
-    """Convert cached dict to Server model."""
+    """Convert cached dict to Server model.
+
+    The cached snapshot is peer-written: ``server:{server_id}`` is stored
+    in the shared Valkey tier by whichever sibling worker resolved the
+    server (the sole writer is ``_server_to_dict``) and read back here.
+    The numeric identity/count/timestamp fields and the ``deleted`` flag
+    were passed through verbatim, so a corrupt snapshot could hydrate a
+    string/float/bool ``id`` or ``owner_id`` -- an identity the cache key
+    never named, and one the strict ``type(owner_id) is int`` ownership
+    gates elsewhere refuse inconsistently -- string/float counts that
+    reach JSON serialization and downstream arithmetic verbatim, and a
+    non-bool ``deleted`` (e.g. the string ``"false"`` is truthy). The
+    legitimate writer emits plain ints and a plain bool, so require
+    exactly those types here and raise; the caller treats any raise as
+    a cache miss, purges the entry, and recomputes from the DB row.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("cached server is not an object")
+
+    def _required_id(value: Any, field: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"cached server {field} is not a plain id")
+        return value
+
+    def _optional_id(value: Any, field: str) -> Optional[int]:
+        if value is None:
+            return None
+        return _required_id(value, field)
+
+    def _plain_count(value: Any, field: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"cached server {field} is not a plain count")
+        return value
+
+    def _optional_epoch(value: Any, field: str) -> Optional[int]:
+        if value is None:
+            return None
+        return _plain_count(value, field)
+
+    metadata = data.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("cached server metadata is not an object")
+    deleted = data.get("deleted", False)
+    if not isinstance(deleted, bool):
+        raise ValueError("cached server deleted is not a plain bool")
+
     return Server(
-        id=data["id"],
+        id=_required_id(data["id"], "id"),
         name=data["name"],
-        owner_id=data["owner_id"],
+        owner_id=_required_id(data["owner_id"], "owner_id"),
         description=data.get("description"),
         icon_path=data.get("icon_path") or data.get("icon_url"),
         banner_path=data.get("banner_path") or data.get("banner_url"),
-        created_at=data["created_at"],
-        updated_at=data["updated_at"],
-        member_count=data.get("member_count", 0),
-        channel_count=data.get("channel_count", 0),
-        role_count=data.get("role_count", 0),
-        default_role_id=data.get("default_role_id"),
-        default_channel_id=data.get("default_channel_id"),
-        system_channel_id=data.get("system_channel_id"),
-        verification_level=data.get("verification_level", 0),
-        default_message_notifications=data.get("default_message_notifications", 0),
-        max_reactions_per_message=data.get("max_reactions_per_message", 20),
-        deleted=data.get("deleted", False),
-        deleted_at=data.get("deleted_at"),
-        metadata=data.get("metadata"),
+        created_at=_plain_count(data["created_at"], "created_at"),
+        updated_at=_plain_count(data["updated_at"], "updated_at"),
+        member_count=_plain_count(data.get("member_count", 0), "member_count"),
+        channel_count=_plain_count(data.get("channel_count", 0), "channel_count"),
+        role_count=_plain_count(data.get("role_count", 0), "role_count"),
+        default_role_id=_optional_id(data.get("default_role_id"), "default_role_id"),
+        default_channel_id=_optional_id(
+            data.get("default_channel_id"), "default_channel_id"
+        ),
+        system_channel_id=_optional_id(
+            data.get("system_channel_id"), "system_channel_id"
+        ),
+        verification_level=_plain_count(
+            data.get("verification_level", 0), "verification_level"
+        ),
+        default_message_notifications=_plain_count(
+            data.get("default_message_notifications", 0),
+            "default_message_notifications",
+        ),
+        max_reactions_per_message=_plain_count(
+            data.get("max_reactions_per_message", 20), "max_reactions_per_message"
+        ),
+        deleted=deleted,
+        deleted_at=_optional_epoch(data.get("deleted_at"), "deleted_at"),
+        metadata=metadata,
     )
 
 

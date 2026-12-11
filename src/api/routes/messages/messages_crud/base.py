@@ -175,13 +175,20 @@ class MessagesCRUDBase:
         if _channel_ctx is not None:
             cached_key = _channel_ctx.get("alias_id")
         cached_info = None
+        have_cached_info = False
         if (
             _channel_ctx is not None
             and cached_key is not None
             and str(cached_key) == str(addressed_id)
+            and "alias_channel_info" in _channel_ctx
         ):
+            # A present key is a resolved verdict for this exact id — a dict
+            # for an alias, or None for a genuine DM/group (cached by the
+            # alias automod gate). Either way the static reverse lookup must
+            # not run twice in one request; the live checks below still run.
             cached_info = _channel_ctx.get("alias_channel_info")
-        if isinstance(cached_info, dict):
+            have_cached_info = True
+        if have_cached_info:
             info = cached_info
         else:
             try:
@@ -202,8 +209,10 @@ class MessagesCRUDBase:
             callable(get_channel) and callable(timed_out) and callable(has_permission)
         ):
             raise _deny()
+        backing_channel = None
         try:
-            if get_channel(int(channel_id), user_id) is None:
+            backing_channel = get_channel(int(channel_id), user_id)
+            if backing_channel is None:
                 raise _deny()
             if timed_out(user_id, int(server_id)):
                 raise _deny()
@@ -223,9 +232,19 @@ class MessagesCRUDBase:
         # so its only slowmode check would have been there. Apply the same
         # gate to the real backing channel instead. Fail closed: view/send
         # grants alone must not let a member ignore a slow channel simply by
-        # addressing it through its linked conversation id.
+        # addressing it through its linked conversation id. Hand the gate the
+        # backing channel resolved by the live view check above: without it
+        # the slowmode checker re-probes get_channel (membership + view) for
+        # the same channel on every alias send. The checker still validates
+        # the object's id and re-resolves authoritatively on any mismatch,
+        # and _enforce_channel_slowmode retries without the keyword for
+        # managers whose checker predates it.
         self._enforce_channel_slowmode(
-            int(channel_id), user_id, servers_mod, fail_closed=True
+            int(channel_id),
+            user_id,
+            servers_mod,
+            fail_closed=True,
+            channel=backing_channel,
         )
 
     async def _send_message_with_fallback(
@@ -612,7 +631,9 @@ class MessagesCRUDBase:
         one; DM/group conversations ARE their own channel id).
 
         A channel resolved earlier in the request is reused so no second
-        ``get_channel_conversation_id`` lookup is issued.
+        ``get_channel_conversation_id`` lookup is issued. A
+        ``conversation_by_channel`` mapping primed by the alias automod gate
+        (from its reverse lookup) is reused the same way.
         """
         if _channel_ctx is not None and "channel" in _channel_ctx:
             channel = _channel_ctx["channel"]
@@ -620,6 +641,15 @@ class MessagesCRUDBase:
                 linked = getattr(channel, "conversation_id", None)
                 if linked:
                     return int(linked)
+        if _channel_ctx is not None:
+            by_channel = _channel_ctx.get("conversation_by_channel")
+            if isinstance(by_channel, dict):
+                try:
+                    linked = by_channel.get(int(channel_id))
+                    if linked:
+                        return int(linked)
+                except (TypeError, ValueError):
+                    pass
         if servers_mod:
             getter = getattr(servers_mod, "get_channel_conversation_id", None)
             if getter is not None:
@@ -856,6 +886,15 @@ class MessagesCRUDBase:
         except Exception:
             raise _deny()
         if info is None:
+            if _channel_ctx is not None:
+                # Cache the negative verdict too: a genuine DM/group id has
+                # no backing channel, and the fail-closed send gate below
+                # would otherwise repeat this exact reverse-resolution probe
+                # on every DM send. The mapping is static within the request
+                # (same assumption as the positive reuse); participation
+                # gating in messaging is unchanged.
+                _channel_ctx["alias_id"] = int(addressed_id)
+                _channel_ctx["alias_channel_info"] = None
             return  # genuine DM/group conversation: no server automod
         channel_id = info.get("id") if isinstance(info, dict) else None
         server_id = info.get("server_id") if isinstance(info, dict) else None
@@ -869,9 +908,40 @@ class MessagesCRUDBase:
             # Permission/view state is deliberately not cached here.
             _channel_ctx["alias_id"] = int(addressed_id)
             _channel_ctx["alias_channel_info"] = info
+            # The reverse lookup also determines the backing channel's
+            # linked conversation whenever it matched on the conversation
+            # link: the real lookup matches ``conversation_id = ? OR
+            # id = ?`` (link first), so an addressed id that differs from
+            # the backing channel id can only have matched via the link,
+            # i.e. the addressed id IS that conversation. An explicit
+            # ``conversation_id`` in the mapping, when a manager supplies
+            # one, is authoritative either way. Prime the automod context
+            # with it so building recent-messages context does not re-probe
+            # ``get_channel_conversation_id`` for the same channel. When
+            # the addressed id *is* the backing channel id the lookup
+            # matched on the id branch and determines nothing about the
+            # link, so nothing is primed and the probe still runs.
+            known_conversation = (
+                info.get("conversation_id") if isinstance(info, dict) else None
+            )
+            if not known_conversation and int(addressed_id) != channel_id:
+                known_conversation = int(addressed_id)
+            if known_conversation:
+                try:
+                    by_channel = _channel_ctx.setdefault("conversation_by_channel", {})
+                    if isinstance(by_channel, dict):
+                        by_channel[channel_id] = int(known_conversation)
+                except (TypeError, ValueError):
+                    pass
 
         automod_context = self._build_automod_context(
-            channel_id, user_id, content, servers_mod, messaging, source
+            channel_id,
+            user_id,
+            content,
+            servers_mod,
+            messaging,
+            source,
+            _channel_ctx,
         )
         violations: list = []
         try:

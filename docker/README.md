@@ -44,7 +44,7 @@ By default the scripts prompt you for values. Use `--non-interactive` (or `-NonI
 2. Start the stack:
 
    ```bash
-   BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147 docker compose up -d
+   BACKEND_VERSION=1.0.0a246 CLIENT_VERSION=1.0.0a147 docker compose up -d
    ```
 
 ## Verify the deployment
@@ -58,7 +58,7 @@ curl -k https://127.0.0.1/
 curl -k https://127.0.0.1/docs
 ```
 
-The backend healthcheck is `curl -sf http://localhost:8000/api/v1/ready` (`docker-compose.yml:344`). The gateway lives at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py:336`).
+The backend healthcheck is `curl -sf http://localhost:8000/api/v1/ready` (`docker-compose.yml:344`). The gateway lives at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py:443`).
 
 ## Scale to multiple workers
 

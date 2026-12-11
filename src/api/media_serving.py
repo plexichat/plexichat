@@ -18,14 +18,25 @@ from starlette.concurrency import iterate_in_threadpool
 
 import utils.logger as logger
 
+from src.core.media._file_meta_cache import DEFAULT_FILE_META_CACHE_TTL_SECONDS
 from src.core.media._streaming import is_seekable_stream, iter_bounded_chunks
 from src.core.security.hardening import content_disposition, sanitize_header_filename
 
 from .lru_cache import LRUCache
 from .schemas.common import ErrorResponse
 
-# Local in-memory cache for media file metadata to avoid redundant DB lookups
-_media_metadata_cache = LRUCache(maxsize=1024)
+# Local in-memory cache for media file metadata to avoid redundant DB lookups.
+# The 30s TTL is load-bearing, not decorative: this cache is process-local
+# and nothing on a peer worker can evict it, so without a bound a row a peer
+# hard-deleted (after which SQLite can reuse the id, and a later upload can
+# reuse the filename) would keep serving the dead row's storage_path to
+# callers authorised for the replacement row -- indefinitely, for a hot
+# file that the LRU never evicts. The TTL matches FileMetaCache's bound so
+# cross-node staleness in the serve path is at most one window, exactly as
+# for the uploader fast path in check_file_access.
+_media_metadata_cache = LRUCache(
+    maxsize=1024, ttl_seconds=DEFAULT_FILE_META_CACHE_TTL_SECONDS
+)
 
 # Derived, request-independent metadata (sanitised header name, inline-safety
 # verdict, attachment disposition). These depend only on stable per-file
@@ -42,8 +53,13 @@ _media_response_meta_cache = LRUCache(maxsize=1024)
 # cache is consulted. A hit therefore only removes repeated storage path
 # resolution / stat / open syscalls for small files; it never bypasses access
 # control. Memory is bounded by both the entry cap and the per-file size cap.
+# The same 30s TTL bounds the (filename, file_id) key: a peer overwriting the
+# blob at that path, or a reused id/filename pair, must not keep serving the
+# previous bytes here beyond one window either.
 _MEDIA_BODY_MAX_FILE_BYTES = 1024 * 1024
-_media_body_cache = LRUCache(maxsize=32)
+_media_body_cache = LRUCache(
+    maxsize=32, ttl_seconds=DEFAULT_FILE_META_CACHE_TTL_SECONDS
+)
 
 # A signed URL is a bearer credential: its ``exp`` is an absolute timestamp
 # covered by the HMAC, so a caller able to sign (or a leaked/legacy signer) can

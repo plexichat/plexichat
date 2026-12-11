@@ -144,6 +144,33 @@ class BaseIndexer(ABC):
         """
         raise NotImplementedError()
 
+    def _batch_chunk_size(self) -> int:
+        try:
+            return max(1, int(self.config.batch_size))
+        except (TypeError, ValueError, OverflowError):
+            return 100
+
+    def remove_messages_batch(self, message_ids: List[int]) -> int:
+        """Remove many messages; backends override with a true batch call.
+
+        The default keeps the ``remove_messages_batch`` contract available
+        on every backend (stale-purge probes it with ``getattr``) while
+        delegating to the per-message path. HTTP/DB backends override this
+        to coalesce chunks into one request per chunk.
+        """
+        removed = 0
+        seen = set()
+        for message_id in message_ids or []:
+            if message_id in seen:
+                continue
+            seen.add(message_id)
+            try:
+                if self.remove_message(message_id):
+                    removed += 1
+            except Exception:
+                continue
+        return removed
+
     @abstractmethod
     def update_message(self, message: IndexedMessage) -> bool:
         """

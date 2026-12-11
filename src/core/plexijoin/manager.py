@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from src.core.admin.logging import AdminLogEntry
 from src.core.security.hardening import HardeningViolation, require_identifier
 from src.core.webhooks.url_safety import redact_url
+from src.utils.security import DiscardingCookieJar
 
 from .validation import (
     bound_direction,
@@ -109,13 +110,25 @@ def _sign_payload(
     timestamp: Optional[str] = None,
     nonce: Optional[str] = None,
 ) -> str:
-    """HMAC-SHA256 signature over the federation envelope."""
+    """HMAC-SHA256 signature over the federation envelope.
+
+    Envelope fields are encoded as UTF-8 rather than ASCII: identical bytes
+    for the ASCII timestamp/nonce the transports actually emit, but a
+    non-ASCII value no longer escapes as ``UnicodeEncodeError`` (the
+    receiving side pins envelope fields to ASCII and rejects anything else).
+    Non-string inputs are a programming error, reported as ``TypeError``
+    instead of a bare ``AttributeError`` from ``.encode``.
+    """
     import hashlib
     import hmac as _hmac
 
+    if not isinstance(shared_key, str):
+        raise TypeError("shared_key must be a string")
     material = body
     if timestamp is not None and nonce is not None:
-        material += b"\n" + timestamp.encode("ascii") + b"\n" + nonce.encode("ascii")
+        if not isinstance(timestamp, str) or not isinstance(nonce, str):
+            raise TypeError("timestamp and nonce must be strings")
+        material += b"\n" + timestamp.encode("utf-8") + b"\n" + nonce.encode("utf-8")
     return _hmac.new(shared_key.encode("utf-8"), material, hashlib.sha256).hexdigest()
 
 
@@ -193,8 +206,9 @@ def _pinned_target(
         raise RemoteURLBlockedError(f"remote_url blocked: {exc}") from exc
 
 
-# One connection-pooled AsyncClient per event loop, shared by every outbound
-# federation call. Each call used to build (and tear down) its own client:
+# Connection-pooled AsyncClients per event loop and peer hostname, shared by
+# every outbound federation call to that peer. Each call used to build (and
+# tear down) its own client:
 # constructing an ``httpx.AsyncClient`` alone builds an SSL context and loads
 # the CA bundle (~30 ms in the reference environment), and every request then
 # paid a fresh TCP + TLS handshake to the peer only to discard the warm
@@ -204,6 +218,23 @@ def _pinned_target(
 # ``_get_http_client`` never hands a caller a client from another loop.
 _PLEXIJOIN_HTTP_CLIENT: Any = None
 _PLEXIJOIN_HTTP_CLIENT_LOOP: Any = None
+# Per-hostname clients, keyed by (event loop, normalised hostname). A single
+# pooled client is NOT safe to share across peers: federation requests are
+# IP-pinned, so the request URL httpx pools by is ``https://<pinned-ip>:443``
+# and the real peer survives only in the Host header and the ``sni_hostname``
+# extension. httpcore's pool keys connections by that URL origin alone
+# (scheme/host/port) and applies the SNI extension only when a connection is
+# first opened, so two peers whose names resolve to the same address would
+# reuse one warm TLS connection -- the signed envelope minted for peer B
+# would travel over peer A's already-authenticated TLS session (and B's
+# certificate would never be checked). One client (one pool) per hostname
+# keeps a warm connection usable only for the peer it was opened to, while
+# still reusing the client -- and its SSL context -- per peer.
+_PLEXIJOIN_HTTP_CLIENTS: Dict[Tuple[Any, str], Any] = {}
+# Every federation request carries an explicit deadline. A peer that accepts
+# the TCP/TLS connection and then stalls must not pin a request task (or a
+# pooled connection) forever.
+_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS = 10.0
 _PLEXIJOIN_HTTP_CLIENT_LOCK = threading.Lock()
 _PLEXIJOIN_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
 
@@ -215,9 +246,10 @@ def get_plexijoin_transport_stats() -> Dict[str, int]:
 
 
 def _reset_plexijoin_http_client() -> None:
-    """Drop the cached client. Tests use this when swapping in a fake httpx."""
+    """Drop the cached clients. Tests use this when swapping in a fake httpx."""
     global _PLEXIJOIN_HTTP_CLIENT, _PLEXIJOIN_HTTP_CLIENT_LOOP
     with _PLEXIJOIN_HTTP_CLIENT_LOCK:
+        _PLEXIJOIN_HTTP_CLIENTS.clear()
         _PLEXIJOIN_HTTP_CLIENT = None
         _PLEXIJOIN_HTTP_CLIENT_LOOP = None
 
@@ -229,36 +261,55 @@ def _reset_plexijoin_transport_stats() -> None:
         _PLEXIJOIN_TRANSPORT_STATS["sends"] = 0
 
 
-def _get_http_client() -> Any:
-    """Return the pooled federation client bound to the running event loop."""
+def _normalized_peer_host(hostname: Any) -> str:
+    """Pool key for one peer: case- and trailing-dot-insensitive hostname."""
+    return str(hostname or "").lower().rstrip(".")
+
+
+def _get_http_client(hostname: Any = "") -> Any:
+    """Return the pooled federation client for ``hostname`` on this loop.
+
+    Clients are keyed by (running loop, normalised hostname) -- never shared
+    across peers. See ``_PLEXIJOIN_HTTP_CLIENTS``: an IP-pinned request URL
+    pools by pinned-IP origin alone, so a shared client could hand peer B's
+    signed envelope a warm TLS connection opened for peer A when both names
+    resolve to the same address. The no-argument form lazily builds the
+    default-host client for callers/tests that do not name a peer.
+    """
     import asyncio
 
     import httpx
 
     global _PLEXIJOIN_HTTP_CLIENT, _PLEXIJOIN_HTTP_CLIENT_LOOP
     loop = asyncio.get_running_loop()
-    client = _PLEXIJOIN_HTTP_CLIENT
-    if (
-        client is not None
-        and _PLEXIJOIN_HTTP_CLIENT_LOOP is loop
-        and not client.is_closed
-    ):
+    key = (loop, _normalized_peer_host(hostname))
+    client = _PLEXIJOIN_HTTP_CLIENTS.get(key)
+    if client is not None and not client.is_closed:
+        _PLEXIJOIN_HTTP_CLIENT = client
+        _PLEXIJOIN_HTTP_CLIENT_LOOP = loop
         return client
     with _PLEXIJOIN_HTTP_CLIENT_LOCK:
-        if (
-            _PLEXIJOIN_HTTP_CLIENT is None
-            or _PLEXIJOIN_HTTP_CLIENT_LOOP is not loop
-            or _PLEXIJOIN_HTTP_CLIENT.is_closed
-        ):
-            _PLEXIJOIN_HTTP_CLIENT = httpx.AsyncClient(
-                timeout=10.0,
+        # A client built for another (now closed) loop must not be handed
+        # out on this one; drop those stale entries like the old
+        # single-client replacement did.
+        for stale in [k for k in _PLEXIJOIN_HTTP_CLIENTS if k[0] is not loop]:
+            del _PLEXIJOIN_HTTP_CLIENTS[stale]
+        client = _PLEXIJOIN_HTTP_CLIENTS.get(key)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
                 trust_env=False,
                 verify=_tls_verify(),
                 follow_redirects=False,
+                # Pooled across remotes at pinned IPs: never store or replay
+                # one remote's Set-Cookie to another remote/vhost.
+                cookies=DiscardingCookieJar(),
             )
-            _PLEXIJOIN_HTTP_CLIENT_LOOP = loop
+            _PLEXIJOIN_HTTP_CLIENTS[key] = client
             _PLEXIJOIN_TRANSPORT_STATS["client_constructions"] += 1
-        return _PLEXIJOIN_HTTP_CLIENT
+        _PLEXIJOIN_HTTP_CLIENT = client
+        _PLEXIJOIN_HTTP_CLIENT_LOOP = loop
+        return client
 
 
 def _count_http_send() -> None:
@@ -653,12 +704,15 @@ class PlexiJoinManager:
             return {"success": False, "error": str(e)}
 
         try:
-            client = _get_http_client()
+            client = _get_http_client(hostname)
             # Connect to the address the validator approved, not the
             # hostname: a rebinding remote must not be able to answer with
             # a different (internal) address for the actual request.
             response = await client.get(
-                request_url, headers=pin_headers, extensions=extensions
+                request_url,
+                headers=pin_headers,
+                extensions=extensions,
+                timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
             )
             _count_http_send()
             is_reachable = response.status_code == 200
@@ -1111,12 +1165,13 @@ class PlexiJoinManager:
             shared_key, body, timestamp, nonce
         )
         try:
-            client = _get_http_client()
+            client = _get_http_client(hostname)
             response = await client.post(
                 request_url,
                 content=body,
                 headers=headers,
                 extensions=extensions,
+                timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
             )
             _count_http_send()
             ok = 200 <= response.status_code < 300

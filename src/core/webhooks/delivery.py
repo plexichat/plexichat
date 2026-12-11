@@ -23,12 +23,14 @@ a conditional ``UPDATE ... SET status='delivering'`` guarded by rowcount,
 so concurrent workers can never double-deliver the same record).
 """
 
+import http.cookiejar
 import json
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, cast
+from urllib.parse import urlparse
 
 import utils.logger as logger
 from src.core.webhooks.url_safety import (
@@ -306,6 +308,37 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
     return cleaned
 
 
+class _DiscardingCookieJar(http.cookiejar.CookieJar):
+    """A cookie jar that never stores or sends cookies.
+
+    httpx clients keep a persistent cookie jar by default: a
+    ``Set-Cookie`` from one webhook endpoint would be stored on the
+    long-lived shared delivery client and automatically replayed on
+    later requests -- including deliveries to unrelated endpoints for
+    unrelated webhooks, and cross-host redirect hops whose stored
+    headers this module has just withheld, because the jar adds the
+    ``Cookie`` header at the transport layer, below
+    :func:`sanitize_forwarded_headers`. IP pinning makes it worse:
+    cookies are keyed by the pinned-IP request URL, so a cookie planted
+    by one virtual host is replayed to a different virtual host sharing
+    that IP. Webhook deliveries are one-shot signed POSTs, never a
+    browser session, so response cookies must go nowhere.
+
+    Pass the jar instance itself (not wrapped in ``httpx.Cookies``):
+    httpx re-wraps a ``Cookies`` object into a fresh plain jar, silently
+    discarding this subclass.
+    """
+
+    def extract_cookies(self, response, request):  # noqa: ARG002 - intentionally stateless
+        return None
+
+    def add_cookie_header(self, request):  # noqa: ARG002 - intentionally stateless
+        return None
+
+    def set_cookie(self, cookie):  # noqa: ARG002 - intentionally stateless
+        return None
+
+
 class WebhookDeliveryError(Exception):
     """Raised when an outbound webhook delivery fails at the transport level."""
 
@@ -404,6 +437,24 @@ class WebhookDeliverer:
                 self._client.trust_env = False
             except Exception:  # best effort: non-httpx seams may be read-only
                 logger.debug("Could not disable trust_env on injected webhook client")
+        # The cookie jar is a third silent-mutation seam on an injected
+        # client: httpx stores ``Set-Cookie`` responses in the client's
+        # jar and replays them on later requests, below every header
+        # gate in this module. Replace any httpx-shaped jar with a
+        # discarding one (which also drops anything already stored);
+        # non-httpx seams without extract/set_cookie_header are left
+        # alone. See _DiscardingCookieJar.
+        if self._client is not None and hasattr(self._client, "cookies"):
+            try:
+                existing_cookies = self._client.cookies
+                if hasattr(existing_cookies, "extract_cookies") and hasattr(
+                    existing_cookies, "set_cookie_header"
+                ):
+                    self._client.cookies = _DiscardingCookieJar()
+            except Exception:  # best effort: non-httpx seams may be read-only
+                logger.debug(
+                    "Could not install stateless cookie jar on injected webhook client"
+                )
 
     def _session(self) -> Any:
         """Return the HTTP client used for delivery."""
@@ -416,8 +467,15 @@ class WebhookDeliverer:
                 # Explicit rather than implicit: redirects are ours alone, and
                 # the environment is never allowed to route the pinned
                 # connection through a proxy (see the trust_env note above).
+                # The discarding cookie jar (passed as the instance itself,
+                # never wrapped in httpx.Cookies -- see _DiscardingCookieJar)
+                # keeps a Set-Cookie from one endpoint from being replayed
+                # on later deliveries or redirect hops by this shared client.
                 self._client = httpx.Client(
-                    timeout=self._timeout, follow_redirects=False, trust_env=False
+                    timeout=self._timeout,
+                    follow_redirects=False,
+                    trust_env=False,
+                    cookies=_DiscardingCookieJar(),
                 )
             return self._client
 
@@ -504,6 +562,28 @@ class WebhookDeliverer:
         if not location or len(str(location)) > MAX_REDIRECT_LOCATION_LENGTH:
             return None
         return str(location)
+
+    @staticmethod
+    def _redirect_changes_host(base_url: str, target_url: str) -> bool:
+        """True when a redirect moves the delivery to a different host.
+
+        Host comparison only, normalised for case and a trailing root dot
+        (``EXAMPLE.com.`` is the same host as ``example.com``). A scheme or
+        port change on the same host is not a host change: the http->https
+        upgrade stays on the operator who owns the name, and the reverse
+        downgrade is refused earlier by ``resolve_redirect_target``.
+        """
+        return WebhookDeliverer._normalized_host(
+            base_url
+        ) != WebhookDeliverer._normalized_host(target_url)
+
+    @staticmethod
+    def _normalized_host(url: str) -> str:
+        try:
+            host = urlparse(url).hostname or ""
+        except ValueError:
+            return ""
+        return host.lower().rstrip(".")
 
     @staticmethod
     def _build_target(
@@ -597,6 +677,11 @@ class WebhookDeliverer:
         )
 
         logical_url = endpoint_url  # hostname-bearing URL for redirect resolution
+        # Stored signing/custom headers are minted for the original endpoint
+        # host only. They stay forwardable while every hop stays on that
+        # host; the first cross-host hop withholds them for the rest of the
+        # chain (see the redirect handling below).
+        forward_stored_headers = True
         request_url, headers, extensions = self._build_target(
             endpoint_url, hostname, resolved_ip, effective
         )
@@ -656,11 +741,40 @@ class WebhookDeliverer:
             logger.debug(
                 f"Webhook redirect approved after SSRF re-check: hop {hop + 1}"
             )
+            # SECURITY (credential leakage on cross-host redirect): the
+            # SSRF gate validates the new host, but validation is not
+            # authorisation to hand it the original endpoint's credentials.
+            # Re-POSTing the stored headers verbatim would leak the
+            # ``X-Plexichat-Signature``/``X-Plexichat-Timestamp`` pair (replayable
+            # against the real receiver inside the replay window), any other
+            # stored custom header, and the idempotency key to an arbitrary
+            # host the endpoint operator chooses to bounce to -- the same
+            # class of leak the HTTPS->HTTP downgrade refusal prevents, over
+            # TLS to the wrong party instead of plaintext to anyone. Withhold
+            # every stored header (only the transport-owned Content-Type/Host
+            # from _build_target remain) once the host changes, and never
+            # restore them: a later hop back to the original host must not
+            # resurrect credentials after an intermediate host has entered
+            # the chain. Same-host hops -- including an http->https upgrade,
+            # which the downgrade refusal already guards in reverse -- keep
+            # the headers, so ordinary trailing-slash/scheme redirects to the
+            # endpoint's own host are unaffected.
+            if forward_stored_headers and self._redirect_changes_host(
+                logical_url, redirect_url
+            ):
+                forward_stored_headers = False
+                logger.debug(
+                    "Webhook redirect changed host; withholding stored "
+                    "signing headers from the new host"
+                )
             logical_url = redirect_url
             request_url, headers, extensions = self._build_target(
-                redirect_url, next_hostname, next_ip, effective
+                redirect_url,
+                next_hostname,
+                next_ip,
+                effective if forward_stored_headers else {},
             )
-            if event_id is not None:
+            if event_id is not None and forward_stored_headers:
                 headers[IDEMPOTENCY_HEADER] = str(event_id)
 
         # Redirect budget exhausted: report the last 3xx as a failed delivery.

@@ -40,6 +40,8 @@ class RankingEngine:
         results: List[MessageSearchResult],
         parsed_query: ParsedQuery,
         now_ms: Optional[int] = None,
+        phrase_lowers: Optional[tuple] = None,
+        content_lowers: Optional[dict] = None,
     ) -> List[MessageSearchResult]:
         """
         Rank message search results by relevance.
@@ -57,8 +59,26 @@ class RankingEngine:
 
         self._now_ms = now_ms or 0
 
+        # Case-folding a quoted phrase is invariant across results; fold
+        # each phrase once here instead of once per (phrase, result) pair
+        # inside _score_message. Empty phrase list folds to (), which
+        # _score_message treats exactly like no phrases. Callers that
+        # already folded the phrases for the filter stage pass the tuple
+        # in (``phrase_lowers``) and skip the fold entirely; a tuple whose
+        # length no longer matches ``exact_phrases`` is ignored and the
+        # phrases are folded here, so a stale tuple can never silently
+        # change which phrases are scored.
+        if phrase_lowers is None or len(phrase_lowers) != len(
+            parsed_query.exact_phrases
+        ):
+            phrase_lowers = tuple(
+                phrase.lower() for phrase in parsed_query.exact_phrases
+            )
+
         for result in results:
-            result.score = self._score_message(result, parsed_query)
+            result.score = self._score_message(
+                result, parsed_query, phrase_lowers, content_lowers
+            )
 
         return sorted(results, key=lambda r: r.score, reverse=True)
 
@@ -118,14 +138,32 @@ class RankingEngine:
         self,
         result: MessageSearchResult,
         parsed_query: ParsedQuery,
+        phrase_lowers: Optional[tuple] = None,
+        content_lowers: Optional[dict] = None,
     ) -> float:
         """Calculate score for a message result."""
         score = result.score if result.score > 0 else 1.0
 
-        if parsed_query.exact_phrases:
-            content_lower = (result.content or "").lower()
-            for phrase in parsed_query.exact_phrases:
-                if phrase.lower() in content_lower:
+        # Direct callers that pass no pre-folded phrases keep the previous
+        # behaviour (fold here); rank_message_results passes the shared
+        # tuple so the fold runs once per phrase for the whole page.
+        if phrase_lowers is None:
+            phrase_lowers = tuple(
+                phrase.lower() for phrase in parsed_query.exact_phrases
+            )
+        if phrase_lowers:
+            # Reuse the filter stage's fold when the caller threaded it
+            # through (``content_lowers``, keyed by ``id(result)`` while
+            # the result object is alive in the caller's list); a miss —
+            # no mapping, or a result the filter stage never examined —
+            # folds here exactly as before.
+            content_lower = (
+                content_lowers.get(id(result)) if content_lowers is not None else None
+            )
+            if content_lower is None:
+                content_lower = (result.content or "").lower()
+            for phrase_lower in phrase_lowers:
+                if phrase_lower in content_lower:
                     score += self.weights.exact_phrase
 
         if self._now_ms > 0 and result.created_at > 0:

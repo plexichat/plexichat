@@ -38,7 +38,7 @@ You need:
 - `src.utils.encryption.EncryptionManager` — Hashes passwords with Argon2, encrypts data, and creates blind indexes.
 - `src.core.auth.models` — Defines `User`, `Session`, `TokenInfo`, `AuthResult`, `AuthStatus`, `AccountType`, and `AuditEventType`.
 - `src.core.auth.exceptions` — Defines all exceptions listed in [Handle errors](#handle-errors).
-- `src.core.auth.permissions` — Defines scopes in `PERMISSIONS` (`src/core/auth/permissions.py:42`) and helpers `has_permission`, `validate_permissions`, `merge_permissions`. Wildcard scopes such as `messages.*` are supported; the server-role layer rejects wildcards (`src/api/routes/admin/roles.py:200`).
+- `src.core.auth.permissions` — Defines scopes in `PERMISSIONS` (`src/core/auth/permissions.py:17`) and helpers `has_permission`, `validate_permissions`, `merge_permissions`. Wildcard scopes such as `messages.*` are supported; the server-role layer rejects wildcards (`src/api/routes/admin/roles.py:200`).
 - `src.core.auth.blacklist.BlacklistManager` — Blocks IPs.
 - `src.core.auth.deletion_log.DeletionLog` — Tracks account deletion events.
 - `src.core.auth.passkeys.PasskeyManager` — Implements WebAuthn/FIDO2.
@@ -80,7 +80,7 @@ info = auth_mgr.verify_token("session_token_here", ip_address="192.168.1.1")
 # info is a TokenInfo with account_id, permissions, and rate_limit_tier
 ```
 
-OAuth login respects 2FA. If the user has TOTP enabled, `oauth_login` returns `TWO_FACTOR_REQUIRED` instead of a session. PKCE is enforced at the API layer: `GET /api/v1/auth/oauth/{provider}/login` requires `code_challenge` with `code_challenge_method=S256` (`src/api/routes/auth/oauth.py:122`).
+OAuth login respects 2FA. If the user has TOTP enabled, `oauth_login` returns `TWO_FACTOR_REQUIRED` instead of a session. PKCE is enforced at the API layer: `GET /api/v1/auth/oauth/{provider}/login` requires `code_challenge` with `code_challenge_method=S256` (`src/api/routes/auth/oauth.py:991`).
 
 ### 4. Manage sessions and passwords
 

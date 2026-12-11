@@ -81,12 +81,12 @@ The shared Python helpers in `src/utils/common_utils/` are used by the server on
 
 Install the following before deployment. For a complete list, see [System requirements](requirements.md).
 
-- **Python 3.14+** for the server. The image uses `python:3.14.8-slim-trixie` (`docker/Dockerfile:1`); older 3.11/3.13 interpreters are not supported.
+- **Python 3.14.8** for the server. The image uses `python:3.14.8-slim-trixie` (`docker/Dockerfile:1`); older 3.11/3.13 interpreters are not supported.
 - **Git 2.20+** and **pip 21+** if you install from source.
 - **PostgreSQL 18** for production (`postgres:18-alpine` in Compose), with `pg_trgm` and `uuid-ossp`. SQLite is supported for development only.
 - **Valkey 9.1** for production and for any multi-worker deployment (`valkey/valkey:9.1.1-alpine` in Compose). Valkey is optional for a single-server development install.
 - **Docker 20.10+** and **Docker Compose 2.0+** for the containerized stack.
-- **Node.js 20+** only when running the web client end-to-end tests with Playwright.
+- **Node.js 22** only when running the web client end-to-end tests with Playwright (the client repo's `Dockerfile` and CI use the Node 22 line).
 - Native libraries for the backend wheels: `libpq-dev`, `libopus-dev`, `libsrtp2-dev`, `libvpx-dev`, and `ffmpeg` (the same set the Docker image installs).
 
 In production keep `NO_STRICT_CONFIG=false` and `application.environment: production`; placeholder or default security keys and passwords abort production boot. See [Security hardening](hardened.md#8-fail-closed-behavior-you-can-rely-on).
@@ -154,7 +154,7 @@ cp .env.example .env
 chmod 600 .env
 
 # 2. Start with pinned, immutable release tags (latest/dev are refused by default).
-BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147 docker compose up -d
+BACKEND_VERSION=1.0.0a246 CLIENT_VERSION=1.0.0a147 docker compose up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. The Compose file pins third-party images by digest and refuses floating tags unless explicitly overridden for audited, non-production use. See [Docker configuration](docker/configuration.md#environment-variable-reference) and [Versioning and updates](versioning.md).

@@ -352,7 +352,20 @@ def update_artifact(
     return get_artifact(db, artifact_id)
 
 
-def delete_artifact_cascade(db, artifact_id: SnowflakeID) -> bool:
+def _strict_int_or_none(value: Any) -> Optional[int]:
+    """Return *value* as an int only when it is an unambiguous integer."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def delete_artifact_cascade(
+    db,
+    artifact_id: SnowflakeID,
+    *,
+    expected_expires_at: Optional[int] = None,
+    expected_rev: Optional[int] = None,
+) -> bool:
     """Delete an artifact row and all rows that reference it.
 
     Removes the artifact's metadata row plus its ordered operations log
@@ -360,13 +373,55 @@ def delete_artifact_cascade(db, artifact_id: SnowflakeID) -> bool:
     ``voice_calls.artifact_id``. Media purges are the caller's responsibility
     (the repository deliberately does not couple to the media module).
 
+    When either ``expected_expires_at`` / ``expected_rev`` guard is supplied
+    (the retention purge's claim), the row DELETE restates the guard and
+    runs FIRST: only the worker whose conditional delete actually removes
+    the row may then touch the cascade children, so a sibling that
+    refreshed the row's expiry (or claimed it) after the caller's snapshot
+    keeps its row and children intact. The guarded path fails closed on a
+    malformed guard value or an unreportable rowcount. With no guards the
+    legacy unconditional order is unchanged.
+
     Args:
         db: Database connection.
         artifact_id: The ID of the artifact to delete.
+        expected_expires_at: When given, only delete a row whose
+            ``expires_at`` still equals this snapshot value.
+        expected_rev: When given, only delete a row whose ``rev`` still
+            equals this claimed revision.
 
     Returns:
         ``True`` if the metadata row was removed, ``False`` otherwise.
     """
+    if expected_expires_at is not None or expected_rev is not None:
+        clauses = ["id = ?"]
+        params: List[Any] = [artifact_id]
+        if expected_expires_at is not None:
+            snapshot = _strict_int_or_none(expected_expires_at)
+            if snapshot is None:
+                return False
+            clauses.append("expires_at = ?")
+            params.append(snapshot)
+        if expected_rev is not None:
+            claimed_rev = _strict_int_or_none(expected_rev)
+            if claimed_rev is None:
+                return False
+            clauses.append("rev = ?")
+            params.append(claimed_rev)
+        cursor = db.execute(
+            f"DELETE FROM artifacts WHERE {' AND '.join(clauses)}", tuple(params)
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        # Fail closed on an unreportable count: an unknown rowcount is not
+        # proof this worker won the conditional delete.
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            return False
+        try:
+            db.execute("DELETE FROM artifact_ops WHERE artifact_id = ?", (artifact_id,))
+            db.execute("DELETE FROM voice_calls WHERE artifact_id = ?", (artifact_id,))
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(f"Cascade cleanup failed for artifact {artifact_id}: {e}")
+        return True
     try:
         db.execute("DELETE FROM artifact_ops WHERE artifact_id = ?", (artifact_id,))
         db.execute("DELETE FROM voice_calls WHERE artifact_id = ?", (artifact_id,))
@@ -376,17 +431,31 @@ def delete_artifact_cascade(db, artifact_id: SnowflakeID) -> bool:
     return bool(getattr(cursor, "rowcount", 0) > 0)
 
 
-def delete_artifact(db, artifact_id: SnowflakeID) -> bool:
+def delete_artifact(
+    db,
+    artifact_id: SnowflakeID,
+    *,
+    expected_expires_at: Optional[int] = None,
+    expected_rev: Optional[int] = None,
+) -> bool:
     """Delete an artifact row and its cascade-linked rows.
 
     Args:
         db: Database connection.
         artifact_id: The ID of the artifact to delete.
+        expected_expires_at: Optional expiry snapshot the row must still
+            carry for the delete to proceed (see ``delete_artifact_cascade``).
+        expected_rev: Optional claimed revision the row must still carry.
 
     Returns:
         ``True`` if a row was removed, ``False`` otherwise.
     """
-    return delete_artifact_cascade(db, artifact_id)
+    return delete_artifact_cascade(
+        db,
+        artifact_id,
+        expected_expires_at=expected_expires_at,
+        expected_rev=expected_rev,
+    )
 
 
 def _build_where(filters: Dict[str, Any]) -> tuple[str, List[Any]]:

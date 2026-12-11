@@ -454,6 +454,9 @@ _N757_LIVE_GATE_DEF = (
     "        channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,\n"
     "        presence_blocked: Any = _PRESENCE_BLOCK_UNSET,\n"
     "        blocked_map: Any = _BLOCKED_MAP_UNSET,\n"
+    "        authz_bundle: Any = None,\n"
+    "        frame_type: Any = _FRAME_TYPE_UNSET,\n"
+    "        invite_channel: Any = _INVITE_CHANNEL_UNSET,\n"
     "    ) -> bool:\n"
     '        """Authoritative per-dispatch re-check for a LIVE connection.'
 )
@@ -467,6 +470,9 @@ _N757_LIVE_GATE_FANOUT_CALL = (
     "                channel_exists_verdict=fanout_channel_exists,\n"
     "                presence_blocked=presence_blocked,\n"
     "                blocked_map=fanout_blocked,\n"
+    "                authz_bundle=authz_bundle,\n"
+    "                frame_type=frame_type,\n"
+    "                invite_channel=fanout_invite_channel,\n"
     "            ):\n"
     "                logger.debug(\n"
     '                    f"Dropping live {event.event_type.value} for connection "\n'

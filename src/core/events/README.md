@@ -87,7 +87,7 @@ events.dispatch(event, channel_id=456)
 events.dispatch(event, server_id=123, exclude_user_ids=[789])
 ```
 
-`dispatch()` is defined in `__init__.py:160` and delegated to `EventManager.dispatch()` in `manager.py`. It returns the number of users the event was dispatched to. Routing logic lives in `router.py`.
+`dispatch()` is defined in `__init__.py:168` and delegated to `EventManager.dispatch()` in `manager.py`. It returns the number of users the event was dispatched to. Routing logic lives in `router.py`.
 
 For multi-worker deployments, tag events with the current worker identity so siblings can skip their own echoes:
 
@@ -149,7 +149,7 @@ if events.filter_by_intents(event, intents):
 intent = events.get_required_intent(events.EventType.GUILD_MEMBER_ADD)
 ```
 
-`get_required_intent()` and `filter_by_intents()` are defined in `__init__.py:225` and implemented in `router.py`.
+`get_required_intent()` and `filter_by_intents()` are defined in `__init__.py:233` and implemented in `router.py`.
 
 ## Event types
 

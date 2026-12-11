@@ -19,7 +19,10 @@ from src.api.schemas.admin import (
     AccessTokenResponse,
     AccessTokenUpdateRequest,
     AccessTokenRotateRequest,
+    AccessTokenRevokeRequest,
+    AccessTokenUnrevokeRequest,
     AccessTokenScopeCreateRequest,
+    AccessTokenScopeRemoveRequest,
     AccessTokenScopeResponse,
     AccessTokenDetailResponse,
     AccessTokenUsageEventResponse,
@@ -579,6 +582,15 @@ async def update_access_token(
     """Update metadata, expiry, or scope mode for a specific API access token."""
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.tokens")
+    # Updating a token can weaken its security policy with a single
+    # stolen-session call: scope_mode="none" disables IP-scope
+    # enforcement and clear_expiry/expires_at makes the bearer secret
+    # live forever (or far longer). That trivially bypasses the
+    # fresh-password step-up the secret-minting create/rotate routes
+    # and unrevoke already require, so require the same fail-closed
+    # step-up before any write. The confirm_password value itself is
+    # never logged (see the changed_fields filter below).
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
@@ -607,7 +619,13 @@ async def update_access_token(
         "security.token.update",
         "access_token",
         int(token_id),
-        {"changed_fields": [k for k, v in body.model_dump().items() if v is not None]},
+        {
+            "changed_fields": [
+                k
+                for k, v in body.model_dump().items()
+                if v is not None and k != "confirm_password"
+            ]
+        },
     )
     log_admin_mutation(
         request,
@@ -737,6 +755,13 @@ async def add_access_token_scope(
                 request, "security.token.scope.add", "access_token_scope_add_denied"
             )
         raise
+    # Editing a token's IP allow-list is the same policy surface the
+    # PATCH step-up guards: adding a broad CIDR (or the caller's own IP)
+    # to an enforce-mode token widens where its bearer secret may be
+    # used from, bypassing that gate. Require the same fail-closed
+    # step-up before any write; the value is never logged (the audit
+    # rows below record only scope_type/value/scope_id).
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
@@ -794,7 +819,10 @@ async def add_access_token_scope(
     },
 )
 async def remove_access_token_scope(
-    request: Request, token_id: SnowflakeIDParam, scope_id: SnowflakeIDParam
+    request: Request,
+    token_id: SnowflakeIDParam,
+    scope_id: SnowflakeIDParam,
+    body: AccessTokenScopeRemoveRequest | None = None,
 ):
     """Remove an IP or CIDR scope rule from an API access token."""
     check_host_restriction(request)
@@ -808,6 +836,14 @@ async def remove_access_token_scope(
                 "access_token_scope_remove_denied",
             )
         raise
+    # Removing the last scope rule on an enforce-mode token leaves it
+    # scopeless, and the verifier only denies on scope mismatch when
+    # scopes exist -- so this DELETE alone disables IP enforcement
+    # exactly like PATCH scope_mode="none" does. Require the same
+    # fail-closed step-up before any write; the optional body means
+    # clients that send no DELETE body receive the uniform 401 step-up
+    # error rather than a 422. The value is never logged.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     success = auth.remove_api_access_token_scope(token_id, scope_id)
@@ -845,12 +881,27 @@ async def remove_access_token_scope(
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def revoke_access_token(request: Request, token_id: SnowflakeIDParam):
+async def revoke_access_token(
+    request: Request,
+    token_id: SnowflakeIDParam,
+    body: AccessTokenRevokeRequest | None = None,
+):
     """
     Revoke a specific API access token.
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.tokens")
+    # Revoking disables a bearer secret (and every system depending on
+    # it) exactly like lock-user/force-logout disable an account, and it
+    # is the direct inverse of unrevoke -- which already requires this
+    # step-up. Every other token-lifecycle mutation here (create,
+    # update, rotate, scope add/remove, unrevoke) enforces the same
+    # fail-closed fresh-password check; revoke was the lone sibling a
+    # stolen admin session + tokens scope could use without it, e.g. to
+    # mass-kill production credentials. Require it before any write; the
+    # optional body means older clients receive the uniform 401 step-up
+    # error rather than a 422. The value is never logged.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     success = auth.revoke_api_access_token(token_id, admin_id)
@@ -900,12 +951,25 @@ async def revoke_access_token(request: Request, token_id: SnowflakeIDParam):
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def unrevoke_access_token(request: Request, token_id: SnowflakeIDParam):
+async def unrevoke_access_token(
+    request: Request,
+    token_id: SnowflakeIDParam,
+    body: AccessTokenUnrevokeRequest | None = None,
+):
     """
     Unrevoke a previously revoked API access token.
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.tokens")
+    # Unrevoking clears ``revoked`` and restores the exact bearer secret a
+    # prior revocation disabled -- often precisely because that secret had
+    # leaked. A stolen admin session plus the tokens scope must not be
+    # enough to resurrect it, exactly as unlock-user (the inverse of
+    # lock-user) and the secret-minting create/rotate routes already
+    # require a fresh-password step-up. Require it before any write; the
+    # optional body means older clients receive the uniform 401 step-up
+    # error rather than a 422.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     success = auth.unrevoke_api_access_token(token_id, admin_id)
@@ -1440,6 +1504,16 @@ async def admin_unlock_user(request: Request, body: ForceLogoutRequest):
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.sessions")
+    # Unlocking clears account_locked and re-enables the account: it reverses
+    # the lock a higher-position admin placed (often precisely because the
+    # account was compromised or abusive). A stolen admin session plus the
+    # scope must not be enough to undo that security control, exactly as
+    # lock-user and force-logout already require the same fresh-password
+    # step-up. Require it before parsing the target or issuing any write;
+    # the shared ForceLogoutRequest body already carries the optional
+    # confirm_password field, so older clients receive the uniform 401
+    # step-up error rather than a 422.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     try:
         # SECURITY: strict snowflake gate on the caller-supplied target id
         # before ANY write; bare ``int()`` laundered bool/float/homoglyph ids

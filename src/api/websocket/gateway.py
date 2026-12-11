@@ -67,7 +67,16 @@ def _identify_deadline_exceeded(
 
 
 async def _voice_stale_connection_sweeper() -> None:
-    """Periodically disconnect orphaned voice signaling connections."""
+    """Periodically disconnect orphaned voice signaling connections.
+
+    The core sweep only tears down signaling (SFU leave + token revoke);
+    it knows nothing about the ``voice_states`` row ``join_channel``
+    wrote or the leave frame peers need to clear their roster. Run the
+    same guarded cleanup the last-socket drop uses for every swept user
+    so the orphaned membership is also left and fanned out -- otherwise
+    the ghost row blocks a same-channel rejoin and peers keep showing
+    the departed user indefinitely.
+    """
     while True:
         try:
             from src.core.voice import signaling
@@ -75,6 +84,13 @@ async def _voice_stale_connection_sweeper() -> None:
             swept = await signaling.sweep_stale_connections()
             if swept:
                 logger.info(f"Voice stale-connection sweep disconnected users: {swept}")
+                for user_id in swept:
+                    # Per-user isolation: signaling is already gone, so
+                    # a cleanup failure skipped here is never re-swept.
+                    try:
+                        await _cleanup_voice_connection(user_id)
+                    except Exception as e:
+                        logger.debug(f"Voice cleanup for swept user {user_id}: {e}")
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -89,12 +105,101 @@ def _ensure_voice_sweeper_task() -> None:
         _voice_sweeper_task = asyncio.create_task(_voice_stale_connection_sweeper())
 
 
-async def _cleanup_voice_connection(user_id: int) -> None:
-    """Clean up voice connection when WebSocket disconnects."""
+async def _dispatch_voice_leave(user_id: int, channel_id: Any, state: Any) -> None:
+    """Fan out the "user left voice" frame for an abrupt socket drop.
+
+    Reuses the opcode handler's dispatch helper so the audience is the
+    same channel-viewer set (with the block filter and the dispatcher's
+    live channel gate) an explicit VOICE_DISCONNECT would reach.
+    Best-effort: a dispatch failure never undoes the teardown above.
+    """
     try:
+        from types import SimpleNamespace
+
+        from .handlers.voice import VoiceHandler
+
+        # Normalize to the fields the dispatch helper reads so a bare
+        # snapshot namespace (tests / older state shapes) cannot raise.
+        dispatch_state = SimpleNamespace(
+            channel_id=channel_id,
+            self_mute=bool(getattr(state, "self_mute", False)),
+            self_deaf=bool(getattr(state, "self_deaf", False)),
+            server_mute=bool(getattr(state, "server_mute", False)),
+            server_deaf=bool(getattr(state, "server_deaf", False)),
+        )
+        servers_module = _get_modules()[4]
+        await VoiceHandler(servers_module)._dispatch_voice_state_update(
+            user_id=user_id,
+            channel_id_for_recipients=channel_id,
+            event_channel_id=None,
+            voice_state=dispatch_state,
+        )
+    except Exception as e:
+        logger.debug(f"Voice leave dispatch for user {user_id}: {e}")
+
+
+async def _cleanup_voice_connection(user_id: int) -> None:
+    """Clean up voice connection when WebSocket disconnects.
+
+    Signaling teardown alone is incomplete: ``voice.join_channel`` also
+    wrote a ``voice_states`` row (channel membership, user-limit slot),
+    and only the explicit VOICE_DISCONNECT opcode removed it. An abrupt
+    socket drop -- tab crash/close, network loss, heartbeat timeout --
+    sent no such opcode, so the last-socket cleanup left a ghost row:
+    the user stayed listed in the channel and, worse, a same-channel
+    rejoin after RESUME raised ``UserAlreadyInChannelError`` because
+    ``join_channel`` saw the stale row and refused. Mirror the opcode
+    handler's two-step teardown here, guarded by the membership
+    snapshotted BEFORE signaling teardown (channel + ``joined_at``):
+    if the user rejoined elsewhere while the SFU leave was in flight,
+    the live row is a different membership and must survive.
+    """
+    try:
+        from src.core import voice
         from src.core.voice import signaling
 
-        await signaling.disconnect_voice_async(user_id)
+        expected_channel_id: Any = None
+        expected_joined_at: Any = None
+        expected_state: Any = None
+        have_expected_state = False
+        try:
+            state = voice.get_voice_state(user_id)
+            if state is not None:
+                expected_channel_id = state.channel_id
+                expected_joined_at = state.joined_at
+                expected_state = state
+                have_expected_state = True
+        except Exception as e:
+            logger.debug(f"Voice state snapshot for user {user_id}: {e}")
+
+        try:
+            await signaling.disconnect_voice_async(user_id)
+        except Exception as e:
+            logger.debug(f"Voice signaling cleanup for user {user_id}: {e}")
+
+        if have_expected_state:
+            try:
+                current = voice.get_voice_state(user_id)
+                if (
+                    current is not None
+                    and current.channel_id == expected_channel_id
+                    and current.joined_at == expected_joined_at
+                ):
+                    voice.leave_channel(user_id)
+                    # DB/signaling teardown is only half the cleanup:
+                    # peers still hold this user in their channel roster
+                    # until they receive the leave frame the explicit
+                    # VOICE_DISCONNECT handler sends. Fan the snapshot
+                    # out (null event channel = "left") so an abrupt
+                    # drop clears peer rosters too. Skipped when the
+                    # guard above refused the leave (raced rejoin): the
+                    # live membership is a different one and must not be
+                    # announced as departed.
+                    await _dispatch_voice_leave(
+                        user_id, expected_channel_id, expected_state
+                    )
+            except Exception as e:
+                logger.debug(f"Voice channel leave for user {user_id}: {e}")
         logger.debug(f"Cleaned up voice connection for user {user_id}")
     except Exception as e:
         logger.debug(f"Voice cleanup for user {user_id}: {e}")
@@ -468,9 +573,30 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
         connection.set_disconnected()
         session_manager.remove_connection(connection_id)
 
-        # Clean up voice connection when WebSocket disconnects
+        # Clean up voice connection when WebSocket disconnects. Voice
+        # signaling is keyed per USER, not per socket, so only the LAST
+        # socket may tear it down: this socket was just unregistered above,
+        # and the shared-registry count still includes every other live
+        # socket (other tabs here, or a RESUME target on a sibling worker).
+        # Tearing voice down unconditionally let any one tab closing -- or a
+        # superseded socket finally dropping after a cross-worker RESUME --
+        # kill a call the user's remaining live socket is still in, the same
+        # asymmetry the offline-presence guard below already avoids. If the
+        # count cannot be proven, fail safe and leave voice alone; the
+        # stale-connection sweeper reclaims truly orphaned signaling.
         if disconnect_user_id:
-            await _cleanup_voice_connection(disconnect_user_id)
+            remaining_connections: Optional[int] = None
+            try:
+                remaining_connections = session_manager.get_user_connection_count(
+                    disconnect_user_id
+                )
+            except Exception as count_error:
+                logger.debug(
+                    f"Failed to count remaining connections for user "
+                    f"{disconnect_user_id}: {count_error}"
+                )
+            if remaining_connections == 0:
+                await _cleanup_voice_connection(disconnect_user_id)
             await _dispatch_offline_presence(
                 disconnect_user_id,
                 presence_module,

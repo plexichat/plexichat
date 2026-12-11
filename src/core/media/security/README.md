@@ -8,16 +8,16 @@ This package provides four security primitives:
 
 | Class | File | Purpose |
 |---|---|---|
-| `FileValidator` | `validation.py:168` | Magic-byte validation, executable blocking, filename sanitization, and SVG sanitization |
-| `UrlSigner` | `signing.py:17` | HMAC-SHA256 URL signing with expiration and user binding |
+| `FileValidator` | `validation.py:331` | Magic-byte validation, executable blocking, filename sanitization, and SVG sanitization |
+| `UrlSigner` | `signing.py:35` | HMAC-SHA256 URL signing with expiration and user binding |
 | `MalwareScanner` | `scanner.py:15` | ClamAV daemon integration for malware scanning |
-| `ExternalProxy` | `proxy.py:90` | SSRF-safe fetching, caching, and serving of external media |
+| `ExternalProxy` | `proxy.py:118` | SSRF-safe fetching, caching, and serving of external media |
 
 All validators read limits from `config.yaml` under `media.security`.
 
 ## Validate uploaded files
 
-`FileValidator` (`validation.py:168`) blocks executable uploads and checks that file contents match the declared MIME type.
+`FileValidator` (`validation.py:331`) blocks executable uploads and checks that file contents match the declared MIME type.
 
 ### Run all checks
 
@@ -43,7 +43,7 @@ The method returns `(is_valid, error_message, sanitized_filename)` (`validation.
 is_valid, error = validator.validate_magic_bytes(file_data, "image/png")
 ```
 
-The validator checks signatures defined in `MAGIC_SIGNATURES` (`validation.py:37`). Files smaller than 16 bytes bypass this check. Unknown content types pass through.
+The validator checks signatures defined in `MAGIC_SIGNATURES` (`validation.py:125`). Files smaller than 16 bytes bypass this check. Unknown content types pass through.
 
 ### Block executables
 
@@ -62,7 +62,7 @@ safe = sanitize_filename("../../etc/passwd")
 # Returns "passwd"
 ```
 
-`sanitize_filename()` (`validation.py:272`) removes path separators, null bytes, `..` sequences, control characters, and truncates overlong names. It never returns an empty string.
+`sanitize_filename()` (`validation.py:461`) removes path separators, null bytes, `..` sequences, control characters, and truncates overlong names. It never returns an empty string.
 
 ### SVG sanitization
 
@@ -85,7 +85,7 @@ safe_name = sanitize_filename(filename)
 
 ## Sign and verify URLs
 
-`UrlSigner` (`signing.py:17`) creates HMAC-SHA256 signed URLs with an expiration timestamp and optional user binding.
+`UrlSigner` (`signing.py:35`) creates HMAC-SHA256 signed URLs with an expiration timestamp and optional user binding.
 
 ### Sign a URL
 
@@ -117,7 +117,7 @@ except SignatureInvalidError:
     print("Invalid signature or unauthorized user")
 ```
 
-`verify_url()` (`signing.py:80`) checks the `sig`, `exp`, `fid`, and `uid` query parameters, verifies expiration, enforces user binding, and compares the HMAC with `hmac.compare_digest`.
+`verify_url()` (`signing.py:141`) checks the `sig`, `exp`, `fid`, and `uid` query parameters, verifies expiration, enforces user binding, and compares the HMAC with `hmac.compare_digest`.
 
 ### Check expiration
 
@@ -169,7 +169,7 @@ reloaded = scanner.reload_database()
 
 ## Proxy external media
 
-`ExternalProxy` (`proxy.py:90`) fetches external URLs through an SSRF-safe path, validates content types and magic bytes, and caches the result in your storage backend.
+`ExternalProxy` (`proxy.py:118`) fetches external URLs through an SSRF-safe path, validates content types and magic bytes, and caches the result in your storage backend.
 
 ### Initialize
 
@@ -205,7 +205,7 @@ if proxy.is_cached(url):
     print("Cache hit")
 ```
 
-`fetch()` (`proxy.py:164`) validates the URL through `URLValidator`, checks the cache, fetches via the resolved IP (to prevent DNS rebinding), validates `Content-Type` and magic bytes (`proxy.py:445`), and stores the result through `ResponseStreamWrapper` (`proxy.py:30`) to avoid loading large files into memory.
+`fetch()` (`proxy.py:296`) validates the URL through `URLValidator`, checks the cache, fetches via the resolved IP (to prevent DNS rebinding), validates `Content-Type` and magic bytes (`proxy.py:445`), and stores the result through `ResponseStreamWrapper` (`proxy.py:38`) to avoid loading large files into memory.
 
 ### Invalidate and clean up
 

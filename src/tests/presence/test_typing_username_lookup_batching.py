@@ -94,7 +94,10 @@ def test_burst_resolves_username_once(monkeypatch):
     # Before the fix this was 8 (one full User rebuild per frame).
     assert auth.calls == 1, f"expected 1 username lookup across burst, got {auth.calls}"
     typing = [d for t, d, _ in dispatched if t == "TYPING_START"]
-    assert len(typing) == 8
+    # Sub-second repeats are coalesced to a single dispatch (see
+    # test_typing_dispatch_coalescing); the username memo is exercised by
+    # the claiming frame.
+    assert len(typing) == 1
     assert all(d["username"] == f"user-{USER}" for d in typing)
 
 

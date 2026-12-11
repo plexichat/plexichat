@@ -12,6 +12,25 @@ from ..stash_manager_protocol import StashManagerProtocol
 # every statement under the classic SQLite/PostgreSQL bind-variable cap.
 _REF_COUNT_CHUNK = 500
 
+# A purge claim (``deleted = 2``) whose worker died mid-purge becomes
+# reclaimable again after this lease instead of stranding the row forever.
+# Live claims carry a fresh ``updated_at``, so they are never reclaimable
+# while their worker is still inside its media/child cleanup.
+_PURGE_CLAIM_LEASE_MS = 60 * 60 * 1000
+
+
+def _update_won(cursor: Any) -> bool:
+    """True only when a guarded UPDATE/DELETE provably affected a row.
+
+    Fail closed on an unreportable rowcount (``None``/missing, or a ``bool``
+    masquerading as an int): an unknown count is not proof this worker won
+    the claim, so the caller must neither count the row nor touch its media.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
+    )
+
 
 def _strict_int(value: Any) -> Optional[int]:
     """Return *value* as an int only when it is an unambiguous integer.
@@ -161,17 +180,26 @@ class ItemMaintenanceMixin(StashManagerProtocol):
         active Stash item references it. Compliance audit rows are retained.
         Items within the retention window remain restorable by their owner or
         server manager.
+
+        Due rows are first claimed with a conditional UPDATE
+        (``deleted = 1`` -> ``2``) so a sibling worker's restore, or a
+        sibling purge's claim, between the due SELECT and the media deletes
+        below wins the row outright and this pass never touches its blobs.
         """
         try:
             retention_days = max(1, int(retention_days))
         except (TypeError, ValueError):
             retention_days = 30
-        cutoff = int(time.time() * 1000) - retention_days * 24 * 60 * 60 * 1000
+        now_ms = int(time.time() * 1000)
+        cutoff = now_ms - retention_days * 24 * 60 * 60 * 1000
+        reclaim_cutoff = now_ms - _PURGE_CLAIM_LEASE_MS
         ids = [
             row["id"]
             for row in self._db.fetch_all(
-                "SELECT id FROM stash_items WHERE deleted = 1 AND updated_at <= ?",
-                (cutoff,),
+                "SELECT id, updated_at FROM stash_items "
+                "WHERE (deleted = 1 AND updated_at <= ?) "
+                "OR (deleted = 2 AND updated_at <= ?)",
+                (cutoff, reclaim_cutoff),
             )
         ]
         purged_count = 0
@@ -184,7 +212,8 @@ class ItemMaintenanceMixin(StashManagerProtocol):
         all_media_ids: List[Any] = []
         for item_id in ids:
             item = self._db.fetch_one(
-                "SELECT owner_id, media_object_id FROM stash_items WHERE id = ?",
+                "SELECT owner_id, media_object_id, deleted, updated_at "
+                "FROM stash_items WHERE id = ?",
                 (item_id,),
             )
             media_refs = set()
@@ -205,9 +234,43 @@ class ItemMaintenanceMixin(StashManagerProtocol):
                 )
                 all_media_ids.extend(media_refs)
             work.append((item_id, item, media_refs))
+
+        # MULTI-NODE / sibling-refresh guard: the due SELECT above is only a
+        # hint. Every worker runs this sweep against the same shared table,
+        # and a sibling can RESTORE an item (``deleted = 0``,
+        # ``updated_at = now``) after our snapshot but before we permanently
+        # delete its media. Claim each due row with one conditional UPDATE
+        # (``deleted = 1`` past retention, or a stale ``deleted = 2`` claim
+        # past its lease, -> ``deleted = 2`` stamped with ``claim_now``)
+        # BEFORE touching any media: exactly one winner per row proceeds,
+        # and a row a sibling restored or already claimed affects zero rows
+        # here, so neither its blob nor its children are touched. The
+        # companion guard in ``restore_item`` (its UPDATE also requires
+        # ``deleted = 1``) makes claim-vs-restore a single-winner CAS.
+        claim_now = int(time.time() * 1000)
+        claimed_ids = set()
+        for item_id, item, _media_refs in work:
+            if item is None:
+                continue
+            cursor = self._db.execute(
+                "UPDATE stash_items SET deleted = 2, updated_at = ? "
+                "WHERE id = ? AND ((deleted = 1 AND updated_at <= ?) "
+                "OR (deleted = 2 AND updated_at <= ?))",
+                (claim_now, item_id, cutoff, reclaim_cutoff),
+            )
+            if _update_won(cursor):
+                claimed_ids.add(item_id)
+
+        # Reference counts are resolved AFTER claiming: claimed rows are
+        # ``deleted = 2`` (excluded from the live-reference counts exactly
+        # like ``deleted = 1``), and no sibling can restore a claimed row
+        # underneath the counts, so the verdict stays stable until the
+        # media deletes below.
         ref_counts = batch_media_reference_counts(self._db, all_media_ids)
 
         for item_id, item, media_refs in work:
+            if item_id not in claimed_ids:
+                continue
             if item:
                 cleanup_failed = bool(media_refs) and self._media is None
                 for media_object_id in media_refs:
@@ -275,6 +338,19 @@ class ItemMaintenanceMixin(StashManagerProtocol):
                 if cleanup_failed:
                     # Keep metadata for a later retention pass; deleting it
                     # now would make an undeletable object untraceable.
+                    # Release the claim (guarded on still holding it) back
+                    # to a plain soft-deleted row stamped with the snapshot
+                    # ``updated_at``, so the next pass re-selects it.
+                    release_ts = _strict_int(item.get("updated_at"))
+                    self._db.execute(
+                        "UPDATE stash_items SET deleted = 1, updated_at = ? "
+                        "WHERE id = ? AND deleted = 2 AND updated_at = ?",
+                        (
+                            release_ts if release_ts is not None else cutoff,
+                            item_id,
+                            claim_now,
+                        ),
+                    )
                     continue
             for query in (
                 "DELETE FROM stash_download_tickets WHERE item_id = ?",
@@ -289,6 +365,13 @@ class ItemMaintenanceMixin(StashManagerProtocol):
                     logger.debug("Stash purge child cleanup skipped: %s", exc)
             # Deliberately retain suite_audit_log for compliance and forensic
             # history; content retention must not erase the security trail.
-            self._db.execute("DELETE FROM stash_items WHERE id = ?", (item_id,))
-            purged_count += 1
+            # The delete restates claim ownership: only the worker whose
+            # claim stamp is still on the row may remove (and count) it.
+            cursor = self._db.execute(
+                "DELETE FROM stash_items "
+                "WHERE id = ? AND deleted = 2 AND updated_at = ?",
+                (item_id, claim_now),
+            )
+            if _update_won(cursor):
+                purged_count += 1
         return purged_count

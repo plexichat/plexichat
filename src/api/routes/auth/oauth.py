@@ -37,6 +37,7 @@ from src.core.auth.oauth import (
     verify_pkce,
 )
 from src.core.database.cache.request_local import coalesced_cache_get
+from src.utils.security import DiscardingCookieJar
 
 try:
     import jwt as _jwt  # PyJWT -- pinned ID-token signature verification
@@ -759,6 +760,61 @@ def _validate_id_token_claims(
         )
 
 
+def _normalized_positive_int_external_id(value: Any) -> Optional[str]:
+    """Normalize a provider user id that must be a positive integer.
+
+    GitHub and GitLab user ids are positive integers (the GitLab OIDC
+    ``sub`` is the string form of the same id). Accept only that shape --
+    an ``int`` > 0 or a decimal string of one, normalized -- and return
+    ``None`` for anything else (missing/None, zero, negative, boolean,
+    float, or non-numeric), so callers leave ``external_id`` as ``None``
+    and the fail-closed missing-identity gate rejects the login. Never
+    ``str(value)`` unguarded: ``str(None)``/``str(True)`` manufacture the
+    shared literal identities ``"None"``/``"True"`` that would link every
+    such response to the first local account created under them.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return str(value)
+    if (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdigit()
+        and int(value) > 0
+    ):
+        return str(int(value))
+    return None
+
+
+def _normalized_opaque_string_external_id(value: Any) -> Optional[str]:
+    """Normalize a provider user id that must be an opaque string.
+
+    Google's ``sub`` and Microsoft Graph's ``id`` are opaque non-empty
+    strings. Accept only that shape -- a bounded ``str`` carrying no
+    whitespace or control characters and not a stringified missing-value
+    literal -- and return ``None`` for anything else (missing/None,
+    boolean, number, list/dict, empty/blank, or over-long), so callers
+    leave ``external_id`` as ``None`` and the fail-closed missing-identity
+    gate rejects the login. A non-string id is truthy, so it would
+    otherwise pass that gate: the ID-token subject binding only catches
+    it when a signed ID token is present (Google plain-OAuth flows have
+    none, and Microsoft is never bound), and ``oauth_login``'s TEXT
+    ``(provider, external_id)`` lookup would collapse distinct malformed
+    responses -- boolean ``True`` and integer ``1`` alike -- onto one
+    shared stored identity.
+    """
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > MAX_ID_TOKEN_CLAIM_LENGTH:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    if value.lower() in ("none", "true", "false", "null"):
+        return None
+    return value
+
+
 def _assert_id_token_subject_binding(external_id: Any, id_token_sub: Any) -> None:
     """Bind the signed ID-token ``sub`` to the identity used for linking.
 
@@ -1215,7 +1271,15 @@ async def oauth_callback(
     provider_info = OAUTH_PROVIDERS[provider]
     token_url = require_https_url(provider_info["token_url"], "OAuth token URL")
 
-    async with httpx.AsyncClient() as client:
+    # Discarding cookie jar: this one client posts to the provider's token
+    # host, then GETs the userinfo host carrying the Bearer access token.
+    # Those are different hosts under one parent domain for some providers
+    # (github.com -> api.github.com, oauth2.googleapis.com ->
+    # www.googleapis.com), so a Domain-scoped Set-Cookie planted by the
+    # token response would otherwise replay to the userinfo request below
+    # every header gate. The token exchange is a one-shot machine POST,
+    # never a browser session.
+    async with httpx.AsyncClient(cookies=DiscardingCookieJar()) as client:
         token_data = {
             "client_id": client_id,
             "client_secret": client_secret,
@@ -1361,7 +1425,14 @@ async def oauth_callback(
         email_verified = False
 
         if provider == "google":
-            external_id = user_info.get("sub")
+            # SECURITY: same guard class as GitHub/GitLab -- Google's
+            # ``sub`` is an opaque string, so a malformed non-string value
+            # (``True``, ``123``, a list/dict) is truthy, passes the
+            # missing-identity gate, and reaches ``oauth_login`` whenever
+            # no signed ID token is present to bind against. Accept only a
+            # bounded opaque string; anything else stays ``None`` and the
+            # fail-closed check below rejects the login.
+            external_id = _normalized_opaque_string_external_id(user_info.get("sub"))
             if not user_info.get("email_verified"):
                 raise HTTPException(
                     status_code=400,
@@ -1376,7 +1447,15 @@ async def oauth_callback(
             username_hint = user_info.get("name")
             email_verified = True  # Google email_verified checked above
         elif provider == "github":
-            external_id = str(user_info.get("id"))
+            # SECURITY: never ``str(user_info.get("id"))`` unguarded -- a
+            # missing/None id becomes the literal "None", a truthy external
+            # identity shared by every such response, so ``oauth_login``'s
+            # (provider, external_id) lookup would link distinct GitHub
+            # accounts to the first account created under "None". GitHub
+            # user ids are positive integers; accept only that shape (or a
+            # decimal string of one) and leave ``external_id`` as None
+            # otherwise, so the fail-closed check below rejects the login.
+            external_id = _normalized_positive_int_external_id(user_info.get("id"))
             email = user_info.get("email") if user_info.get("verified") else None
             username_hint = user_info.get("login")
             if not email:
@@ -1422,23 +1501,45 @@ async def oauth_callback(
                 )
                 if oidc_resp.status_code == 200:
                     oidc_info = oidc_resp.json()
-                    if oidc_info.get("sub"):
-                        external_id = str(oidc_info["sub"])
+                    # SECURITY: same guard as GitHub -- GitLab's OIDC
+                    # ``sub`` is the string form of its positive-integer
+                    # user id, so ``str(sub)`` on a malformed value would
+                    # manufacture shared identities ("None", "True", ...)
+                    # linking distinct accounts together. Leave
+                    # ``external_id`` as None for any non-positive-integer
+                    # shape; the REST fallback below (same bearer token,
+                    # same user) or the fail-closed gate then decides.
+                    external_id = _normalized_positive_int_external_id(
+                        oidc_info.get("sub")
+                    )
                     username_hint = oidc_info.get("nickname") or oidc_info.get("name")
                     if oidc_info.get("email_verified") and oidc_info.get("email"):
                         email = oidc_info["email"]
             except Exception as e:
                 logger.warning(f"Failed to verify GitLab email via OIDC userinfo: {e}")
 
-            if not external_id and user_info.get("id"):
-                external_id = str(user_info["id"])
-                username_hint = username_hint or user_info.get("username")
-                if (
-                    not email
-                    and user_info.get("email")
-                    and user_info.get("confirmed_at")
-                ):
-                    email = user_info["email"]
+            if not external_id:
+                # SECURITY: ``str(user_info["id"])`` unguarded manufactures
+                # shared identities from malformed ids ("None" for the
+                # string "None", "True" for boolean True, "-7"/"1.5" for
+                # negative/float values) that pass the missing-identity
+                # gate and link distinct GitLab accounts to the first
+                # local account created under them. Accept only a
+                # positive-integer id (or decimal string of one); the
+                # username/email-from-REST assignments stay gated on a
+                # valid fallback id being supplied, as before.
+                rest_external_id = _normalized_positive_int_external_id(
+                    user_info.get("id")
+                )
+                if rest_external_id is not None:
+                    external_id = rest_external_id
+                    username_hint = username_hint or user_info.get("username")
+                    if (
+                        not email
+                        and user_info.get("email")
+                        and user_info.get("confirmed_at")
+                    ):
+                        email = user_info["email"]
 
             if not email:
                 raise HTTPException(
@@ -1452,7 +1553,15 @@ async def oauth_callback(
                 )
             email_verified = True  # OIDC email_verified or confirmed_at above
         elif provider == "microsoft":
-            external_id = user_info.get("id")
+            # SECURITY: same guard class as GitHub/GitLab -- Microsoft
+            # Graph's ``id`` is an opaque string and this branch is never
+            # ID-token-subject-bound, so a malformed non-string value
+            # (``True``, ``123``, a list/dict) is truthy, passes the
+            # missing-identity gate, and reaches ``oauth_login``, whose
+            # TEXT lookup collapses distinct malformed responses onto one
+            # shared stored identity. Accept only a bounded opaque
+            # string; anything else stays ``None`` and fails closed below.
+            external_id = _normalized_opaque_string_external_id(user_info.get("id"))
             username_hint = user_info.get("displayName")
             # SECURITY: Microsoft's /me endpoint returns mail/userPrincipalName
             # without any verification signal. Because oauth_login silently

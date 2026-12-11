@@ -193,6 +193,15 @@ async def create_ws_ticket(
         ticket, expires_in = auth.create_ws_ticket_for_session(
             current_user.user_id, current_user.session_id
         )
+    except TokenInvalidError:
+        # The mint-time live-owner gate denied this owner (locked or being
+        # deleted -- e.g. the lock landed between the middleware check and
+        # the mint). That is an authorization refusal, not a server fault:
+        # surface it as 403 instead of the generic 500 below.
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": 403, "message": "Account is not active"}},
+        )
     except Exception as e:
         logger.error(f"Failed to mint WS ticket for {current_user.user_id}: {e}")
         raise HTTPException(

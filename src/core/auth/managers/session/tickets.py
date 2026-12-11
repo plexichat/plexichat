@@ -65,6 +65,34 @@ class TicketMixin(AuthManagerProtocol):
 
         Returns ``(ticket_token, expires_in_seconds)``.
         """
+        # SECURITY: minting a gateway ticket is a credential-minting write
+        # (a fresh single-use bearer secret), so the owner's LIVE account
+        # state must gate it exactly as it gates the credential in
+        # ``_verify_ws_ticket`` below. An admin lock/suspend sets
+        # ``account_locked = 1`` and a deletion schedule sets a non-active
+        # ``deletion_status`` without touching ``auth_ws_tickets``, so the
+        # ticket/session rows alone cannot express a suspended or
+        # being-deleted owner. Without this gate a mint for a locked or
+        # deleting owner handed that dead account a fresh bearer secret --
+        # one that revives the moment a lockout lapses or a deletion is
+        # cancelled, inside the ticket's TTL. Fail closed on a missing
+        # owner row or any non-active state, with the verifier's own
+        # ``TokenInvalidError`` contract. DB doubles without ``fetch_one``
+        # keep their historical result, exactly as the refresh/rotation
+        # owner-state gates treat doubles that do not project the columns.
+        fetch_one = getattr(self._db, "fetch_one", None)
+        if fetch_one is not None:
+            owner_row = fetch_one(
+                "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+                (user_id,),
+            )
+            if (
+                not owner_row
+                or bool(owner_row.get("account_locked"))
+                or str(owner_row.get("deletion_status") or "active").lower()
+                not in ("active", "none", "")
+            ):
+                raise TokenInvalidError("Ticket owner disabled")
         self._ensure_ws_tickets_table()
         tid = self._generate_id()
         now = self._get_timestamp()

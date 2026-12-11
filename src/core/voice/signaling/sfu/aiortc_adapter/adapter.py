@@ -65,6 +65,7 @@ class AiortcAdapter(
     _renegotiation_sink: Any
     _fanouts: Dict[Any, TrackFanout]
     _recordings: Dict[str, Dict[str, Any]]
+    _closed: bool
     _quality_reporter: Optional[QualityReporter]
     _last_quality_sample: Dict[str, Tuple[int, float]]
 
@@ -95,6 +96,7 @@ class AiortcAdapter(
         # peers, so every sender receives every frame instead of a fraction.
         self._fanouts = {}
         self._recordings = {}
+        self._closed = False
         # Quality bridge state (see ``collect_quality``).
         self._quality_reporter = None
         # Last ``(bytesSent, monotonic ts)`` per peer, for bitrate deltas.
@@ -113,6 +115,10 @@ class AiortcAdapter(
         backend reported nothing at all and BandwidthEstimator had no input,
         the same gap the janus and mediasoup-REST adapters had.
         """
+        if getattr(self, "_closed", False):
+            # close() stopped and dropped the reporter; rewiring here
+            # would resurrect its polling loop on a closed adapter.
+            raise RuntimeError("Aiortc adapter is closed")
         super().set_quality_mixin(quality_mixin)
         if self._quality_reporter is None:
             self._quality_reporter = QualityReporter(self)
@@ -120,7 +126,7 @@ class AiortcAdapter(
 
     async def health_check(self) -> bool:
         """Check if the SFU server is healthy."""
-        return _aiortc_available()
+        return _aiortc_available() and not getattr(self, "_closed", False)
 
     async def close(self) -> None:
         """Close the adapter and clean up all resources."""
@@ -138,5 +144,12 @@ class AiortcAdapter(
         for relay in list(self._fanouts.values()):
             await relay.aclose()
         self._fanouts.clear()
+
+        # Latch closed only now: the recording/room teardown above still
+        # needs the live rooms. From here on ``set_quality_mixin``,
+        # ``create_room`` and ``join_room`` must not resurrect a reporter,
+        # a room, or a peer connection on this adapter. Reopening builds
+        # a new adapter.
+        self._closed = True
 
         logger.info("aiortc SFU adapter closed")

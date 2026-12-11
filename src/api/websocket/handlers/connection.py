@@ -128,13 +128,34 @@ class ConnectionHandler:
 
         return int(GatewayOpcode.HEARTBEAT_ACK), None, None
 
+    @staticmethod
+    def _is_fresh_unauthenticated(connection: Connection) -> bool:
+        """True only for a socket that has never been bound to an identity.
+
+        IDENTIFY/RESUME are valid solely on a fresh socket. A
+        ``state == READY`` check is insufficient: ``resume_session``
+        downgrades a superseded socket to DISCONNECTED without closing
+        its websocket or clearing ``user_id``/``session_id``/sequence,
+        and the gateway message loop only re-checks state before
+        ``receive()`` -- a frame queued on that dead socket is dispatched
+        while it is bound but no longer READY, so a READY-only guard let
+        it resurrect a new session or hijack another live one. The same
+        applies to a DISCONNECTING socket racing the heartbeat monitor's
+        close. Require a pre-auth state AND no identity bound.
+        """
+        return (
+            connection.state in (ConnectionState.CONNECTING, ConnectionState.CONNECTED)
+            and getattr(connection, "user_id", None) is None
+            and getattr(connection, "session_id", None) is None
+        )
+
     async def handle_identify(
         self,
         connection: Connection,
         data: Optional[Dict[str, Any]],
     ) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[int]]:
         """Handle identify opcode."""
-        if connection.state == ConnectionState.READY:
+        if not self._is_fresh_unauthenticated(connection):
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         if not data:
@@ -196,6 +217,21 @@ class ConnectionHandler:
         if user_id is None:
             return None, None, int(GatewayCloseCode.AUTHENTICATION_FAILED)
 
+        # Re-check freshness at the binding point: the entry check ran
+        # before the awaited verify, and the socket may have been bound
+        # by a concurrent dispatch or closed by the heartbeat monitor
+        # during that window. Binding now would overwrite the concurrent
+        # identity (two sessions, one socket) or resurrect a dead socket
+        # to READY. ``auth_session_id`` alone does not fail this check --
+        # ``_verify_token`` just bound it for this attempt.
+        if not self._is_fresh_unauthenticated(connection):
+            if (
+                getattr(connection, "user_id", None) is None
+                and getattr(connection, "session_id", None) is None
+            ):
+                connection.auth_session_id = None
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
         # Enforce the per-user connection cap before creating a session. A
         # user flooding new IDENTIFY frames from additional tabs must be
         # rejected with RATE_LIMITED instead of silently exceeding the limit.
@@ -254,6 +290,18 @@ class ConnectionHandler:
         data: Optional[Dict[str, Any]],
     ) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[int]]:
         """Handle resume opcode."""
+        # Mirror handle_identify(): RESUME is only valid on a fresh,
+        # unauthenticated socket. An already-bound connection resuming a
+        # different session would disconnect that session's live socket,
+        # rebind this connection to the other session (and overwrite its
+        # auth-session binding during token verification) without ever
+        # closing its own session -- two sessions claiming one socket.
+        # "Bound" is wider than READY (see _is_fresh_unauthenticated):
+        # a superseded socket downgraded to DISCONNECTED still carries
+        # its identity. Refuse before any ticket is consumed.
+        if not self._is_fresh_unauthenticated(connection):
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
         if data is None:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
@@ -290,11 +338,37 @@ class ConnectionHandler:
         if user_id is None:
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
-        if not self._session_manager.can_resume_session(session_id, user_id):
+        # Re-check freshness at the binding point (mirrors IDENTIFY):
+        # the entry check ran before the awaited verify, and the socket
+        # may have been bound concurrently or closed during that window.
+        # Resuming now would hijack the target session and rebind a
+        # socket that is no longer fresh -- or resurrect a dead one.
+        if not self._is_fresh_unauthenticated(connection):
+            if (
+                getattr(connection, "user_id", None) is None
+                and getattr(connection, "session_id", None) is None
+            ):
+                connection.auth_session_id = None
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
+        # The verified token's auth-session binding (recorded on the
+        # connection by ``_verify_token``) must match the login that
+        # created this gateway session. Same user under a different auth
+        # session (e.g. the originating device was revoked) is refused;
+        # the client falls back to a fresh IDENTIFY on INVALID_SESSION.
+        if not self._session_manager.can_resume_session(
+            session_id, user_id, auth_session_id=connection.auth_session_id
+        ):
+            # INVALID_SESSION does not close the socket, so do not leave
+            # the just-verified binding recorded on this still-
+            # unauthenticated connection: a later single-session revoke
+            # must only ever match sockets that actually authenticated.
+            connection.auth_session_id = None
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         session = self._session_manager.resume_session(connection, session_id, seq)
         if not session:
+            connection.auth_session_id = None
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         logger.info(f"User {user_id} resumed session {session_id}")
@@ -395,16 +469,16 @@ class ConnectionHandler:
         if token_info_out is not None:
             token_info_out["value"] = token_info
 
-        # Bind only AFTER a successful verification, and only when a connection
-        # was supplied. Never bind on the failure paths below.
-        # ``session_id`` is Optional (bot tokens carry None); read it defensively
-        # so an unexpected/partial token-info shape cannot raise an unhandled
+        # Resolve the gateway principal FIRST, including every fail-closed
+        # bot check, and bind only after all of them pass. ``session_id``
+        # is Optional (bot tokens carry None); read it defensively so an
+        # unexpected/partial token-info shape cannot raise an unhandled
         # AttributeError out of the IDENTIFY/RESUME auth path and tear the
-        # socket open. A missing session id simply means "no session binding",
-        # matching the documented bot-token behaviour.
-        if bind_connection is not None:
-            bind_connection.auth_session_id = getattr(token_info, "session_id", None)
-
+        # socket open. A missing session id simply means "no session
+        # binding", matching the documented bot-token behaviour. Binding
+        # before the bot checks used to record an auth-session id on a
+        # connection whose verification ultimately FAILED (and, on
+        # RESUME, whose socket stays open after INVALID_SESSION).
         if getattr(token_info, "token_type", "user") == "bot":
             bot_id_raw = getattr(token_info, "account_id", None)
             # Fail closed: a bot verdict without a distinct bot account must
@@ -417,9 +491,37 @@ class ConnectionHandler:
                 return None
             if bot_id <= 0 or bot_id == token_info.user_id:
                 return None
-            return bot_id
+            principal_id = bot_id
+        else:
+            principal_id = token_info.user_id
 
-        return token_info.user_id
+        if bind_connection is not None:
+            # Re-check freshness at the binding point: the entry check ran
+            # before the awaited verify, so the socket may have been bound
+            # concurrently (identity set) or closed (dead state) during that
+            # window. Binding unconditionally would overwrite the concurrent
+            # identity's auth-session id -- a later single-session revoke
+            # would then fail to match that socket (or match on the wrong
+            # login) -- or record this attempt's binding on a dead socket.
+            # The handlers' post-verify re-check refuses the bind with
+            # ALREADY_AUTHENTICATED; here we simply must not clobber.
+            # A missing ``state`` (bare test doubles) counts as fresh.
+            bind_state = getattr(bind_connection, "state", None)
+            still_fresh = (
+                getattr(bind_connection, "user_id", None) is None
+                and getattr(bind_connection, "session_id", None) is None
+                and (
+                    bind_state is None
+                    or bind_state
+                    in (ConnectionState.CONNECTING, ConnectionState.CONNECTED)
+                )
+            )
+            if still_fresh:
+                bind_connection.auth_session_id = getattr(
+                    token_info, "session_id", None
+                )
+
+        return principal_id
 
     async def _build_ready_payload(
         self,

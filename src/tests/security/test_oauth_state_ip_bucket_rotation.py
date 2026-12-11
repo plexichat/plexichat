@@ -39,7 +39,10 @@ SPELLINGS = (
     "2001:0db8::1",
     "2001:DB8:0:0:0:0:0:1",
 )
-OTHER_HOST = "2001:db8::2"
+# A different /64, because the rate-limit principal folds IPv6 to its /64:
+# two interface identifiers inside one delegated prefix deliberately share a
+# bucket (that is what stops identifier rotation minting fresh budgets).
+OTHER_HOST = "2001:db8:1::2"
 CAP = 2
 REDIRECT = "https://example.com/oauth/callback"
 

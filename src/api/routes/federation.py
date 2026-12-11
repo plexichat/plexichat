@@ -142,6 +142,43 @@ def resolve_remote_endpoint(
     )
 
 
+def _normalized_redirect_host(url: str) -> str:
+    """Host for pinning comparisons: case- and trailing-dot-insensitive."""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return ""
+    return host.lower().rstrip(".")
+
+
+def _redirect_canonical_key(url: str) -> tuple:
+    """Canonical visited-set key for loop detection.
+
+    The exact ``Location`` spelling is attacker-controlled, so keying the
+    visited set on the raw string let equivalent spellings of the initial
+    URL -- uppercase host, explicit default port, trailing-dot host, or a
+    fragment-only difference (fragments are never sent to a server) --
+    evade the loop check and only stop at the hop limit. Normalise scheme,
+    host and effective port, and drop the fragment, so those variants
+    collide with the URL they actually revisit.
+    """
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return (
+        scheme,
+        _normalized_redirect_host(url),
+        port,
+        parsed.path or "/",
+        parsed.query,
+    )
+
+
 def validate_redirect_chain(
     initial_url: Any,
     locations: Iterable[Any],
@@ -156,16 +193,54 @@ def validate_redirect_chain(
     metadata address, or a hostname that resolves to a private IP on the second
     lookup is rejected. The hop count and a visited-set bound traffic that tries
     to loop forever.
+
+    The chain is also pinned to the initial host: a federation request
+    carries ``x-plexijoin-signature``/``-timestamp``/``-nonce`` headers (and a
+    signed body) minted for one specific peer instance, and that host has
+    already been vetted and IP-pinned for this connection. SSRF validation
+    of a *different* public host does not authorise handing it those
+    credentials -- a hostile or compromised peer could bounce the signed
+    envelope to an arbitrary third-party host, which could replay it to
+    the real peer inside the freshness window. Refuse any hop that changes
+    the (normalised) hostname; same-host hops, including an http -> https
+    upgrade, are unaffected.
     """
     endpoint = resolve_remote_endpoint(initial_url, field, require_https=require_https)
-    visited = {endpoint.url}
+    initial_host = _normalized_redirect_host(endpoint.url)
+    visited = {_redirect_canonical_key(endpoint.url)}
     for index, location in enumerate(locations):
         if index >= MAX_REDIRECTS:
             raise FederationEndpointRejected(f"{field} exceeded the redirect limit")
         target = urljoin(endpoint.url, str(location or ""))
-        if target in visited:
+        # SECURITY: never follow an https -> http downgrade, even when the
+        # caller opted out of ``require_https`` for an http-only endpoint.
+        # That opt-out permits endpoints that only ever spoke HTTP; it must
+        # not let an HTTPS hop -- the confidential transport carrying the
+        # federation shared key -- be bounced onto plaintext, where any
+        # on-path observer can read or replay it. Checking the *current*
+        # hop's scheme also refuses a later https -> http hop after an
+        # http -> https upgrade. This mirrors the downgrade refusals in the
+        # static-client, link-preview and webhook redirect followers; here
+        # it does not rely on the ``require_https=True`` default surviving
+        # every future caller.
+        if (urlparse(endpoint.url).scheme or "").lower() == "https" and (
+            urlparse(target).scheme or ""
+        ).lower() == "http":
+            raise FederationEndpointRejected(
+                f"{field} redirect downgrades https to http"
+            )
+        # SECURITY (header leakage / host pinning): refuse a hop to a
+        # different host before resolving it, so the signed federation
+        # headers are never carried to an unvetted third party and no DNS
+        # lookup is spent on the new name. Comparison is on the normalised
+        # hostname, so case/trailing-dot spellings of the same host pass
+        # while a subdomain or an IP-literal spelling does not.
+        if _normalized_redirect_host(target) != initial_host:
+            raise FederationEndpointRejected(f"{field} redirect changes host")
+        canonical = _redirect_canonical_key(target)
+        if canonical in visited:
             raise FederationEndpointRejected(f"{field} redirect loop")
-        visited.add(target)
+        visited.add(canonical)
         endpoint = resolve_remote_endpoint(target, field, require_https=require_https)
     return endpoint
 

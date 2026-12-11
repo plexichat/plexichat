@@ -71,7 +71,7 @@ Requirements:
 
 * You must have `server.soundboard.manage` or `server.manage` on the server. See `manager.py:91`.
 * `name` must match `^[a-zA-Z0-9_\-]+$` and not exceed `max_sound_name_length`. See `manager.py:71`.
-* `format` must be in `allowed_formats` after normalization. Both `audio/mpeg` and `mp3` are accepted. See `manager.py:163`.
+* `format` must be in `allowed_formats` after normalization. Both `audio/mpeg` and `mp3` are accepted. See `manager.py:204`.
 * `url` must be an `http://`, `https://`, or server-relative `/...` path. Schemes such as `javascript:` and `data:` are rejected. See `manager.py:180`.
 * `size` must not exceed `max_sound_size`; `duration_seconds` must not exceed `max_sound_duration_seconds`.
 

@@ -321,19 +321,37 @@ class DSARHarvester:
             )
             # resolve() + realpath comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
-            safe_join(str(export_root), storage_path)
+            resolved = safe_join(str(export_root), storage_path)
         except (OSError, ValueError, HardeningViolation):
+            return False
+
+        # Namespace confinement (mirror of the download getter): exports
+        # live under the ``dsar/`` layout, but the scrub hands the path to
+        # the configured backend, whose namespace is not the local root
+        # (e.g. the database backend shares ``media_blobs.path`` with
+        # media uploads). An in-root path outside ``dsar/`` names another
+        # object type and must never be scrubbed as an expired export.
+        try:
+            rel = Path(resolved).relative_to(export_root).as_posix()
+        except ValueError:
+            return False
+        if rel.split("/", 1)[0] != "dsar":
             return False
 
         # Id binding: when the artifact name uses the current DSAR scheme it
         # must carry this row's own id, never a guessed subject's id.
-        match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", Path(storage_path).name)
-        if match:
-            try:
-                if int(match.group(1)) != validate_export_id(request.get("id")):
+        # Bind the resolved name as well as the stored name: ``safe_join``
+        # resolves symlinks, so an innocuous link inside the root pointing
+        # at another subject's ``dsar_<id>`` export would otherwise pass
+        # containment while naming the victim's object.
+        for candidate_name in (Path(storage_path).name, Path(resolved).name):
+            match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", candidate_name)
+            if match:
+                try:
+                    if int(match.group(1)) != validate_export_id(request.get("id")):
+                        return False
+                except (InvalidExportInput, ValueError):
                     return False
-            except (InvalidExportInput, ValueError):
-                return False
         return True
 
     # ---- Multi-node safe expiry sweep -----------------------------------

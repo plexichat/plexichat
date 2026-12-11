@@ -239,15 +239,23 @@ class OTPMixin(SessionMixin, PasswordMixin):
         # verified against can be rotated by a sibling worker between the read
         # above and this write. Consume the window and re-assert the verified
         # secret so a stale decision can never claim a new credential.
+        # Re-assert BOTH secret columns of the snapshot (mirroring
+        # begin_otp_setup / regenerate_backup_codes): a legacy row whose
+        # pending secret sits in the plaintext column (encrypted empty)
+        # rotated to a different plaintext secret is not caught by the
+        # encrypted predicate alone. The encrypted predicate stays last so
+        # existing fake-DB doubles keyed on the final parameter keep working.
         cursor = db.execute(
             "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
-            "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+            "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+            "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
             "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
             "AND COALESCE(totp_secret_encrypted, '') = ?",
             (
                 code,
                 now_ms,
                 admin_id,
+                plaintext_secret or "",
                 code,
                 _admin_totp_window_floor_ms(now_ms),
                 encrypted_secret or "",
@@ -264,17 +272,44 @@ class OTPMixin(SessionMixin, PasswordMixin):
             )
         from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
 
-        backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
+        # Backup codes are single-use: a duplicated code would hash to two
+        # identical digests, and consuming one copy would leave the other
+        # redeemable. Mint distinct codes only (bounded retries fail closed
+        # rather than looping on a broken RNG).
+        backup_codes: list[str] = []
+        _seen_backup_codes: set[str] = set()
+        _backup_code_attempts = 0
+        while len(backup_codes) < 10:
+            _backup_code_attempts += 1
+            if _backup_code_attempts > 1000:
+                return AdminLoginResult(success=False, error="OTP unavailable")
+            _candidate = secrets.token_hex(4).upper()
+            if _candidate in _seen_backup_codes:
+                continue
+            _seen_backup_codes.add(_candidate)
+            backup_codes.append(_candidate)
         hashed_codes = _hash_backup_codes(backup_codes)
         # Enabling OTP and installing its recovery codes is ONE credential
         # transition, bound to the exact secret snapshot verified above: a
         # concurrent re-enrolment must not be enabled (or have its recovery
-        # codes replaced) by this stale decision.
+        # codes replaced) by this stale decision. Bind BOTH secret columns
+        # of the verified snapshot (see the claim above): on a legacy
+        # plaintext-secret row, rotating only ``totp_secret`` left the
+        # encrypted predicate (``'' = ''``) satisfied, so this stale caller
+        # enabled OTP and installed its recovery codes over the new pending
+        # secret -- and minted a session. The encrypted predicate stays
+        # last for the same fake-DB compatibility.
         cursor = db.execute(
             "UPDATE admin_users SET totp_enabled = 1, must_setup_otp = 0, "
             "backup_codes = NULL, backup_codes_hash = ? "
-            "WHERE id = ? AND COALESCE(totp_secret_encrypted, '') = ?",
-            (json.dumps(hashed_codes), admin_id, encrypted_secret or ""),
+            "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+            "AND COALESCE(totp_secret_encrypted, '') = ?",
+            (
+                json.dumps(hashed_codes),
+                admin_id,
+                plaintext_secret or "",
+                encrypted_secret or "",
+            ),
         )
         if not _conditional_update_consumed(cursor):
             return AdminLoginResult(
@@ -377,11 +412,19 @@ class OTPMixin(SessionMixin, PasswordMixin):
             # logins both read the same "last used" value), so the UPDATE must
             # itself refuse a code another request already consumed. Mirror
             # verify_otp_setup/disable_otp and only issue a session when the
-            # claim actually lands.
+            # claim actually lands. Re-assert BOTH secret columns of the
+            # verified snapshot (mirroring verify_otp_setup): on a legacy
+            # row whose secret sits in the plaintext column (encrypted
+            # empty), a sibling rotating only ``totp_secret`` between the
+            # read and this write left the encrypted predicate (``'' = ''``)
+            # satisfied, so the stale caller minted a session over the new
+            # second factor. The encrypted predicate stays last so existing
+            # fake-DB doubles keyed on the final parameter keep working.
             now_ms = int(time.time() * 1000)
             cursor = db.execute(
                 "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ?, last_login = ? "
-                "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+                "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
                 "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
                 "AND totp_enabled = 1 AND COALESCE(totp_secret_encrypted, '') = ?",
                 (
@@ -389,6 +432,7 @@ class OTPMixin(SessionMixin, PasswordMixin):
                     now_ms,
                     now_ms,
                     admin_id,
+                    plaintext_secret or "",
                     code,
                     _admin_totp_window_floor_ms(now_ms),
                     encrypted_secret or "",
@@ -430,7 +474,13 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 if constant_time_compare(candidate_sha256, hashed_str) or _verify_pwd(
                     normalized.lower(), hashed_str
                 ):
-                    hashed_list.pop(i)
+                    # Burn every copy of the matched digest: a duplicated
+                    # stored digest would otherwise survive one consumption
+                    # and let the same single-use code be redeemed again.
+                    matched_hash = hashed_list[i]
+                    hashed_list = [
+                        entry for entry in hashed_list if entry != matched_hash
+                    ]
                     cursor = db.execute(
                         "UPDATE admin_users SET backup_codes_hash = ?, last_login = ? "
                         "WHERE id = ? AND backup_codes_hash = ?",
@@ -478,7 +528,10 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 if hit and matched == -1:
                     matched = i
             if matched != -1:
-                codes.pop(matched)
+                # Burn every copy of the matched plaintext code (see the
+                # hashed branch above): duplicates must not stay redeemable.
+                matched_code = codes[matched]
+                codes = [entry for entry in codes if entry != matched_code]
                 hashed_remaining = [
                     hashlib.sha256(c.lower().encode()).hexdigest()
                     for c in codes

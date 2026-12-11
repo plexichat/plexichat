@@ -30,6 +30,7 @@ from src.core.database.cache.decorators import (
     reset_flight_state_internal,
 )
 from src.core.database.cache.serialization import generate_cache_key
+from src.tests._conftest.waiting import wait_until, wait_until_async
 
 
 # ---------------------------------------------------------------------------
@@ -133,9 +134,10 @@ def test_single_flight_is_opt_in(offline):
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for t in threads:
         t.start()
-    deadline = time.time() + 3
-    while len(calls) < 8 and time.time() < deadline:
-        time.sleep(0.001)
+    wait_until(
+        lambda: len(calls) >= 8,
+        message="not every miss reached the loader before the gate opened",
+    )
     gate.set()
     for t in threads:
         t.join()
@@ -176,7 +178,14 @@ async def test_async_single_flight_coalesces_concurrent_misses(offline):
         return {"v": len(calls), "key": key}
 
     tasks = [asyncio.create_task(load("cred:alice")) for _ in range(24)]
-    await asyncio.sleep(0)  # let the leader register the in-flight future
+    # Poll until the leader's compute task has run the loader. The compute
+    # task is queued (call_soon, FIFO) behind every caller task's first step,
+    # so the loader having run proves each follower already joined the
+    # in-flight future -- unlike a single loop yield, which guessed at that.
+    await wait_until_async(
+        lambda: calls == ["cred:alice"] and len(decorators._async_inflight) == 1,
+        message="leader never registered its in-flight future",
+    )
     gate.set()
     results = await asyncio.gather(*tasks)
 
@@ -231,10 +240,30 @@ def test_sync_single_flight_coalesces_concurrent_misses(offline):
     )
 
 
-def test_single_flight_shares_exceptions(offline):
+def test_single_flight_shares_exceptions(offline, monkeypatch):
     calls = []
     started = threading.Event()
     release = threading.Event()
+
+    # Count followers entering the flight's done-wait: the leader computes
+    # inline and never waits, so the count reaching 5 proves every waiter
+    # joined the flight. That replaces guessing with a fixed delay that all
+    # waiters had piled in before the leader was allowed to fail.
+    joined = {"n": 0}
+    joined_lock = threading.Lock()
+
+    class _CountingEvent(threading.Event):
+        def wait(self, timeout=None):
+            with joined_lock:
+                joined["n"] += 1
+            return super().wait(timeout)
+
+    class _CountingFlight(decorators._SyncFlight):
+        def __init__(self):
+            super().__init__()
+            self.done = _CountingEvent()
+
+    monkeypatch.setattr(decorators, "_SyncFlight", _CountingFlight)
 
     @decorators.cached(ttl=60, l1_ttl=60, prefix="sf_error_probe", single_flight=True)
     def load():
@@ -257,7 +286,10 @@ def test_single_flight_shares_exceptions(offline):
     for t in threads:
         t.start()
     assert started.wait(timeout=3)
-    time.sleep(0.02)  # let every waiter join the in-flight before it fails
+    wait_until(
+        lambda: joined["n"] == 5,
+        message="waiters did not join the in-flight computation before it failed",
+    )
     release.set()
     for t in threads:
         t.join()
@@ -449,6 +481,15 @@ def test_pattern_invalidation_clears_stale_copy_and_blocks_refresh(backend):
     stale = load(1)  # serve stale, schedule a refresh (call #2, now blocked)
     assert stale == first
 
+    # Capture the refresh flight itself: invalidation drops it from the
+    # registry, but the refresh thread still completes through this object,
+    # and its ``done`` is only set after the (generation-guarded) store
+    # attempt -- so waiting on it proves the write-back attempt has finished.
+    refresh_flight = wait_until(
+        lambda: decorators._sync_inflight.get(key),
+        message="stale read did not schedule a refresh flight",
+    )
+
     # A mutation invalidates the namespace while the refresh is in flight.
     operations.invalidate_pattern("swr_inv_probe:*")
     assert key not in _mem_cache
@@ -456,7 +497,10 @@ def test_pattern_invalidation_clears_stale_copy_and_blocks_refresh(backend):
     assert key not in backend.store
 
     gate.set()  # let the stale refresh finish -- it must NOT write back
-    time.sleep(0.05)
+    wait_until(
+        lambda: refresh_flight.done.is_set(),
+        message="stale refresh never finished its write attempt",
+    )
     assert key not in _mem_cache, "invalidation was undone by a stale refresh"
     assert key not in backend.store
 
@@ -505,4 +549,159 @@ async def test_no_background_tasks_leak_after_refresh(offline):
     _force_stale(key, first)
     await load()
     await _drain_background_tasks()
+    assert pending_background_tasks() == 0
+
+
+# ---------------------------------------------------------------------------
+# deterministic single-flight failure sharing and stale-reader coalescing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_single_flight_shares_exceptions_and_retries(offline):
+    """Every async waiter receives the leader's one exception instance.
+
+    The sync twin is covered above; the async path (a shared future whose
+    exception is delivered to each awaiter) had no failure-sharing test.
+    Followers are observably joined before the leader is released: the
+    leader's compute task is queued FIFO behind each caller task's first
+    step, so the loader having run proves every follower joined the flight.
+    """
+    calls = []
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60, l1_ttl=60, prefix="sf_async_error_probe", single_flight=True
+    )
+    async def load(key):
+        calls.append(key)
+        await gate.wait()
+        if len(calls) == 1:
+            raise ValueError("cold loader failed")
+        return {"v": len(calls)}
+
+    tasks = [asyncio.create_task(load("cred:alice")) for _ in range(5)]
+    await wait_until_async(
+        lambda: calls == ["cred:alice"] and len(decorators._async_inflight) == 1,
+        message="leader never registered its in-flight future",
+    )
+    gate.set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert len(calls) == 1  # loader ran once for all five callers
+    assert all(isinstance(r, ValueError) for r in results)
+    assert len({id(r) for r in results}) == 1  # the same exception instance
+    assert decorators._async_inflight == {}
+
+    # The failure is not cached: the next call recomputes and succeeds.
+    assert await load("cred:alice") == {"v": 2}
+    assert calls == ["cred:alice", "cred:alice"]
+
+
+def test_sync_swr_concurrent_stale_readers_schedule_one_refresh(backend):
+    """Many stale readers on the sync path schedule exactly one refresh.
+
+    Each reader must return the stale copy immediately -- observably while
+    the refresh is still blocked inside the loader -- and only the first
+    reader may start a refresh flight.
+    """
+    calls = []
+    gate = threading.Event()
+    refresh_started = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="swr_sync_coalesce_probe",
+        single_flight=True,
+        stale_while_revalidate=True,
+    )
+    def load(msg_id):
+        n = len(calls) + 1
+        calls.append(n)
+        if n > 1:
+            refresh_started.set()
+            gate.wait(timeout=3)  # hold the refresh open until asserted on
+        return {"v": n}
+
+    first = load(1)
+    key = generate_cache_key(load.cache_key_prefix, 1)
+    _force_stale(key, first)
+
+    results = []
+
+    def worker():
+        results.append(load(1))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3)
+
+    # Stale copy served without waiting for the blocked refresh.
+    assert all(not t.is_alive() for t in threads)
+    assert results == [first] * 8
+    assert refresh_started.wait(timeout=3)
+    refresh_flight = wait_until(
+        lambda: decorators._sync_inflight.get(key),
+        message="stale read did not schedule a refresh flight",
+    )
+    assert calls == [1, 2]  # exactly one refresh despite eight stale readers
+
+    gate.set()
+    wait_until(
+        lambda: refresh_flight.done.is_set(),
+        message="sync stale refresh never finished",
+    )
+    assert calls == [1, 2]
+    assert load(1) == {"v": 2}  # refreshed copy now served fresh
+    assert calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_async_swr_concurrent_stale_readers_schedule_one_refresh(offline):
+    """Many stale readers on the async path schedule exactly one refresh."""
+    calls = []
+    gate = asyncio.Event()
+    refresh_started = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="swr_async_coalesce_probe",
+        single_flight=True,
+        stale_while_revalidate=True,
+    )
+    async def load(msg_id):
+        n = len(calls) + 1
+        calls.append(n)
+        if n > 1:
+            refresh_started.set()
+            await gate.wait()  # hold the refresh open until asserted on
+        return {"v": n}
+
+    first = await load(1)
+    key = generate_cache_key(load.cache_key_prefix, 1)
+    _force_stale(key, first)
+
+    tasks = [asyncio.create_task(load(1)) for _ in range(8)]
+    # The readers return the stale copy without awaiting the refresh task.
+    results = await asyncio.gather(*tasks)
+    assert results == [first] * 8
+
+    await wait_until_async(
+        lambda: refresh_started.is_set(),
+        message="async stale refresh never started",
+    )
+    assert calls == [1, 2]  # exactly one refresh despite eight stale readers
+    assert pending_background_tasks() == 1
+
+    gate.set()
+    await _drain_background_tasks()
+    assert calls == [1, 2]
+    assert await load(1) == {"v": 2}  # refreshed copy now served fresh
+    assert calls == [1, 2]
     assert pending_background_tasks() == 0

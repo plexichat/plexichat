@@ -38,6 +38,10 @@ MAX_ONLINE_REVALIDATION_MEMBERS = 256
 #: Maximum ids packed into one SREM command. Keeps the broker command bounded
 #: even if the inspection cap above is raised for a larger deployment.
 _ONLINE_REVALIDATION_SREM_CHUNK = 100
+#: Ids bound per chunk by the startup sweep's stale-row SELECT/UPDATE. Keeps
+#: every statement under the backend placeholder ceiling on a large shared
+#: table; the sweep re-selects until no stale rows remain.
+_STARTUP_SWEEP_CHUNK_SIZE = 500
 
 
 class StatusMixin(PresenceManagerBase):
@@ -206,18 +210,21 @@ class StatusMixin(PresenceManagerBase):
             logger.debug(f"Online-users set revalidation failed: {e}")
 
     def sweep_all_offline(self) -> int:
-        """Mark every persisted presence row offline (startup crash recovery).
+        """Mark stale persisted presence rows offline (startup crash recovery).
 
-        Runs under a short-lived distributed lock so multi-worker deployments
-        don't have every worker sweeping (and racing each other's presence
-        writes / the Valkey index) simultaneously. Exactly one worker performs
-        the sweep; on single-node deployments the lock is free and the ghost
-        cleanup still happens. The lock's TTL is refreshed on a bounded
-        schedule while the sweep runs: a bare TTL could expire underneath a
-        slow sweep and let a second worker sweep the same rows. A failed
-        refresh fails closed (no further writes under a stale claim). Returns
-        the number of rows transitioned out of a live status (0 when another
-        worker holds the lock or the lease was lost).
+        Only rows with no heartbeat within the presence timeout are reset --
+        see ``_sweep_all_offline_locked`` for why sweeping every live-status
+        row is unsafe when a worker joins a live deployment. Runs under a
+        short-lived distributed lock so multi-worker deployments don't have
+        every worker sweeping (and racing each other's presence writes / the
+        Valkey index) simultaneously. Exactly one worker performs the sweep;
+        on single-node deployments the lock is free and the ghost cleanup
+        still happens. The lock's TTL is refreshed on a bounded schedule
+        while the sweep runs: a bare TTL could expire underneath a slow
+        sweep and let a second worker sweep the same rows. A failed refresh
+        fails closed (no further writes under a stale claim). Returns the
+        number of stale rows transitioned out of a live status (0 when
+        another worker holds the lock or the lease was lost).
         """
         lock_key = "presence:startup_sweep"
         client = get_valkey_client() if valkey_available() else None
@@ -258,38 +265,153 @@ class StatusMixin(PresenceManagerBase):
             if lease is not None:
                 lease.release()
 
-    def _sweep_all_offline_locked(self, lease=None) -> int:
-        """Lock-held body of :meth:`sweep_all_offline`."""
-        count = 0
-        try:
-            result = self._db.execute(
-                "UPDATE pres_presence SET status = ?, updated_at = ? WHERE status != ?",
-                (
-                    UserStatus.OFFLINE.value,
-                    self._get_timestamp(),
-                    UserStatus.OFFLINE.value,
-                ),
-            )
-            count = getattr(result, "rowcount", 0) or 0
-        except Exception as e:
-            logger.warning(f"Presence startup sweep DB update failed: {e}")
+    def _clear_swept_shared_state(self, client, user_ids: List[int]) -> None:
+        """Drop shared-store state for swept users (online index + snapshots).
 
-        if lease is not None:
-            try:
-                lease.check()
-            except LeaseLostError:
-                logger.warning(
-                    "Presence startup sweep lost its lease; skipping cache clear"
-                )
-                return count
-
-        if valkey_available():
-            client = get_valkey_client()
-            if client:
+        Only the swept ids are removed: live sibling members stay in the
+        shared ``presence:online_users`` SET, and their cached snapshots
+        stay warm. Deleting the whole index here (the old behavior) knocked
+        every live sibling out of online queries until their next heartbeat
+        reconciled membership.
+        """
+        srem = getattr(client, "srem", None)
+        if callable(srem):
+            for start in range(0, len(user_ids), _ONLINE_REVALIDATION_SREM_CHUNK):
+                batch = [
+                    str(uid)
+                    for uid in user_ids[start : start + _ONLINE_REVALIDATION_SREM_CHUNK]
+                ]
                 try:
-                    client.delete("presence:online_users")
+                    srem("presence:online_users", *batch)
                 except Exception as e:
-                    logger.debug(f"Presence startup sweep cache clear failed: {e}")
+                    logger.debug(f"Presence startup sweep index clear failed: {e}")
+        delete = getattr(client, "delete", None)
+        if callable(delete):
+            for uid in user_ids:
+                for key in (f"presence:{uid}", f"presence:focus:{uid}"):
+                    try:
+                        delete(key)
+                    except Exception as e:
+                        logger.debug(
+                            f"Presence startup sweep snapshot clear failed: {e}"
+                        )
+
+    def _sweep_all_offline_locked(self, lease=None) -> int:
+        """Lock-held body of :meth:`sweep_all_offline`.
+
+        Only rows whose per-member liveness lease has expired are swept:
+        ``last_seen`` older than the presence timeout proves no live
+        heartbeat backs the row. Resetting every live-status row instead
+        made a worker that joins (or one worker's rolling restart in a
+        multi-worker deployment) mark every user connected to a sibling
+        worker OFFLINE in the shared DB and delete the shared
+        ``presence:online_users`` index. Siblings' still-live connections
+        never re-assert status, so their users stayed offline until they
+        reconnected, even though their sockets were healthy. The startup
+        lock only serialized simultaneous sweeps; it cannot distinguish
+        "the whole cluster restarted" from "one more worker joined".
+        Stale-only sweeping keeps the crash recovery (a dead process's rows
+        age past the timeout and are reset here; lease-checked reads prune
+        them in the meantime) without touching live siblings.
+        """
+        now = self._get_timestamp()
+        cutoff = now - self._presence_timeout_ms
+        offline = UserStatus.OFFLINE.value
+        client = get_valkey_client() if valkey_available() else None
+        count = 0
+        while True:
+            if lease is not None:
+                try:
+                    lease.check()
+                except LeaseLostError:
+                    logger.warning(
+                        "Presence startup sweep lost its lease; "
+                        f"stopping after {count} rows"
+                    )
+                    return count
+            try:
+                rows = self._db.fetch_all(
+                    "SELECT user_id FROM pres_presence "
+                    "WHERE status != ? AND last_seen < ? "
+                    "ORDER BY user_id LIMIT ?",
+                    (offline, cutoff, _STARTUP_SWEEP_CHUNK_SIZE),
+                )
+            except Exception as e:
+                logger.warning(f"Presence startup sweep DB read failed: {e}")
+                break
+            if not rows:
+                break
+            swept_ids: List[int] = []
+            for row in rows:
+                try:
+                    swept_ids.append(int(row["user_id"]))
+                except (TypeError, ValueError, KeyError):
+                    continue
+            if not swept_ids:
+                break
+            try:
+                placeholders = ",".join("?" * len(swept_ids))
+                # Re-state the stale predicate on the UPDATE so a row
+                # heartbeated by a sibling between SELECT and UPDATE is
+                # never clobbered.
+                result = self._db.execute(
+                    f"UPDATE pres_presence SET status = ?, updated_at = ? "
+                    f"WHERE user_id IN ({placeholders}) "
+                    f"AND status != ? AND last_seen < ?",
+                    (offline, now, *swept_ids, offline, cutoff),
+                )
+                chunk_count = getattr(result, "rowcount", 0) or 0
+            except Exception as e:
+                logger.warning(f"Presence startup sweep DB update failed: {e}")
+                break
+            count += chunk_count
+            if client is not None and chunk_count:
+                # Clear shared state ONLY for users this pass actually
+                # swept. ``swept_ids`` is the pre-UPDATE snapshot: a
+                # sibling heartbeat landing between that SELECT and the
+                # guarded UPDATE revives its row (fresh ``last_seen``),
+                # so on a partial chunk the snapshot overstates what was
+                # swept. Clearing the whole snapshot would SREM the live
+                # sibling from ``presence:online_users`` and delete its
+                # presence/focus snapshots even though its DB row was
+                # never clobbered -- and the focus snapshot is only
+                # rewritten on the next focus change, so that loss does
+                # not self-heal on heartbeat. When every selected id was
+                # updated (rowcount == snapshot size) the snapshot IS the
+                # swept set; on a partial chunk, re-read which selected
+                # rows are now offline+stale and clear only those. A
+                # failed re-read fails closed (clear nothing this pass;
+                # snapshots carry TTLs and the online set is revalidated
+                # on heartbeat).
+                actually_swept = swept_ids
+                if chunk_count < len(swept_ids):
+                    try:
+                        confirmed = self._db.fetch_all(
+                            f"SELECT user_id FROM pres_presence "
+                            f"WHERE user_id IN ({placeholders}) "
+                            f"AND status = ? AND last_seen < ?",
+                            (*swept_ids, offline, cutoff),
+                        )
+                        actually_swept = []
+                        for row in confirmed or []:
+                            try:
+                                actually_swept.append(int(row["user_id"]))
+                            except (TypeError, ValueError, KeyError):
+                                continue
+                    except Exception as e:
+                        logger.warning(
+                            f"Presence startup sweep swept-set re-read failed: {e}"
+                        )
+                        actually_swept = []
+                if actually_swept:
+                    self._clear_swept_shared_state(client, actually_swept)
+            # Updated rows no longer match the stale predicate, so the next
+            # SELECT advances to the remaining stale rows. A chunk that
+            # matched nothing was revived between SELECT and UPDATE; stop
+            # rather than spin -- the next sweep/read lease-check revisits
+            # any rows still genuinely stale.
+            if not chunk_count:
+                break
 
         logger.info(f"Presence startup sweep marked {count} presence rows offline")
         return count

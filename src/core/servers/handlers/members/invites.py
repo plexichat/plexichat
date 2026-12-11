@@ -26,15 +26,69 @@ from ...manager.converters import _row_to_invite, hash_invite_code
 # timestamps *within* one bucket but not the number of buckets: without a
 # cap/TTL a key is left behind for every user who ever minted an invite. Idle
 # buckets are pruned and the map has a hard entry ceiling.
+# The live-count predicates are the UNION ALL of the two expiry segments
+# the 037 indexes actually seek -- ``expires_at IS NULL`` (the index-leading
+# NULL run) and ``expires_at > now`` (the tail) -- instead of one
+# ``IS NULL OR >`` predicate whose plan depends on planner statistics
+# (MULTI-INDEX OR with a dedup pass, or a plain (scope, revoked) seek that
+# walks every expired-but-unrevoked row). ``LIMIT ?`` sits on the compound
+# (the quota being checked), so production of live rows stops at the cap
+# in total: every caller only compares the result against that cap, so
+# counting further live rows past it is wasted work that grows with the
+# number of live invites. The returned count therefore saturates at the
+# cap and must only be compared against the same cap -- ``c >= cap`` iff
+# the true live count reaches the cap, and it is exact below the cap.
+# This replaces the earlier per-segment ``LIMIT ?`` sums, which scanned
+# up to ``2 * cap`` live index entries (cap per segment) even when the
+# first segment alone saturated the quota. Params: (scope, scope, now, cap).
+# The derived table carries the ``seg`` alias PostgreSQL requires.
 _COUNT_LIVE_INVITES_BY_INVITER = (
-    "SELECT COUNT(*) AS c FROM srv_invites "
-    "WHERE inviter_id = ? AND revoked = 0 "
-    "AND (expires_at IS NULL OR expires_at > ?)"
+    "SELECT COUNT(*) AS c FROM ("
+    "SELECT 1 FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL "
+    "UNION ALL "
+    "SELECT 1 FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? "
+    "LIMIT ?) seg"
 )
 _COUNT_LIVE_INVITES_BY_SERVER = (
-    "SELECT COUNT(*) AS c FROM srv_invites "
-    "WHERE server_id = ? AND revoked = 0 "
-    "AND (expires_at IS NULL OR expires_at > ?)"
+    "SELECT COUNT(*) AS c FROM ("
+    "SELECT 1 FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL "
+    "UNION ALL "
+    "SELECT 1 FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at > ? "
+    "LIMIT ?) seg"
+)
+
+# Fused advisory probe for _enforce_invite_quota when both caps are enabled
+# (the default mint path): one statement replaces the two sequential
+# _COUNT_LIVE_INVITES_* round trips. Each EXISTS arm walks the same UNION ALL
+# of the two 037 covering-index segments but stops at the cap-th live row
+# (``LIMIT 1 OFFSET cap-1``) instead of counting up to ``cap`` rows, so an arm
+# is true iff the true live count in that scope reaches its cap -- exactly
+# the ``c >= cap`` verdict the counted form produced, with no exact count
+# needed. Params: (inviter, inviter, now, max_per_user - 1,
+# server, server, now, max_per_server - 1); the caller only binds this
+# statement when both caps are positive, so offsets are never negative.
+# The user arm is reported first by the caller, preserving the sequential
+# form's error precedence; a saturated user scope now also pays the capped
+# server probe, which is bounded at max_per_server live index entries.
+_LIVE_INVITE_CAP_BREACHES = (
+    "SELECT EXISTS(SELECT 1 FROM ("
+    "SELECT 1 FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL "
+    "UNION ALL "
+    "SELECT 1 FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? "
+    "LIMIT 1 OFFSET ?) seg) AS u, "
+    "EXISTS(SELECT 1 FROM ("
+    "SELECT 1 FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL "
+    "UNION ALL "
+    "SELECT 1 FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at > ? "
+    "LIMIT 1 OFFSET ?) seg) AS s"
 )
 
 # One statement re-checks BOTH live-invite caps at the instant of the insert.
@@ -43,6 +97,17 @@ _COUNT_LIVE_INVITES_BY_SERVER = (
 # pushing the server/user over the limit. The guard subqueries see the table
 # state *before* the new row exists, so exactly the callers that still fit get
 # a row. The ``? <= 0`` branches keep a disabled (non-positive) cap a no-op.
+# The guard subqueries use the same UNION ALL segments as the fused
+# advisory probe above, inverted (params per scope: cap, scope, scope,
+# now, clamped offset): ``NOT EXISTS(... LIMIT 1 OFFSET cap-1)`` is true
+# iff the true live count is ``< cap`` -- exactly the verdict the capped
+# ``COUNT(*) < cap`` form produced -- but needs no exact count, so a
+# below-cap scope stops after producing its last live index entry instead
+# of aggregating every live row, and an over-cap scope stops at the
+# cap-th entry. The OFFSET params are clamped at 0 (``max(cap - 1, 0)``)
+# in the caller so a disabled cap can never bind a negative OFFSET
+# (rejected by PostgreSQL); the leading ``? <= 0`` branch already makes
+# a disabled cap a no-op regardless of the offset value.
 #
 # SQLite serialises this single statement with its write lock, so the guard is
 # authoritative there. PostgreSQL's READ COMMITTED snapshot would let two
@@ -54,13 +119,23 @@ INSERT INTO srv_invites
      temporary, created_at, expires_at)
 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 WHERE ( ? <= 0 OR
-        (SELECT COUNT(*) FROM srv_invites
-         WHERE inviter_id = ? AND revoked = 0
-           AND (expires_at IS NULL OR expires_at > ?)) < ? )
+        NOT EXISTS (
+          SELECT 1 FROM (
+          SELECT 1 FROM srv_invites
+          WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL
+          UNION ALL
+          SELECT 1 FROM srv_invites
+          WHERE inviter_id = ? AND revoked = 0 AND expires_at > ?
+          LIMIT 1 OFFSET ?) seg) )
   AND ( ? <= 0 OR
-        (SELECT COUNT(*) FROM srv_invites
-         WHERE server_id = ? AND revoked = 0
-           AND (expires_at IS NULL OR expires_at > ?)) < ? )
+        NOT EXISTS (
+          SELECT 1 FROM (
+          SELECT 1 FROM srv_invites
+          WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL
+          UNION ALL
+          SELECT 1 FROM srv_invites
+          WHERE server_id = ? AND revoked = 0 AND expires_at > ?
+          LIMIT 1 OFFSET ?) seg) )
 """
 
 _invite_creation_lock = threading.Lock()
@@ -343,22 +418,56 @@ class MemberInviteMixin:
         now_ms = self.manager._get_timestamp()
 
         max_per_user = int(cfg.get("max_active_per_user", 25))
-        if max_per_user > 0:
-            row = self.db.fetch_one(_COUNT_LIVE_INVITES_BY_INVITER, (user_id, now_ms))
-            if row and row["c"] >= max_per_user:
+        max_per_server = int(cfg.get("max_active_per_server", 100))
+        if max_per_user > 0 and max_per_server > 0:
+            # Both caps enabled (the default): one fused probe round trip
+            # instead of two sequential capped counts; see
+            # _LIVE_INVITE_CAP_BREACHES. The user arm wins the error when
+            # both scopes are saturated, as the sequential form did.
+            cap_row = self.db.fetch_one(
+                _LIVE_INVITE_CAP_BREACHES,
+                (
+                    user_id,
+                    user_id,
+                    now_ms,
+                    max_per_user - 1,
+                    server_id,
+                    server_id,
+                    now_ms,
+                    max_per_server - 1,
+                ),
+            )
+            if cap_row and cap_row["u"]:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this user",
                     limit=max_per_user,
                 )
-
-        max_per_server = int(cfg.get("max_active_per_server", 100))
-        if max_per_server > 0:
-            row = self.db.fetch_one(_COUNT_LIVE_INVITES_BY_SERVER, (server_id, now_ms))
-            if row and row["c"] >= max_per_server:
+            if cap_row and cap_row["s"]:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this server",
                     limit=max_per_server,
                 )
+        else:
+            if max_per_user > 0:
+                row = self.db.fetch_one(
+                    _COUNT_LIVE_INVITES_BY_INVITER,
+                    (user_id, user_id, now_ms, max_per_user),
+                )
+                if row and row["c"] >= max_per_user:
+                    raise InviteLimitReachedError(
+                        "Active invite limit reached for this user",
+                        limit=max_per_user,
+                    )
+            if max_per_server > 0:
+                row = self.db.fetch_one(
+                    _COUNT_LIVE_INVITES_BY_SERVER,
+                    (server_id, server_id, now_ms, max_per_server),
+                )
+                if row and row["c"] >= max_per_server:
+                    raise InviteLimitReachedError(
+                        "Active invite limit reached for this server",
+                        limit=max_per_server,
+                    )
 
     def _raise_active_invite_limit(
         self,
@@ -371,14 +480,20 @@ class MemberInviteMixin:
         """Re-read the two caps after a losing guarded INSERT and raise the
         precise ``InviteLimitReachedError`` (always raises)."""
         if max_per_user > 0:
-            row = self.db.fetch_one(_COUNT_LIVE_INVITES_BY_INVITER, (user_id, now_ms))
+            row = self.db.fetch_one(
+                _COUNT_LIVE_INVITES_BY_INVITER,
+                (user_id, user_id, now_ms, max_per_user),
+            )
             if row and row["c"] >= max_per_user:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this user",
                     limit=max_per_user,
                 )
         if max_per_server > 0:
-            row = self.db.fetch_one(_COUNT_LIVE_INVITES_BY_SERVER, (user_id, now_ms))
+            row = self.db.fetch_one(
+                _COUNT_LIVE_INVITES_BY_SERVER,
+                (server_id, server_id, now_ms, max_per_server),
+            )
             if row and row["c"] >= max_per_server:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this server",
@@ -484,12 +599,14 @@ class MemberInviteMixin:
                     expires_at,
                     max_per_user,
                     user_id,
+                    user_id,
                     now,
-                    max_per_user,
+                    max(max_per_user - 1, 0),
                     max_per_server,
                     channel.server_id,
+                    channel.server_id,
                     now,
-                    max_per_server,
+                    max(max_per_server - 1, 0),
                 ),
             )
             inserted = getattr(cursor, "rowcount", 0) == 1

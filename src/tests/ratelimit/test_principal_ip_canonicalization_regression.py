@@ -52,7 +52,7 @@ def _manager() -> RateLimitManager:
 
 def test_ipv6_spelling_rotation_shares_one_bucket():
     # Every spelling reduces to the same canonical principal.
-    assert {normalise_ip_address(ip) for ip in _SPELLINGS} == {"2001:db8::1"}
+    assert {normalise_ip_address(ip) for ip in _SPELLINGS} == {"2001:db8::"}
 
     manager = _manager()
     results = [
@@ -65,7 +65,7 @@ def test_ipv6_spelling_rotation_shares_one_bucket():
     # Every denial comes from the one shared per-IP bucket.
     denied = [r for r in results if not r.allowed]
     assert len({r.bucket_key for r in denied}) == 1
-    assert "2001%3Adb8%3A%3A1" in denied[0].bucket_key
+    assert "2001%3Adb8%3A%3A" in denied[0].bucket_key
 
 
 def test_ipv4_mapped_form_shares_bucket_with_plain_ipv4():
@@ -108,7 +108,7 @@ def test_trusted_proxy_xff_spelling_rotation_cannot_multiply_budget(monkeypatch)
     # The extractor honours XFF from the trusted peer and yields the raw
     # spelling; principal normalization is what must collapse the variants.
     principals = {normalise_ip_address(client_ip(s)) for s in _SPELLINGS[:3]}
-    assert principals == {"2001:db8::1"}
+    assert principals == {"2001:db8::"}
 
     manager = _manager()
     results = []
@@ -128,3 +128,38 @@ def test_existing_bounds_and_control_char_rejection_are_preserved():
     assert normalise_ip_address("bad\x7fip") == INVALID_IP_PRINCIPAL
     assert normalise_ip_address(None) is None
     assert normalise_ip_address("") is None
+
+
+def test_ipv6_identifier_rotation_within_slash64_shares_one_budget():
+    # Privacy-extension hosts rotate the interface identifier, and any holder
+    # of a delegated /64 may source from arbitrary identifiers inside it.
+    # Keying per-IP caps (login/register/2FA/...) on the full address gave
+    # every rotation a fresh budget; the principal folds to the /64 prefix.
+    rotated = (
+        "2001:db8:85a3::1",
+        "2001:db8:85a3::dead:beef",
+        "2001:db8:85a3:0:1319:8a2e:370:7348",
+        "2001:db8:85a3::1%eth0",
+    )
+    assert {normalise_ip_address(ip) for ip in rotated} == {"2001:db8:85a3::"}
+
+    manager = _manager()
+    results = [
+        manager.check_rate_limit(ip_address=ip, route="GET /t") for ip in rotated
+    ]
+    assert [r.allowed for r in results] == [True, True, False, False]
+
+
+def test_ipv6_distinct_slash64_prefixes_and_ipv4_hosts_stay_distinct():
+    assert normalise_ip_address("2001:db8:85a3::1") != normalise_ip_address(
+        "2001:db8:85a4::1"
+    )
+    assert normalise_ip_address("198.51.100.7") != normalise_ip_address("198.51.100.8")
+    # The string-keyed limiter principal folds the same way.
+    from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+
+    assert canonical_rate_limit_ip("2001:db8:85a3::dead") == "2001:db8:85a3::"
+    assert canonical_rate_limit_ip("2001:db8:85a4::1") != canonical_rate_limit_ip(
+        "2001:db8:85a3::1"
+    )
+    assert canonical_rate_limit_ip("198.51.100.7") == "198.51.100.7"

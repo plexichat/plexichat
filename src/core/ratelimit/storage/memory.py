@@ -3,6 +3,7 @@ In-memory storage backend for rate limiting.
 Thread-safe implementation for single-instance deployments.
 """
 
+import secrets
 import threading
 import time
 from typing import Optional, List, Dict, Any, Callable
@@ -27,6 +28,12 @@ class MemoryStorage(RateLimitStorage):
         self._buckets: Dict[str, Dict[str, Any]] = {}
         self._ttls: Dict[str, float] = {}
         self._locks: Dict[str, threading.Lock] = {}
+        # Fencing tokens for locks handed out via acquire_lock, keyed by the
+        # same "lock:<key>" name used in _locks. threading.Lock has no owner
+        # concept and can be released by any thread, so without this registry
+        # release_lock(key, token) silently ignored the token: a wrong-token
+        # or stale double-release freed a successor's lock.
+        self._lock_owners: Dict[str, str] = {}
         self._global_lock = threading.RLock()
         self._cleanup_interval = cleanup_interval
         self._max_buckets = max_buckets
@@ -123,7 +130,13 @@ class MemoryStorage(RateLimitStorage):
         orphan_keys = [
             k
             for k in list(self._locks.keys())
-            if k not in self._buckets and k != keep_key
+            if k not in self._buckets
+            and k != keep_key
+            # A lock handed out via acquire_lock may be held while its key
+            # has no bucket; dropping its Lock object would let the next
+            # caller mint a different Lock for the same logical key and run
+            # concurrently with the holder.
+            and k not in self._lock_owners
         ]
         if not orphan_keys:
             return
@@ -320,19 +333,42 @@ class MemoryStorage(RateLimitStorage):
             return original_len - len(lst)
 
     def acquire_lock(self, key: str, timeout: float = 1.0) -> Optional[str]:
-        """Acquire a lock for external atomic operations."""
-        lock = self._get_lock(f"lock:{key}")
-        if lock.acquire(timeout=timeout):
-            return "locked"
-        return None
+        """Acquire a lock for external atomic operations.
+
+        Returns a unique fencing token per acquisition. The caller must
+        present it to :meth:`release_lock`; a release carrying any other
+        token (or none) is ignored so it cannot free a successor's lock.
+        """
+        lock_key = f"lock:{key}"
+        lock = self._get_lock(lock_key)
+        if not lock.acquire(timeout=timeout):
+            return None
+        token = secrets.token_hex(16)
+        with self._global_lock:
+            self._lock_owners[lock_key] = token
+        return token
 
     def release_lock(self, key: str, token: Optional[str] = None) -> None:
-        """Release a lock."""
-        lock = self._get_lock(f"lock:{key}")
-        try:
-            lock.release()
-        except RuntimeError:
-            pass
+        """Release a lock only while ``token`` is its recorded owner.
+
+        Owner-validation mirrors the Valkey backend's compare-and-delete:
+        a stale holder double-releasing, or a caller passing the default
+        ``token=None``, must never free a lock a successor now holds.
+        """
+        if not token:
+            return
+        lock_key = f"lock:{key}"
+        with self._global_lock:
+            if self._lock_owners.get(lock_key) != token:
+                return
+            del self._lock_owners[lock_key]
+            lock = self._locks.get(lock_key)
+            if lock is None:
+                return
+            try:
+                lock.release()
+            except RuntimeError:
+                pass
 
     def update_bucket(
         self,
@@ -423,6 +459,84 @@ class MemoryStorage(RateLimitStorage):
 
             return allowed, remaining, max(0.0, reset_after)
 
+    def eval_token_bucket_with_secondary(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: int = 86400,
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]] = None,
+    ) -> tuple:
+        """Atomically spend a token AND apply hourly/daily quotas in ONE pass.
+
+        The default composing implementation in
+        :class:`~.base.RateLimitStorage` runs ``eval_token_bucket`` and then
+        a second locked ``update_bucket`` pass over the same bucket. The
+        default global/user/IP configs all carry hourly+daily quotas, so
+        that composition paid two per-key-lock acquisitions, two state
+        copies and two installs per layer (three layers per request) on
+        the default single-instance backend. Here a single locked
+        copy-on-write pass does both, mirroring the fused Valkey script:
+        the secondary callback runs (and may refund the token in place)
+        before the state is installed, so a denial or a raising callback
+        leaves no half-applied bucket behind. ``remaining`` is taken
+        before any refund, exactly as the composing path reports it.
+        """
+        lock = self._get_lock(key)
+        with lock:
+            now = time.monotonic()
+            with self._global_lock:
+                existing = self._buckets.get(key)
+            bucket: Dict[str, Any] = dict(existing) if existing is not None else {}
+
+            tokens = float(bucket.get("tokens", float(capacity)))
+            last_update = float(bucket.get("last_update", now))
+
+            elapsed = now - last_update
+            tokens = min(float(capacity), tokens + elapsed * refill_rate)
+
+            if tokens >= cost:
+                tokens -= cost
+                allowed = True
+            else:
+                allowed = False
+
+            bucket["tokens"] = tokens
+            # Install the refill stamp before the secondary callback so
+            # its quota clock reads the same high-water mark the
+            # composing path's second pass would have read.
+            bucket["last_update"] = now
+            remaining = int(tokens)
+            reset_after = (cost - tokens) / refill_rate if not allowed else 0.0
+
+            applied = True
+            if allowed and (hourly_limit or daily_limit):
+                if apply_secondary is None:
+                    # Cannot verify the quota mutation -> fail closed,
+                    # as the composing implementation does.
+                    applied = False
+                else:
+                    denied_reset = apply_secondary(bucket)
+                    if denied_reset is not None:
+                        allowed = False
+                        reset_after = denied_reset
+
+            with self._global_lock:
+                self._buckets[key] = bucket
+                if ttl is not None:
+                    self._ttls[key] = now + ttl
+                else:
+                    self._ttls.pop(key, None)
+                # F8: bound key growth on the write path.
+                self._enforce_cap_locked()
+
+            return allowed, remaining, max(0.0, reset_after), applied
+
     def get_stats(self) -> Dict[str, Any]:
         """Get storage statistics."""
         with self._global_lock:
@@ -497,6 +611,32 @@ class MemoryStorage(RateLimitStorage):
         self, key: str, capacity: int, refill_rate: float, cost: int, ttl: int = 86400
     ) -> tuple:
         return self.eval_token_bucket(key, capacity, refill_rate, cost, ttl)
+
+    async def aeval_token_bucket_with_secondary(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: int = 86400,
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]] = None,
+    ) -> tuple:
+        return self.eval_token_bucket_with_secondary(
+            key,
+            capacity,
+            refill_rate,
+            cost,
+            hourly_limit,
+            daily_limit,
+            unix_now,
+            effective_limit,
+            ttl,
+            apply_secondary,
+        )
 
     async def aupdate_bucket(
         self,

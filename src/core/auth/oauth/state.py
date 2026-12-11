@@ -20,6 +20,7 @@ Configuration (in oauth section of config.yaml):
     max_states_per_ip: 10        # Max pending states per IP (0 = unlimited)
 """
 
+import re
 import secrets
 import hashlib
 from dataclasses import dataclass, field
@@ -46,6 +47,92 @@ DEFAULT_MAX_STATES_PER_IP = 10
 # generator floors so a bad config entry cannot undermine the whole flow.
 _MIN_STATE_TOKEN_BYTES = 16
 _MIN_NONCE_TOKEN_BYTES = 16
+
+# Mirrors _MAX_OAUTH_IDENTITY_LENGTH in core/auth/managers/oauth.py: the
+# provider bound enforced at the oauth_login identity lookup. The provider
+# name is stored in a TEXT column and later compared for exact equality, so
+# the state boundary enforces the same bound.
+_MAX_OAUTH_PROVIDER_LENGTH = 512
+_MALFORMED_PROVIDER_LITERALS = frozenset({"none", "true", "false", "null"})
+
+
+def _is_well_formed_oauth_provider(value: object) -> bool:
+    """True only for a bounded opaque-string provider name.
+
+    SECURITY: ``create_state``/``verify_state`` bind a flow to its provider
+    the way ``oauth_login`` binds an identity to ``(provider, external_id)``.
+    Accepting a non-string provider collapses distinct malformed assertions
+    onto one stored row -- SQLite TEXT affinity binds boolean ``True`` and
+    integer ``1`` alike as ``"1"``, minting a state a later ``"1"`` verify
+    accepts -- while list/dict/None providers crash the binding outright.
+    Direct/internal callers bypass the HTTP route's provider allow-list, so
+    this boundary accepts only a non-empty ``str`` of bounded length with no
+    whitespace/control characters and no stringified missing-value literal.
+    """
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > _MAX_OAUTH_PROVIDER_LENGTH:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    return value.lower() not in _MALFORMED_PROVIDER_LITERALS
+
+
+# Mirrors MAX_REDIRECT_URI_LENGTH in core/applications/validation.py (and the
+# webhook redirect bound): a redirect URI is stored in a TEXT column and later
+# compared for exact equality, so the state boundary enforces the same bound.
+_MAX_OAUTH_REDIRECT_URI_LENGTH = 2048
+
+
+def _is_well_formed_oauth_redirect_uri(value: object) -> bool:
+    """True only for a bounded opaque-string redirect URI.
+
+    SECURITY: ``create_state``/``verify_state`` bind a flow to its redirect
+    URI exactly as they bind it to its provider. Before this check a
+    non-string redirect crashed the INSERT (``None`` against NOT NULL,
+    list/dict against the DB binding) or collapsed via SQLite TEXT affinity
+    onto its string form (``12345`` minted a state a later ``"12345"``
+    verify accepts), and an empty/whitespace/control-bearing value minted a
+    state bound to no real callback. Direct/internal callers bypass the HTTP
+    route's redirect allow-list, so this boundary accepts only a non-empty
+    ``str`` of bounded length with no whitespace/control characters. Whether
+    the URI is *allowed* for the provider stays the route's allow-list job.
+    """
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > _MAX_OAUTH_REDIRECT_URI_LENGTH:
+        return False
+    return not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+# Mirrors the route's code_challenge grammar (_PKCE_CHALLENGE_RE in
+# api/routes/auth/oauth.py): an S256 challenge is BASE64URL(SHA256(verifier))
+# and the route accepts 43-128 unreserved characters for it.
+_PKCE_CHALLENGE_PATTERN = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+
+
+def _is_well_formed_oauth_pkce_challenge(value: object) -> bool:
+    """True only for ``None`` (no PKCE bound) or a well-formed challenge.
+
+    SECURITY: ``create_state`` binds a flow to its PKCE challenge exactly as
+    it binds it to its provider/redirect URI: the value is stored in a TEXT
+    column and later returned on the verified state for the callback to
+    check the ``code_verifier`` against. Before this check a non-string
+    challenge collapsed via SQLite TEXT affinity onto its string form
+    (``12345`` minted a state bound to ``"12345"``) or crashed the DB binding
+    (list/dict), an empty challenge minted a state the callback treats as
+    carrying no PKCE binding at all (``if state_record.pkce_challenge:``
+    skips verifier checking -- a silent PKCE downgrade), and a
+    whitespace/control-bearing, short or oversized challenge minted a state
+    bound to a value no S256 derivation can produce. Direct/internal callers
+    bypass the HTTP route's challenge grammar, so this boundary accepts only
+    ``None`` or a 43-128 char unreserved string.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    return _PKCE_CHALLENGE_PATTERN.fullmatch(value) is not None
 
 
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
@@ -402,6 +489,24 @@ class OAuthStateManager:
             OAuthState with state_token set (only available on creation),
             or None if rate limited.
         """
+        # SECURITY: fail closed before any INSERT on a malformed provider --
+        # see _is_well_formed_oauth_provider. No state row may be minted
+        # under a collapsed/crashing provider binding.
+        if not _is_well_formed_oauth_provider(provider):
+            logger.warning("OAuth state creation refused: malformed provider")
+            return None
+        # SECURITY: fail closed before any INSERT on a malformed redirect
+        # URI -- see _is_well_formed_oauth_redirect_uri. No state row may be
+        # minted under a collapsed/crashing/empty callback binding.
+        if not _is_well_formed_oauth_redirect_uri(redirect_uri):
+            logger.warning("OAuth state creation refused: malformed redirect_uri")
+            return None
+        # SECURITY: fail closed before any INSERT on a malformed PKCE
+        # challenge -- see _is_well_formed_oauth_pkce_challenge. No state row
+        # may be minted under a collapsed/crashing/PKCE-skippable binding.
+        if not _is_well_formed_oauth_pkce_challenge(pkce_challenge):
+            logger.warning("OAuth state creation refused: malformed pkce_challenge")
+            return None
         # The per-IP pending-state cap is enforced AUTHORITATIVELY by the
         # guarded INSERT below. _check_ip_rate_limit used to be a separate
         # SELECT here; combined with the later plain INSERT it was a
@@ -588,9 +693,25 @@ class OAuthStateManager:
         if self._get_config("cleanup_on_verify", DEFAULT_CLEANUP_ON_VERIFY):
             self.cleanup_expired()
 
-        if not state_token:
+        # SECURITY: a non-string state token crashes _hash_token (.encode)
+        # and a malformed provider must refuse before lookup/consumption --
+        # see _is_well_formed_oauth_provider. Fail closed without consuming
+        # the genuine state a malformed attempt was aimed at.
+        if not isinstance(state_token, str) or not state_token:
             logger.debug("OAuth state verification failed: missing state token")
             return False, None, "Missing state token"
+
+        if not _is_well_formed_oauth_provider(provider):
+            logger.warning("OAuth state verification failed: malformed provider")
+            return False, None, "State token provider mismatch"
+
+        # SECURITY: a malformed redirect URI must refuse before
+        # lookup/consumption -- see _is_well_formed_oauth_redirect_uri.
+        # Fail closed without consuming the genuine state a malformed
+        # attempt was aimed at.
+        if not _is_well_formed_oauth_redirect_uri(redirect_uri):
+            logger.warning("OAuth state verification failed: malformed redirect_uri")
+            return False, None, "State token redirect URI mismatch"
 
         state_hash = self._hash_token(state_token)
         now = self._current_time()
@@ -634,6 +755,17 @@ class OAuthStateManager:
         if row["redirect_uri"] != redirect_uri:
             logger.warning(f"OAuth state redirect_uri mismatch for state {row['id']}")
             return False, None, "State token redirect URI mismatch"
+
+        # SECURITY: a stored non-None PKCE challenge that is not well-formed
+        # (a row minted before the create-side gate, or written by a corrupt
+        # writer) must never reach the callback -- an empty stored challenge
+        # would be returned on the record and make the callback skip PKCE
+        # verifier checking entirely. Fail closed before consumption, exactly
+        # as for a malformed provider/redirect -- see
+        # _is_well_formed_oauth_pkce_challenge.
+        if not _is_well_formed_oauth_pkce_challenge(row["pkce_challenge"]):
+            logger.warning(f"OAuth state PKCE challenge mismatch for state {row['id']}")
+            return False, None, "State token PKCE challenge mismatch"
 
         # Mark as used (atomic update)
         result = self._db.execute(

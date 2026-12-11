@@ -66,6 +66,57 @@ def test_cleanup_does_not_delete_record_outside_records_dir(export_env):
     assert victim.exists()
 
 
+def _expired_record(eid, path):
+    TranscriptExportService._exports[eid] = {
+        "export_id": eid,
+        "user_id": "42",
+        "status": "ready",
+        "file_path": str(path),
+        "expires_at": int(time.time()) - 10,
+    }
+
+
+def test_cleanup_does_not_delete_other_exports_artifact_inside_store(export_env):
+    """An expired record naming a victim artifact in-store must not delete it."""
+    victim_eid = "export_" + "C" * 43
+    session = export_env / "gen_victim"
+    session.mkdir()
+    victim = session / f"{victim_eid}.csv"
+    victim.write_text("victim transcript")
+    _expired_record("export_" + "D" * 43, victim)
+    _svc()._cleanup_expired()
+    assert victim.exists(), (
+        "cleanup deleted another subject's export via a tampered record"
+    )
+    assert session.exists(), "cleanup must not rmdir the victim's session directory"
+
+
+def test_cleanup_does_not_delete_via_symlink_alias_inside_store(export_env):
+    """An own-named symlink alias must not turn TTL cleanup into a victim delete.
+
+    ``resolve()`` follows the link to the victim's still-in-store artifact,
+    so confinement alone passed and the sweep removed the *resolved*
+    victim path (and tried to rmdir its session directory).
+    """
+    victim_eid = "export_" + "E" * 43
+    session = export_env / "gen_victim"
+    session.mkdir()
+    victim = session / f"{victim_eid}.csv"
+    victim.write_text("victim transcript")
+    eid = "export_" + "F" * 43
+    own_dir = export_env / "gen_own"
+    own_dir.mkdir()
+    link = own_dir / f"{eid}.csv"
+    try:
+        link.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    _expired_record(eid, link)
+    _svc()._cleanup_expired()
+    assert victim.exists(), "cleanup followed an in-store symlink to another export"
+    assert session.exists()
+
+
 def test_cleanup_still_removes_in_store_export(export_env):
     session = export_env / "gen_confined"
     session.mkdir()

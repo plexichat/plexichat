@@ -173,3 +173,73 @@ def test_broker_failure_is_fail_closed(monkeypatch):
 
     assert session_cache.cache_session("s-fail", user_id=9, data={}) is False
     assert "s-fail" not in client.members
+    # No trailing legacy writes after the failed script either.
+    assert client.calls == ["eval_lua"]
+
+
+def test_helper_tri_state_distinguishes_script_failure_from_no_surface():
+    add = session_cache._add_user_session_index_member_atomic
+
+    failing = _AtomicIndexClient()
+    failing.fail_eval = True
+    assert add(failing, 7, "s-1", 60) is None
+
+    class _NoScriptClient(_AtomicIndexClient):
+        eval_lua = None
+
+    assert add(_NoScriptClient(), 7, "s-1", 60) is False
+
+    ok = _AtomicIndexClient()
+    assert add(ok, 7, "s-1", 60) is True
+    assert ok.calls == ["eval_lua"]
+
+
+def test_failed_script_leaves_index_untouched_even_if_legacy_would_succeed(
+    monkeypatch,
+):
+    """Regression: a failed atomic add must not fall back to the trailing
+    non-atomic prune/cap/SADD/EXPIRE on the same shared key.
+
+    The legacy fallback decides surplus from an SMEMBERS snapshot taken
+    after the failure: a sibling's fresh member landing in that gap could
+    be SREM'd as surplus (and stale members pruned on stale evidence). The
+    pre-existing broker-failure test could not catch this because its fake
+    also failed SADD. Here only EVAL fails; every legacy command would
+    succeed -- and none may run.
+    """
+    client = _AtomicIndexClient()
+    _wire(monkeypatch, client)
+    monkeypatch.setattr(session_cache, "_MAX_USER_SESSION_INDEX_MEMBERS", 2)
+    client.members = {"s-0", "s-1"}
+    client.live_payloads.update({"session:s-0", "session:s-1"})
+    client.fail_eval = True  # only the script fails
+
+    def _working_sadd(key, *values):
+        client.calls.append("sadd")
+        client.members.update(values)
+        return len(values)
+
+    client.sadd = _working_sadd  # legacy surface would succeed if called
+
+    assert session_cache.cache_session("s-fail", user_id=9, data={}) is False
+
+    assert client.calls == ["eval_lua"]
+    assert client.members == {"s-0", "s-1"}
+    assert client.ttl is None
+
+
+def test_no_script_surface_keeps_legacy_fallback(monkeypatch):
+    class _NoScriptClient(_AtomicIndexClient):
+        eval_lua = None
+
+    client = _NoScriptClient()
+    _wire(monkeypatch, client)
+    client.members = {"s-0"}
+    client.live_payloads.add("session:s-0")
+
+    assert session_cache.cache_session("s-new", user_id=7, data={}) is True
+
+    assert "eval_lua" not in client.calls
+    assert "sadd" in client.calls
+    assert client.members == {"s-0", "s-new"}
+    assert client.ttl > 0

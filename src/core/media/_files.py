@@ -11,7 +11,7 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
 from .models import MediaFile
 from .exceptions import MediaError, PermissionDeniedError
 from ._file_meta_cache import FileMeta, FileMetaCache
-from ._like import like_contains, like_suffix
+from ._like import escape_like, like_contains, like_suffix
 from src.utils.encryption import decrypt_data
 
 # This module logs through a plain ``logging.getLogger(__name__)`` logger, not
@@ -317,6 +317,7 @@ class _FilesMixin:
             (now, file_id),
         )
         self._invalidate_file_meta(file_id=file_id, filename=file.filename)
+        self._invalidate_thumbnail_urls(file_id)
         logger.debug(f"File {file_id} deleted by user {user_id}")
         return True
 
@@ -347,25 +348,29 @@ class _FilesMixin:
             return False
         checksum = file.checksum
         file_token = str(file.id)
+        # Metadata needles go through ``like_contains``: the ``_`` characters
+        # in the ``media_file_id`` / ``file_id`` key names are literal text,
+        # not single-character LIKE wildcards (see ``._like``).
         attachment_count = self._db.fetch_one(
             "SELECT COUNT(*) AS count FROM msg_attachments WHERE deleted = 0 "
             "AND ((checksum IS NOT NULL AND checksum = ?) OR "
             "filename = ? OR url LIKE ? ESCAPE '\\' OR "
-            "metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR "
-            "metadata LIKE ? OR metadata LIKE ? OR metadata LIKE ? OR "
-            "metadata LIKE ? OR metadata LIKE ?)",
+            "metadata LIKE ? ESCAPE '\\' OR metadata LIKE ? ESCAPE '\\' OR "
+            "metadata LIKE ? ESCAPE '\\' OR metadata LIKE ? ESCAPE '\\' OR "
+            "metadata LIKE ? ESCAPE '\\' OR metadata LIKE ? ESCAPE '\\' OR "
+            "metadata LIKE ? ESCAPE '\\' OR metadata LIKE ? ESCAPE '\\')",
             (
                 checksum or "",
                 file.filename,
                 like_suffix(file.filename),
-                f'%"media_file_id": {file_token}%',
-                f'%"media_file_id": "{file_token}"%',
-                f'%"media_file_id":{file_token}%',
-                f'%"media_file_id":"{file_token}"%',
-                f'%"file_id": {file_token}%',
-                f'%"file_id": "{file_token}"%',
-                f'%"file_id":{file_token}%',
-                f'%"file_id":"{file_token}"%',
+                like_contains(f'"media_file_id": {file_token}'),
+                like_contains(f'"media_file_id": "{file_token}"'),
+                like_contains(f'"media_file_id":{file_token}'),
+                like_contains(f'"media_file_id":"{file_token}"'),
+                like_contains(f'"file_id": {file_token}'),
+                like_contains(f'"file_id": "{file_token}"'),
+                like_contains(f'"file_id":{file_token}'),
+                like_contains(f'"file_id":"{file_token}"'),
             ),
         )
         # ``SELECT COUNT(*) AS count`` yields a single-column row; read it by
@@ -612,6 +617,7 @@ class _FilesMixin:
             # cached identity metadata must not grant further access even if
             # the subsequent storage removal fails.
             self._invalidate_file_meta(file_id=file_id, filename=file.filename)
+            self._invalidate_thumbnail_urls(file_id)
         except MediaError:
             raise
         except Exception as exc:
@@ -763,6 +769,7 @@ class _FilesMixin:
                 )
                 self._db.execute("DELETE FROM media_files WHERE id = ?", (file_id,))
                 self._invalidate_file_meta(file_id=file_id)
+                self._invalidate_thumbnail_urls(file_id)
                 if checksum and self._dedup_manager is not None:
                     self._dedup_manager.decrement_reference(str(checksum))
 
@@ -1060,21 +1067,21 @@ class _FilesMixin:
                    JOIN msg_attachments a ON m.id = a.message_id
                    WHERE (
                        a.checksum = ?
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
                    ) AND a.deleted = 0 AND m.deleted = 0 AND m.author_id = ?""",
                 (
                     checksum,
-                    f'"media_file_id": {file_id_token}',
-                    f'"media_file_id": "{file_id_token}"',
-                    f'"media_file_id":"{file_id_token}"',
-                    f'"file_id": {file_id_token}',
-                    f'"file_id": "{file_id_token}"',
-                    f'"file_id":"{file_id_token}"',
+                    escape_like(f'"media_file_id": {file_id_token}'),
+                    escape_like(f'"media_file_id": "{file_id_token}"'),
+                    escape_like(f'"media_file_id":"{file_id_token}"'),
+                    escape_like(f'"file_id": {file_id_token}'),
+                    escape_like(f'"file_id": "{file_id_token}"'),
+                    escape_like(f'"file_id":"{file_id_token}"'),
                     uploader_id,
                 ),
             )
@@ -1087,22 +1094,22 @@ class _FilesMixin:
                    WHERE (
                        a.filename = ?
                        OR a.url LIKE ? ESCAPE '\\'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
-                       OR a.metadata LIKE '%' || ? || '%'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
+                       OR a.metadata LIKE '%' || ? || '%' ESCAPE '\\'
                    ) AND a.deleted = 0 AND m.deleted = 0 AND m.author_id = ?""",
                 (
                     search_filename,
                     like_suffix(search_filename),
-                    f'"media_file_id": {file_id_token}',
-                    f'"media_file_id": "{file_id_token}"',
-                    f'"media_file_id":"{file_id_token}"',
-                    f'"file_id": {file_id_token}',
-                    f'"file_id": "{file_id_token}"',
-                    f'"file_id":"{file_id_token}"',
+                    escape_like(f'"media_file_id": {file_id_token}'),
+                    escape_like(f'"media_file_id": "{file_id_token}"'),
+                    escape_like(f'"media_file_id":"{file_id_token}"'),
+                    escape_like(f'"file_id": {file_id_token}'),
+                    escape_like(f'"file_id": "{file_id_token}"'),
+                    escape_like(f'"file_id":"{file_id_token}"'),
                     uploader_id,
                 ),
             )

@@ -37,7 +37,7 @@ servers.setup(db, auth, messaging)
 search.setup(db, auth, messaging, servers)
 ```
 
-The servers module is required for permission checks. If it is not configured, `list_server`, `unlist_server`, and `bump_server` fail closed with `SearchPermissionError` (`manager.py:347`, `manager.py:376`).
+The servers module is required for permission checks. If it is not configured, `list_server`, `unlist_server`, and `bump_server` fail closed with `SearchPermissionError` (`manager.py:362`, `manager.py:362`).
 
 ## List and unlist servers
 
@@ -59,7 +59,7 @@ listing = search.list_server(
 Behavior (`manager.py:52`):
 
 1. Verifies `server.manage` permission for the caller.
-2. Validates that `category` exists via `CategoryManager.validate_category` (`categories.py:43`).
+2. Validates that `category` exists via `CategoryManager.validate_category` (`categories.py:62`).
 3. Checks that the server has at least `min_members_for_listing` members (default 10).
 4. Truncates `tags` to `max_tags` (default 10).
 5. Creates a new row or updates the existing listing, then returns a `ServerListing`.
@@ -124,7 +124,7 @@ cm.update_category_counts()
 cm.invalidate_cache()
 ```
 
-`get_all_categories` (`categories.py:26`) sorts by `id`. `update_category_counts` (`categories.py:60`) aggregates counts from `search_server_listings` and is called before returning categories from the discovery manager (`manager.py:307`).
+`get_all_categories` (`categories.py:45`) sorts by `id`. `update_category_counts` (`categories.py:79`) aggregates counts from `search_server_listings` and is called before returning categories from the discovery manager (`manager.py:307`).
 
 ### Default categories
 

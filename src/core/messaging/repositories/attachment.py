@@ -21,6 +21,17 @@ _MAX_BULK_CHUNK = 500
 # unrelated advisory-lock holder.
 _ATTACHMENT_QUOTA_LOCK_NAMESPACE = 0x41545443  # 'ATTC'
 
+# Stored filenames form the right-hand side of a ``LIKE '%' || filename``
+# suffix match when a URL-only attachment reference is canonicalised. Media
+# filenames are attacker-influenced (upload sanitisation preserves ``_``), so
+# the column value must be escaped in SQL -- backslash first -- or ``a_b.png``
+# becomes a pattern matching ``axb.png`` and a legacy ``%`` name matches
+# arbitrary middles. ``replace`` exists on both engines; pair with
+# ``ESCAPE '\'`` at each use.
+_LIKE_ESCAPED_FILENAME = (
+    "replace(replace(replace(filename, '\\', '\\\\'), '%', '\\%'), '_', '\\_')"
+)
+
 # One statement re-checks the per-message attachment cap at the instant of the
 # insert. The old flow ran a ``SELECT COUNT(*)`` quota check in the service and
 # only then issued a separate bare INSERT; two concurrent callers could both
@@ -266,14 +277,16 @@ class AttachmentRepository(BaseRepository[Attachment]):
             candidate_urls.append(str(decrypted_url))
         for candidate_url in candidate_urls:
             rows = self._db.fetch_all(
-                "SELECT id, filename FROM media_files WHERE ? LIKE '%' || filename",
+                "SELECT id, filename FROM media_files WHERE ? LIKE '%' || "
+                + _LIKE_ESCAPED_FILENAME
+                + " ESCAPE '\\'",
                 (candidate_url,),
             )
             candidates.extend(int(row["id"]) for row in rows)
             if self._db.table_exists("media_file_deletion_tombstones"):
                 tombstones = self._db.fetch_all(
                     "SELECT media_file_id FROM media_file_deletion_tombstones "
-                    "WHERE ? LIKE '%' || filename",
+                    "WHERE ? LIKE '%' || " + _LIKE_ESCAPED_FILENAME + " ESCAPE '\\'",
                     (candidate_url,),
                 )
                 candidates.extend(int(row["media_file_id"]) for row in tombstones)

@@ -218,11 +218,15 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         if isinstance(row, dict):
             admin_id = row["id"]
             password_hash = row["password_hash"]
+            snapshot_secret = row.get("totp_secret") or ""
+            snapshot_encrypted_secret = row.get("totp_secret_encrypted") or ""
             totp_enabled = bool(row.get("totp_enabled", 0))
             must_setup_otp = bool(row.get("must_setup_otp", 0))
         else:
             admin_id = row[0]
             password_hash = row[1]
+            snapshot_secret = (row[2] or "") if len(row) > 2 else ""
+            snapshot_encrypted_secret = (row[3] or "") if len(row) > 3 else ""
             totp_enabled = bool(row[4]) if len(row) > 4 else False
             must_setup_otp = bool(row[5]) if len(row) > 5 else False
 
@@ -295,11 +299,38 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
                 name=username, issuer_name="Plexichat Admin"
             )
             encrypted_secret = _encrypt(secret, context=f"admin_totp:{admin_id}")
-            db.execute(
+            # SECURITY: the login-path pending-secret install is authorized
+            # against the password-verified snapshot read at the top of this
+            # call, so bind the write to that exact snapshot (mirrors
+            # OTPSetupMixin.begin_otp_setup). Without the CAS a sibling
+            # worker that rotates the password (the compromise response),
+            # confirms setup, disables OTP, or installs a different pending
+            # secret between the verify and this write is silently
+            # overwritten, leaving the account on this stale caller's
+            # just-minted secret. Fail closed on zero/unreportable rowcount:
+            # disclose no secret and mint no challenge.
+            from .otp_mixin import _conditional_update_consumed
+
+            cursor = db.execute(
                 "UPDATE admin_users SET totp_secret_encrypted = ?, totp_secret = NULL, "
-                "must_setup_otp = 1 WHERE id = ?",
-                (encrypted_secret, admin_id),
+                "must_setup_otp = 1 WHERE id = ? AND COALESCE(password_hash, '') = ? "
+                "AND COALESCE(totp_secret_encrypted, '') = ? "
+                "AND COALESCE(totp_secret, '') = ? "
+                "AND COALESCE(totp_enabled, 0) = ? AND COALESCE(must_setup_otp, 0) = ?",
+                (
+                    encrypted_secret,
+                    admin_id,
+                    password_hash or "",
+                    snapshot_encrypted_secret,
+                    snapshot_secret,
+                    1 if totp_enabled else 0,
+                    1 if must_setup_otp else 0,
+                ),
             )
+            if not _conditional_update_consumed(cursor):
+                return AdminLoginResult(
+                    success=False, error="OTP setup changed concurrently; retry"
+                )
             return AdminLoginResult(
                 success=True,
                 user_id=admin_id,

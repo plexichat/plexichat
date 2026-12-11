@@ -6,9 +6,9 @@ The AutoMod manager evaluates messages against configured rules and applies mode
 
 This module is server-side. It does not expose the WebSocket gateway or health endpoints directly, but it operates alongside them.
 
-*   WebSocket gateway: ` /gateway` — see `plexichat/src/api/websocket/gateway.py:261`. Use `/gateway`, not `/ws`.
+*   WebSocket gateway: ` /gateway` — see `plexichat/src/api/websocket/gateway.py:443`. Use `/gateway`, not `/ws`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
-*   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with a root alias at `GET /health` — see `plexichat/src/api/app.py:574`.
+*   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with a root alias at `GET /health` — see `plexichat/src/api/app.py:910`.
 
 ## Prerequisites
 
@@ -128,7 +128,7 @@ violation = am.trigger_violation(
 
 ## Configuration
 
-The manager reads `automod` from the app config — see `plexichat/src/config_defaults.py:682` and `plexichat/src/core/automod/manager/base.py:86`.
+The manager reads `automod` from the app config — see `plexichat/src/config_defaults.py:725` and `plexichat/src/core/automod/manager/base.py:86`.
 
 ```yaml
 automod:
@@ -173,10 +173,10 @@ The manager also supports `openai`, `perspective`, and `custom` adapters when th
 
 Global server config keys use these paths — see `plexichat/src/config_defaults.py`:
 
-*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:70`. Do not use `api.host` or `api.port`.
-*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:130`. Do not use `api.prefix` or `prefix`.
-*   `tls` — see `plexichat/src/config_defaults.py:618`. Do not use `api.ssl`.
-*   `voice.sfu_backend` — default `aiortc` — see `plexichat/src/config_defaults.py:396`. Do not use `mediasoup`.
+*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:82`. Do not use `api.host` or `api.port`.
+*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:142`. Do not use `api.prefix` or `prefix`.
+*   `tls` — see `plexichat/src/config_defaults.py:661`. Do not use `api.ssl`.
+*   `voice.sfu_backend` — default `aiortc` — see `plexichat/src/config_defaults.py:429`. Do not use `mediasoup`.
 
 ## Gateway opcodes and intents
 

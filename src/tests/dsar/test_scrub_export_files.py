@@ -56,6 +56,21 @@ def _row(db, request_id):
     return dict(db.fetch_one("SELECT * FROM dsar_requests WHERE id = ?", (request_id,)))
 
 
+def _set_export_root(monkeypatch, root):
+    """Point ``dsar.local_path`` at ``root`` for one test.
+
+    The legacy absolute-path fallback in ``_scrub_export_files`` is confined
+    to the configured export root, so a legacy artifact must live inside it.
+    """
+    import utils.config as config
+
+    cfg = {
+        "media": {"storage_backend": "local"},
+        "dsar": {"local_path": str(root)},
+    }
+    monkeypatch.setattr(config, "get", lambda key, default=None: cfg.get(key, default))
+
+
 class RecordingBackend:
     """Storage backend stub that records what the scrub asked it to delete."""
 
@@ -93,12 +108,13 @@ class TestScrubRemoteExport:
         assert backend.deleted == [path]
 
     def test_legacy_absolute_path_is_removed_by_the_local_fallback(
-        self, dsar_env, tmp_path
+        self, dsar_env, tmp_path, monkeypatch
     ):
         """Rows written before paths were backend-relative still get cleaned."""
         from src.core.dsar.manager import DSARManager
 
         db, user = dsar_env
+        _set_export_root(monkeypatch, tmp_path)
         legacy = tmp_path / "legacy-export.json"
         legacy.write_text('{"ok": true}')
         request_id = _insert_request(db, user.id, backend="local", path=str(legacy))
@@ -134,6 +150,7 @@ class TestScrubRemoteExport:
         from src.core.dsar.manager import DSARManager
 
         db, user = dsar_env
+        _set_export_root(monkeypatch, tmp_path)
         legacy = tmp_path / "legacy-export.json"
         legacy.write_text('{"ok": true}')
         request_id = _insert_request(db, user.id, backend="s3", path=str(legacy))
@@ -235,3 +252,99 @@ class TestScrubRemoteExport:
         cancel_request(request_id, user.id)
 
         assert victim.exists(), "cancel deleted a file outside the export root"
+
+    def test_scrub_refuses_absolute_path_outside_the_export_root(
+        self, dsar_env, tmp_path, monkeypatch
+    ):
+        """The scrub itself must confine its legacy absolute-path fallback.
+
+        The account-erasure reaper is a direct caller of
+        ``_scrub_export_files`` whose only pre-check binds the object name
+        to the request id -- a tampered row naming any other absolute path
+        (``victim.json`` carries no ``dsar_<id>`` name to bind) passed that
+        check and the fallback removed the path verbatim. Confinement at
+        this single choke point protects every caller, and the False
+        return lets the reaper report the path as unswept for an operator.
+        """
+        from src.core.dsar.manager import DSARManager
+
+        db, user = dsar_env
+        root = tmp_path / "exports" / "dsar"
+        root.mkdir(parents=True)
+        _set_export_root(monkeypatch, root)
+        victim = tmp_path / "victim.json"
+        victim.write_text('{"secret": true}')
+        request_id = _insert_request(
+            db, user.id, backend="local", path=str(victim), status="ready"
+        )
+
+        removed = DSARManager(db)._scrub_export_files(_row(db, request_id))
+
+        assert removed is False
+        assert victim.exists(), "scrub deleted a file outside the export root"
+
+    def test_scrub_refuses_symlink_escape_from_the_export_root(
+        self, dsar_env, tmp_path, monkeypatch
+    ):
+        """A symlink inside the export root pointing outside must not be
+        followed by the legacy fallback."""
+        from src.core.dsar.manager import DSARManager
+
+        db, user = dsar_env
+        root = tmp_path / "exports" / "dsar"
+        root.mkdir(parents=True)
+        _set_export_root(monkeypatch, root)
+        victim = tmp_path / "victim.json"
+        victim.write_text('{"secret": true}')
+        link = root / "escape.json"
+        try:
+            link.symlink_to(victim)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable")
+        request_id = _insert_request(
+            db, user.id, backend="local", path=str(link), status="ready"
+        )
+
+        removed = DSARManager(db)._scrub_export_files(_row(db, request_id))
+
+        assert removed is False
+        assert victim.exists(), "scrub followed a symlink out of the export root"
+
+    def test_scrub_refuses_symlink_to_other_subjects_in_root_export(
+        self, dsar_env, tmp_path, monkeypatch
+    ):
+        """An in-root symlink alias must not scrub another subject's export.
+
+        Containment alone is not binding: ``safe_join`` resolves the link
+        to a target still inside the export root, and the id-binding
+        check only inspects the *stored* (link) name. A link named
+        ``escape.json`` -- or even ``dsar_<own_id>.json`` -- pointing at
+        ``dsar/<...>/dsar_<victim_id>.json`` therefore passed both, the
+        backend delete refused the symlink component, and the local
+        fallback then removed the *resolved* victim path. The fallback
+        must refuse symlinked paths and bind the resolved object name
+        to this request, leaving the artifact for an operator sweep.
+        """
+        from src.core.dsar.manager import DSARManager
+
+        db, user = dsar_env
+        root = tmp_path / "exports" / "dsar"
+        root.mkdir(parents=True)
+        _set_export_root(monkeypatch, root)
+        victim = root / "dsar" / "2026" / "11" / "dsar_9100000099.json"
+        victim.parent.mkdir(parents=True)
+        victim.write_text('{"secret": true}')
+        link = root / "escape.json"
+        try:
+            link.symlink_to(victim)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable")
+        request_id = _insert_request(
+            db, user.id, backend="local", path=str(link), status="ready"
+        )
+
+        removed = DSARManager(db)._scrub_export_files(_row(db, request_id))
+
+        assert removed is False
+        assert victim.exists(), "scrub followed an in-root symlink to another export"
+        assert link.is_symlink(), "scrub must leave a refused symlink unswept"

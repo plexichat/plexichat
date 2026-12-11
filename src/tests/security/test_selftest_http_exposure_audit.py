@@ -85,6 +85,22 @@ def test_internal_secret_gate_fails_closed(monkeypatch) -> None:
     assert api.is_self_test_request(_request("127.0.0.1", header)) is False
 
 
+def test_internal_secret_non_ascii_header_fails_closed(monkeypatch) -> None:
+    """A non-ASCII internal-secret header must deny cleanly, not raise.
+
+    ``hmac.compare_digest`` rejects non-ASCII str operands and HTTP header
+    values decode as latin-1, so comparing the raw header used to escape as
+    a TypeError (500) instead of the fail-closed "not a self-test request".
+    """
+    monkeypatch.setattr(api, "_internal_secret", "s" + "3" * 63)
+    assert (
+        api.is_self_test_request(
+            _request("127.0.0.1", {"X-Plexichat-Internal-Secret": "é" * 64})
+        )
+        is False
+    )
+
+
 def test_no_selftest_http_route_registered() -> None:
     """No route decorator/mount anywhere in the API may expose a selftest path."""
     offenders: list[tuple[str, int, str]] = []

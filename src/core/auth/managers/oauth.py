@@ -32,6 +32,33 @@ from .protocol import AuthManagerProtocol
 # account's address.
 TRUSTED_OAUTH_EMAIL_PROVIDERS = frozenset({"google", "github", "gitlab", "microsoft"})
 
+# Mirrors MAX_ID_TOKEN_CLAIM_LENGTH in api/routes/auth/oauth.py: the route
+# already bounds provider ids to 512 chars, and the lookup boundary enforces
+# the same bound so no caller can smuggle an unbounded identity past it.
+_MAX_OAUTH_IDENTITY_LENGTH = 512
+_MALFORMED_IDENTITY_LITERALS = frozenset({"none", "true", "false", "null"})
+
+
+def _is_well_formed_oauth_identity(value: object) -> bool:
+    """True only for a bounded opaque-string identity (provider/external id).
+
+    SECURITY: ``oauth_login`` is the shared identity lookup, reachable by
+    callers other than the HTTP callback (which normalizes Google/Microsoft
+    opaque-string ids and GitHub/GitLab positive-int ids before calling).
+    Accepting a non-string here collapses distinct malformed assertions onto
+    one stored identity -- SQLite TEXT affinity binds boolean ``True`` and
+    integer ``1`` alike as ``"1"`` -- while list/dict ids crash the binding
+    outright. Accept only a non-empty ``str`` of bounded length carrying no
+    whitespace/control characters and no stringified missing-value literal.
+    """
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > _MAX_OAUTH_IDENTITY_LENGTH:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    return value.lower() not in _MALFORMED_IDENTITY_LITERALS
+
 
 class OAuthMixin(AuthManagerProtocol):
     def has_capability(self, token_info: TokenInfo, capability: str) -> bool:
@@ -86,6 +113,18 @@ class OAuthMixin(AuthManagerProtocol):
         dob: Optional[str] = None,
         email_verified: bool = False,
     ) -> AuthResult:
+        # SECURITY: fail closed before the (provider, external_id) lookup on
+        # any malformed identity shape -- see _is_well_formed_oauth_identity.
+        # No lookup, link, registration, or session may proceed from a
+        # non-string/blank/literal/over-long provider or external id; the
+        # HTTP callback collapses this FAILED verdict to its uniform 401.
+        if not _is_well_formed_oauth_identity(provider) or not (
+            _is_well_formed_oauth_identity(external_id)
+        ):
+            return AuthResult(
+                status=AuthStatus.FAILED, message="Invalid OAuth identity"
+            )
+
         row = self._db.fetch_one(
             "SELECT user_id FROM auth_external_accounts WHERE provider = ? AND external_id = ?",
             (provider, external_id),

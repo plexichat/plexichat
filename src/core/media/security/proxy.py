@@ -480,6 +480,17 @@ class ExternalProxy:
 
         Returns:
             Number of entries removed
+
+        Multi-node: every worker runs this sweep against the SAME shared
+        table/storage, and ``_cache_content`` refreshes an existing row in
+        place (same ``id``, deterministic ``storage_path`` derived from the
+        URL, future ``expires_at``) when a sibling re-fetches a URL. The
+        expired-row SELECT above is therefore only a hint: the delete must
+        re-state ``expires_at < now`` so a row a sibling refreshed between
+        the SELECT and the DELETE is never removed, and the blob must be
+        unlinked only for a row this sweep actually deleted (and only when
+        no live row references that path). The old unconditional
+        blob-then-row delete wiped a sibling's just-refreshed cache entry.
         """
         now = int(time.time() * 1000)
 
@@ -489,13 +500,42 @@ class ExternalProxy:
 
         count = 0
         for row in rows:
+            cursor = self._db.execute(
+                "DELETE FROM media_proxy_cache WHERE id = ? AND expires_at < ?",
+                (row["id"], now),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            # Fail closed when the driver cannot report affected rows: an
+            # unknown count is not proof this sweep won the row, so neither
+            # count it nor unlink its blob (an orphaned blob is reclaimable,
+            # a live sibling's blob is not).
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                continue
+            count += 1
+
+            # The storage path is deterministic per URL, so a sibling may
+            # have cached the same URL again (new row, same path) after our
+            # guarded delete won the stale row. Never unlink a blob a live
+            # row still references.
+            try:
+                live = self._db.fetch_one(
+                    "SELECT id FROM media_proxy_cache "
+                    "WHERE storage_path = ? AND expires_at >= ?",
+                    (row["storage_path"], now),
+                )
+            except Exception as exc:
+                logger.debug(f"proxy cache live-reference check failed: {exc}")
+                continue
+            if live:
+                continue
             try:
                 self._storage.delete(row["storage_path"])
             except Exception as exc:
                 logger.debug(f"proxy cache blob delete failed: {exc}")
-
-            self._db.execute("DELETE FROM media_proxy_cache WHERE id = ?", (row["id"],))
-            count += 1
 
         if count > 0:
             logger.debug(f"Cleaned up {count} expired proxy cache entries")

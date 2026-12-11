@@ -8,8 +8,8 @@ All backends implement `StorageBackendBase` (`base.py:9`). You can switch backen
 
 | Backend | File | Use case |
 |---|---|---|
-| `LocalStorage` | `local.py:19` | Filesystem storage with path-traversal protection |
-| `S3Storage` | `s3.py:19` | AWS S3 or S3-compatible services (RustFS, SeaweedFS) |
+| `LocalStorage` | `local.py:25` | Filesystem storage with path-traversal protection |
+| `S3Storage` | `s3.py:62` | AWS S3 or S3-compatible services (RustFS, SeaweedFS) |
 | `DatabaseStorage` | `database.py` | Database-backed storage |
 | `EncryptedStorage` | `encrypted.py` | Transparent encryption wrapper for any backend |
 
@@ -34,7 +34,7 @@ All methods raise typed errors from `src.core.media.exceptions`: `StorageWriteEr
 
 ## Use local storage
 
-`LocalStorage` (`local.py:19`) stores files under a base directory and validates every path with `os.path.realpath` to prevent directory traversal (`local.py:36`).
+`LocalStorage` (`local.py:25`) stores files under a base directory and validates every path with `os.path.realpath` to prevent directory traversal (`local.py:36`).
 
 ```python
 from src.core.media.storage import LocalStorage
@@ -62,11 +62,11 @@ metadata = storage.get_metadata("images/ab/cd/photo.jpg")
 # Returns {path, full_path, exists, size, created_at, modified_at}
 ```
 
-`cleanup_empty_dirs()` (`local.py:179`) removes empty parent directories up to `base_path`.
+`cleanup_empty_dirs()` (`local.py:291`) removes empty parent directories up to `base_path`.
 
 ## Use S3 storage
 
-`S3Storage` (`s3.py:19`) uses `boto3` with SigV4 and path-style addressing. It validates the bucket with `head_bucket` on initialization and retries with standard mode (`s3.py:65`).
+`S3Storage` (`s3.py:62`) uses `boto3` with SigV4 and path-style addressing. It validates the bucket with `head_bucket` on initialization and retries with standard mode (`s3.py:65`).
 
 ```python
 from src.core.media.storage import S3Storage
@@ -104,7 +104,7 @@ post_data = storage.generate_presigned_upload(
 # Returns {url, fields} for a POST request
 ```
 
-`generate_presigned_url()` is defined in `s3.py:249` and `generate_presigned_upload()` in `s3.py:279`.
+`generate_presigned_url()` is defined in `s3.py:295` and `generate_presigned_upload()` in `s3.py:325`.
 
 ### S3 metadata
 

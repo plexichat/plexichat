@@ -582,7 +582,16 @@ class TwoFactorMixin(AuthManagerProtocol):
             # Atomic compare-and-set consumption: two concurrent requests
             # cannot both burn the same backup code, because the update only
             # succeeds when the stored list still matches what we verified.
-            remaining_hashes = backup_hashes[:index] + backup_hashes[index + 1 :]
+            # Remove every copy of the matched digest, not just the matched
+            # slot: a duplicated digest (e.g. minted before generation
+            # deduplication, or by a legacy writer) would otherwise survive
+            # in the list and let the same single-use code be redeemed again.
+            matched_hash = backup_hashes[index]
+            remaining_hashes = [
+                entry
+                for entry_index, entry in enumerate(backup_hashes)
+                if entry_index != index and entry != matched_hash
+            ]
             cursor = self._db.execute(
                 "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
                 (
@@ -667,7 +676,9 @@ class TwoFactorMixin(AuthManagerProtocol):
 
     def setup_2fa(self, user_id: int) -> TwoFactorSetup:
         user = self._db.fetch_one(
-            "SELECT username, totp_enabled FROM auth_users WHERE id = ?", (user_id,)
+            "SELECT username, totp_enabled, password_hash, totp_secret_encrypted "
+            "FROM auth_users WHERE id = ?",
+            (user_id,),
         )
         if not user:
             raise UserNotFoundError("User not found")
@@ -675,14 +686,31 @@ class TwoFactorMixin(AuthManagerProtocol):
             raise AuthError("2FA already enabled")
         secret = totp_module.generate_totp_secret()
         backup_codes = totp_module.generate_backup_codes()
-        self._db.execute(
-            "UPDATE auth_users SET totp_secret_encrypted = ?, backup_codes_hash = ? WHERE id = ?",
+        # SECURITY: installing a pending secret and its backup-code digests
+        # is a credential generation, so bind the write to the exact
+        # account snapshot read above. Without the CAS, a sibling worker
+        # that confirms 2FA (totp_enabled flips to 1), rotates the password,
+        # or installs a different pending secret between the check and this
+        # write would be silently overwritten: the account would end up
+        # enabled on THIS caller's just-minted secret/backup codes, so a
+        # caller holding only a stale password/session snapshot gains the
+        # new second factor. Zero matched rows (or an unreportable row
+        # count) means the snapshot went stale -- deny and disclose no codes.
+        cursor = self._db.execute(
+            "UPDATE auth_users SET totp_secret_encrypted = ?, backup_codes_hash = ? "
+            "WHERE id = ? AND totp_enabled = 0 "
+            "AND COALESCE(password_hash, '') = ? "
+            "AND COALESCE(totp_secret_encrypted, '') = ?",
             (
                 totp_module.encrypt_totp_secret(secret),
                 json.dumps(totp_module.hash_backup_codes(backup_codes)),
                 user_id,
+                user.get("password_hash") or "",
+                user.get("totp_secret_encrypted") or "",
             ),
         )
+        if not _conditional_update_consumed(cursor):
+            raise AuthError("2FA credentials changed concurrently; retry")
         return TwoFactorSetup(
             secret=secret,
             qr_uri=totp_module.generate_totp_uri(secret, user["username"], "Plexichat"),

@@ -69,7 +69,9 @@ def export_env(db, messaging_manager, server_manager, two_users, monkeypatch, tm
     server_manager.add_member(server.id, member.id)
     messaging_manager.send_message(owner.id, channel.conversation_id, "private")
 
-    path = tmp_path / "transcript.json"
+    # get_export_file_path binds the resolved artifact's stem to the export
+    # id, so the stored artifact must carry the service's own name shape.
+    path = tmp_path / f"{EXPORT_ID}.json"
     path.write_text("[]", encoding="utf-8")
     record = {
         "export_id": EXPORT_ID,

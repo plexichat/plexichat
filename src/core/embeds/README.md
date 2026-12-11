@@ -170,7 +170,7 @@ Invalid URLs raise `InvalidUrlError`. See `validator/url_validation.py:69`.
 
 ## Security
 
-1. **Cross-site scripting (XSS) prevention** — `sanitize_content` (`validator/content.py:19`) checks raw, decoded, and normalized forms of content against blocklists for `<script>`, event handlers, and active-content tags. See `validator/constants.py:63` for the full pattern list.
+1. **Cross-site scripting (XSS) prevention** — `sanitize_content` (`validator/content.py:38`) checks raw, decoded, and normalized forms of content against blocklists for `<script>`, event handlers, and active-content tags. See `validator/constants.py:63` for the full pattern list.
 2. **URL validation** — Only `http` and `https` URLs are allowed, with SSRF protection for private and loopback ranges.
 3. **Content limits** — Strict character and field limits prevent abuse.
 4. **Permission checks** — Server channels require the `messages.embed_links` permission to attach embeds. The check is performed through the `servers` module passed to `setup()`.

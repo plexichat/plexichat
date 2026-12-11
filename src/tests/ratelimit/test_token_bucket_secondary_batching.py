@@ -21,8 +21,24 @@ import pytest
 
 import src.core.ratelimit.storage.valkey as valkey_module
 from src.core.ratelimit.manager import RateLimitManager
+from src.core.ratelimit.manager.algorithms import apply_secondary_limits
 from src.core.ratelimit.models import RateLimitAlgorithm, RateLimitConfig
-from src.core.ratelimit.storage import MemoryStorage, ValkeyStorage
+from src.core.ratelimit.storage import MemoryStorage, RateLimitStorage, ValkeyStorage
+
+
+class _ComposingMemoryStorage(MemoryStorage):
+    """MemoryStorage forced back onto the base composing fallback.
+
+    Used to pin the fail-closed behaviour of the two-pass composition
+    (token spend, then a separate quota write) independently of
+    MemoryStorage's own fused single-pass primitive.
+    """
+
+    eval_token_bucket_with_secondary = RateLimitStorage.eval_token_bucket_with_secondary
+    aeval_token_bucket_with_secondary = (
+        RateLimitStorage.aeval_token_bucket_with_secondary
+    )
+
 
 # Historical cost of one token-bucket + secondary-limit check on Valkey.
 _LEGACY_ROUND_TRIPS = 7
@@ -302,7 +318,7 @@ class TestFusedFailClosed:
 class TestComposingFallback:
     @pytest.mark.asyncio
     async def test_fallback_still_applies_secondary_limits(self) -> None:
-        """MemoryStorage has no fused primitive; default composition works."""
+        """MemoryStorage's fused primitive enforces secondary limits."""
         manager = RateLimitManager(
             storage_backend=MemoryStorage(),
             route_configs={"GET /t": _config(hourly_limit=2)},
@@ -318,7 +334,9 @@ class TestComposingFallback:
     async def test_fallback_denies_when_write_is_silently_skipped(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        storage = MemoryStorage()
+        # The composing fallback (not MemoryStorage's fused pass): its
+        # quota write is the separate ``aupdate_bucket`` call faulted here.
+        storage = _ComposingMemoryStorage()
         calls = {"n": 0}
 
         async def noop_update(*args: Any, **kwargs: Any) -> None:
@@ -336,3 +354,79 @@ class TestComposingFallback:
         assert result.allowed is False
         # user + route buckets both denied by the missing applied verdict.
         assert calls["n"] == 2
+
+
+class TestMemoryFusedParity:
+    """MemoryStorage's fused pass must match the composing fallback exactly."""
+
+    def _run(self, storage: MemoryStorage) -> Any:
+        cfg = _config(hourly_limit=2)
+        outcomes = []
+        for _ in range(4):
+            outcomes.append(
+                storage.eval_token_bucket_with_secondary(
+                    "u:1",
+                    cfg.effective_limit,
+                    cfg.requests / cfg.window_seconds,
+                    1,
+                    cfg.hourly_limit,
+                    cfg.daily_limit,
+                    1_700_000_000.0,
+                    cfg.effective_limit,
+                    apply_secondary=lambda s: apply_secondary_limits(
+                        s, cfg, 1, 1_700_000_000.0
+                    ),
+                )
+            )
+        return outcomes, storage.get_bucket("u:1")
+
+    def test_fused_outcomes_and_state_match_composing(self) -> None:
+        fused_outcomes, fused_state = self._run(MemoryStorage())
+        comp_outcomes, comp_state = self._run(_ComposingMemoryStorage())
+
+        assert [o[0] for o in fused_outcomes] == [o[0] for o in comp_outcomes]
+        assert [o[0] for o in fused_outcomes] == [True, True, False, False]
+        assert all(o[3] is True for o in fused_outcomes)
+        assert fused_state["hourly_count"] == comp_state["hourly_count"] == 2
+        assert fused_state["tokens"] == pytest.approx(comp_state["tokens"], abs=1.0)
+
+    def test_fused_fails_closed_without_secondary_callback(self) -> None:
+        storage = MemoryStorage()
+        allowed, _, _, applied = storage.eval_token_bucket_with_secondary(
+            "u:1",
+            10,
+            1.0,
+            1,
+            5,
+            None,
+            1_700_000_000.0,
+            10,
+        )
+        assert allowed is True  # token spend itself succeeded
+        assert applied is False  # ...but the quota verdict is unprovable
+
+    def test_fused_raising_callback_installs_nothing(self) -> None:
+        storage = MemoryStorage()
+        storage.set_bucket("u:1", {"tokens": 5.0, "last_update": 0.0, "keep": 1})
+
+        def _boom(state: Dict[str, Any]) -> None:
+            state["hourly_count"] = 99
+            raise RuntimeError("quota store down")
+
+        with pytest.raises(RuntimeError):
+            storage.eval_token_bucket_with_secondary(
+                "u:1",
+                10,
+                1.0,
+                1,
+                5,
+                None,
+                1_700_000_000.0,
+                10,
+                apply_secondary=_boom,
+            )
+        assert storage.get_bucket("u:1") == {
+            "tokens": 5.0,
+            "last_update": 0.0,
+            "keep": 1,
+        }

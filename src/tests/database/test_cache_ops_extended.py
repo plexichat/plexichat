@@ -153,6 +153,287 @@ def test_mem_clear_pattern(pattern, keys, expected_matches):
     assert mem_cache_clear_pattern(pattern) == expected_matches
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*",
+        "**",
+        "msg:obj:*",
+        "msg:**",
+        "*:1",
+        "*obj:1*",
+        "msg:*:7",
+        "msg:obj:*7",
+        "a*a",
+        "*a*a*",
+        "msg:obj:1?3",
+        "presence:user[0-9]",
+        "token_verify:str:4?",
+        "presence:user7",
+        "missing",
+    ],
+)
+def test_mem_matching_keys_star_fast_path_matches_fnmatch(pattern):
+    """Star-only patterns take the regex-free path; the matched set must
+    stay identical to ``fnmatch`` (incl. non-overlap, e.g. ``a*a``)."""
+    from src.core.database.cache.base import _mem_cache, mem_cache_matching_keys
+
+    for key in [
+        "a",
+        "aa",
+        "aba",
+        "msg:obj:1",
+        "msg:obj:12",
+        "msg:obj:123",
+        "msg:obj:7",
+        "presence:user7",
+        "presence:user0",
+        "token_verify:str:49",
+        "session:1",
+    ]:
+        _mem_cache[key] = (9_999_999_999, 1)
+    expected = [k for k in list(_mem_cache) if fnmatch.fnmatch(str(k), pattern)]
+    assert mem_cache_matching_keys(pattern) == expected
+
+
+def test_clear_flights_for_pattern_uses_matching_keys():
+    """SWR/flight cleanup must drop exactly the pattern-matching entries."""
+    from src.core.database.cache import decorators
+    from src.core.database.cache.decorators import _clear_flights_for_pattern_locked
+
+    saved = (
+        dict(decorators._swr_meta),
+        dict(decorators._sync_inflight),
+        dict(decorators._async_inflight),
+    )
+    try:
+        decorators._swr_meta.update(
+            {
+                "presence:user1": (0.0, 0.0),
+                "presence:user2": (0.0, 0.0),
+                "session:1": (0.0, 0.0),
+            }
+        )
+        decorators._sync_inflight["presence:user1"] = object()  # type: ignore[assignment]
+        decorators._sync_inflight["session:1"] = object()  # type: ignore[assignment]
+        _clear_flights_for_pattern_locked("presence:*")
+        assert "presence:user1" not in decorators._swr_meta
+        assert "presence:user2" not in decorators._swr_meta
+        assert "session:1" in decorators._swr_meta
+        assert "presence:user1" not in decorators._sync_inflight
+        assert "session:1" in decorators._sync_inflight
+    finally:
+        decorators._swr_meta.clear()
+        decorators._swr_meta.update(saved[0])
+        decorators._sync_inflight.clear()
+        decorators._sync_inflight.update(saved[1])
+        decorators._async_inflight.clear()
+        decorators._async_inflight.update(saved[2])
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "presence:*",
+        "presence:user:12",
+        "presence:user:1?",
+        "presence:user:[0-9]",
+        "*:42",
+        "missing:*",
+        "*",
+    ],
+)
+def test_clear_shared_backed_pattern_matches_fnmatch(pattern):
+    """Shared-backed provenance cleanup must drop exactly the matches.
+
+    ``_clear_shared_backed_pattern`` reuses the regex-free
+    ``base._matching_keys`` matcher; the surviving registry must equal the
+    old per-key ``fnmatch.fnmatch`` result for every pattern shape (star,
+    exact, ``?``/``[...]``, leading-star and no-match).
+    """
+    saved = dict(operations._shared_backed_keys)
+    keys = [
+        "presence:user:1",
+        "presence:user:12",
+        "presence:user:42",
+        "session:1",
+        "msg:obj:42",
+    ]
+    try:
+        operations._shared_backed_keys.clear()
+        for key in keys:
+            operations._shared_backed_keys[key] = None
+        operations._clear_shared_backed_pattern(pattern)
+        expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+        assert list(operations._shared_backed_keys) == expected
+    finally:
+        operations._shared_backed_keys.clear()
+        operations._shared_backed_keys.update(saved)
+
+
+@pytest.fixture
+def _shared_backed_saved():
+    saved_keys = dict(operations._shared_backed_keys)
+    saved_index = {
+        name: set(bucket)
+        for name, bucket in operations._shared_backed_prefix_index.items()
+    }
+    saved_suffix_index = {
+        name: set(bucket)
+        for name, bucket in operations._shared_backed_suffix_index.items()
+    }
+    saved_total = operations._shared_backed_index_total
+    try:
+        yield
+    finally:
+        operations._shared_backed_keys.clear()
+        operations._shared_backed_keys.update(saved_keys)
+        operations._shared_backed_prefix_index.clear()
+        operations._shared_backed_prefix_index.update(saved_index)
+        operations._shared_backed_suffix_index.clear()
+        operations._shared_backed_suffix_index.update(saved_suffix_index)
+        operations._shared_backed_index_total = saved_total
+
+
+def _assert_shared_backed_index_consistent():
+    assert operations._shared_backed_index_total == len(operations._shared_backed_keys)
+    for key in operations._shared_backed_keys:
+        bucket = operations._shared_backed_prefix_index[key.partition(":")[0]]
+        assert key in bucket
+        suffix_bucket = operations._shared_backed_suffix_index[key.rpartition(":")[2]]
+        assert key in suffix_bucket
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "presence:*",
+        "presence:user:1*",
+        "presence:user:1?",
+        "presence:user:[0-9]",
+        "presence:user:12",
+        "pres*",
+        "*:42",
+        "user_api:*:TokenInfo:42",
+        "missing:*",
+        "*",
+    ],
+)
+def test_clear_shared_backed_pattern_bucket_index(_shared_backed_saved, pattern):
+    """Namespaced clears match only their bucket, with fnmatch survivors.
+
+    Keys are registered through ``_mark_shared_backed`` (the production
+    path that maintains ``_shared_backed_prefix_index``); a pattern with a
+    literal first segment must drop exactly the ``fnmatch`` matches and
+    leave the index consistent with the surviving registry.
+    """
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
+    operations._shared_backed_index_total = 0
+    keys = [
+        "presence:user:1",
+        "presence:user:12",
+        "presence:user:42",
+        "presence:other:42",
+        "session:1",
+        "msg:obj:42",
+        "user_api:current_user:TokenInfo:42",
+        "user_api:bot:7:42",
+    ]
+    for key in keys:
+        operations._mark_shared_backed(key)
+    operations._clear_shared_backed_pattern(pattern)
+    expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+    assert list(operations._shared_backed_keys) == expected
+    _assert_shared_backed_index_consistent()
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*:42",
+        "*user:42",
+        "*:TokenInfo:42",
+        "*TokenInfo:42",
+        "?:user:42",
+        "*:[0-9]:42",
+        "*:missing:99",
+        "*user:4?",
+        "*:user:[0-9]",
+        "*user:1[0-9]",
+        "*42",
+        "*:user:42*",
+    ],
+)
+def test_clear_shared_backed_pattern_suffix_bucket_index(_shared_backed_saved, pattern):
+    """Leading-wildcard clears ending in a literal ``:<segment>`` tail.
+
+    Such patterns match-test only the last-segment bucket in
+    ``_shared_backed_suffix_index``; tails that are not a literal final
+    segment (``?``/``[...]``/trailing-star shapes) keep the full scan.
+    Either way the survivors must equal the ``fnmatch`` result and both
+    indexes stay consistent with the surviving registry.
+    """
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
+    operations._shared_backed_index_total = 0
+    keys = [
+        "presence:user:1",
+        "presence:user:12",
+        "presence:user:42",
+        "presence:other:42",
+        "session:1",
+        "msg:obj:42",
+        "user_api:current_user:TokenInfo:42",
+        "user_api:bot:7:42",
+    ]
+    for key in keys:
+        operations._mark_shared_backed(key)
+    operations._clear_shared_backed_pattern(pattern)
+    expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+    assert list(operations._shared_backed_keys) == expected
+    _assert_shared_backed_index_consistent()
+
+
+def test_clear_shared_backed_pattern_rebuilds_after_direct_mutation(
+    _shared_backed_saved,
+):
+    """Direct dict edits (white-box tests) must not strand the index.
+
+    A fixture-style ``clear()`` plus direct insertion leaves the indexed
+    count disagreeing with the registry size, so the next pattern clear
+    rebuilds the bucket index before matching.
+    """
+    operations._shared_backed_keys.clear()
+    for key in ("presence:user:1", "session:1"):
+        operations._shared_backed_keys[key] = None
+    operations._clear_shared_backed_pattern("presence:*")
+    assert list(operations._shared_backed_keys) == ["session:1"]
+    _assert_shared_backed_index_consistent()
+
+
+def test_shared_backed_index_fifo_eviction_and_single_clear(
+    _shared_backed_saved, monkeypatch
+):
+    """FIFO eviction and single-key clears keep buckets in sync."""
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
+    operations._shared_backed_index_total = 0
+    monkeypatch.setattr(operations, "_SHARED_BACKED_MAX_KEYS", 3)
+    for key in ("a:1", "b:1", "a:2", "b:2"):
+        operations._mark_shared_backed(key)
+    # Oldest mark (a:1) was evicted from both structures.
+    assert operations._is_shared_backed("a:1") is False
+    assert list(operations._shared_backed_keys) == ["b:1", "a:2", "b:2"]
+    _assert_shared_backed_index_consistent()
+    operations._clear_shared_backed("a:2")
+    assert operations._is_shared_backed("a:2") is False
+    _assert_shared_backed_index_consistent()
+
+
 # ---------------------------------------------------------------------------
 # cache_set / cache_get with valkey unavailable -> mem tier
 # ---------------------------------------------------------------------------

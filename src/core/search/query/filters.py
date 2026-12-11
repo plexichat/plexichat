@@ -2,7 +2,8 @@
 Filter processor - Apply parsed filters to search results.
 """
 
-from typing import List, Optional, Callable
+import time
+from typing import Any, Callable, Dict, List, Optional
 from datetime import datetime, timezone
 
 import utils.config as config
@@ -11,25 +12,97 @@ from src.core.security.hardening import HardeningViolation, parse_id
 from ..models import ParsedQuery, QueryFilter, FilterType, MessageSearchResult
 
 
+# A username/channel-name -> id resolution is a database fact, not a pure
+# function of its key: a peer worker can rename the user or channel, delete
+# it, or free the name for a new row (new snowflake id) at any time. This
+# processor is a process-lifetime singleton (held by the search manager), and
+# ``_user_cache``/``_channel_cache`` were size-capped ``CappedDict`` instances with no
+# expiry, so a warm name->id mapping was served until size eviction -- in
+# practice for the life of the process. ``from:<old-name>`` kept resolving to
+# the previous owner's id (returning their messages, and missing the new
+# owner's), and ``in:#general`` kept resolving to a renamed/deleted channel.
+# Bound both caches with the same 30s TTL as the discovery category cache
+# (``CategoryManager``): within one window the warm copy is served, past it
+# the name is re-resolved against the database, so a peer rename, delete or
+# name reuse is observed within one window. Negative results stay uncached
+# (a peer-created user/channel is therefore visible immediately), and a
+# canonical numeric id simply re-parses on expiry with no database hit.
+NAME_CACHE_TTL_SECONDS = 30.0
+
+_NAME_CACHE_MISS = object()
+
+
 class FilterProcessor:
     """Process and apply search filters to results."""
 
-    def __init__(self, db=None, auth_module=None, servers_module=None):
+    def __init__(
+        self,
+        db=None,
+        auth_module=None,
+        servers_module=None,
+        clock: Optional[Callable[[], float]] = None,
+    ):
         self._db = db
         self._auth = auth_module
         self._servers = servers_module
+        self._clock = clock or time.monotonic
 
         # Cache size limit from config
         max_cache = config.get("search.cache_max_items", 1000)
 
         self._user_cache = CappedDict(max_size=max_cache)
         self._channel_cache = CappedDict(max_size=max_cache)
+        # Monotonic deadlines for the name caches above, keyed by the
+        # same identifiers. A missing deadline means the entry was
+        # seeded by hand (tests pre-populate the dicts directly); such
+        # entries keep the historical never-expire behaviour. Entries
+        # stored through ``_store_name_cache`` always carry a deadline.
+        self._user_cache_expires: Dict[str, float] = {}
+        self._channel_cache_expires: Dict[str, float] = {}
+
+    def _lookup_name_cache(self, cache, expires, key) -> Any:
+        """Return the live id for ``key``, or ``_NAME_CACHE_MISS``.
+
+        An entry past its TTL deadline is dropped and reported as a
+        miss so the caller re-resolves the name against the database:
+        a peer rename/delete/name-reuse then replaces the stale id
+        (or yields ``None``) instead of being masked indefinitely.
+        """
+        if key not in cache:
+            return _NAME_CACHE_MISS
+        deadline = expires.get(key)
+        if deadline is None or self._clock() < deadline:
+            return cache[key]
+        del cache[key]
+        expires.pop(key, None)
+        return _NAME_CACHE_MISS
+
+    def _store_name_cache(self, cache, expires, key, value):
+        """Store ``key -> value`` with a ``NAME_CACHE_TTL_SECONDS`` deadline."""
+        cache[key] = value
+        expires[key] = self._clock() + NAME_CACHE_TTL_SECONDS
+        # ``CappedDict`` evicts silently, so its deadline side-table can
+        # outgrow it. Prune dead/orphaned deadlines opportunistically
+        # once the side-table is well past the value cap; correctness
+        # never depends on this (lookup checks the value cache first
+        # and re-stamps on every store).
+        cap = 2 * getattr(cache, "max_size", 0)
+        if cap and len(expires) > cap:
+            now = self._clock()
+            for stale in [
+                k
+                for k, deadline in expires.items()
+                if deadline <= now or k not in cache
+            ]:
+                expires.pop(stale, None)
 
     def apply_filters(
         self,
         results: List[MessageSearchResult],
         parsed_query: ParsedQuery,
         user_id: int,
+        phrase_lowers=None,
+        content_lowers=None,
     ) -> List[MessageSearchResult]:
         """
         Apply all filters from parsed query to results.
@@ -38,6 +111,20 @@ class FilterProcessor:
             results: List of search results to filter
             parsed_query: Parsed query with filters
             user_id: ID of user performing search
+            phrase_lowers: Optional pre-folded exact phrases, parallel to
+                ``parsed_query.exact_phrases``. Callers that also rank the
+                survivors (the search manager) fold each phrase once and
+                pass the tuple here and into the ranking engine instead of
+                paying the fold in both stages. A value whose length does
+                not match ``exact_phrases`` is ignored and the phrases are
+                folded here, so a stale caller-supplied tuple can never
+                silently change which phrases are matched.
+            content_lowers: Optional dict to fill with
+                ``id(result) -> folded content`` for every result examined
+                by the exact-phrase pass. The ranking stage reuses those
+                folds (keyed by ``id()`` while the result objects are
+                alive in the caller's list) instead of re-lowering each
+                surviving content a second time.
 
         Returns:
             Filtered list of results
@@ -50,13 +137,28 @@ class FilterProcessor:
         for query_filter in parsed_query.filters:
             filtered = self._apply_single_filter(filtered, query_filter, user_id)
 
-        # Case-folding the phrase is invariant across every result in the
-        # comprehension below. Fold each phrase once up front instead of once
-        # per (phrase, result) pair; the predicate and results are otherwise
-        # untouched.
-        phrase_lowers = [phrase.lower() for phrase in parsed_query.exact_phrases]
-        for phrase_lower in phrase_lowers:
-            filtered = [r for r in filtered if phrase_lower in r.content.lower()]
+        # Case-folding a phrase is invariant across every result, and
+        # case-folding a result's content is invariant across phrases.
+        # Fold each phrase once up front and each content once per result
+        # in a single pass, instead of re-lowering surviving contents once
+        # per phrase (the previous per-phrase comprehensions). ``all()``
+        # short-circuits on the first missing phrase, so the kept set and
+        # its order are identical to the sequential filtering.
+        if parsed_query.exact_phrases:
+            if phrase_lowers is None or len(phrase_lowers) != len(
+                parsed_query.exact_phrases
+            ):
+                phrase_lowers = [
+                    phrase.lower() for phrase in parsed_query.exact_phrases
+                ]
+            kept = []
+            for result in filtered:
+                content_lower = result.content.lower()
+                if content_lowers is not None:
+                    content_lowers[id(result)] = content_lower
+                if all(phrase_lower in content_lower for phrase_lower in phrase_lowers):
+                    kept.append(result)
+            filtered = kept
 
         return filtered
 
@@ -169,8 +271,11 @@ class FilterProcessor:
         if alias == "me":
             return caller_id
 
-        if identifier in self._user_cache:
-            return self._user_cache[identifier]
+        cached_user_id: Optional[int] = self._lookup_name_cache(
+            self._user_cache, self._user_cache_expires, identifier
+        )
+        if cached_user_id is not _NAME_CACHE_MISS:
+            return cached_user_id
 
         # Numeric identifiers must pass the same ASCII-only, snowflake-bounded
         # gate as every other id in the API. A bare ``int()`` accepted Unicode
@@ -184,7 +289,9 @@ class FilterProcessor:
         except HardeningViolation:
             pass
         else:
-            self._user_cache[identifier] = user_id
+            self._store_name_cache(
+                self._user_cache, self._user_cache_expires, identifier, user_id
+            )
             return user_id
 
         if self._db:
@@ -193,8 +300,18 @@ class FilterProcessor:
                 (identifier,),
             )
             if row:
-                self._user_cache[identifier] = row["id"]
-                return row["id"]
+                # Re-parse the stored id through the canonical gate: the row
+                # value is untyped here, and every id this processor returns
+                # must honour the same ASCII/snowflake boundary as the filter
+                # token it was resolved from.
+                resolved_user_id = parse_id(str(row["id"]), "user_id")
+                self._store_name_cache(
+                    self._user_cache,
+                    self._user_cache_expires,
+                    identifier,
+                    resolved_user_id,
+                )
+                return resolved_user_id
 
         return None
 
@@ -214,8 +331,11 @@ class FilterProcessor:
         if not identifier:
             return None
 
-        if identifier in self._channel_cache:
-            return self._channel_cache[identifier]
+        cached_channel_id: Optional[int] = self._lookup_name_cache(
+            self._channel_cache, self._channel_cache_expires, identifier
+        )
+        if cached_channel_id is not _NAME_CACHE_MISS:
+            return cached_channel_id
 
         # Same canonical id boundary as _resolve_user.
         try:
@@ -223,7 +343,9 @@ class FilterProcessor:
         except HardeningViolation:
             pass
         else:
-            self._channel_cache[identifier] = channel_id
+            self._store_name_cache(
+                self._channel_cache, self._channel_cache_expires, identifier, channel_id
+            )
             return channel_id
 
         if self._db:
@@ -232,8 +354,14 @@ class FilterProcessor:
                 (identifier,),
             )
             if row:
-                self._channel_cache[identifier] = row["id"]
-                return row["id"]
+                resolved_channel_id = parse_id(str(row["id"]), "channel_id")
+                self._store_name_cache(
+                    self._channel_cache,
+                    self._channel_cache_expires,
+                    identifier,
+                    resolved_channel_id,
+                )
+                return resolved_channel_id
 
         return None
 
@@ -287,11 +415,21 @@ def apply_filters(
     db=None,
     auth_module=None,
     servers_module=None,
+    phrase_lowers=None,
+    content_lowers=None,
 ) -> List[MessageSearchResult]:
     """
     Apply filters to search results.
 
-    Convenience function using FilterProcessor.
+    Convenience function using FilterProcessor. ``phrase_lowers`` /
+    ``content_lowers`` are forwarded verbatim (see
+    ``FilterProcessor.apply_filters``).
     """
     processor = FilterProcessor(db, auth_module, servers_module)
-    return processor.apply_filters(results, parsed_query, user_id)
+    return processor.apply_filters(
+        results,
+        parsed_query,
+        user_id,
+        phrase_lowers=phrase_lowers,
+        content_lowers=content_lowers,
+    )

@@ -373,6 +373,25 @@ def _follow_safe_redirects(
             return current
 
         next_url = urljoin(current_url, str(location))
+        # SECURITY: never follow an https -> http downgrade. The SSRF gate
+        # permits public http targets, so without this check an HTTPS release
+        # endpoint (or an on-path attacker able to inject a redirect into its
+        # response) could bounce the credentialed listing request -- or the
+        # dist.zip / dist.zip.sha256 download, whose integrity check is only
+        # as strong as the channel carrying both files -- onto a plaintext
+        # hop where any on-path observer can spoof the response. Checking
+        # the *current* hop's scheme also refuses a later https -> http hop
+        # after an http -> https upgrade. Same-scheme and upgrade hops are
+        # unaffected; an endpoint that only ever spoke HTTP stays usable.
+        if (urlparse(current_url).scheme or "").lower() == "https" and (
+            urlparse(next_url).scheme or ""
+        ).lower() == "http":
+            logger.warning(
+                "Refusing static-client redirect that downgrades https to http"
+            )
+            raise FetchError(
+                "Refusing static-client redirect that downgrades https to http"
+            )
         try:
             resolved = parse_outbound_url(next_url, "static client redirect URL")
         except Exception as exc:

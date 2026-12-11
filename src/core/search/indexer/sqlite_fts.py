@@ -6,7 +6,6 @@ This is the default indexer that works out of the box with no external dependenc
 
 import json
 import math
-import re
 from typing import List, Dict, Any, Optional
 
 import utils.logger as logger
@@ -49,6 +48,24 @@ _FTS_MAX_OFFSET = 1_000_000
 # (no trailing ``*``) instead; real prefix searching is preserved for terms of
 # 3+ characters, which select a tiny slice of the dictionary.
 _FTS_MIN_PREFIX_TERM_CHARS = 3
+
+# Tokenization of every search query (messages, users and servers) blanks
+# the eight FTS5 special characters before phrase/term splitting. The
+# previous code ran one ``str.replace`` pass per character -- eight full
+# scans and eight intermediate strings of the (already length-capped)
+# query -- then two regex scans for quoted phrases, then stripped every
+# term twice. ``str.translate`` with this table performs the identical
+# character-for-character mapping (each special char -> one space) in a
+# single C-level pass. The quoted-phrase path below likewise derives both
+# of its views from one C-level ``split('"')`` instead of the two regex
+# scans it used to run (one to collect phrases, one to strip them): the
+# segments between quotes are exactly the candidate phrase bodies, and
+# the strip view is the even-indexed segments rejoined. The collector
+# requires a non-empty phrase (``+``) while the strip view also removes
+# empty ``""`` spans, so the two still pair quotes differently around
+# ``""`` -- that divergence is reproduced segment-by-segment in
+# ``_build_fts_query`` and equivalence-fuzzed against the regex pair.
+_FTS_SPECIAL_TABLE = str.maketrans("()*:-+^~", " " * 8)
 
 # Shared by the single-row and batched write paths. The batched path collapses
 # the per-message DELETE + INSERT pair into one executemany of each statement,
@@ -774,17 +791,54 @@ class SQLiteFTS5Indexer(BaseIndexer):
         # queries untouched and avoids turning a search into an error.
         query = query.strip()[:_FTS_MAX_QUERY_CHARS]
 
-        special_chars = ["(", ")", "*", ":", "-", "+", "^", "~"]
-        clean_query = query
-        for char in special_chars:
-            clean_query = clean_query.replace(char, " ")
+        clean_query = query.translate(_FTS_SPECIAL_TABLE)
 
+        # A phrase can only match when the query contains a quote, so this
+        # work is skipped on the common quote-free path. One C-level
+        # ``split('"')`` yields every segment between quotes; the views
+        # the two old regexes produced are read off it directly:
+        #
+        # * Phrases (``"([^"]+)"``): segment ``i + 1`` is the body between
+        #   quotes ``i`` and ``i + 1``. A non-empty body is a phrase and
+        #   the scan resumes after the closing quote (``i += 2``); an
+        #   empty body (``""``) fails the ``+`` and the scan resumes at
+        #   the second quote (``i += 1``), exactly as the regex engine
+        #   advancing one character would. Collection stops at the term
+        #   budget: every collected phrase is non-empty and quote-free,
+        #   so each consumes one budget slot below.
+        # * Remaining text (``"[^"]*"`` stripped): that pattern pairs
+        #   quotes (0, 1), (2, 3), ... regardless of emptiness, so the
+        #   kept text is the even-indexed segments rejoined. An odd quote
+        #   count leaves the last quote unmatched; the strip pattern
+        #   cannot match it, so it and the final segment survive verbatim.
+        #
+        # When the phrase budget is already full the remaining text can
+        # only feed term tokens that would break out of the budget loop
+        # immediately, so it is not built at all.
         phrases = []
-        for match in re.finditer(r'"([^"]+)"', clean_query):
-            phrases.append(match.group(1))
+        remaining = clean_query
+        if '"' in clean_query:
+            segments = clean_query.split('"')
+            quote_count = len(segments) - 1
+            index = 0
+            while index + 1 < quote_count:
+                body = segments[index + 1]
+                if body:
+                    phrases.append(body)
+                    if len(phrases) >= _FTS_MAX_TERMS:
+                        break
+                    index += 2
+                else:
+                    index += 1
+            if len(phrases) < _FTS_MAX_TERMS:
+                remaining = "".join(segments[::2])
+                if quote_count % 2:
+                    remaining += '"' + segments[-1]
 
-        remaining = re.sub(r'"[^"]*"', "", clean_query)
-        terms = [t.strip() for t in remaining.split() if t.strip()]
+        # ``split()`` tokens contain no whitespace and are never empty, so
+        # the per-token ``strip()`` the old comprehension ran twice (once
+        # as predicate, once as value) was the identity on every token.
+        terms = remaining.split()
 
         all_tokens = []
         # ONE shared budget for quoted phrases and bare terms. Applying
@@ -795,14 +849,22 @@ class SQLiteFTS5Indexer(BaseIndexer):
         for phrase in phrases:
             if budget <= 0:
                 break
-            safe_phrase = phrase.replace('"', "")[:_FTS_MAX_TERM_CHARS]
+            # A phrase body comes from ``split('"')``, so it contains no
+            # quote by construction; the old ``replace('"', "")`` was the
+            # identity on it.
+            safe_phrase = phrase[:_FTS_MAX_TERM_CHARS]
             if safe_phrase:
                 all_tokens.append(f'"{safe_phrase}"')
                 budget -= 1
         for term in terms:
             if budget <= 0:
                 break
-            safe_term = term.replace('"', "")[:_FTS_MAX_TERM_CHARS]
+            # Only an unmatched quote can survive into a term (matched
+            # spans were stripped above), so the quote-removal pass runs
+            # only for the rare term that actually carries one.
+            if '"' in term:
+                term = term.replace('"', "")
+            safe_term = term[:_FTS_MAX_TERM_CHARS]
             if safe_term:
                 # Only emit a prefix (*) query for terms long enough to keep
                 # the FTS5 term-dictionary scan cheap. Short terms are matched

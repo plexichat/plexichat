@@ -203,3 +203,53 @@ def test_file_meta_cache_is_bounded():
 
     cache.invalidate(file_id=49)
     assert cache.get_by_filename("f49.png") is None
+
+
+def test_file_meta_cache_entries_expire_after_ttl():
+    """Expired entries miss on *both* keys and are dropped, not resurrected."""
+    now = [1000.0]
+    cache = FileMetaCache(maxsize=8, ttl_seconds=30.0, clock=lambda: now[0])
+    cache.put(FileMeta(id=7, filename="peer.png", uploaded_by=3))
+    assert cache.get_by_id(7) is not None
+    assert cache.get_by_filename("peer.png") is not None
+
+    now[0] += 31.0
+    assert cache.get_by_id(7) is None
+    assert cache.get_by_filename("peer.png") is None
+    assert len(cache) == 0
+    assert cache.stats()["expired"] >= 1
+
+
+def test_file_meta_cache_zero_ttl_never_hits():
+    """A zero TTL disables retention instead of caching forever."""
+    cache = FileMetaCache(maxsize=8, ttl_seconds=0.0, clock=lambda: 5.0)
+    cache.put(FileMeta(id=1, filename="once.png", uploaded_by=1))
+    assert cache.get_by_id(1) is None
+    assert cache.get_by_filename("once.png") is None
+
+
+@pytest.mark.media
+def test_peer_delete_observed_after_cache_ttl(media_manager, db, test_user):
+    """A delete committed by a peer node cannot evict this node's cache.
+
+    The peer delete is a raw SQL update, so no local invalidation runs --
+    exactly what a sibling worker's ``delete_file`` looks like from here.
+    The stale uploader grant may live at most one TTL; after expiry the
+    access check re-reads the row and denies the soft-deleted file.
+    """
+    result = _upload(media_manager, test_user.id, "meta_cache_peer.png")
+    stored = _stored_name(db, result.file_id)
+
+    now = [1000.0]
+    cache = FileMetaCache(maxsize=256, ttl_seconds=30.0, clock=lambda: now[0])
+    media_manager._file_meta_cache = cache
+    assert media_manager.get_file_by_filename(stored) is not None
+
+    db.execute("UPDATE media_files SET deleted = 1 WHERE id = ?", (result.file_id,))
+
+    # Within the TTL the cached triple is still served (bounded staleness).
+    assert media_manager.check_file_access(stored, test_user.id) is True
+
+    now[0] += 31.0
+    assert media_manager.check_file_access(stored, test_user.id) is False
+    assert cache.stats()["expired"] >= 1

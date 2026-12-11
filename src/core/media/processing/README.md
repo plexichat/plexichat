@@ -6,8 +6,8 @@ Use the media processing package to transform and inspect images and videos that
 
 This package provides two processors:
 
-- `ImageProcessor` (`images.py:35`) — resize, thumbnail, format conversion, and metadata extraction with Pillow. Includes protection against decompression bombs.
-- `VideoProcessor` (`video.py:55`) — metadata extraction with `ffprobe` with configurable timeout and file-size limits.
+- `ImageProcessor` (`images.py:79`) — resize, thumbnail, format conversion, and metadata extraction with Pillow. Includes protection against decompression bombs.
+- `VideoProcessor` (`video.py:64`) — metadata extraction with `ffprobe` with configurable timeout and file-size limits.
 
 Both processors validate file dimensions and enforce limits from `config.yaml` under `media.image_processing` and `media.video_processing`.
 
@@ -35,7 +35,7 @@ print(metadata.width, metadata.height, metadata.format)
 print(metadata.has_alpha, metadata.animated)
 ```
 
-`get_metadata()` (`images.py:117`) returns an `ImageMetadata` object with `width`, `height`, `format`, `mode`, `has_alpha`, `animated`, `frame_count`, and `exif`.
+`get_metadata()` (`images.py:214`) returns an `ImageMetadata` object with `width`, `height`, `format`, `mode`, `has_alpha`, `animated`, `frame_count`, and `exif`.
 
 ### Create thumbnails
 
@@ -50,7 +50,7 @@ thumbs = processor.create_thumbnails(image_data, sizes=[128, 256, 512])
 # Returns {128: (bytes, w, h), 256: (bytes, w, h), ...}
 ```
 
-`create_thumbnail()` (`images.py:170`) and `create_thumbnails()` (`images.py:227`) maintain aspect ratio by default and composite transparent images onto a white background when you output JPEG.
+`create_thumbnail()` (`images.py:294`) and `create_thumbnails()` (`images.py:344`) maintain aspect ratio by default and composite transparent images onto a white background when you output JPEG.
 
 ### Resize an image
 
@@ -110,7 +110,7 @@ if not processor.is_available():
     print("ffprobe not found — video metadata disabled")
 ```
 
-The processor resolves `ffprobe` from `media.video_processing.ffprobe_path` or from `PATH` (`video.py:36`).
+The processor resolves `ffprobe` from `media.video_processing.ffprobe_path` or from `PATH` (`video.py:45`).
 
 ### Extract metadata
 
@@ -126,7 +126,7 @@ print(metadata.codec, metadata.fps, metadata.bitrate)
 print(metadata.audio_codec, metadata.audio_channels)
 ```
 
-`get_metadata_from_bytes()` (`video.py:154`) rejects files larger than `max_size_for_metadata` (default 500 MB, `video.py:24`) and raises `VideoProcessingError` on timeout or parse failure.
+`get_metadata_from_bytes()` (`video.py:208`) rejects files larger than `max_size_for_metadata` (default 500 MB, `video.py:24`) and raises `VideoProcessingError` on timeout or parse failure.
 
 ### Helpers
 

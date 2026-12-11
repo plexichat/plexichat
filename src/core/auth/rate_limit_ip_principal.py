@@ -22,7 +22,10 @@ UNKNOWN_IP_PRINCIPAL = "unknown"
 def canonical_rate_limit_ip(ip_address: Optional[str]) -> str:
     """Return the canonical IP principal for a string rate-limit bucket key.
 
-    Parseable addresses collapse to the shared canonicalizer's stable form;
+    Parseable addresses collapse to the shared canonicalizer's stable form,
+    with non-mapped IPv6 addresses folded to their /64 prefix (see
+    ``normalise_ip_address`` in the rate-limit manager: identifier rotation
+    inside one delegated /64 must not mint a fresh budget per identifier);
     blank/missing input maps to a single sentinel. Unparseable text is folded
     onto that same sentinel: a raw string is not an authoritative IP principal,
     and returning it stripped lets a caller behind a trusted proxy rotate junk
@@ -32,11 +35,13 @@ def canonical_rate_limit_ip(ip_address: Optional[str]) -> str:
     if not canonical:
         return UNKNOWN_IP_PRINCIPAL
     try:
-        ipaddress.ip_address(canonical)
+        parsed = ipaddress.ip_address(canonical)
     except ValueError:
         # Caller-controlled junk is never authoritative. Fold it onto the
         # shared sentinel so every such source shares one bounded bucket.
         return UNKNOWN_IP_PRINCIPAL
+    if isinstance(parsed, ipaddress.IPv6Address) and not parsed.ipv4_mapped:
+        return str(ipaddress.IPv6Address(int(parsed) & (((1 << 64) - 1) << 64)))
     return canonical
 
 

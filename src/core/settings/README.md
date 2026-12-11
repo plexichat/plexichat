@@ -127,7 +127,7 @@ The manager provides long-name aliases for compatibility with route-layer and te
 
 ## Validation rules
 
-The key contract is documented in `manager.py:21` and enforced by `_validate_key` at `manager.py:47`.
+The key contract is documented in `manager.py:21` and enforced by `_validate_key` at `manager.py:165`.
 
 * Keys must be non-empty strings after trimming.
 * Keys must match the charset `[a-z0-9_-]` (case-insensitive, full match).

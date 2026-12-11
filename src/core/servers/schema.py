@@ -208,6 +208,19 @@ CREATE TABLE IF NOT EXISTS srv_invites (
 CREATE INDEX IF NOT EXISTS idx_srv_invites_code ON srv_invites(code);
 CREATE INDEX IF NOT EXISTS idx_srv_invites_server ON srv_invites(server_id);
 CREATE INDEX IF NOT EXISTS idx_srv_invites_channel ON srv_invites(channel_id);
+-- The server invite list filters by (server_id, revoked) and pages
+-- newest-first by created_at; the single-column server index finds the rows
+-- but forces a temporary sort B-tree on every page.
+CREATE INDEX IF NOT EXISTS idx_srv_invites_server_revoked_created
+    ON srv_invites(server_id, revoked, created_at);
+-- The live-invite quota counts (per inviter and per server) filter by
+-- (scope, revoked, expires_at) on every mint; without these covering
+-- indexes the inviter count full-scans srv_invites and the server
+-- count fetches table rows only to test expires_at.
+CREATE INDEX IF NOT EXISTS idx_srv_invites_inviter_revoked_expires
+    ON srv_invites(inviter_id, revoked, expires_at);
+CREATE INDEX IF NOT EXISTS idx_srv_invites_server_revoked_expires
+    ON srv_invites(server_id, revoked, expires_at);
 
 -- Bans table
 CREATE TABLE IF NOT EXISTS srv_bans (

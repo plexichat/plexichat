@@ -139,6 +139,32 @@ return 1
     % TOTAL_CONNECTIONS_STATS_TTL_S
 )
 
+#: Owner-guarded lease refresh for the heartbeat path, in ONE atomic script
+#: like the unregister teardown above. The previous HGET(owner) -> HSET ->
+#: EXPIRE sequence was three round trips: a cross-worker RESUME landing
+#: between the owner check and the write handed the socket to a peer, and
+#: the stale worker then extended the SUCCESSOR's lease (rewriting its
+#: deadline and re-arming the hash TTL), keeping a lease alive that its new
+#: owner alone should control. Here the token comparison, the extend-only
+#: deadline (never below the stored high-water stamp passed in ARGV[2]),
+#: the HSET and the EXPIRE run atomically: a mismatched or missing token
+#: mutates nothing. KEYS[1] carries the ``{conn}`` hash tag like the rest
+#: of the family, so Redis Cluster accepts the script.
+_REFRESH_CONNECTION_LEASE_LUA = """
+local owner = redis.call('HGET', KEYS[1], 'worker')
+if not owner or owner ~= ARGV[1] then
+    return 0
+end
+local deadline = ARGV[2]
+local existing = redis.call('HGET', KEYS[1], 'expires_at')
+if existing and (tonumber(existing) or 0) > (tonumber(deadline) or 0) then
+    deadline = existing
+end
+redis.call('HSET', KEYS[1], 'expires_at', deadline)
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1
+"""
+
 
 #: Cross-worker gateway connection registry. This namespace must never begin
 #: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
@@ -410,6 +436,37 @@ MAX_SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000  # 7 days
 #: time slightly in the future is fine, a wildly future-dated one fails closed.
 MAX_SESSION_CREATION_SKEW_MS = 60 * 1000
 
+#: Sentinel for "no auth-session expectation was supplied" to
+#: ``can_resume_session``. Distinct from ``None``, which is a real
+#: expectation carried by bot tokens (they have no auth session).
+_UNSET_AUTH_SESSION = object()
+
+
+def _auth_session_binding_matches(
+    session_auth_session_id: Any, presented_auth_session_id: Any
+) -> bool:
+    """Whether a RESUME presenter may take over a gateway session.
+
+    A gateway session is created under one *auth* session
+    (``auth_sessions.id``, recorded on the connection at IDENTIFY). A
+    presenter whose verified token belongs to a *different* auth session
+    of the same user must not resume it: single-session revoke closes the
+    originating login's sockets, but nothing removed the gateway session
+    itself, so a same-user/different-login token could otherwise resurrect
+    it and replay frames buffered for the revoked login -- disclosure a
+    fresh IDENTIFY under the new login would not grant.
+
+    ``None`` on either side means "unbound" (bot tokens, sessions created
+    before this binding existed, or direct test constructions) and is
+    allowed for compatibility; the first authenticated resume then heals
+    an unbound session to the presenter's binding. Two present values
+    must be equal (compared by string form so an int snowflake and its
+    JSON string twin still match).
+    """
+    if session_auth_session_id is None or presented_auth_session_id is None:
+        return True
+    return str(session_auth_session_id) == str(presented_auth_session_id)
+
 
 @dataclass
 class Session:
@@ -438,6 +495,16 @@ class Session:
     # hydration and advanced only by a successful compare-and-set write, so a
     # worker holding an older snapshot cannot overwrite a newer sibling write.
     shared_version: int = -1
+    # The *auth* session id (``auth_sessions.id``) this gateway session was
+    # created under, copied from the connection's verified binding at
+    # IDENTIFY time. ``None`` for bot-token sessions (bots carry no auth
+    # session) and for legacy/direct constructions. RESUME refuses a
+    # presenter whose verified token is bound to a different auth session
+    # (see ``_auth_session_binding_matches``); persisted in the shared
+    # snapshot so a cross-worker resume enforces the same binding. This is
+    # an identifier, not a credential: presenting it alone proves nothing,
+    # the RESUME token is still verified first.
+    auth_session_id: Any = None
     # Per-event size cache, aligned index-for-index with ``replay_events``.
     # Each entry is ``(signature, size)`` where ``signature`` is a cheap
     # structural key; ``_UNCACHEABLE`` signatures re-measure on use. The cache
@@ -474,6 +541,19 @@ class Session:
         else:
             self._replay_size_cache = []
             self.replay_bytes = 0
+        # The watermark must never lag the buffer it ships with, and must
+        # itself be the plain int every consumer (and the peer snapshot
+        # decode) requires: a session constructed with buffered frames but
+        # a stale ``sequence`` (direct construction, or a local copy
+        # assembled by ``_merge_shared_session``) would seed a resuming
+        # socket's counter and replay ceiling below frames already
+        # buffered, reissuing their ``s`` on the next live dispatch, and a
+        # malformed mark (bool/float/str assigned outside the validated
+        # decode path) would propagate verbatim. Hydration reconciled the
+        # lag at decode time only; enforce it here, at the boundary every
+        # construction path passes through. Kept frames all carry a
+        # plain-int ``s`` (sanitize dropped the rest).
+        self._raise_sequence_to_buffered_max()
 
     @staticmethod
     def _sanitize_with_sizes(
@@ -493,10 +573,27 @@ class Session:
         sizes: deque = deque()
         total = 0
         limit = max(1, int(max_events))
+        seen_sequences: set = set()
         if not isinstance(events, (list, tuple)):
             return list(kept), list(sizes)
         for event in events:
             if not isinstance(event, dict):
+                continue
+            # A replay frame can only be ordered against the client's acked
+            # sequence (and deduped after a cross-worker merge) when it
+            # carries a plain-int ``s``. A peer-written snapshot may carry a
+            # missing/string/float/bool ``s``: comparing it against an int
+            # raises TypeError on the resume path, and treating bool as 1
+            # silently mis-orders the buffer. Drop such frames fail-closed,
+            # and collapse duplicate sequences (the same frame recorded on
+            # two workers, or merged twice) to the first copy, so RESUME
+            # never puts one ``s`` on the wire twice.
+            sequence = event.get("s")
+            if (
+                isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or sequence in seen_sequences
+            ):
                 continue
             size = payload_size(event)
             if size > MAX_REPLAY_EVENT_BYTES:
@@ -514,6 +611,7 @@ class Session:
                 continue
             kept.append(event)
             sizes.append(size)
+            seen_sequences.add(sequence)
             total += size
         return list(kept), list(sizes)
 
@@ -528,6 +626,46 @@ class Session:
         """
         kept, _ = Session._sanitize_with_sizes(events, max_events)
         return kept
+
+    def _raise_sequence_to_buffered_max(self) -> None:
+        """Raise ``sequence`` to the newest buffered plain-int ``s``.
+
+        Construction and ``add_replay_event`` maintain this invariant for
+        frames arriving through them, but a buffer assembled or mutated
+        outside those paths (a stale copy appended to directly, an aliased
+        event dict whose ``s`` was rewritten) can lag ``sequence`` again.
+        Consumers that seed a socket counter/replay ceiling from
+        ``sequence`` or publish it in a shared snapshot must reconcile
+        first, or the lagging mark reissues a buffered ``s`` live and cuts
+        that frame out of the replay window. Malformed ``s`` values are
+        ignored exactly as on the replay read path, and the mark never
+        moves backwards (frames evicted from the window leave it
+        legitimately ahead of the buffer).
+
+        A malformed mark itself (bool/float/str/negative assigned outside
+        the validated decode path) is healed rather than propagated:
+        bailing here left it verbatim for ``_session_to_payload`` to
+        publish -- a value the peer decode rejects, making the whole
+        snapshot unresumable -- and for the bare ``max()`` folds in merge
+        and resume to install or crash on. The heal base is ``0``, so the
+        result is at least the newest buffered plain-int frame.
+        """
+        current = self.sequence
+        if isinstance(current, bool) or not isinstance(current, int):
+            current = 0
+        buffered_max = 0
+        events = self.replay_events
+        if isinstance(events, (list, tuple)):
+            for event in events:
+                if isinstance(event, dict):
+                    event_sequence = event.get("s")
+                    if (
+                        isinstance(event_sequence, int)
+                        and not isinstance(event_sequence, bool)
+                        and event_sequence > buffered_max
+                    ):
+                        buffered_max = event_sequence
+        self.sequence = max(current, buffered_max)
 
     def _replay_sizes_current(self) -> Optional[List[Optional[int]]]:
         """Validate the size cache against the live buffer.
@@ -585,6 +723,25 @@ class Session:
         self.replay_events.append(event)
         self._replay_size_cache.append((_size_key(event), size))
         self.replay_bytes += size
+        # Keep the high-water mark at or above every buffered frame.
+        # ``record_event`` raises ``sequence`` itself, but this primitive is
+        # also the recording path for ``_merge_shared_session`` (appending a
+        # stale local worker's frames onto the shared snapshot) and for
+        # direct callers; without this, a frame appended here could sit
+        # above a lagging ``sequence`` that merge then persists verbatim
+        # (``max(shared.sequence, local.sequence)``), so a later RESUME on
+        # the merged copy seeds its counter/ceiling under that frame and
+        # reissues its ``s`` live. Only a plain-int ``s`` can be ordered;
+        # malformed frames keep the existing fail-closed read behaviour.
+        event_sequence = event.get("s") if isinstance(event, dict) else None
+        if (
+            isinstance(event_sequence, int)
+            and not isinstance(event_sequence, bool)
+            and isinstance(self.sequence, int)
+            and not isinstance(self.sequence, bool)
+            and event_sequence > self.sequence
+        ):
+            self.sequence = event_sequence
         evicted = False
         while self.replay_events and (
             len(self.replay_events) > self.max_replay_events
@@ -622,13 +779,32 @@ class Session:
         """
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
+        seen_sequences: set = set()
         for index, event in enumerate(self.replay_events):
-            if not isinstance(event, dict) or event.get("s", 0) <= after_sequence:
+            if not isinstance(event, dict):
+                continue
+            # ``s`` is compared against the client's sequence, so a frame
+            # whose sequence is not a plain int can never be ordered safely:
+            # cross-worker hydration restores replay frames from a shared
+            # snapshot written by a peer, and a string/float/bool ``s`` would
+            # raise TypeError here (or silently mis-order) and tear down the
+            # resuming connection instead of replaying the well-formed
+            # frames around it. Every sibling consumer of ``s`` on the resume
+            # path already type-guards it (``_merge_shared_session``, the
+            # dispatcher replay ceiling); drop the frame fail-closed here.
+            sequence = event.get("s", 0)
+            if (
+                not isinstance(sequence, int)
+                or isinstance(sequence, bool)
+                or sequence <= after_sequence
+                or sequence in seen_sequences
+            ):
                 continue
             size = sizes[index] if sizes is not None else None
             if size is None:
                 size = payload_size(event)
             if size <= MAX_REPLAY_EVENT_BYTES:
+                seen_sequences.add(sequence)
                 result.append(event)
         return result
 
@@ -901,6 +1077,11 @@ class SessionManager:
         return f"gateway:session:{session_id}"
 
     def _session_to_payload(self, session: Session) -> Dict[str, Any]:
+        # Never publish a snapshot whose watermark lags its own buffer: a
+        # sibling hydrating it would seed its counter/ceiling under a
+        # buffered frame (construction reconciles, a directly mutated
+        # buffer does not).
+        session._raise_sequence_to_buffered_max()
         return {
             "session_id": session.session_id,
             "user_id": session.user_id,
@@ -910,6 +1091,10 @@ class SessionManager:
             # brand-new connection. Random server-side token, never a
             # credential; the reader validates its shape before use.
             "connection_id": session.connection_id,
+            # Originating auth-session binding (see ``Session.auth_session_id``):
+            # a sibling worker hydrating this snapshot must refuse a RESUME
+            # presented under a different auth session of the same user.
+            "auth_session_id": session.auth_session_id,
             "sequence": session.sequence,
             "intents": session.intents,
             "created_at_epoch": session.created_at_epoch,
@@ -1186,7 +1371,14 @@ class SessionManager:
             stored_id = payload.get("session_id")
             if not isinstance(stored_id, str) or stored_id != session_id:
                 return None
-            user_id = int(payload["user_id"])
+            # ``user_id`` is peer-written: require the plain int the
+            # legitimate writer emits. ``int()`` coercion would truncate a
+            # float (42.9 -> 42), accept a string, or turn True into
+            # user 1 -- hydrating an identity the snapshot never named.
+            raw_user_id = payload.get("user_id")
+            if isinstance(raw_user_id, bool) or not isinstance(raw_user_id, int):
+                return None
+            user_id = raw_user_id
             if user_id <= 0:
                 return None
             # The owning connection id is peer-written and optional (legacy
@@ -1205,6 +1397,38 @@ class SessionManager:
                     )
                     return None
                 connection_id = raw_connection_id
+            # The originating auth-session binding is peer-written and
+            # optional (legacy snapshots predate it, bot sessions carry
+            # ``None``). Accept the production int snowflake (and the
+            # string form test doubles use); anything else is corrupt:
+            # fail closed rather than hydrate a session under a bogus
+            # binding that a later RESUME check could be tricked by.
+            raw_auth_session_id = payload.get("auth_session_id")
+            auth_session_id: Any = None
+            if raw_auth_session_id is not None:
+                if isinstance(raw_auth_session_id, bool) or not isinstance(
+                    raw_auth_session_id, (int, str)
+                ):
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid auth session id"
+                    )
+                    return None
+                if isinstance(raw_auth_session_id, str) and not (
+                    1 <= len(raw_auth_session_id) <= 128
+                ):
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid auth session id"
+                    )
+                    return None
+                if isinstance(raw_auth_session_id, int) and raw_auth_session_id <= 0:
+                    logger.debug(
+                        f"Rejecting shared gateway session {session_id}: "
+                        f"invalid auth session id"
+                    )
+                    return None
+                auth_session_id = raw_auth_session_id
             # Fail closed on an invalid intent mask instead of applying it to
             # the resumed connection (which would silently blackhole events).
             raw_intents = payload.get("intents", 0)
@@ -1229,23 +1453,62 @@ class SessionManager:
                     f"invalid or expired creation time"
                 )
                 return None
-            last_epoch = float(payload.get("last_activity_epoch", 0))
+            # ``last_activity_epoch`` is peer-written too. ``float()``
+            # coercion accepted numeric strings, and NaN/Infinity passed
+            # the inactivity check below (``now - nan > timeout`` and
+            # ``now - inf > timeout`` are both False), booking an
+            # indefinitely resumable session. Require the finite numeric
+            # type the legitimate writer emits, like the creation-time
+            # guard above.
+            raw_last_epoch = payload.get("last_activity_epoch", 0)
+            if isinstance(raw_last_epoch, bool) or not isinstance(
+                raw_last_epoch, (int, float)
+            ):
+                return None
+            last_epoch = float(raw_last_epoch)
+            if not math.isfinite(last_epoch):
+                return None
             if time.time() - last_epoch > self._session_timeout_ms / 1000:
                 return None
             # ``Session.__post_init__`` enforces the count, per-event byte and
             # total-byte limits on ``replay_events`` here: this is the only
             # path where events were not written through ``add_replay_event``.
+            # The persisted sequence is peer-written: require the plain
+            # non-negative int the legitimate writer emits. ``int()``
+            # coercion truncated floats and accepted strings/bools,
+            # moving the replay high-water mark to a value no frame
+            # ever carried.
+            raw_sequence = payload.get("sequence", 0)
+            if (
+                isinstance(raw_sequence, bool)
+                or not isinstance(raw_sequence, int)
+                or raw_sequence < 0
+            ):
+                return None
             session = Session(
                 session_id=stored_id,
                 user_id=user_id,
-                sequence=int(payload.get("sequence", 0)),
+                sequence=raw_sequence,
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
                 connection_id=connection_id,
                 replay_events=payload.get("replay_events") or [],
                 shared_version=raw_version,
+                auth_session_id=auth_session_id,
             )
+            # The persisted ``sequence`` and replay buffer are peer-written
+            # fields of one snapshot; a lagging/corrupt ``sequence`` below
+            # the newest buffered frame would seed the resuming socket's
+            # counter under that frame, reissuing its ``s`` on the next live
+            # dispatch and anchoring merge dedupe to a watermark the buffer
+            # already passed. Never move the high-water mark backwards:
+            # raise it to the newest kept frame's sequence.
+            buffered_max = max(
+                (event["s"] for event in session.replay_events), default=0
+            )
+            if buffered_max > session.sequence:
+                session.sequence = buffered_max
             # Hydration must not refresh activity: merely probing a session
             # must not extend its resume TTL. Activity is refreshed only after
             # a successful resume or event dispatch.
@@ -1303,7 +1566,24 @@ class SessionManager:
         from the replay buffer; sequence numbers are monotonic per session,
         so frames at or below the watermark are already represented there.
         """
-        base_sequence = shared.sequence
+        # Heal a malformed shared mark first: the ``max`` folds below must
+        # never compare against (or install) a bool/float/str watermark
+        # carried by a directly constructed/assigned copy.
+        shared._raise_sequence_to_buffered_max()
+        # Dedupe against the sequences actually present in the shared
+        # buffer, not only its ``sequence`` watermark: a snapshot whose
+        # watermark lags its buffer (peer-written fields of one record)
+        # would otherwise re-append a local copy of a frame the shared
+        # buffer already carries, and RESUME would replay that ``s``
+        # twice. The watermark still gates frames the buffer evicted.
+        existing_sequences = {
+            event["s"]
+            for event in shared.replay_events
+            if isinstance(event, dict)
+            and isinstance(event.get("s"), int)
+            and not isinstance(event.get("s"), bool)
+        }
+        base_sequence = max(shared.sequence, max(existing_sequences, default=0))
         for event in local.replay_events:
             if not isinstance(event, dict):
                 continue
@@ -1312,9 +1592,24 @@ class SessionManager:
                 isinstance(event_sequence, int)
                 and not isinstance(event_sequence, bool)
                 and event_sequence > base_sequence
+                and event_sequence not in existing_sequences
             ):
                 shared.add_replay_event(event)
-        shared.sequence = max(shared.sequence, local.sequence)
+                existing_sequences.add(event_sequence)
+        # Fold the local mark only when it is the plain int every consumer
+        # requires; a malformed local mark heals from the merged buffer
+        # below instead of being installed on the shared snapshot (where
+        # the bare ``max`` raised ``TypeError`` for a string mark, or
+        # published a bool/float mark a peer decode would reject).
+        local_sequence = local.sequence
+        if isinstance(local_sequence, int) and not isinstance(local_sequence, bool):
+            shared.sequence = max(shared.sequence, local_sequence)
+        # The appended frames above already raised the mark, but frames the
+        # shared buffer already carried (folded into ``base_sequence`` as
+        # the dedupe gate) were never folded into the final watermark: a
+        # shared copy whose buffer runs ahead of its sequence merged here
+        # persisted a mark below its own newest frame.
+        shared._raise_sequence_to_buffered_max()
         # Keep the local socket link only while that socket is still live
         # HERE: RESUME still has to move/close it. A stale local id must not
         # overwrite the fresher owner recorded by a sibling's resume -- that
@@ -1322,6 +1617,11 @@ class SessionManager:
         # sibling's counted slot behind.
         if local.connection_id and local.connection_id in self._connections:
             shared.connection_id = local.connection_id
+        # A legacy shared snapshot may carry no auth binding while this
+        # worker's local copy (created here at IDENTIFY) does; keep the
+        # local binding rather than silently unbinding the session.
+        if shared.auth_session_id is None and local.auth_session_id is not None:
+            shared.auth_session_id = local.auth_session_id
         shared.last_activity = max(shared.last_activity, local.last_activity)
         shared.last_activity_epoch = max(
             shared.last_activity_epoch, local.last_activity_epoch
@@ -1516,12 +1816,42 @@ class SessionManager:
                 existing_deadline = None
             if existing_deadline is not None and existing_deadline - now > ttl_ms // 2:
                 return
-            # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
-            # changes when a cross-worker RESUME/re-registration hands the
-            # connection to a peer. Extending the lease without re-checking it
-            # let a stale worker keep a reclaimed lease alive for its new
-            # owner. Fail closed on a missing or mismatched token instead of
-            # reviving an unowned or stolen lease.
+            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
+            # deadline already read for the due check and never rewrite a
+            # lagging worker's shorter candidate over the shared high-water
+            # stamp. The script re-reads the stored stamp atomically, so a
+            # sibling refresh landing after our due-check read still wins.
+            deadline = now + ttl_ms
+            if existing_deadline is not None and existing_deadline > deadline:
+                deadline = existing_deadline
+            # Owner guard, atomic: ``conn:<id>:info.worker`` is the lease
+            # token and changes when a cross-worker RESUME/re-registration
+            # hands the connection to a peer. Checking it with a separate
+            # HGET and only then HSET+EXPIRE (the old sequence) let a peer
+            # RESUME landing between the check and the write have its lease
+            # extended by this stale worker. The Lua script compares the
+            # token and writes in one round trip -- a missing/mismatched
+            # token mutates nothing (fail closed), and a script error
+            # propagates to the outer handler without any fallback write.
+            eval_lua = getattr(client, "eval_lua", None)
+            if callable(eval_lua):
+                result = eval_lua(
+                    _REFRESH_CONNECTION_LEASE_LUA,
+                    [info_key],
+                    [self._worker_id, str(deadline), 3600],
+                )
+                try:
+                    applied = int(cast(Any, result)) == 1
+                except (TypeError, ValueError):
+                    applied = False
+                if not applied:
+                    logger.debug(
+                        "Valkey connection lease refresh skipped: connection "
+                        f"{connection_id!r} is not owned by this worker"
+                    )
+                return
+            # Clients without a script surface (test doubles / minimal
+            # clients) keep the legacy guarded HGET -> HSET -> EXPIRE path.
             owner = client.hget(info_key, "worker")
             if isinstance(owner, bytes):
                 owner = owner.decode("utf-8", "replace")
@@ -1531,13 +1861,6 @@ class SessionManager:
                     f"{connection_id!r} is not owned by this worker"
                 )
                 return
-            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
-            # deadline already read for the due check (no second HGET) and
-            # never rewrite a lagging worker's shorter candidate over the
-            # shared high-water stamp.
-            deadline = now + ttl_ms
-            if existing_deadline is not None and existing_deadline > deadline:
-                deadline = existing_deadline
             client.hset(info_key, "expires_at", str(deadline))
             client.expire(info_key, 3600)
         except Exception as e:
@@ -1757,6 +2080,11 @@ class SessionManager:
             user_id=user_id,
             intents=intents,
             connection_id=connection.connection_id,
+            # IDENTIFY verified the token (and bound ``auth_session_id`` on
+            # the connection) before calling this, so the gateway session
+            # is tied to the originating login from birth. RESUME later
+            # refuses presenters bound to a different auth session.
+            auth_session_id=getattr(connection, "auth_session_id", None),
         )
 
         with self._lock:
@@ -1811,13 +2139,22 @@ class SessionManager:
             session = self._sessions.pop(session_id, None)
         return session
 
-    def can_resume_session(self, session_id: str, user_id: int) -> bool:
+    def can_resume_session(
+        self, session_id: str, user_id: int, auth_session_id: Any = _UNSET_AUTH_SESSION
+    ) -> bool:
         """
         Check if a session can be resumed.
 
         Args:
             session_id: Session ID to check
             user_id: User ID attempting resume
+            auth_session_id: Auth-session binding of the presenter's
+                verified token. When supplied (the RESUME handler always
+                does), a presenter bound to a different auth session than
+                the one that created the gateway session is refused even
+                though the user matches. The default sentinel preserves
+                the legacy two-argument behaviour for internal callers
+                that have no presenter binding to check.
 
         Returns:
             True if session can be resumed
@@ -1827,6 +2164,13 @@ class SessionManager:
             return False
 
         if session.user_id != user_id:
+            return False
+
+        if auth_session_id is not _UNSET_AUTH_SESSION and not (
+            _auth_session_binding_matches(session.auth_session_id, auth_session_id)
+        ):
+            # Refused for THIS presenter only: the session may still be
+            # resumable by its originating login, so do not remove it.
             return False
 
         # The inactivity timeout alone is insufficient: activity is refreshed
@@ -1917,6 +2261,17 @@ class SessionManager:
             self.remove_session(session_id)
             return None
 
+        # Same defense in depth for the auth-session binding: a connection
+        # bound to a different auth session than the session's origin must
+        # not take it over (and replay its buffer) even for the same user.
+        # Unbound presenters (``None``) keep the legacy behaviour; a
+        # successful resume below heals an unbound session to the
+        # presenter's binding so later resumes are checked strictly.
+        if not _auth_session_binding_matches(
+            session.auth_session_id, getattr(connection, "auth_session_id", None)
+        ):
+            return None
+
         # Enforce the same per-user connection cap IDENTIFY enforces. A resume
         # whose previous socket is still tracked locally only MOVES the slot:
         # resume_session() disconnects that old socket and discards it from the
@@ -1953,10 +2308,24 @@ class SessionManager:
                 old_conn.set_disconnected()
 
             session.connection_id = connection.connection_id
+            if session.auth_session_id is None:
+                # Heal a legacy/bot-era unbound session to the presenter's
+                # verified binding; persisted below with the snapshot.
+                session.auth_session_id = getattr(connection, "auth_session_id", None)
             # The client may have received fewer events than this worker has
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.
+            # Heal a malformed mark before the bare ``max``: comparing a
+            # string mark against the client's int raised ``TypeError``
+            # mid-resume, and a bool/float mark survived to seed the
+            # socket counter/ceiling below verbatim.
+            session._raise_sequence_to_buffered_max()
             session.sequence = max(session.sequence, int(sequence))
+            # Seed the counter/ceiling below from a mark reconciled with
+            # the buffer it ships with (see _session_to_payload): a local
+            # copy refreshed only from itself can carry buffered frames
+            # above a lagging sequence.
+            session._raise_sequence_to_buffered_max()
             session.update_activity()
 
             user_conns = self._user_connections.setdefault(session.user_id, set())
@@ -2063,9 +2432,20 @@ class SessionManager:
                     _replay_scope_id(authz_scope[1]),
                 ]
             session.add_replay_event(recorded)
+            # Heal/sanitize the mark first (a malformed in-memory mark must
+            # not reach the bare ``max`` below), then advance it past this
+            # live frame. Only a plain-int ``s`` may raise the mark --
+            # exactly as ``add_replay_event`` and every other ``s``
+            # consumer order it. The previous ``(int, float)`` gate let a
+            # float frame truncate-raise the watermark, a bool frame claim
+            # ``s=1``, and ``int(nan)`` raise ``ValueError`` out of the
+            # dispatch path. A plain-int frame still advances the mark
+            # even when ``add_replay_event`` dropped it oversized: it was
+            # delivered live and must never be reissued.
+            session._raise_sequence_to_buffered_max()
             event_sequence = event.get("s")
-            if isinstance(event_sequence, (int, float)):
-                session.sequence = max(session.sequence, int(event_sequence))
+            if isinstance(event_sequence, int) and not isinstance(event_sequence, bool):
+                session.sequence = max(session.sequence, event_sequence)
             session.update_activity()
             self._persist_session(session)
 

@@ -1,7 +1,9 @@
 """Regression: a silently skipped secondary-limit write must fail closed.
 
 ``check_atomic_{sync,async}`` evaluates a token bucket with ``eval_token_bucket``
-and then applies hourly/daily quotas with a second ``update_bucket`` call. A
+and then applies hourly/daily quotas with a second ``update_bucket`` call
+(the composing fallback; fused backends do both in one atomic pass and
+cannot leave the quota unchecked this way). A
 backend that silently skips that second mutation (unreachable store, lock it
 cannot acquire, swallowed exception) used to leave the secondary quota
 unchecked and answer "allowed". That turned a store failure into a free pass
@@ -15,11 +17,24 @@ import pytest
 
 from src.core.ratelimit.manager import RateLimitManager
 from src.core.ratelimit.models import RateLimitAlgorithm, RateLimitConfig
-from src.core.ratelimit.storage import MemoryStorage
+from src.core.ratelimit.storage import MemoryStorage, RateLimitStorage
 
 
 class SilentSecondaryStorage(MemoryStorage):
-    """Reads/token-bucket work, but every bucket mutation is a silent no-op."""
+    """Reads/token-bucket work, but every bucket mutation is a silent no-op.
+
+    MemoryStorage now fuses the secondary quota into the token-bucket pass,
+    so this double pins the fault against a COMPOSING backend instead: it
+    keeps the base class's two-pass ``eval_token_bucket_with_secondary``
+    (spend, then a separate ``update_bucket`` quota write), which is the
+    path real backends without a fused primitive still take. The silent
+    skip must still fail closed there.
+    """
+
+    eval_token_bucket_with_secondary = RateLimitStorage.eval_token_bucket_with_secondary
+    aeval_token_bucket_with_secondary = (
+        RateLimitStorage.aeval_token_bucket_with_secondary
+    )
 
     def update_bucket(self, *args: Any, **kwargs: Any) -> None:
         return None

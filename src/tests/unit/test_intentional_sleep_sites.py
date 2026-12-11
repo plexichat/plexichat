@@ -65,11 +65,6 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "hold the leader inside the loader so the followers are observably waiting",
     ),
-    "artifacts/test_try_combine_offloads_event_loop.py": (
-        1,
-        "yield inside the heartbeat task so a loop task is observably running "
-        "while the ffmpeg combine sits in its worker thread",
-    ),
     "auth/test_2fa_attempt_atomic_incr_expire.py": (
         1,
         "stand in for the cache round trip that makes the increment race deterministic",
@@ -246,18 +241,32 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "let the bounded checksum-cache TTL expire",
     ),
-    "database/test_cache_cross_worker_flight.py": (
-        3,
-        "yield between background-task gathers so the scheduled refreshes run, "
-        "and poll a 5 ms tick for the sync SWR refresh to finish",
-    ),
     "database/test_cache_request_local_coalescing.py": (
         1,
         "yield to the loop so a concurrent request coalesces onto the in-flight fill",
     ),
+    "artifacts/test_try_combine_offloads_event_loop.py": (
+        1,
+        "heartbeat stub yields to the loop so the combine offload is observable",
+    ),
+    "database/test_cache_cross_worker_flight.py": (
+        2,
+        "yield to the loop in the async drain helper, and once so a wrongly "
+        "scheduled refresh would run before asserting none did",
+    ),
+    "database/test_cache_cross_worker_swr_fencing.py": (
+        1,
+        "yield to the loop after the gather so refreshes scheduled during it "
+        "get a turn before the fencing assertion",
+    ),
+    "database/test_pool_close_no_resurrection.py": (
+        1,
+        "poll the pool's wait-queue depth in 10 ms ticks until the waiter is queued",
+    ),
     "database/test_cache_single_flight_swr.py": (
-        7,
-        "yield to the loop while concurrent loaders coalesce; poll until the leader registers",
+        3,
+        "yield to the loop in the async drain helper; serialized cold-loader "
+        "and per-credential loader delays so the coalescing is measurable",
     ),
     "media/test_video_metadata_dedup.py": (
         2,
@@ -353,6 +362,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "test_valkey_docker.py": (
         2,
         "wait out a lock TTL; poll pub/sub for a message",
+    ),
+    "voice/test_mediasoup_ws_close_no_resurrection.py": (
+        1,
+        "yield once so the receiver task observes the exhausted fake stream and deregisters the connection before assertions",
     ),
     "voice/test_security.py": (
         1,

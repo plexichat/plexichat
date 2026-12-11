@@ -50,18 +50,19 @@ def _key(raw_ip):
 
 
 @pytest.mark.parametrize(
-    "appended,expected",
+    "appended,expected,expected_principal",
     [
         # Plain IPv4 client with an appended port: the proxy-observed hop.
-        (f"{REAL_CLIENT}:5678", REAL_CLIENT),
-        # Bracketed IPv6 client with a port.
-        ("[2001:db8::42]:443", "2001:db8::42"),
+        (f"{REAL_CLIENT}:5678", REAL_CLIENT, REAL_CLIENT),
+        # Bracketed IPv6 client with a port. The resolver surfaces the host;
+        # the limiter principal folds it to its /64 prefix.
+        ("[2001:db8::42]:443", "2001:db8::42", "2001:db8::"),
         # No port still works (baseline).
-        (REAL_CLIENT, REAL_CLIENT),
+        (REAL_CLIENT, REAL_CLIENT, REAL_CLIENT),
     ],
 )
 def test_proxy_appended_client_with_port_beats_attacker_leftmost(
-    monkeypatch, appended, expected
+    monkeypatch, appended, expected, expected_principal
 ):
     """The real client (rightmost, port-suffixed) wins over the forged left.
 
@@ -77,7 +78,7 @@ def test_proxy_appended_client_with_port_beats_attacker_leftmost(
 
     raw = get_client_ip(scope)
     assert raw == expected
-    assert _key(raw) == expected
+    assert _key(raw) == expected_principal
     assert _key(raw) != ATTACKER
 
 

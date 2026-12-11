@@ -25,6 +25,7 @@ class RoomsMixin:
 
     _rooms: Dict[str, Dict[str, AiortcPeer]]
     _recordings: Dict[str, Dict[str, Any]]
+    _closed: bool
     _acoustic_defense: Any
     _last_quality_sample: Dict[str, Any]
 
@@ -40,6 +41,13 @@ class RoomsMixin:
 
     async def create_room(self, room_id: str) -> RoomInfo:
         """Create a new room."""
+        if getattr(self, "_closed", False):
+            # close() tore every room down; without this latch a stale
+            # holder would silently open a fresh room (and, via
+            # ``join_room``, a new peer connection) on an adapter
+            # operators believe is shut down. Reopening builds a new
+            # adapter.
+            raise RuntimeError("Aiortc adapter is closed")
         room_id = validate_room_id(room_id)
         if room_id in self._rooms:
             logger.warning("SFU room already exists; returning existing room")
@@ -79,6 +87,10 @@ class RoomsMixin:
 
     async def join_room(self, room_id: str, peer_id: str) -> Dict[str, Any]:
         """Join a peer to a room."""
+        if getattr(self, "_closed", False):
+            # See ``create_room``: joining past close would resurrect a
+            # room and a fresh RTCPeerConnection on a closed adapter.
+            raise RuntimeError("Aiortc adapter is closed")
         room_id = validate_room_id(room_id)
         peer_id = validate_identifier(peer_id, "peer_id")
         if room_id not in self._rooms:

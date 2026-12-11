@@ -183,10 +183,20 @@ class ItemMutationMixin(StashManagerProtocol):
                 "Only the owner or a server manager can restore this item"
             )
         now = int(time.time() * 1000)
-        self._db.execute(
-            "UPDATE stash_items SET deleted = 0, updated_at = ? WHERE id = ?",
+        # Guard on ``deleted = 1`` (fail closed on an unreportable rowcount):
+        # a retention purge claims due rows with a conditional
+        # ``deleted = 1 -> 2`` UPDATE before touching any media, so this
+        # restore must lose cleanly when the purge claimed the row after
+        # our SELECT above instead of resurrecting a row (and keeping media
+        # alive) underneath an in-flight permanent deletion.
+        cursor = self._db.execute(
+            "UPDATE stash_items SET deleted = 0, updated_at = ? "
+            "WHERE id = ? AND deleted = 1",
             (now, int(item_id)),
         )
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            raise StashNotFoundError("Deleted Stash item not found")
         self._audit("restore", "item", int(item_id), user_id)
         # Reuse the row we just loaded and authorized for restore: it is the
         # exact row get_item() would re-read after this write. Project the

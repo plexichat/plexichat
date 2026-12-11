@@ -6,9 +6,9 @@ Database core is the central abstraction layer over SQLite and PostgreSQL. It ha
 
 Related platform endpoints:
 
-*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:261`. Use `/gateway`, not `/ws`.
+*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:443`. Use `/gateway`, not `/ws`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
-*   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with root alias at `GET /health` — see `plexichat/src/api/app.py:574`.
+*   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with root alias at `GET /health` — see `plexichat/src/api/app.py:910`.
 
 For gateway opcodes and intents, see `plexichat/src/api/websocket/opcodes.py:40` and `plexichat/src/core/events/types.py:120`.
 
@@ -72,7 +72,7 @@ Performance monitoring:
 *   Query timing and latency tracking.
 *   Pool-utilization stats.
 *   Cache hit and miss ratios.
-*   Slow-query detection — threshold from `database.monitoring.slow_query_threshold_ms` — see `plexichat/src/config_defaults.py:101`.
+*   Slow-query detection — threshold from `database.monitoring.slow_query_threshold_ms` — see `plexichat/src/config_defaults.py:113`.
 
 ### `types.py`
 
@@ -97,7 +97,7 @@ Background worker pool:
 *   Use `?` placeholders everywhere. The compat layer converts them to `%s` for PostgreSQL — see `plexichat/src/core/database/core/compat.py`.
 *   Caching uses local memory (`OrderedDict` with TTL) and Valkey when available — see `plexichat/src/core/database/cache/` and `plexichat/src/config_defaults.py:110`.
 *   All multi-table writes use transactions.
-*   Engine abstraction lets you switch between SQLite (development) and PostgreSQL (production) through `database.type` — see `plexichat/src/config_defaults.py:80`.
+*   Engine abstraction lets you switch between SQLite (development) and PostgreSQL (production) through `database.type` — see `plexichat/src/config_defaults.py:92`.
 
 ## Configuration
 
@@ -121,10 +121,10 @@ database:
 
 Global server keys use these paths — see `plexichat/src/config_defaults.py`:
 
-*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:70`. Do not use `api.host` or `api.port`.
-*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:130`. Do not use `api.prefix`.
-*   `tls` — see `plexichat/src/config_defaults.py:618`. Do not use `api.ssl`.
-*   `voice.sfu_backend` — default `aiortc` — see `plexichat/src/config_defaults.py:396`. Do not use `mediasoup`.
+*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:82`. Do not use `api.host` or `api.port`.
+*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:142`. Do not use `api.prefix`.
+*   `tls` — see `plexichat/src/config_defaults.py:661`. Do not use `api.ssl`.
+*   `voice.sfu_backend` — default `aiortc` — see `plexichat/src/config_defaults.py:429`. Do not use `mediasoup`.
 
 ## Gateway opcodes and intents
 

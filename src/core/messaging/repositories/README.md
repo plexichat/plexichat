@@ -8,7 +8,7 @@ The repositories provide typed access to the `msg_*` tables. They handle SQL gen
 
 ## Base repository
 
-`base.py` defines `BaseRepository`, the common base class for all repositories. It lives at `plexichat/src/core/messaging/repositories/base.py:12`.
+`base.py` defines `BaseRepository`, the common base class for all repositories. It lives at `plexichat/src/core/messaging/repositories/base.py:29`.
 
 | Method | Description |
 |--------|-------------|
@@ -134,7 +134,7 @@ Use these patterns consistently when you add queries:
 
 ## Cache invalidation
 
-`MessageRepository` invalidates `messages_list` and `messages_api` caches after writes through `invalidate_conversation_cache`. See `plexichat/src/core/messaging/repositories/message.py:410`.
+`MessageRepository` invalidates `messages_list` and `messages_api` caches after writes through `invalidate_conversation_cache`. See `plexichat/src/core/messaging/repositories/message.py:703`.
 
 ## Related code
 

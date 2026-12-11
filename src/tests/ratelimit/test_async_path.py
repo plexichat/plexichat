@@ -355,16 +355,20 @@ class TestValkeyStorageAsync:
     @pytest.mark.asyncio
     async def test_unavailable_backend_degrades_without_raising(self, monkeypatch):
         import src.core.ratelimit.storage.valkey as valkey_module
+        from src.core.ratelimit.exceptions import RateLimitStoreUnavailable
         from src.core.ratelimit.storage import ValkeyStorage
 
         monkeypatch.setattr(valkey_module, "get_client", lambda: None)
         monkeypatch.setattr(valkey_module, "is_available", lambda: False)
         storage = ValkeyStorage()
 
+        # Reads degrade to empty; a WRITE must fail closed instead of
+        # reporting a synthetic 0 that claims a deduction never happened.
         assert await storage.aget_bucket("b") is None
         assert await storage.adelete_bucket("b") is False
         assert await storage.aget_keys_by_prefix("p:") == []
-        assert await storage.aincrement("c", "f", 1) == 0
+        with pytest.raises(RateLimitStoreUnavailable):
+            await storage.aincrement("c", "f", 1)
         allowed, _, _ = await storage.aeval_token_bucket(
             "tb", capacity=1, refill_rate=1.0, cost=1
         )

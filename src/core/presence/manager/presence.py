@@ -43,10 +43,21 @@ class PresenceMixin(PresenceManagerBase):
             cached = get_cached_presence(user_id)
             if cached:
                 cs = cached.get("custom_status") if isinstance(cached, dict) else None
+                # ``expires_at`` is peer-written. The ``int()`` coercion here
+                # sat OUTSIDE the try below: a string/NaN expiry raised an
+                # uncaught ValueError/OverflowError on every presence read
+                # (a permanent 500, never purged), and a float truncated
+                # to an ``int()`` that still compared unexpired kept a
+                # stale custom status alive. Only the plain int the
+                # legitimate writer emits can expire the entry; anything
+                # else fails the ``_dict_to_presence`` validation inside
+                # the try and is purged as a corrupt miss.
+                expires_at = cs.get("expires_at") if isinstance(cs, dict) else None
                 if (
-                    isinstance(cs, dict)
-                    and cs.get("expires_at")
-                    and self._get_timestamp() >= int(cs["expires_at"])
+                    isinstance(expires_at, int)
+                    and not isinstance(expires_at, bool)
+                    and expires_at > 0
+                    and self._get_timestamp() >= expires_at
                 ):
                     # The cached custom status has expired. Evict the stale
                     # entry and fall through to the DB path, which runs

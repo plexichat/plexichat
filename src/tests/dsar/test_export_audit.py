@@ -87,6 +87,17 @@ class TestManagerAuditWiring:
         from src.core.dsar.manager import DSARManager
 
         db, req_id, user_id = approved_request
+        # The scrub's legacy absolute-path fallback is confined to
+        # ``dsar.local_path``, so the artifact must live inside the root.
+        import utils.config as config
+
+        cfg = {
+            "media": {"storage_backend": "local"},
+            "dsar": {"local_path": str(tmp_path)},
+        }
+        monkeypatch.setattr(
+            config, "get", lambda key, default=None: cfg.get(key, default)
+        )
         artifact = tmp_path / "export.json"
         artifact.write_text('{"pii": true}')
         path = tmp_path / "audit.jsonl"

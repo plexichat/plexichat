@@ -64,7 +64,7 @@ user_features:
       max_servers: 500
 ```
 
-Calling `features.get_tier_limits(tier)` in `__init__.py:140` returns a `TierLimits` object defined in `models.py:106`. If the tier is not in the config, the function falls back to `DEFAULT_TIER_LIMITS` in `models.py:150` or raises `InvalidTierError`.
+Calling `features.get_tier_limits(tier)` in `__init__.py:277` returns a `TierLimits` object defined in `models.py:164`. If the tier is not in the config, the function falls back to `DEFAULT_TIER_LIMITS` in `models.py:210` or raises `InvalidTierError`.
 
 ## Use alpha registration mode
 
@@ -81,7 +81,7 @@ if features.is_alpha_registration_enabled():
 features.apply_new_user_features(user_id)
 ```
 
-`apply_new_user_features()` is defined in `__init__.py:193`. It inserts a row into `user_features` with `rate_limit_tier = "alpha"` and `badges = ["alpha_tester"]`. If the flag is disabled, it returns `None`.
+`apply_new_user_features()` is defined in `__init__.py:525`. It inserts a row into `user_features` with `rate_limit_tier = "alpha"` and `badges = ["alpha_tester"]`. If the flag is disabled, it returns `None`.
 
 ## Get tier and badge information
 
@@ -115,12 +115,12 @@ if features.has_feature(user_id, "can_voice"):
 
 Key functions:
 
-- `get_user_tier(user_id)` in `__init__.py:288` — Returns the default tier if no row exists or if the grant has expired.
-- `get_user_tier_limits(user_id)` in `__init__.py:307` — Convenience wrapper around `get_user_tier()` and `get_tier_limits()`.
+- `get_user_tier(user_id)` in `__init__.py:706` — Returns the default tier if no row exists or if the grant has expired.
+- `get_user_tier_limits(user_id)` in `__init__.py:727` — Convenience wrapper around `get_user_tier()` and `get_tier_limits()`.
 - `get_rate_limit_multiplier(user_id)` in `__init__.py:571` — Used by rate-limiting middleware.
-- `get_user_badges(user_id)` in `__init__.py:343` — Returns at most `badge_display_limit` badges.
-- `has_feature(user_id, feature)` in `__init__.py:321` — Returns `False` if the grant has expired.
-- `get_available_tiers()` in `__init__.py:132` — Returns tier names from config or `["standard", "alpha", "premium"]`.
+- `get_user_badges(user_id)` in `__init__.py:775` — Returns at most `badge_display_limit` badges.
+- `has_feature(user_id, feature)` in `__init__.py:741` — Returns `False` if the grant has expired.
+- `get_available_tiers()` in `__init__.py:218` — Returns tier names from config or `["standard", "alpha", "premium"]`.
 
 ## Manage features as an admin
 
@@ -148,10 +148,10 @@ features.add_badge(user_id, admin_id, "alpha_tester")
 features.remove_badge(user_id, admin_id, "alpha_tester")
 ```
 
-- `set_user_features()` in `__init__.py:365` — Creates or updates the `user_features` row. Raises `InvalidTierError` for unknown tiers.
-- `set_user_tier()` in `__init__.py:552` — Wrapper around `set_user_features()` that sets only the tier.
-- `add_badge()` in `__init__.py:459` — Validates against `available_badges` and raises `InvalidBadgeError` for unknown badges. Invalidates the `user_profile:{user_id}` cache if Valkey is available.
-- `remove_badge()` in `__init__.py:511` — Removes the badge if present and invalidates the cache.
+- `set_user_features()` in `__init__.py:835` — Creates or updates the `user_features` row. Raises `InvalidTierError` for unknown tiers.
+- `set_user_tier()` in `__init__.py:1058` — Wrapper around `set_user_features()` that sets only the tier.
+- `add_badge()` in `__init__.py:956` — Validates against `available_badges` and raises `InvalidBadgeError` for unknown badges. Invalidates the `user_profile:{user_id}` cache if Valkey is available.
+- `remove_badge()` in `__init__.py:1013` — Removes the badge if present and invalidates the cache.
 
 ## Handle expiration
 

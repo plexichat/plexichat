@@ -86,7 +86,7 @@ Permissions are dot-separated strings that are case-sensitive. The table lists a
 
 ### Wildcard resolution
 
-`check_permission` in `permissions.py:139` evaluates permissions in the following order for each role assigned to the admin:
+`check_permission` in `permissions.py:291` evaluates permissions in the following order for each role assigned to the admin:
 
 1. If the role grants `"*": true`, the check succeeds immediately. This is the super-admin grant. Only grant this scope to roles that require full system access.
 2. If the required permission contains a dot, the check derives a one-level wildcard prefix by taking the first segment before the dot and appending `.*`. For example, a check for `tickets.read` looks for `tickets.*`. If the role grants that prefix, the check succeeds. This covers shallow groups such as `automod.*`, `reports.*`, `blocked_users.*`, `blocked_hashes.*`, and `tickets.*`.
@@ -106,11 +106,11 @@ Assign higher `position` values to more privileged roles and keep the super-admi
 
 ### Approval workflows
 
-Actions that are listed in `APPROVAL_REQUIRED_ACTIONS` in `permissions.py:122` require approval when approval workflows are enabled:
+Actions that are listed in `APPROVAL_REQUIRED_ACTIONS` in `permissions.py:195` require approval when approval workflows are enabled:
 
 `users.force_purge`, `users.delete`, `servers.delete`, `config.security`, `admin.roles`, `migrations.run`, `migrations.rollback`, `migrations.apply_all`, `migrations.emergency_override`, `search.reindex`, `artifacts.force_delete`.
 
-`check_approval_required` in `permissions.py:213` applies the following logic:
+`check_approval_required` in `permissions.py:500` applies the following logic:
 
 * If `approval_workflows.enabled` is `false`, the action is allowed without approval.
 * If `approval_workflows.single_admin_bypass` is `true` and exactly one row exists in `admin_users`, the action bypasses approval.
@@ -168,7 +168,7 @@ if admin.check_host_restriction(client_ip, allowed_hosts):
     pass
 ```
 
-`check_host_restriction` in `__init__.py:119` handles localhost variants, CIDR notation, and exact IP matches. An empty `allowed_hosts` list allows all hosts.
+`check_host_restriction` in `__init__.py:199` handles localhost variants, CIDR notation, and exact IP matches. An empty `allowed_hosts` list allows all hosts.
 
 ### Log an administrative action
 

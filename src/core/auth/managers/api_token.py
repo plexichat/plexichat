@@ -177,6 +177,36 @@ class ApiTokenMixin(AuthManagerProtocol):
         scope_mode: str = "none",
         _replace_token_id: Optional[int] = None,
     ) -> AccessToken:
+        # SECURITY: minting an API access token is a credential-minting
+        # write (a fresh, potentially permanent bearer secret), so the
+        # creator's LIVE account state must gate it exactly as it gates
+        # the credential in verify_api_access_token
+        # (``_api_token_owner_active``). An admin lock/suspend sets
+        # ``account_locked = 1`` and a deletion schedule sets a non-active
+        # ``deletion_status`` without touching ``auth_api_access_tokens``,
+        # so the token row alone cannot express a suspended/being-deleted
+        # owner. Without this gate, creating a token for a locked/deleting
+        # owner handed that dead account a fresh bearer secret -- one that
+        # revives the moment a lockout lapses or a deletion is cancelled.
+        # Fail closed with the same ``ValueError`` contract as the other
+        # mint-time rejections (cap, duplicate, weak value) so the admin
+        # route keeps mapping it. A missing owner row keeps the verifier's
+        # historical behaviour for system/legacy tokens (``created_by``
+        # placeholder / ``None``): no real account whose state could be
+        # enforced, exactly as the LEFT JOIN in the verifier treats it.
+        if created_by is not None:
+            owner_row = self._db.fetch_one(
+                "SELECT account_locked AS owner_account_locked, "
+                "deletion_status AS owner_deletion_status "
+                "FROM auth_users WHERE id = ?",
+                (created_by,),
+            )
+            if owner_row is not None and not self._api_token_owner_active(
+                dict(owner_row)
+            ):
+                raise ValueError(
+                    "API access token creation is not permitted for this account"
+                )
         self._assert_api_access_token_capacity(
             created_by, exclude_token_id=_replace_token_id
         )
@@ -838,7 +868,13 @@ class ApiTokenMixin(AuthManagerProtocol):
             return verdict
         if not isinstance(stored_token, str) or not isinstance(token, str):
             return verdict
-        if not hmac.compare_digest(token, stored_token):
+        # SECURITY: compare UTF-8 encodings -- hmac.compare_digest raises
+        # TypeError on non-ASCII str operands. The presented token arrives
+        # via the X-API-Access-Token header (decoded latin-1), and the blind
+        # index above lowercases/strips it, so a non-ASCII-padded variant of
+        # a real token (e.g. NBSP-wrapped) resolves to the stored row and
+        # then crashed here as a 500 instead of failing closed.
+        if not hmac.compare_digest(token.encode("utf-8"), stored_token.encode("utf-8")):
             return verdict
 
         # Account-level revocation: a locked/disabled/deleted owner cannot

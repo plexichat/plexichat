@@ -5,7 +5,7 @@ This module implements secure OAuth 2.0 flows with server-side state, Proof Key 
 ## Features
 
 - Stores CSRF state server-side and marks each state as single-use
-- Requires `code_challenge` with `code_challenge_method=S256` for PKCE flows (`src/api/routes/auth/oauth.py:122`); `plain` is rejected
+- Requires `code_challenge` with `code_challenge_method=S256` for PKCE flows (`src/api/routes/auth/oauth.py:991`); `plain` is rejected
 - Generates and verifies PKCE verifiers and challenges (`S256` = `BASE64URL(SHA256(verifier))`, 43–128 characters per RFC 7636)
 - Generates and verifies OpenID Connect nonces
 - Enforces provider and `redirect_uri` binding against an exact-match allow-list
@@ -31,7 +31,7 @@ PKCE prevents authorization code interception. The server never mints verifiers;
 
 1. The client generates a `code_verifier` (43–128 characters, `^[A-Za-z0-9\-._~]{43,128}$`).
 2. The client creates `code_challenge = BASE64URL(SHA256(code_verifier))` and sends `code_challenge` with `code_challenge_method=S256` in the authorization request.
-3. `GET /api/v1/auth/oauth/{provider}/login` rejects the request if `code_challenge` is missing, `code_challenge_method` is not `S256`, or the challenge does not match the regex. When `pkce_enabled` is `true` and the provider supports PKCE, `code_challenge` is required (`src/api/routes/auth/oauth.py:122`).
+3. `GET /api/v1/auth/oauth/{provider}/login` rejects the request if `code_challenge` is missing, `code_challenge_method` is not `S256`, or the challenge does not match the regex. When `pkce_enabled` is `true` and the provider supports PKCE, `code_challenge` is required (`src/api/routes/auth/oauth.py:991`).
 4. The client sends `code_verifier` with the token exchange (`POST /api/v1/auth/oauth/{provider}/callback`).
 5. You verify the verifier with `verify_pkce(code_verifier, stored_challenge)` using `secrets.compare_digest`.
 

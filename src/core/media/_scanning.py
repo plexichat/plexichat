@@ -154,8 +154,11 @@ class _ScanningMixin:
                 (self._get_timestamp(), file_id),
             )
             # Identity metadata must not keep granting access to a quarantined
-            # file. Invalidate by id (the cache drops both of the file's keys).
+            # file. Invalidate by id (the cache drops both of the file's keys),
+            # and drop the warmed thumbnail listing too so its URLs are not
+            # served for the quarantined file until the TTL expires.
             self._invalidate_file_meta(file_id=file_id)
+            self._invalidate_thumbnail_urls(file_id)
 
             # 2. Find all referencing attachments and soft-delete them
             stored_name_row = self._db.fetch_one(

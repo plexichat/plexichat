@@ -26,6 +26,13 @@ class ConnectionMixin(MediasoupWSAdapterCore):
         Returns:
             PeerConnection instance
         """
+        if getattr(self, "_closed", False):
+            # close() dropped every signaling socket; without this latch
+            # the connect branch below would resurrect a fresh websocket
+            # (and receiver task) on an adapter operators believe is shut
+            # down -- the same shape fixed for the HTTP adapters'
+            # ``_get_session``. Reopening builds a new adapter.
+            raise RuntimeError("Mediasoup WS adapter is closed")
         try:
             import websockets
         except ImportError:

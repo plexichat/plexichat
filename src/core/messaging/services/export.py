@@ -162,6 +162,20 @@ class TranscriptExportService(BaseService):
         return bool(_EXPORT_ID_RE.fullmatch(export_id))
 
     @staticmethod
+    def _artifact_name_is_bound_to_export(artifact: Path, export_id: str) -> bool:
+        """True only for this service's own artifact shape for ``export_id``.
+
+        ``request_export`` always writes ``<export_id>.<fmt>`` (allowlisted
+        format) into a private session directory, and export ids carry no
+        dot, so the resolved artifact's stem must be exactly this export's
+        id. Binding the *resolved* name -- not just confining it to the
+        store -- is what stops a tampered record (records hydrate from
+        JSON shared with other workers) or an in-store symlink alias from
+        serving or deleting another subject's transcript export.
+        """
+        return artifact.stem == export_id and artifact.suffix[1:] in _EXPORT_FORMATS
+
+    @staticmethod
     def _ensure_private_dir(path: Path) -> None:
         """Create a directory with 0700 perms (chmod fixes pre-existing)."""
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -470,6 +484,13 @@ class TranscriptExportService(BaseService):
                 return None
             if not artifact.is_relative_to(storage_root):
                 return None
+            # Confinement alone is not ownership: a symlink (or a tampered
+            # record) inside the store can resolve to another subject's
+            # ``<victim_export_id>.<fmt>`` artifact, which is still
+            # in-store. Bind the resolved name to this export id, mirroring
+            # the DSAR download binding (``dsar_<own_id>.<ext>``).
+            if not self._artifact_name_is_bound_to_export(artifact, export_id):
+                return None
             return str(artifact)
 
     @classmethod
@@ -589,8 +610,14 @@ class TranscriptExportService(BaseService):
                     artifact = Path(info["file_path"]).resolve()
                     # resolve() collapses ".." and follows symlinks, so a
                     # planted symlink cannot redirect a delete outside the
-                    # private export store.
-                    if artifact.is_relative_to(storage_root):
+                    # private export store. In-store is not enough either:
+                    # a symlink alias resolving to another subject's
+                    # artifact must not delete it (or rmdir its session
+                    # directory), so bind the resolved name to this
+                    # export id exactly as the download getter does.
+                    if artifact.is_relative_to(
+                        storage_root
+                    ) and self._artifact_name_is_bound_to_export(artifact, eid):
                         os.remove(str(artifact))
                         os.rmdir(str(artifact.parent))
                 except (OSError, ValueError, RuntimeError):

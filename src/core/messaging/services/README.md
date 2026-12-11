@@ -4,7 +4,7 @@ This document describes the business logic layer for the messaging system. Each 
 
 ## Overview
 
-Services sit between API handlers and repositories. They enforce permissions, validate input, handle encryption, and manage caching. Repositories handle data access; services handle business rules. Each service extends `BaseService` at `plexichat/src/core/messaging/services/base.py:51`.
+Services sit between API handlers and repositories. They enforce permissions, validate input, handle encryption, and manage caching. Repositories handle data access; services handle business rules. Each service extends `BaseService` at `plexichat/src/core/messaging/services/base.py:223`.
 
 ## Base service
 

@@ -40,7 +40,7 @@ Requirements:
 
 * Python `3.14.8` (see `docker/Dockerfile:1`)
 * PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker/docker-compose.yml:76`, `docker/docker-compose.yml:111`)
-* Node `20+` for the client build
+* Node `22` for the client build (the client repo's `Dockerfile` and CI use the Node 22 line)
 
 Useful commands:
 
@@ -62,7 +62,7 @@ is rejected. The server exposes:
 
 * API at `http://127.0.0.1:8000/api/v1` (`api.api_prefix` in `src/config_defaults.py:142`)
 * WebSocket gateway at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py` (`gateway_endpoint`))
-* Health probes at `http://127.0.0.1:8000/api/v1/ready` and `http://127.0.0.1:8000/api/v1/health` (`src/api/routes/health.py:24`, `src/api/routes/health.py:79`)
+* Health probes at `http://127.0.0.1:8000/api/v1/ready` and `http://127.0.0.1:8000/api/v1/health` (`src/api/routes/health.py:40`, `src/api/routes/health.py:95`)
 * Interactive docs at `http://127.0.0.1:8000/docs`
 
 ## Configure
@@ -76,7 +76,7 @@ Plexichat loads configuration in this order (later sources override earlier ones
 
 If you set `PLEXICHAT_CONFIG` (or pass `--config`), it points directly to the
 file you want to use and takes precedence over every search location (see
-`docker/docker-compose.yml:311`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
+`src/server/config_loader.py:569`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
 override the data/config base directories. See [configuration](docs/configuration.md)
 for full precedence and migration details.
 
@@ -114,7 +114,7 @@ Set `tls.enabled: true` and provide `tls.cert_path` and `tls.key_path`, or let t
 
 ### OAuth 2.0 with PKCE
 
-Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:936`):
+Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:991`):
 
 1. Call `GET /api/v1/auth/oauth/{provider}/login?redirect_uri=...&code_challenge=...&code_challenge_method=S256`.
 2. You must include a `code_challenge` (43–128 characters, `A-Za-z0-9-._~`). Requests without it return `400`.
@@ -168,7 +168,7 @@ This deletes the existing `admin` user, creates a new one with a fresh random pa
 
 ### Route groups
 
-The API router mounts these groups under `/api/v1` (`src/api/app.py:687`):
+The API router mounts these groups under `/api/v1` (`src/api/routes/__init__.py:83`, mounted by `src/api/app.py:805`):
 
 | Prefix | Description |
 |---|---|
@@ -178,15 +178,15 @@ The API router mounts these groups under `/api/v1` (`src/api/app.py:687`):
 | `/servers` | Servers, channels, members, roles, invites |
 | `/channels` | Channel messages, bulk delete, read receipts, typing |
 | `/relationships` | Friends, blocks |
-| `/presence` | Presence |
+| `/users/@me/presence`, `/users/{user_id}/presence` | Presence (there is no `/presence` prefix; both routes hang off `/users`) |
 | `/webhooks` | Webhook CRUD and `POST /webhooks/{id}/{token}` execution (`src/api/routes/webhooks.py:535`) |
-| `/media` | Uploads, chunked uploads, `GET /media/proxy?url=...` (`src/api/routes/media.py:712`), hash reports |
+| `/media` | Uploads, chunked uploads, `GET /media/proxy?url=...` (`src/api/routes/media.py:771`), hash reports |
 | `/avatars` | User and server avatars |
 | `/search` | Message search |
 | `/polls`, `/reactions`, `/threads`, `/voice`, `/emojis`, `/stickers`, `/soundboard` | Feature routes |
 | `/federation`, `/Join` | Federation |
 | `/admin` | Admin UI and API |
-| `/docs/api` | Project docs portal |
+| `/docs/api` | Project docs portal (mounted at the top level, not under `/api/v1`) |
 
 ### Key request details
 
@@ -273,7 +273,7 @@ pytest src/tests -m "slow"          # Timing-sensitive suites
 pytest src/tests -m "postgres"      # Requires Postgres
 ```
 
-Client chat-runtime tests:
+Client chat-runtime tests (run from the `plexichat-client` repo root, not this repo):
 
 ```bash
 node --test tests/unit/channel-ratchet.test.mjs tests/unit/websocket-dedup.dom.test.mjs
@@ -283,7 +283,7 @@ For details, see `src/tests/README.md` and `docs/README.md`.
 
 ## Version
 
-Current version: `1.0.0a245` (Alpha), defined in `src/server/lifecycle.py:16`.
+Current version: `1.0.0a246` (Alpha), defined in `src/server/lifecycle.py:16`.
 
 `src.config_defaults.default_version()` reads that constant lazily, so a
 freshly generated config always advertises the build the process is running.

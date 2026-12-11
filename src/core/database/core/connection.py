@@ -78,6 +78,8 @@ class _DatabaseConnectionProtocol(Protocol):
 
     def _touch_pool(self, conn: Any, in_transaction: bool = False) -> None: ...
 
+    def _reap_metadata_connection(self, conn: Any, conn_id: int) -> bool: ...
+
     def _release_conn(self) -> None: ...
 
 
@@ -162,7 +164,23 @@ class DatabaseConnectionMixin:
                     is_valid = False
 
             metadata = self.monitor.get_connection_metadata(conn_id)
-            if is_valid and metadata:
+            # Idle/age recycling must never evict a connection this thread is
+            # using inside an open transaction: eviction force-closes it,
+            # silently discards the uncommitted work, and the remaining
+            # statements then run in autocommit on a fresh connection while
+            # ``transaction_depth`` still claims a transaction is open. The
+            # connection is recycled by the next acquisition after
+            # COMMIT/ROLLBACK (or by the pool's idle reclaim) instead.
+            _in_open_transaction = bool(
+                getattr(self, "transaction_depth", 0) > 0
+                or getattr(self, "in_transaction", False)
+            )
+            if is_valid and not _in_open_transaction:
+                try:
+                    _in_open_transaction = bool(getattr(conn, "in_transaction", False))
+                except Exception:
+                    _in_open_transaction = False
+            if is_valid and metadata and not _in_open_transaction:
                 last_used = metadata.get("last_used", now)
                 if self._max_idle_time > 0 and (now - last_used) > self._max_idle_time:
                     logger.warning(
@@ -456,6 +474,37 @@ class DatabaseConnectionMixin:
     def start_pool_monitoring(self: _DatabaseConnectionProtocol):
         self.monitor.start_pool_monitoring(self.get_pool_stats, self.reap_connections)
 
+    def _reap_metadata_connection(
+        self: _DatabaseConnectionProtocol, conn: Any, conn_id: int
+    ) -> bool:
+        """Recycle one aged/idle metadata-tracked connection if it is safe.
+
+        Thresholds are the caller's; safety is the pool's. ``reclaim_if_idle``
+        atomically refuses connections with a statement in flight or a live
+        owner's open transaction — force-closing those (the previous
+        ``close_connection(..., {"close": True})`` here) aborted the victim
+        thread's transaction mid-flight and closed long-running statements
+        underneath them, and was a no-op for idle pooled connections.
+        Returns ``True`` only when the connection was actually reclaimed.
+        """
+        reclaimer = getattr(self._pool, "reclaim_if_idle", None)
+        if callable(reclaimer):
+            try:
+                return bool(reclaimer(conn))
+            except Exception as e:
+                logger.error(f"Error reaping connection {conn_id}: {e}")
+                return False
+        # Pools without the atomic reclaim (legacy/mocks): never force-close
+        # a connection the driver still reports inside a transaction.
+        if getattr(conn, "in_transaction", False):
+            return False
+        try:
+            self.engine.close_connection(conn, self._pool, {"close": True})
+            return True
+        except Exception as e:
+            logger.error(f"Error reaping connection {conn_id}: {e}")
+            return False
+
     def reap_connections(self: _DatabaseConnectionProtocol) -> int:
         if not self._pool:
             return 0
@@ -486,12 +535,8 @@ class DatabaseConnectionMixin:
                 logger.warning(
                     f"Reaping leaked/idle connection {conn_id} (idle {idle_time:.1f}s)"
                 )
-                try:
-                    self.engine.close_connection(conn, self._pool, {"close": True})
+                if self._reap_metadata_connection(conn, conn_id):
                     reaped_count += 1
-                except Exception as e:
-                    logger.error(f"Error reaping connection {conn_id}: {e}")
-                finally:
                     self.monitor.remove_connection_metadata(conn_id)
                 continue
 
@@ -507,12 +552,8 @@ class DatabaseConnectionMixin:
                 logger.warning(
                     f"Reaping long-lived connection {conn_id} (age {age_seconds:.1f}s)"
                 )
-                try:
-                    self.engine.close_connection(conn, self._pool, {"close": True})
+                if self._reap_metadata_connection(conn, conn_id):
                     reaped_count += 1
-                except Exception as e:
-                    logger.error(f"Error reaping long-lived connection {conn_id}: {e}")
-                finally:
                     self.monitor.remove_connection_metadata(conn_id)
 
         # Also reclaim checked-out connections that went idle (thread-local

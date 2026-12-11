@@ -357,9 +357,16 @@ class ParticipantService(BaseService):
             if thread_verdict is not None:
                 return thread_verdict
 
-        # Check cache first
+        # Check cache first. The shared tier is peer-writable and
+        # ``decode_cached_service_value`` bounds only its shape/size, so a
+        # corrupt entry can arrive as a string/int/list. Returning it
+        # verbatim laundered coerced types into a participation verdict:
+        # the truthy string ``"false"`` granted a non-participant on every
+        # read. The sole legitimate writers store a plain bool via
+        # ``_cache_set``; require exactly bool and treat anything else as
+        # a miss that recomputes below.
         cached = self._cache_get(cache_key)
-        if cached is not None:
+        if type(cached) is bool:
             return cached
 
         import utils.logger as logger
@@ -497,8 +504,12 @@ class ParticipantService(BaseService):
         pending: List[int] = []
         for cid in unique:
             cached = self._cache_get((cid, user_id))
-            if cached is not None:
-                allowed[cid] = bool(cached)
+            # Same discipline as ``is_participant``: ``bool(cached)``
+            # coerced a peer-written ``"false"``/``2``/``1.9`` into a
+            # grant. Only the plain bool the writers emit hydrates;
+            # anything else is recomputed from the live rows below.
+            if type(cached) is bool:
+                allowed[cid] = cached
             else:
                 pending.append(cid)
 

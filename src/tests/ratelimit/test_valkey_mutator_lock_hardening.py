@@ -9,7 +9,8 @@ Two real scaling/security weaknesses are pinned here:
    An unacquired lock means the read-modify-write never happened, so an abuse
    counter (upload bytes, sticker/friend-request quotas) under-counts and an
    attacker's budget is multiplied by the number of contending workers.
-   They now raise ``RateLimitStoreUnavailable`` (fail closed).
+   They now raise ``RateLimitStoreUnavailable`` (fail closed) -- including
+   when the backend itself is unavailable, not only when its lock is.
 
 2. The blocking mutators acquired the lock with NO explicit timeout, relying
    on the client's implicit default (10s) while every other lock in the module
@@ -215,6 +216,64 @@ class TestMutatorsFailClosedWithoutLock:
 
         assert client.get_calls == 0
         assert client.data == {}
+
+
+class TestMutatorsFailClosedWhenBackendUnavailable:
+    """An unavailable backend must not degrade mutators to a synthetic 0.
+
+    ``_locked_update``/``_alocked_update`` used to ``return default`` when
+    ``get_client()`` was None / ``is_available()`` was False, even though the
+    lock-failure path already raised. That left a Valkey outage as a silent
+    fail-open for every abuse counter routed through the public mutators,
+    while ``aupdate_bucket`` and the token-bucket paths fail closed on the
+    same outage. Both helpers now raise ``RateLimitStoreUnavailable``.
+    """
+
+    @pytest.mark.parametrize("method,args", _MUTATORS)
+    def test_blocking_mutator_refuses_when_client_missing(
+        self, monkeypatch: pytest.MonkeyPatch, method: str, args: tuple
+    ) -> None:
+        monkeypatch.setattr(valkey_module, "get_client", lambda: None)
+        monkeypatch.setattr(valkey_module, "is_available", lambda: True)
+        storage = ValkeyStorage()
+
+        with pytest.raises(RateLimitStoreUnavailable, match="store unavailable"):
+            getattr(storage, method)("user:7", *args)
+
+    @pytest.mark.parametrize("method,args", _MUTATORS)
+    def test_blocking_mutator_refuses_when_flagged_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch, method: str, args: tuple
+    ) -> None:
+        monkeypatch.setattr(valkey_module, "get_client", lambda: object())
+        monkeypatch.setattr(valkey_module, "is_available", lambda: False)
+        storage = ValkeyStorage()
+
+        with pytest.raises(RateLimitStoreUnavailable, match="store unavailable"):
+            getattr(storage, method)("user:7", *args)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", _ASYNC_MUTATORS)
+    async def test_async_mutator_refuses_when_client_missing(
+        self, monkeypatch: pytest.MonkeyPatch, method: str, args: tuple
+    ) -> None:
+        monkeypatch.setattr(valkey_module, "get_client", lambda: None)
+        monkeypatch.setattr(valkey_module, "is_available", lambda: True)
+        storage = ValkeyStorage()
+
+        with pytest.raises(RateLimitStoreUnavailable, match="store unavailable"):
+            await getattr(storage, method)("user:7", *args)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", _ASYNC_MUTATORS)
+    async def test_async_mutator_refuses_when_flagged_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch, method: str, args: tuple
+    ) -> None:
+        monkeypatch.setattr(valkey_module, "get_client", lambda: object())
+        monkeypatch.setattr(valkey_module, "is_available", lambda: False)
+        storage = ValkeyStorage()
+
+        with pytest.raises(RateLimitStoreUnavailable, match="store unavailable"):
+            await getattr(storage, method)("user:7", *args)
 
 
 class TestMutatorConcurrency:

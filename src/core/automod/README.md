@@ -24,12 +24,12 @@ Infrastructure defaults that affect AutoMod:
 
 | Component | Default | Source |
 | --- | --- | --- |
-| `server.host` | `127.0.0.1` | `src/config_defaults.py:70` |
-| `api.api_prefix` | `/api/v1` | `src/config_defaults.py:130` |
+| `server.host` | `127.0.0.1` | `src/config_defaults.py:82` |
+| `api.api_prefix` | `/api/v1` | `src/config_defaults.py:142` |
 | WebSocket gateway path | `/gateway` (full: `/api/v1` prefix not applied; mount is `/gateway`) | `src/api/websocket/gateway.py` (`gateway_endpoint`) |
 | Health ready probe | `GET /api/v1/ready` | `src/api/routes/health.py:18` |
 | Health detailed check | `GET /api/v1/health` | `src/api/routes/health.py:47` |
-| TLS | Disabled by default (`tls.enabled: false`) | `src/config_defaults.py:618` |
+| TLS | Disabled by default (`tls.enabled: false`) | `src/config_defaults.py:661` |
 | Voice SFU backend | `aiortc` | `src/config_defaults.py:396` |
 | Database | PostgreSQL 18 (production) / SQLite (dev), Valkey 9.1.1 for presence/cache | `docker-compose.yml`, `src/config_defaults.py` |
 | Python | 3.14 | `Dockerfile`, `pyproject.toml` |
@@ -166,7 +166,7 @@ rule = automod.create_rule(
 )
 ```
 
-Use `channel_type` (not `type`) when you create channels for testing rules. The schema is `ChannelCreateRequest.channel_type` (`src/api/schemas/servers.py:85`) with values `text`, `voice`, `category`.
+Use `channel_type` (not `type`) when you create channels for testing rules. The schema is `ChannelCreateRequest.channel_type` (`src/api/schemas/servers.py:155`) with values `text`, `voice`, `category`.
 
 ### Update, enable, and delete rules
 
@@ -214,7 +214,7 @@ violations = automod.get_violations(server.id, user_id=user.id, limit=50)
 v = automod.get_violation(violation_id=123, server_id=server.id)
 ```
 
-`MessageResponse.read_by` is `List[ReaderInfo]` (`src/api/schemas/messages.py:94`), where each `ReaderInfo` has `id`, `username`, and `avatar_url`. Do not treat it as a list of IDs.
+`MessageResponse.read_by` is `List[ReaderInfo]` (`src/api/schemas/messages.py:198`), where each `ReaderInfo` has `id`, `username`, and `avatar_url`. Do not treat it as a list of IDs.
 
 ## Use AI moderation
 
@@ -251,7 +251,7 @@ entries = automod.get_audit_log(server.id, action_type=automod.ActionType.BAN_US
 
 Use bulk scanning to handle raids. The messages API also exposes bulk operations:
 
-- `POST /api/v1/channels/{channel_id}/messages/bulk-delete` with `{"message_ids": [...]}` (max 100, `src/api/schemas/messages.py:61`)
+- `POST /api/v1/channels/{channel_id}/messages/bulk-delete` with `{"message_ids": [...]}` (max 100, `src/api/schemas/messages.py:135`)
 - `POST /api/v1/channels/{channel_id}/messages/bulk-ack` and settings bulk endpoints at `src/api/routes/messages/` and `src/api/routes/settings/`
 
 ```python

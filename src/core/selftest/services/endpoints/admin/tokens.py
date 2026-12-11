@@ -102,8 +102,11 @@ class TokenMixin(AdminMixinBase):
         logger.info(
             f"Testing POST /api/v1/admin/security/access-tokens/{rotated_token_id}/revoke..."
         )
+        # Revoking a live secret is a step-up route: without the acting
+        # admin's password in the body it answers 401 instead of revoking.
         resp = session.post(
             f"{base}/api/v1/admin/security/access-tokens/{rotated_token_id}/revoke",
+            json={"confirm_password": self.ctx._test_password},
             timeout=5,
         )
         if not _record(
@@ -115,11 +118,14 @@ class TokenMixin(AdminMixinBase):
             return
 
         # --- Unrevoke (valid only because the token is now revoked) ---
+        # Resurrecting a revoked secret is a step-up route like rotate, so it
+        # needs the acting admin's password in the body or it answers 401.
         logger.info(
             f"Testing POST /api/v1/admin/security/access-tokens/{rotated_token_id}/unrevoke..."
         )
         resp = session.post(
             f"{base}/api/v1/admin/security/access-tokens/{rotated_token_id}/unrevoke",
+            json={"confirm_password": self.ctx._test_password},
             timeout=5,
         )
         if not _record(
@@ -134,6 +140,7 @@ class TokenMixin(AdminMixinBase):
         logger.info(f"Re-revoking access token {rotated_token_id} (suite hygiene)...")
         resp = session.post(
             f"{base}/api/v1/admin/security/access-tokens/{rotated_token_id}/revoke",
+            json={"confirm_password": self.ctx._test_password},
             timeout=5,
         )
         if resp is not None and 200 <= resp.status_code < 300:

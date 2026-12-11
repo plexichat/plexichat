@@ -395,13 +395,21 @@ def _scan_source(src: str, relpath: str) -> list[Finding]:
 
 
 @functools.lru_cache(maxsize=1)
-def _scan_routes() -> list[Finding]:
+@functools.lru_cache(maxsize=1)
+def _scan_routes() -> tuple[Finding, ...]:
+    """Parse every route module once per session.
+
+    Three guards here walk the whole tree, and the tree is read-only while
+    the suite runs, so re-reading and re-parsing it for each guard only made
+    this file slower as routes were added -- it eventually crossed the
+    slow-test budget without covering anything extra.
+    """
     findings: list[Finding] = []
     for path in sorted(ROUTES.rglob("*.py")):
         relpath = str(path.relative_to(ROOT))
         src = path.read_text(encoding="utf-8")
         findings.extend(_scan_source(src, relpath))
-    return findings
+    return tuple(findings)
 
 
 # Reviewed, grandfathered sites from the committed tree. Key is

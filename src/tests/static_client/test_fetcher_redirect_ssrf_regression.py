@@ -155,6 +155,62 @@ def test_public_redirect_is_followed_without_forwarding_credentials(monkeypatch)
     assert "PRIVATE-TOKEN" not in pinned_calls[0]["headers"]
 
 
+def test_https_to_http_redirect_downgrade_is_refused_before_fetch(monkeypatch):
+    """An HTTPS listing must never be bounced to a plaintext hop.
+
+    The SSRF gate permits public http targets, so without a scheme check an
+    HTTPS GitLab endpoint answering 302 to http would hand the (token-bearing)
+    listing -- and any asset URLs in it -- to an on-path attacker, refused here
+    before the plaintext hop is contacted at all.
+    """
+    _gate(monkeypatch)
+    _api_calls, pinned_calls = _transport(
+        monkeypatch, "http://cdn.example.com/dist.zip"
+    )
+
+    client = GitLabReleaseClient(GitLabConfig(project_id=1, api_url=API_BASE))
+    with pytest.raises(FetchError, match="downgrades https to http"):
+        client.list_releases()
+
+    assert pinned_calls == []
+
+
+def test_asset_download_https_to_http_downgrade_is_refused(monkeypatch, tmp_path):
+    """Refuse the downgrade on the asset path too, before the second fetch.
+
+    ``dist.zip`` and its ``.sha256`` travel this same helper, so a plaintext
+    downgrade would let an on-path attacker supply a matching pair and defeat
+    the integrity check.
+    """
+    _gate(monkeypatch)
+    _api_calls, pinned_calls = _transport(
+        monkeypatch, "http://cdn.example.com/evil.zip"
+    )
+
+    target = tmp_path / "dist.zip"
+    with target.open("wb") as out:
+        with pytest.raises(FetchError, match="downgrades https to http"):
+            _download_to_stream(PUBLIC_CDN, out, timeout=5)
+
+    # Only the initial gated HTTPS fetch happened; no plaintext hop.
+    assert [c["url"] for c in pinned_calls] == [PUBLIC_CDN]
+
+
+def test_http_to_https_upgrade_redirect_is_still_followed(monkeypatch, tmp_path):
+    _gate(monkeypatch)
+    _api_calls, pinned_calls = _transport(monkeypatch, PUBLIC_CDN)
+
+    target = tmp_path / "dist.zip"
+    with target.open("wb") as out:
+        written = _download_to_stream("http://cdn.example.com/dist.zip", out, timeout=5)
+
+    assert written == len(b"payload")
+    assert [c["url"] for c in pinned_calls] == [
+        "http://cdn.example.com/dist.zip",
+        PUBLIC_CDN,
+    ]
+
+
 def test_asset_download_never_fetches_internal_redirect(monkeypatch, tmp_path):
     _gate(monkeypatch, forbidden=(INTERNAL,))
     _api_calls, pinned_calls = _transport(monkeypatch, INTERNAL)

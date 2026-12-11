@@ -154,6 +154,18 @@ def resolve_redirect_target(
     if not location or len(location) > MAX_REDIRECT_LOCATION_LENGTH:
         raise ValueError("Redirect Location is missing or too long")
     target = urljoin(base_url, location)
+    # Refuse an HTTPS -> HTTP scheme downgrade. The SSRF gate alone permits
+    # http targets, so without this check an HTTPS endpoint (or a MITM able
+    # to inject a redirect into its response) could bounce a signed delivery
+    # onto a plaintext hop, re-POSTing the payload and its
+    # ``X-Plexichat-Signature`` headers where any on-path observer can read
+    # or replay them inside the replay window. An endpoint that only ever
+    # spoke HTTP remains usable; only the downgrade from a confidential
+    # transport is refused.
+    if (urlparse(base_url).scheme or "").lower() == "https" and (
+        urlparse(target).scheme or ""
+    ).lower() == "http":
+        raise ValueError("Redirect from HTTPS to HTTP is refused (scheme downgrade)")
     hostname, resolved_ip = validate_delivery_endpoint(
         target, allow_private_network=allow_private_network
     )

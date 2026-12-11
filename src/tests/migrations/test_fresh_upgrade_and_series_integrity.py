@@ -262,12 +262,11 @@ def test_database_stopped_before_the_bridge_upgrades_over_it(tmp_path):
         result = run_migrations(database)
 
         assert result["success"] is True
+        # Every committed migration from the bridge onward must replay; the
+        # expected list is derived from the series so a newly added migration
+        # is covered instead of silently ignored by a stale hardcoded tail.
         assert [entry["version"] for entry in result["migrations"]] == [
-            "031",
-            "032",
-            "033",
-            "034",
-            "035",
+            version for version in _padded_versions() if version >= BRIDGE_VERSION
         ]
         assert manager.tracker.get_applied_migrations() == _padded_versions()
 

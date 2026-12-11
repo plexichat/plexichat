@@ -111,6 +111,8 @@ class TURNCredentialGenerator:
         Returns:
             True if credentials are valid and not expired
         """
+        if not isinstance(username, str) or not isinstance(credential, str):
+            return False
         # Check expiry
         try:
             parts = username.split(":")
@@ -123,9 +125,12 @@ class TURNCredentialGenerator:
         except (ValueError, IndexError):
             return False
 
-        # Verify HMAC
+        # Verify HMAC. SECURITY: compare UTF-8 encodings -- hmac.compare_digest
+        # raises TypeError on non-ASCII str operands, and the presented
+        # credential is attacker-controlled, so a non-ASCII value must fail
+        # closed (False) instead of escaping as a crash.
         expected = self._generate_credential(username)
-        return hmac.compare_digest(credential, expected)
+        return hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8"))
 
 
 class ICEServerBuilder:

@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.api.websocket.connection import Connection
+from src.api.websocket.connection import Connection, ConnectionState
 from src.api.websocket.dispatcher import GatewayDispatcher
 from src.api.websocket.handlers import INBOUND_RATE_LIMITS, OpcodeHandler
 from src.api.websocket.opcodes import GatewayOpcode
@@ -200,6 +200,9 @@ async def test_resume_passes_peer_context_to_token_verification(monkeypatch):
 
     conn = SimpleNamespace(
         is_selftest=False,
+        # RESUME is only valid on a fresh socket, so the connection must not
+        # already be READY.
+        state=ConnectionState.CONNECTED,
         websocket=SimpleNamespace(
             client=SimpleNamespace(host="203.0.113.9"),
             headers={"User-Agent": "test-client/1.0"},

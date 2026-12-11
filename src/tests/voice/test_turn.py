@@ -253,6 +253,37 @@ class TestConvenienceFunctions:
 
         assert result is True
 
+    def test_verify_turn_credentials_non_ascii_credential_fails_closed(self):
+        """Non-ASCII presented credential returns False, never raises.
+
+        hmac.compare_digest raises TypeError on non-ASCII str operands; the
+        presented credential is attacker-controlled, so verification must
+        encode before comparing and fail closed instead of crashing.
+        """
+        creds = generate_turn_credentials(
+            user_id=123,
+            secret="test_secret",
+            turn_urls=["turn:turn.example.com:3478"],
+        )
+
+        assert (
+            verify_turn_credentials(
+                username=creds.username,
+                credential="ééé-non-ascii-credential",
+                secret="test_secret",
+            )
+            is False
+        )
+        # Non-string inputs likewise fail closed rather than raising.
+        assert (
+            verify_turn_credentials(
+                username=creds.username,
+                credential=None,
+                secret="test_secret",
+            )
+            is False
+        )
+
     def test_verify_turn_credentials_wrong_secret(self):
         """Test verify_turn_credentials with wrong secret."""
         creds = generate_turn_credentials(

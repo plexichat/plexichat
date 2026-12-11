@@ -89,6 +89,9 @@ class _Service(_FilesMixin):
             deleted_at=None,
         )
 
+    def _invalidate_thumbnail_urls(self, file_id):
+        """Thumbnail-URL cache seam the delete path touches; nothing to purge here."""
+
     def get_file(self, file_id):
         return self._file
 

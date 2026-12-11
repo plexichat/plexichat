@@ -24,6 +24,7 @@ from src.core.database.cache.decorators import (
     reset_flight_state_internal,
 )
 from src.core.database.cache.serialization import generate_cache_key
+from src.tests._conftest.waiting import wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -238,13 +239,17 @@ async def test_swr_refresh_takes_cross_worker_claim(monkeypatch):
 
 
 def _wait_for_sync_refresh(timeout: float = 3.0) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    """Poll until no sync flight remains (the refresh thread has finished)."""
+
+    def _flights_drained() -> bool:
         with decorators._flight_lock:
-            if not decorators._sync_inflight:
-                return
-        time.sleep(0.005)
-    raise AssertionError("sync SWR refresh did not finish")
+            return not decorators._sync_inflight
+
+    wait_until(
+        _flights_drained,
+        timeout=timeout,
+        message="sync SWR refresh did not finish",
+    )
 
 
 def test_sync_swr_refresh_takes_cross_worker_claim(monkeypatch):
@@ -579,3 +584,164 @@ async def test_shared_hit_swr_mirror_is_bounded(monkeypatch):
     assert calls == []
     fresh_until, stale_until = decorators._swr_meta[key]
     assert stale_until - fresh_until <= _SWR_MAX_STALE_SECONDS + 1
+
+
+# ---------------------------------------------------------------------------
+# claim refusal paths: falsy token, claim-backend error, sync error release
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cross_worker_falsy_claim_reuses_value_published_while_waiting(
+    monkeypatch,
+):
+    """A falsy claim token re-reads the shared tier before computing.
+
+    The bounded wait expired, but the holder published during it: the waiter
+    adopts that value (warming only L1) instead of recomputing, and never
+    releases a claim it did not take.
+    """
+    backend = _FakeBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(ttl=60, prefix="cwf_falsy_reuse", cross_worker_flight=True)
+    async def load(key):
+        calls.append(key)
+        return {"v": "computed", "key": key}
+
+    cache_key = generate_cache_key(load.cache_key_prefix, "user:9")
+    sibling = {"v": "sibling", "key": "user:9"}
+
+    async def denying_acquire(key, timeout=None, lock_timeout=None):
+        # The (simulated) holder published while this worker queued.
+        assert key == decorators._cross_worker_claim_key(cache_key)
+        backend.store[cache_key] = sibling
+        return None
+
+    monkeypatch.setattr(backend, "aacquire_lock", denying_acquire)
+
+    assert await load("user:9") == sibling
+    assert calls == [], "falsy claim recomputed a value already published"
+    assert backend.release_count == 0
+    assert _mem_cache[cache_key][1] == sibling
+
+
+@pytest.mark.asyncio
+async def test_cross_worker_falsy_claim_without_publication_computes_locally(
+    monkeypatch,
+):
+    """A falsy claim token with nothing published computes locally, once."""
+    backend = _FakeBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(ttl=60, prefix="cwf_falsy_compute", cross_worker_flight=True)
+    async def load(key):
+        calls.append(key)
+        return {"v": "computed", "key": key}
+
+    async def denying_acquire(key, timeout=None, lock_timeout=None):
+        return None
+
+    monkeypatch.setattr(backend, "aacquire_lock", denying_acquire)
+
+    assert await load("user:10") == {"v": "computed", "key": "user:10"}
+    assert calls == ["user:10"]
+    assert backend.release_count == 0
+    cache_key = generate_cache_key(load.cache_key_prefix, "user:10")
+    assert backend.store[cache_key] == {"v": "computed", "key": "user:10"}
+
+
+def test_sync_cross_worker_claim_error_falls_back_to_local_compute(monkeypatch):
+    """A claim-backend refusal must not break the request or leak a release."""
+    backend = _FakeBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(ttl=60, prefix="cwf_sync_claim_error", cross_worker_flight=True)
+    def load(key):
+        calls.append(key)
+        return {"v": "computed", "key": key}
+
+    def broken_acquire(key, timeout=None, lock_timeout=None):
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "acquire_lock", broken_acquire)
+
+    assert load("user:12") == {"v": "computed", "key": "user:12"}
+    assert calls == ["user:12"]
+    assert backend.release_count == 0
+    cache_key = generate_cache_key(load.cache_key_prefix, "user:12")
+    assert backend.store[cache_key] == {"v": "computed", "key": "user:12"}
+
+
+def test_sync_cross_worker_claim_released_on_compute_error_and_retry(monkeypatch):
+    """The sync claim is released when the holder's compute raises."""
+    backend = _FakeBackend()
+    _wire(monkeypatch, backend)
+    attempts = []
+
+    @decorators.cached(ttl=60, prefix="cwf_sync_error", cross_worker_flight=True)
+    def load():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("cold compute failed")
+        return 42
+
+    with pytest.raises(RuntimeError):
+        load()
+
+    assert len(attempts) == 1
+    assert backend.claim_count == 1
+    assert backend.release_count == 1
+    assert len(backend.store) == 0  # failure is never cached
+
+    assert load() == 42
+    assert backend.claim_count == 2
+    assert backend.release_count == 2
+    assert len(backend.store) == 1
+    assert next(iter(backend.store.values())) == 42
+
+
+def test_sync_swr_refresh_adopts_sibling_value_without_recomputing(monkeypatch):
+    """A sync SWR refresh takes the claim, then adopts the sibling's value."""
+    backend = _FakeBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwf_swr_sync_adopt",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:11")
+    key = generate_cache_key(load.cache_key_prefix, "user:11")
+    assert backend.claim_count == 1
+
+    sibling = {"v": 99, "key": "user:11"}
+    backend.store[key] = sibling
+    _force_stale(key, first)
+
+    assert load("user:11") == first  # stale served, refresh scheduled
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:11"], "sync refresh recomputed a published value"
+    assert backend.claim_count == 2
+    assert backend.release_count == 2
+    assert _mem_cache[key][1] == sibling
+    fresh_until, stale_until = decorators._swr_meta[key]
+    assert fresh_until > time.time(), "adopted mirror kept its stale deadline"
+    assert stale_until - fresh_until <= _SWR_MAX_STALE_SECONDS + 1
+
+    assert load("user:11") == sibling
+    assert calls == ["user:11"]
+    assert backend.claim_count == 2

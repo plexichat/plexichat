@@ -1148,28 +1148,80 @@ class ChunkedUploadManager:
         """Clean up expired sessions. Returns count of cleaned sessions.
 
         The due set is bounded and keyset-ordered so one maintenance tick can
-        never materialise an unbounded number of expired rows. Writes are
-        collapsed from one ``DELETE`` per row into a bounded ``execute_many``
-        batch. Each delete is guarded on ``expires_at < now`` so two workers
-        sweeping the same batch cannot both count (or delete) the same row:
-        the second worker's guarded delete simply affects zero rows.
+        never materialise an unbounded number of expired rows. Each delete is
+        guarded on the snapshot ``expires_at < now AND status = ? AND
+        updated_at = ?`` so two workers sweeping the same batch cannot both
+        count (or delete) the same row: the second worker's guarded delete
+        simply affects zero rows.
+
+        Sibling-refresh guard: the SELECT above is only a hint. Every worker
+        runs this sweep against the same shared table, and a sibling can
+        refresh a due session after the snapshot -- a chunk-progress write
+        bumps ``updated_at``, completion flips ``status`` to ``completed``,
+        and redemption flips it to ``redeeming`` (all without touching
+        ``expires_at``, so the old ``expires_at``-only guard still matched).
+        The old sweep also unlinked the temp file BEFORE its batched delete,
+        so a just-refreshed session lost its assembled bytes even though its
+        row survived. Each row is therefore deleted with its snapshot
+        status/revision restated, and the temp file is unlinked only after
+        this sweep's guarded delete provably won the row (strict rowcount;
+        an unreportable count fails closed and touches nothing). A refreshed
+        row is simply re-selected by a later pass once it is due again.
         """
         now = int(time.time() * 1000)
 
         rows = self._db.fetch_all(
-            "SELECT id, temp_path FROM media_upload_sessions "
+            "SELECT id, temp_path, status, updated_at "
+            "FROM media_upload_sessions "
             "WHERE expires_at < ? ORDER BY expires_at ASC LIMIT ?",
             (now, _SWEEP_BATCH_SIZE),
         )
         if not rows:
             return 0
 
-        # Temp files can only be unlinked one at a time (filesystem I/O), but
-        # the database writes collapse into a handful of bounded batches.
-        delete_params = []
+        count = 0
         for row in rows:
-            session_id = row["id"] if isinstance(row, dict) else row[0]
-            temp_path = row["temp_path"] if isinstance(row, dict) else row[1]
+            if isinstance(row, dict):
+                session_id = row.get("id")
+                temp_path = row.get("temp_path")
+                status = row.get("status")
+                updated_at = row.get("updated_at")
+            else:
+                try:
+                    session_id, temp_path, status, updated_at = (
+                        row[0],
+                        row[1],
+                        row[2],
+                        row[3],
+                    )
+                except (TypeError, IndexError, KeyError):
+                    continue
+            # Fail closed on a malformed snapshot: binding a laundered
+            # status/revision could delete a different worker's live session.
+            if (
+                session_id is None
+                or not isinstance(status, str)
+                or isinstance(updated_at, bool)
+                or not isinstance(updated_at, int)
+            ):
+                continue
+
+            cursor = self._db.execute(
+                "DELETE FROM media_upload_sessions "
+                "WHERE id = ? AND expires_at < ? AND status = ? AND updated_at = ?",
+                (session_id, now, status, updated_at),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                continue
+            count += 1
+
+            # Only the worker whose guarded delete removed the row may
+            # unlink its temp file; a sibling-refreshed row keeps its bytes.
             try:
                 confined = self._confine_temp_path(temp_path)
             except (HardeningViolation, RuntimeError):
@@ -1180,16 +1232,6 @@ class ChunkedUploadManager:
                     os.unlink(confined)
                 except OSError as unlink_error:
                     logger.debug(f"chunked upload temp unlink failed: {unlink_error}")
-
-            delete_params.append((session_id, now))
-
-        count = 0
-        for start in range(0, len(delete_params), _SWEEP_BATCH_SIZE):
-            cursor = self._db.execute_many(
-                "DELETE FROM media_upload_sessions WHERE id = ? AND expires_at < ?",
-                delete_params[start : start + _SWEEP_BATCH_SIZE],
-            )
-            count += getattr(cursor, "rowcount", 0) or 0
 
         if count > 0:
             logger.info(f"Cleaned up {count} expired upload sessions")

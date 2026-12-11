@@ -5,6 +5,8 @@ Provides cache_get, cache_set, cache_delete, invalidate_pattern functions.
 """
 
 import json
+import os
+import threading
 from typing import Any, Optional
 
 import utils.logger as logger
@@ -15,6 +17,7 @@ from ..valkey_client import (
 )
 from ..valkey_client.base import EnhancedJSONEncoder
 from .base import (
+    _matching_keys,
     mem_cache_get,
     mem_cache_set,
     mem_cache_delete,
@@ -69,6 +72,235 @@ _VALKEY_GLOB_CHARS = frozenset("*?[\\")
 # truncate it and could remove a *different* key sharing the first 512 chars.
 _MAX_CACHE_KEY_LEN = 512
 
+# --- Cross-worker provenance for the local tier -----------------------------
+# A sibling worker's invalidation deletes the shared copy and *its own* local
+# copy; it cannot touch this process's L1. ``cache_get`` used to fall through
+# to L1 on EVERY shared miss, so an entry this worker had written to (or read
+# from) Valkey kept being served here after a sibling invalidated it -- up to
+# the L1 TTL -- even though the healthy shared tier definitively said the key
+# was gone. Track which keys are known shared-backed (a successful
+# ``cache_set`` or a shared hit on this worker): for those, a definitive
+# shared miss is an invalidation by another worker (or shared expiry), so the
+# L1 copy is evicted and ``None`` returned. Keys with NO provenance record
+# (written only to L1 by direct ``mem_cache_set`` callers, or by a
+# ``cache_set`` whose shared write failed/was skipped) keep the legacy
+# fall-through: that write never reached the shared tier, so a shared miss
+# says nothing about it. The registry is FIFO-capped like the L1 tier;
+# evicting the oldest mark merely reverts that key to the legacy fall-through.
+_shared_backed_keys: dict = {}
+_shared_backed_lock = threading.Lock()
+_SHARED_BACKED_MAX_KEYS = 4096
+
+# Namespace-bucket index over ``_shared_backed_keys``, keyed by the first
+# ``:``-separated segment. Every production mutation path maintains it
+# (``_mark_shared_backed`` / ``_clear_shared_backed`` /
+# ``_clear_shared_backed_pattern`` below, FIFO eviction included), so a
+# pattern whose literal prefix names (or prefixes) a namespace can match
+# against that bucket alone instead of scanning all up-to-4096 provenance
+# entries under the lock on every invalidation -- the common no-match
+# namespace invalidation (several per message send) becomes an O(1) bucket
+# miss. ``_shared_backed_index_total`` counts indexed entries; a pattern
+# clear whose count disagrees with the registry size (white-box tests that
+# ``clear()``/insert the dict directly) rebuilds the index first, and keys
+# added only by direct dict insertion are then indexed correctly too.
+# Leading-wildcard patterns have no literal first segment to bucket by and
+# keep the full ``_matching_keys`` scan, as do non-identity-normcase
+# platforms (case-folded matching would make raw first segments unsound).
+_shared_backed_prefix_index: dict = {}
+# Mirror index keyed by the LAST ``:``-separated segment. Leading-wildcard
+# patterns (``*:TokenInfo:42``, ``*user:1999``) have no literal first
+# segment, so the prefix index cannot narrow them and they used to scan
+# every provenance entry; when such a pattern ends in a literal
+# ``:<segment>`` tail, every match carries that exact last segment, so the
+# suffix bucket is likewise a superset decided by ``_matching_keys``.
+_shared_backed_suffix_index: dict = {}
+_shared_backed_index_total = 0
+_IDENTITY_NORMCASE = os.path.normcase("AaZz09") == "AaZz09"
+_GLOB_META_CHARS = ("*", "?", "[")
+
+
+def _shared_backed_bucket(key: Any) -> str:
+    text = key if isinstance(key, str) else str(key)
+    return text.partition(":")[0]
+
+
+def _shared_backed_suffix(key: Any) -> str:
+    text = key if isinstance(key, str) else str(key)
+    return text.rpartition(":")[2]
+
+
+def _index_add_shared_backed_locked(key: Any) -> None:
+    global _shared_backed_index_total
+
+    bucket = _shared_backed_prefix_index.setdefault(_shared_backed_bucket(key), set())
+    if key not in bucket:
+        bucket.add(key)
+        _shared_backed_index_total += 1
+    _shared_backed_suffix_index.setdefault(_shared_backed_suffix(key), set()).add(key)
+
+
+def _index_discard_shared_backed_locked(key: Any) -> None:
+    global _shared_backed_index_total
+
+    bucket_name = _shared_backed_bucket(key)
+    bucket = _shared_backed_prefix_index.get(bucket_name)
+    if bucket is not None and key in bucket:
+        bucket.discard(key)
+        _shared_backed_index_total -= 1
+        if not bucket:
+            del _shared_backed_prefix_index[bucket_name]
+    suffix_name = _shared_backed_suffix(key)
+    suffix_bucket = _shared_backed_suffix_index.get(suffix_name)
+    if suffix_bucket is not None and key in suffix_bucket:
+        suffix_bucket.discard(key)
+        if not suffix_bucket:
+            del _shared_backed_suffix_index[suffix_name]
+
+
+def _rebuild_shared_backed_index_locked() -> None:
+    global _shared_backed_index_total
+
+    _shared_backed_prefix_index.clear()
+    _shared_backed_suffix_index.clear()
+    _shared_backed_index_total = 0
+    for key in _shared_backed_keys:
+        _index_add_shared_backed_locked(key)
+
+
+def _literal_suffix_last_segment(pattern: str):
+    """Exact last ``:`` segment every match of ``pattern`` must carry.
+
+    Only a literal tail after the last ``*``/``?`` qualifies: it is
+    truncated past any ``[...]`` group (whose body is alternation, not
+    literal text, and may itself contain ``:``), and the segment after its
+    last ``:`` must be non-empty and meta-free. Anything else (no tail, no
+    ``:``, an unterminated class) returns ``None`` and the caller keeps the
+    full scan. Soundness only requires the segment to be literal: every
+    matching key ends with that tail, hence with that last segment.
+    """
+    last_meta = max(pattern.rfind("*"), pattern.rfind("?"))
+    if last_meta < 0:
+        return None
+    tail = pattern[last_meta + 1 :]
+    if not tail:
+        return None
+    if "[" in tail:
+        tail = tail.rsplit("]", 1)[-1] if "]" in tail else ""
+        if not tail:
+            return None
+    if "[" in tail or "]" in tail or ":" not in tail:
+        return None
+    return tail.rpartition(":")[2] or None
+
+
+def _mark_shared_backed(key: str) -> None:
+    with _shared_backed_lock:
+        _shared_backed_keys.pop(key, None)
+        _shared_backed_keys[key] = None
+        _index_add_shared_backed_locked(key)
+        while len(_shared_backed_keys) > _SHARED_BACKED_MAX_KEYS:
+            oldest = next(iter(_shared_backed_keys))
+            _shared_backed_keys.pop(oldest, None)
+            _index_discard_shared_backed_locked(oldest)
+
+
+def _clear_shared_backed(key: str) -> None:
+    with _shared_backed_lock:
+        _shared_backed_keys.pop(key, None)
+        _index_discard_shared_backed_locked(key)
+
+
+def _is_shared_backed(key: str) -> bool:
+    with _shared_backed_lock:
+        return key in _shared_backed_keys
+
+
+def _clear_shared_backed_pattern(pattern: str) -> None:
+    """Drop shared-backed provenance for ``pattern`` under the lock.
+
+    Reuses the mem tier's single-pass matcher (:func:`base._matching_keys`)
+    instead of a per-key ``fnmatch.fnmatch`` over every provenance entry
+    (up to ``_SHARED_BACKED_MAX_KEYS`` keys, regex + normcase + translate
+    lookup each) on every pattern invalidation. Star-only globs match via
+    C-level ``startswith``/``endswith``/``in`` and exact patterns stay O(1)
+    dict lookups, so the lock is held for a fraction of the old scan; the
+    matched set is unchanged.
+
+    On top of that, a pattern with a literal first namespace segment only
+    match-tests that segment's bucket in ``_shared_backed_prefix_index``
+    (a superset of the matches; ``_matching_keys`` still decides exact
+    membership), so namespaced clears -- and especially no-match ones --
+    no longer scan the whole registry. Leading-wildcard patterns whose
+    literal tail ends in a ``:<segment>`` (``*:TokenInfo:42``) likewise
+    match-test only that last segment's bucket in
+    ``_shared_backed_suffix_index``; all other non-identity-normcase
+    platforms keep the full scan.
+    """
+    global _shared_backed_index_total
+
+    with _shared_backed_lock:
+        if _shared_backed_index_total != len(_shared_backed_keys):
+            _rebuild_shared_backed_index_locked()
+        if (
+            _IDENTITY_NORMCASE
+            and isinstance(pattern, str)
+            and not any(c in pattern for c in _GLOB_META_CHARS)
+        ):
+            # Exact key: one pop, no matcher call at all.
+            _shared_backed_keys.pop(pattern, None)
+            _index_discard_shared_backed_locked(pattern)
+            return
+        if (
+            _IDENTITY_NORMCASE
+            and isinstance(pattern, str)
+            and pattern
+            and not pattern.strip("*")
+        ):
+            # All-stars glob matches every key: clear both structures in
+            # C instead of match-testing and discarding entry by entry.
+            _shared_backed_keys.clear()
+            _shared_backed_prefix_index.clear()
+            _shared_backed_suffix_index.clear()
+            _shared_backed_index_total = 0
+            return
+        candidates = None
+        if _IDENTITY_NORMCASE and isinstance(pattern, str):
+            literal_end = len(pattern)
+            for char in _GLOB_META_CHARS:
+                idx = pattern.find(char)
+                if idx != -1:
+                    literal_end = min(literal_end, idx)
+            literal = pattern[:literal_end]
+            if literal:
+                if ":" in literal:
+                    bucket = _shared_backed_prefix_index.get(literal.partition(":")[0])
+                    candidates = list(bucket) if bucket else []
+                else:
+                    first_segment = literal
+                    candidates = [
+                        key
+                        for bucket_name, bucket in _shared_backed_prefix_index.items()
+                        if bucket_name.startswith(first_segment)
+                        for key in bucket
+                    ]
+        if candidates is None and _IDENTITY_NORMCASE and isinstance(pattern, str):
+            last_segment = _literal_suffix_last_segment(pattern)
+            if last_segment is not None:
+                bucket = _shared_backed_suffix_index.get(last_segment)
+                candidates = list(bucket) if bucket else []
+        if candidates is not None and not candidates:
+            # No bucket for the literal namespace: nothing can match, and
+            # the pattern string itself is not a registered key either.
+            _shared_backed_keys.pop(pattern, None)
+            _index_discard_shared_backed_locked(pattern)
+            return
+        matched_from = candidates if candidates is not None else _shared_backed_keys
+        for key in _matching_keys(matched_from, pattern):
+            _shared_backed_keys.pop(key, None)
+            _index_discard_shared_backed_locked(key)
+        _shared_backed_keys.pop(pattern, None)
+        _index_discard_shared_backed_locked(pattern)
+
 
 def _is_exact_key_pattern(pattern: str) -> bool:
     """True when ``pattern`` names at most one key (no glob syntax).
@@ -109,6 +341,7 @@ def cache_get(key: str) -> Optional[Any]:
     deeply nested document from another worker is a miss, not unbounded work.
     """
     stats = get_cache_stats()
+    shared_miss = False
     client = get_client()
     if client and is_available():
         try:
@@ -133,6 +366,7 @@ def cache_get(key: str) -> Optional[Any]:
                 bounded = validate_cached_value(decoded) if had_value else None
             if bounded is not None:
                 stats["hits"] += 1
+                _mark_shared_backed(key)
                 logger.debug(f"Cache GET HIT: {key}")
                 return reconstruct_object(bounded)
             if had_value:
@@ -144,13 +378,21 @@ def cache_get(key: str) -> Optional[Any]:
                 )
             else:
                 stats["misses"] += 1
+                shared_miss = True
                 logger.debug(f"Cache GET MISS: {key}")
                 # Fall through to the memory tier: a ``cache_set`` may have
                 # only reached memory (Valkey write failed or was skipped),
-                # so the L1 copy must still be served.
+                # so the L1 copy must still be served -- unless this key is
+                # known shared-backed (see ``_shared_backed_keys``), in which
+                # case a definitive shared miss means a sibling worker
+                # invalidated/expired it and the L1 copy is stale.
         except ValkeyOperationError as e:
             stats["errors"] += 1
             logger.warning(f"Cache GET failed for {key}: {e}")
+    if shared_miss and _is_shared_backed(key):
+        _clear_shared_backed(key)
+        mem_cache_delete(key)
+        return None
     return mem_cache_get(key)
 
 
@@ -169,13 +411,20 @@ def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
             stats = get_cache_stats()
             stats["errors"] += 1
             logger.warning(f"Cache SET failed for {key}: {e}")
-    if not stored:
-        # Always keep a local copy: this is the offline/fallback tier and the
-        # local L1 behind a healthy Valkey, so a subsequent cache_get serves
-        # from memory even if Valkey goes down right after the write.
-        mem_cache_set(key, value, cache_ttl)
-        return True
-    return stored
+    # Always keep a local copy: this is the offline/fallback tier and the
+    # local L1 behind a healthy Valkey, so a subsequent cache_get serves
+    # from memory even if Valkey goes down right after the write. This used
+    # to run only when the shared write had NOT stored, leaving any earlier
+    # L1 copy in place: a later broker outage then resurrected the superseded
+    # value from L1 instead of the one just written. A shared-backed write
+    # also records provenance (see ``_shared_backed_keys``); a local-only
+    # fallback write clears any earlier mark.
+    mem_cache_set(key, value, cache_ttl)
+    if stored:
+        _mark_shared_backed(key)
+    else:
+        _clear_shared_backed(key)
+    return True
 
 
 # A cold bulk hydration (``get_user_profiles_bulk``) used to write each
@@ -205,7 +454,22 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
     single Lua EVAL (atomic on the server, equivalent to MULTI). Returns
     ``True`` only when every chunk was accepted; on any broker/serialization
     failure it returns ``False`` and never treats a partial batch as complete.
-    L1 mirroring stays with the caller, exactly as for :func:`cache_set`.
+    L1 mirroring stays with the caller (unlike :func:`cache_set`, which
+    mirrors itself), but each accepted chunk records shared-backed
+    provenance (see ``_shared_backed_keys``) so a caller-mirrored L1 copy is
+    evicted by a definitive shared miss after a sibling invalidation --
+    exactly the rule ``cache_set`` applies to its own writes. A failed chunk
+    records nothing new: its keys never landed shared (the Lua script is
+    atomic per chunk), so caller fallback mirrors keep the legacy
+    fall-through -- and any provenance mark left over from an earlier
+    shared-backed era for a key that did not land in this attempt is
+    cleared, exactly as ``cache_set`` clears it when its shared write does
+    not store. Without the clear, the caller's fresh local-only mirror
+    would be evicted by the next definitive shared miss on the strength of
+    a mark describing a superseded copy. Provenance follows each key's
+    LAST occurrence in the batch: a repeated key whose final write never
+    landed is local-only even if an earlier occurrence landed, because the
+    caller's fallback mirror installs that final value.
     """
     if isinstance(items, dict):
         pairs = list(items.items())
@@ -218,8 +482,14 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
 
     client = get_client()
     if not (client and is_available()):
+        # Nothing landed shared (the ``cache_set`` stored=False rule):
+        # drop any earlier mark so the caller's local-only fallback keeps
+        # the legacy fall-through.
+        for key, _value in pairs:
+            _clear_shared_backed(key)
         return False
 
+    landed_positions: set = set()
     try:
         wire_pairs = []
         for key, value in pairs:
@@ -239,8 +509,30 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
             for key, wire in chunk:
                 args.extend((wire, cache_ttl))
             client.eval_lua(_SET_MANY_LUA, keys=keys, args=args)
+            # The chunk landed atomically on the shared tier: record its
+            # positions BEFORE marking, so a marking failure cannot lose
+            # track of keys that did land. Positions rather than key names:
+            # a key repeated across a chunk boundary is shared-backed only
+            # through its LAST occurrence (the value a caller fallback
+            # mirror installs), so an earlier landed occurrence must not
+            # spare a later, unlanded rewrite of the same key.
+            landed_positions.update(range(start, start + len(chunk)))
+            # Record provenance per chunk, so a multi-chunk batch that
+            # fails midway still marks exactly the keys that became
+            # shared-backed.
+            for key in keys:
+                _mark_shared_backed(key)
         return True
     except Exception as e:
+        # Keys whose last occurrence never landed in this attempt keep no
+        # mark (see the docstring): clear any stale earlier mark for them,
+        # while keys whose final write landed above stay shared-backed.
+        last_position: dict = {}
+        for position, (key, _value) in enumerate(pairs):
+            last_position[key] = position
+        for key, position in last_position.items():
+            if position not in landed_positions:
+                _clear_shared_backed(key)
         get_cache_stats()["errors"] += 1
         logger.warning(f"Cache SET MANY failed for {len(pairs)} keys: {e}")
         return False
@@ -262,6 +554,7 @@ def cache_delete(key: str) -> bool:
     if not client or not is_available():
         # No shared tier to reconcile: local eviction stays unconditional.
         clear_flight_for_key(key)
+        _clear_shared_backed(key)
         return bool(mem_cache_delete(key))
 
     # Bump the generation and drop coalescing/SWR state before the delete so a
@@ -279,6 +572,7 @@ def cache_delete(key: str) -> bool:
         # retried and no subsequent read rehydrates an invalidated value.
         return False
 
+    _clear_shared_backed(key)
     mem_cache_delete(key)
     return True
 
@@ -316,6 +610,13 @@ def cache_get_many(keys):
                 for k in chunk:
                     v = bulk.get(k)
                     if v is None:
+                        # Definitive shared miss (same rule as cache_get): a
+                        # shared-backed key was invalidated/expired by a
+                        # sibling worker, so drop the stale L1 copy instead
+                        # of leaving it for a later single-key read to serve.
+                        if _is_shared_backed(k):
+                            _clear_shared_backed(k)
+                            mem_cache_delete(k)
                         continue
                     bounded = validate_cached_value(v)
                     if bounded is None:
@@ -325,6 +626,7 @@ def cache_get_many(keys):
                             f"Rejected oversized/malformed shared cache value for {k}"
                         )
                         continue
+                    _mark_shared_backed(k)
                     out[k] = reconstruct_object(bounded)
             return out
         except ValkeyOperationError as exc:
@@ -357,6 +659,7 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
     client = get_client()
     if not client or not is_available():
         # No shared tier to reconcile: local eviction stays unconditional.
+        _clear_shared_backed_pattern(pattern)
         return clear_local_and_bump(pattern)
 
     bump_generation_and_clear_flights(pattern)
@@ -382,6 +685,7 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
         # a subsequent miss cannot rehydrate an invalidated value (fail closed).
         return 0
 
+    _clear_shared_backed_pattern(pattern)
     mem_count = clear_local_pattern(pattern)
     logger.debug(
         f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"

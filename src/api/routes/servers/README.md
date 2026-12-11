@@ -25,7 +25,7 @@ This directory exposes server and guild management endpoints, including channels
 ## Key responsibilities
 
 * Create, update, fetch, and delete servers.
-* Manage server channels and categories. The request field is `channel_type`, not `type` (see `ChannelCreateRequest` in `src/api/schemas/servers.py:79` and `channels.py:130`).
+* Manage server channels and categories. The request field is `channel_type`, not `type` (see `ChannelCreateRequest` in `src/api/schemas/servers.py:149` and `channels.py:130`).
 * Manage roles, permissions, and member settings. Wildcard permissions (`"*"`) are rejected; use explicit scopes instead.
 * Handle invites, bans, and audit log access.
 * Create and manage automod rules and violations.
@@ -140,7 +140,7 @@ except ServerAccessDeniedError:
 
 ## Channel response shape
 
-`_channel_to_response()` in `helpers.py:35` normalizes the type field:
+`_channel_to_response()` in `helpers.py:65` normalizes the type field:
 
 * Input model field is `channel.channel_type` (enum `ChannelType`).
 * Output JSON field is `channel_type` with values `text`, `voice`, or `category`.

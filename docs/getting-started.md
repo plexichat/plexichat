@@ -6,7 +6,7 @@ Plexichat is a real-time messaging platform with a REST API and a WebSocket gate
 
 * **Python 3.14.8** for a source install (the version pinned in `docker/Dockerfile`).
 * **Docker 20.10+** and **Docker Compose 2.0+**, with roughly 4 GB RAM and 10 GB free disk, for the container path.
-* **Node 20+** only if you build the web client yourself (see [Static client](features/static-client.md)).
+* **Node 22** only if you build the web client yourself (see [Static client](features/static-client.md)); the client repo's `Dockerfile` and CI use the Node 22 line.
 
 A local source install starts with SQLite and Valkey disabled. The Compose stack uses PostgreSQL 18, Valkey 9.1.1 and RustFS (S3-compatible object storage). See [Requirements](deployment/requirements.md).
 
@@ -39,12 +39,12 @@ chmod 600 .env
 # Edit .env: set strong values for POSTGRES_PASSWORD, VALKEY_PASSWORD,
 # S3_ACCESS_KEY, S3_SECRET_KEY and BACKUP_RESTIC_PASSWORD, and pin
 # BACKEND_VERSION / CLIENT_VERSION to release tags.
-export BACKEND_VERSION=1.0.0a245 CLIENT_VERSION=1.0.0a147
+export BACKEND_VERSION=1.0.0a246 CLIENT_VERSION=1.0.0a147
 docker compose up -d
 docker compose logs -f backend    # wait for "Application startup complete"
 ```
 
-`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a245` for the backend and `1.0.0a147` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
+`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a246` for the backend and `1.0.0a147` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
 
 ### Option C — Run from source (development)
 

@@ -53,13 +53,13 @@ Concrete mixins come first. `BroadcastMixin` (fire-and-forget WebSocket dispatch
 
 2. **Decorator to `register_routes()`** — The `@router.post(...)` decorators become explicit `router.post(path)(method)` calls in `composer.py:72`. All OpenAPI metadata (`response_model`, `summary`, `responses`) is preserved in the composer.
 
-3. **Broadcast extraction** — Inline WebSocket dispatch is extracted into `BroadcastMixin._broadcast_message_create()`, `BroadcastMixin._broadcast_message_update()`, and `BroadcastMixin._broadcast_message_delete()` (`broadcast.py:93`). They resolve recipients through `_resolve_recipients()`, which filters server members by `channels.view` permission.
+3. **Broadcast extraction** — Inline WebSocket dispatch is extracted into `BroadcastMixin._broadcast_message_create()`, `BroadcastMixin._broadcast_message_update()`, and `BroadcastMixin._broadcast_message_delete()` (`broadcast.py:259`). They resolve recipients through `_resolve_recipients()`, which filters server members by `channels.view` permission.
 
-4. **Author info resolution** — The pattern of resolving `author_username`, `author_avatar_url`, and `author_badges` from `TokenInfo` with a fallback to `auth.get_user()` is extracted into `MessagesCRUDBase._resolve_author_info()` (`base.py:475`).
+4. **Author info resolution** — The pattern of resolving `author_username`, `author_avatar_url`, and `author_badges` from `TokenInfo` with a fallback to `auth.get_user()` is extracted into `MessagesCRUDBase._resolve_author_info()` (`base.py:1076`).
 
 5. **Channel scope validation** — `RetrieveMixin`, `EditMixin`, and `DeleteMixin` call `self._resolve_channel_scope()` and `self._ensure_message_in_channel()` so a URL/channel mismatch returns the same `404` as a nonexistent message and does not reveal foreign conversations (`base.py:42`).
 
-6. **Response shape** — `_message_to_response()` in `../helpers.py:40` maps `read_by_data` to `List[ReaderInfo]` (`id`, `username`, `avatar_url`). Do not treat `read_by` as a list of bare IDs.
+6. **Response shape** — `_message_to_response()` in `../helpers.py:312` maps `read_by_data` to `List[ReaderInfo]` (`id`, `username`, `avatar_url`). Do not treat `read_by` as a list of bare IDs.
 
 ## Request and response contracts
 

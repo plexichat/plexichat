@@ -159,6 +159,8 @@ class ConnectionPool:
     def get_connection(self, timeout: float = 30.0) -> Any:
         deadline = time.monotonic() + _bounded_acquire_timeout(timeout)
         with self._condition:
+            if self._closed:
+                raise RuntimeError(f"{self._label} connection pool is closed")
             if not self._available and self._total_created >= self._max_size:
                 # Exhausted: before blocking for the connect timeout, reclaim
                 # checked-out connections that have gone idle (the thread-local
@@ -176,6 +178,12 @@ class ConnectionPool:
 
             try:
                 while True:
+                    if self._closed:
+                        # close() woke us: fail instead of resurrecting a
+                        # pool the operator believes is drained (close()
+                        # zeroed the counters, so capacity checks alone
+                        # would happily create fresh connections).
+                        raise RuntimeError(f"{self._label} connection pool is closed")
                     has_capacity = (
                         bool(self._available) or self._total_created < self._max_size
                     )
@@ -336,6 +344,59 @@ class ConnectionPool:
         """
         with self._condition:
             return self._reap_idle_unlocked(max_idle_seconds)
+
+    def reclaim_if_idle(self, conn: Any) -> bool:
+        """Atomically reclaim ``conn`` if it is not busy; return success.
+
+        Used by the Database monitor pass, which decides *thresholds* (idle
+        time / max age from its own metadata) but must not decide *safety*:
+        safety lives here, under the pool lock, where ``mark_in_flight`` /
+        ``touch`` updates are serialised with the check. A connection with a
+        statement in flight, or inside a live owner's open transaction
+        (within ``IN_TRANSACTION_ALIVE_GRACE_SECONDS``), is left alone so the
+        executing thread is never closed out from under its work and an open
+        transaction is never silently aborted. An idle pooled connection is
+        removed from ``_available`` and closed (``return_connection`` with
+        ``force_close`` cannot do this: idle connections are untracked).
+
+        Returns ``False`` for busy or untracked/already-reclaimed
+        connections; the caller keeps its metadata and retries next tick.
+        """
+        conn_id = id(conn)
+        with self._condition:
+            if self._closed:
+                return False
+            usage = self._checked_out.get(conn_id)
+            if usage is not None:
+                last_used, owner_ident, in_transaction, in_flight = usage
+                if in_flight:
+                    return False
+                if (
+                    in_transaction
+                    and self._thread_alive(owner_ident)
+                    and time.monotonic() - last_used
+                    < IN_TRANSACTION_ALIVE_GRACE_SECONDS
+                ):
+                    return False
+                self._by_id.pop(conn_id, None)
+                self._checked_out.pop(conn_id, None)
+                self._in_use.discard(conn_id)
+            else:
+                for index, available in enumerate(self._available):
+                    if available is conn:
+                        del self._available[index]
+                        break
+                else:
+                    return False
+            self._total_created -= 1
+            try:
+                conn.close()
+            except Exception as close_error:
+                import utils.logger as logger
+
+                logger.debug(f"pool: reclaimed connection close failed: {close_error}")
+            self._condition.notify_all()
+            return True
 
     @staticmethod
     def _thread_alive(ident: Optional[int]) -> bool:

@@ -384,6 +384,77 @@ class ElasticsearchIndexer(BaseIndexer):
         """Update an indexed message."""
         return self.index_message(message)
 
+    def _bulk_delete_chunk(self, chunk: List[str]) -> Dict[str, Any]:
+        """Send one NDJSON ``_bulk`` delete request for *chunk* ids."""
+        bulk_body = (
+            "\n".join(
+                json.dumps({"delete": {"_index": self._message_index, "_id": mid}})
+                for mid in chunk
+            )
+            + "\n"
+        )
+        if self._http_client is not None:
+            result = self._http_client.request("POST", "/_bulk", bulk_body)
+            return result if isinstance(result, dict) else {}
+        result: Any = {}
+        url = self._validate_http_url(f"{self._hosts[0]}/_bulk")
+        with pinned_urlopen(
+            url,
+            timeout=60,
+            method="POST",
+            data=bulk_body.encode(),
+            headers={"Content-Type": "application/x-ndjson"},
+        ) as response:
+            result = json.loads(response.read().decode())
+        return result if isinstance(result, dict) else {}
+
+    def remove_messages_batch(self, message_ids: List[int]) -> int:
+        """Remove many messages with one ``_bulk`` delete per chunk.
+
+        Stale-purge previously fell back to one HTTP DELETE per id for this
+        backend (1000 stale rows = 1000 round trips). Send ``delete``
+        actions in ``batch_size`` chunks through the bulk API -- the same
+        transport ``index_messages_batch`` uses. Chunks whose bulk response
+        reports per-item errors, or whose request fails outright, retry
+        those ids per-message so a partial failure cannot silently leave
+        stale documents indexed.
+        """
+        ids = [int(mid) for mid in dict.fromkeys(message_ids or []) if mid is not None]
+        if not ids:
+            return 0
+        chunk_size = self._batch_chunk_size()
+        removed = 0
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            failed: List[int] = []
+            try:
+                result = self._bulk_delete_chunk([str(mid) for mid in chunk])
+                if result.get("errors"):
+                    # The bulk ids are this chunk's ids, stringified; turn the
+                    # reported failures back into the ids the per-message
+                    # fallback takes. A non-numeric id raises here and the
+                    # whole chunk retries per-message instead.
+                    failed = [
+                        int(item.get("delete", {}).get("_id"))
+                        for item in result.get("items", [])
+                        if "error" in item.get("delete", {})
+                    ]
+                    if not failed:
+                        failed = list(chunk)
+                    removed += len(chunk) - len(failed)
+                else:
+                    removed += len(chunk)
+            except Exception as e:
+                logger.warning(
+                    f"Elasticsearch batch removal failed ({e}); "
+                    "falling back to per-message removal"
+                )
+                failed = list(chunk)
+            for mid in failed:
+                if self.remove_message(mid):
+                    removed += 1
+        return removed
+
     def search_messages(
         self,
         query: str,
