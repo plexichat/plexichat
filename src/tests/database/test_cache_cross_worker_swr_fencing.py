@@ -948,3 +948,342 @@ async def test_async_swr_empty_token_adopts_value_published_while_queued(
 
     assert await load("user:36") == sibling
     assert calls == ["user:36"]
+
+
+# ---------------------------------------------------------------------------
+# granted-claim queued publication; release failure on error/adoption paths
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_swr_granted_claim_adopts_value_published_while_queued(
+    monkeypatch,
+):
+    """A granted token still adopts a publication landed while queued.
+
+    Unlike the falsy/empty-token cases above, this refresh *holds* a
+    claim: after acquiring it must notice the sibling value published
+    during the wait, adopt it without computing, and release its own
+    token (never the sibling's).
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_granted_queued",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:37")
+    key = generate_cache_key(load.cache_key_prefix, "user:37")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:37"}
+
+    async def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        # Sibling published (and released) while we queued; now we win.
+        backend.store[key] = sibling
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_grant_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert await load("user:37") == first
+    await _drain_background_tasks()
+
+    assert calls == ["user:37"], "granted refresh recomputed a queued publication"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "granted adoption leaked its claim"
+    assert _mem_cache[key][1] == sibling
+    assert backend.set_calls == [(key, 60)], "adoption re-wrote the shared tier"
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert await load("user:37") == sibling
+    assert calls == ["user:37"]
+    assert pending_background_tasks() == 0
+
+
+def test_sync_swr_granted_claim_adopts_value_published_while_queued(monkeypatch):
+    """Sync twin: granted token adopts a queued-time publication, frees claim."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_granted_queued",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:38")
+    key = generate_cache_key(load.cache_key_prefix, "user:38")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:38"}
+
+    def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        backend.store[key] = sibling
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", queued_grant_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:38") == first
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:38"], "granted sync refresh recomputed a queued publication"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "granted sync adoption leaked its claim"
+    assert _mem_cache[key][1] == sibling
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert load("user:38") == sibling
+    assert calls == ["user:38"]
+
+
+@pytest.mark.asyncio
+async def test_async_swr_release_failure_on_compute_error_keeps_stale_and_retry(
+    monkeypatch,
+):
+    """Release failure in ``finally`` must not mask a refresh compute error.
+
+    The refresh raises and its release raises too: neither may surface
+    to the stale reader, the stale copy must survive, and once the
+    release backend recovers the next stale read retries successfully.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_swr_err_rel_fail",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        if len(calls) == 2:
+            raise RuntimeError("refresh compute failed")
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:39")
+    key = generate_cache_key(load.cache_key_prefix, "user:39")
+    claim_key = decorators._cross_worker_claim_key(key)
+    backend.store.pop(key, None)
+    backend.fail_release_async = True
+    _force_stale(key, first)
+
+    assert await load("user:39") == first
+    await _drain_background_tasks()
+
+    assert calls == ["user:39", "user:39"]
+    failed_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, failed_token)
+    # Release raised before freeing (real claim expires by TTL).
+    assert backend.holders == {claim_key: failed_token}
+    assert _mem_cache[key][1] == first, "stale copy lost after error+release failure"
+    assert key not in backend.store
+    assert pending_background_tasks() == 0
+
+    backend.fail_release_async = False
+    assert await load("user:39") == first  # stale served, retry scheduled
+    await _drain_background_tasks()
+    assert calls == ["user:39", "user:39", "user:39"]
+    assert backend.holders == {}, "successful retry leaked its claim"
+    assert _mem_cache[key][1] == {"v": 3, "key": "user:39"}
+    assert await load("user:39") == {"v": 3, "key": "user:39"}
+    assert calls == ["user:39", "user:39", "user:39"]
+
+
+def test_sync_swr_release_failure_on_compute_error_keeps_stale_and_retry(monkeypatch):
+    """Sync twin: error+release failure keeps stale; recovery retries."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_swr_err_rel_fail",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        if len(calls) == 2:
+            raise RuntimeError("refresh compute failed")
+        return {"v": len(calls), "key": key}
+
+    first = load("user:40")
+    key = generate_cache_key(load.cache_key_prefix, "user:40")
+    claim_key = decorators._cross_worker_claim_key(key)
+    backend.store.pop(key, None)
+    backend.fail_release_sync = True
+    _force_stale(key, first)
+
+    assert load("user:40") == first
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:40", "user:40"]
+    failed_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, failed_token)
+    assert backend.holders == {claim_key: failed_token}
+    assert _mem_cache[key][1] == first, "stale copy lost after error+release failure"
+    assert key not in backend.store
+
+    backend.fail_release_sync = False
+    assert load("user:40") == first
+    _wait_for_sync_refresh()
+    assert calls == ["user:40", "user:40", "user:40"]
+    assert backend.holders == {}, "successful retry leaked its claim"
+    assert _mem_cache[key][1] == {"v": 3, "key": "user:40"}
+    assert load("user:40") == {"v": 3, "key": "user:40"}
+    assert calls == ["user:40", "user:40", "user:40"]
+
+
+@pytest.mark.asyncio
+async def test_async_swr_release_failure_on_granted_adoption_keeps_adopted(
+    monkeypatch,
+):
+    """A raising release on the granted-adoption exit keeps the adoption.
+
+    The refresh holds a token, adopts the queued-time publication and
+    returns through ``finally``; a release raise there must neither
+    discard the adopted fresh mirror nor surface to any reader.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_adopt_rel_fail",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:41")
+    key = generate_cache_key(load.cache_key_prefix, "user:41")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:41"}
+
+    async def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        backend.store[key] = sibling
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_grant_acquire)
+    backend.store.pop(key, None)
+    backend.fail_release_async = True
+    _force_stale(key, first)
+
+    assert await load("user:41") == first
+    await _drain_background_tasks()
+
+    assert calls == ["user:41"], "adoption+release-failure recomputed"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {claim_key: refresh_token}
+    assert _mem_cache[key][1] == sibling
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+    assert pending_background_tasks() == 0
+
+    release_attempts = list(backend.release_attempts)
+    assert await load("user:41") == sibling
+    assert calls == ["user:41"]
+    assert backend.release_attempts == release_attempts, "fresh hit released a claim"
+
+
+def test_sync_swr_empty_token_adopts_value_published_while_queued(monkeypatch):
+    """Sync twin of the async empty-token queued publication."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_empty_token",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:42")
+    key = generate_cache_key(load.cache_key_prefix, "user:42")
+    claim_key = decorators._cross_worker_claim_key(key)
+    warm_release = list(backend.release_attempts)
+    sibling = {"v": 99, "key": "user:42"}
+
+    def empty_token_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.store[key] = sibling
+        backend.holders[claim_key] = "tok-sibling"
+        return ""
+
+    monkeypatch.setattr(backend, "acquire_lock", empty_token_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:42") == first
+    _wait_for_sync_refresh()
+
+    assert calls == ["user:42"], "sync empty-token refresh recomputed a publication"
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == sibling
+    fresh_until, _ = decorators._swr_meta[key]
+    assert fresh_until > time.time()
+
+    assert load("user:42") == sibling
+    assert calls == ["user:42"]
