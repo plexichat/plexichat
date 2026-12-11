@@ -106,6 +106,14 @@ _BUNDLE_UNSET = object()
 #: keeps the same fail-open fallback as a per-recipient resolution miss).
 _HAS_PERMISSION_UNSET = object()
 
+#: Sentinels for the pre-gate fan-out probes' bundle-supplied authorities:
+#: distinguish "not supplied, resolve here" from a supplied ``None`` /
+#: ``_AUTHZ_UNRESOLVED`` (the bundle's resolution miss, which keeps exactly
+#: the per-recipient fallback that resolution produced before the hoist).
+_RELATIONSHIPS_UNSET = object()
+_FANOUT_SERVERS_UNSET = object()
+_FANOUT_CHANNEL_EXISTS_UNSET = object()
+
 
 # Owner-scoped fan-out used to issue one blocking ``HGET conn:<id>:info worker``
 # per recipient (see ``_connection_owner_is_local``). A 200-socket event paid
@@ -428,7 +436,12 @@ def _live_dm_blocked(recipient_id: Optional[int], actor_id: Optional[int]) -> bo
         return False
 
 
-def _live_fanout_block_map(actor_id: Optional[int], connections: List[Any]) -> Any:
+def _live_fanout_block_map(
+    actor_id: Optional[int],
+    connections: List[Any],
+    *,
+    relationships: Any = _RELATIONSHIPS_UNSET,
+) -> Any:
     """Resolve two-way block sets for a whole fan-out in one bulk read.
 
     ``_live_dm_blocked`` issues one uncached ``is_blocked_by_either`` query per
@@ -439,6 +452,11 @@ def _live_fanout_block_map(actor_id: Optional[int], connections: List[Any]) -> A
     when either appears in the other's two-way set. The relationship manager's
     bulk helper reads the same authoritative rows through the same cache keys
     (invalidated by block/unblock), so the verdict is exactly the pairwise one.
+
+    A fan-out supplies the bundle-resolved relationships authority so its
+    ``get_relationships()`` resolution runs once per fan-out (shared with
+    the gate bundle) instead of once here and once there; a supplied
+    ``None`` keeps the same ``_BLOCKED_MAP_UNSET`` fallback as a miss.
 
     Returns the mapping on success and ``_BLOCKED_MAP_UNSET`` when no bulk
     authority is available or its answer cannot be trusted (non-mapping,
@@ -457,12 +475,13 @@ def _live_fanout_block_map(actor_id: Optional[int], connections: List[Any]) -> A
     recipient_ids.discard(actor_id)
     if not recipient_ids:
         return _BLOCKED_MAP_UNSET
-    try:
-        import src.api as api
+    if relationships is _RELATIONSHIPS_UNSET:
+        try:
+            import src.api as api
 
-        relationships = api.get_relationships() if api is not None else None
-    except Exception:
-        return _BLOCKED_MAP_UNSET
+            relationships = api.get_relationships() if api is not None else None
+        except Exception:
+            return _BLOCKED_MAP_UNSET
     bulk = (
         getattr(relationships, "get_all_blocked_ids_bulk", None)
         if relationships is not None
@@ -551,6 +570,7 @@ class _LiveAuthzBundle:
         "is_server_channel",
         "has_permission",
         "channel_exists",
+        "relationships",
     )
 
     def __init__(self, scope: Any) -> None:
@@ -566,6 +586,10 @@ class _LiveAuthzBundle:
         self.is_server_channel: Any = _BUNDLE_UNSET
         self.has_permission: Any = None
         self.channel_exists: Any = None
+        # Raw relationships authority (or ``None`` on a resolution miss),
+        # retained so the fan-out's pre-gate bulk-block / presence probes
+        # consume this one resolution instead of resolving it again.
+        self.relationships: Any = None
 
 
 def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
@@ -613,6 +637,7 @@ def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
         else None
     )
     bundle.checker = checker if callable(checker) else None
+    bundle.relationships = relationships
     # The membership-agnostic "is this a server channel" verdict is scope-
     # invariant; precompute it only for the arm that consults it (a scope
     # with no server id but a channel id).
@@ -667,7 +692,9 @@ def _frame_event_type_name(event: Optional[Event]) -> Optional[str]:
     return getattr(etype, "value", etype)
 
 
-def _live_presence_blocked_ids(actor_id: Optional[int]) -> Any:
+def _live_presence_blocked_ids(
+    actor_id: Optional[int], *, relationships: Any = _RELATIONSHIPS_UNSET
+) -> Any:
     """CURRENT block list of a PRESENCE_UPDATE actor at the delivery boundary.
 
     ``PRESENCE_UPDATE`` is a scope-less fan-out: its audience was filtered for
@@ -685,12 +712,13 @@ def _live_presence_blocked_ids(actor_id: Optional[int]) -> Any:
     """
     if not isinstance(actor_id, int) or isinstance(actor_id, bool):
         return None
-    try:
-        import src.api as api
+    if relationships is _RELATIONSHIPS_UNSET:
+        try:
+            import src.api as api
 
-        relationships = api.get_relationships() if api is not None else None
-    except Exception:
-        return None
+            relationships = api.get_relationships() if api is not None else None
+        except Exception:
+            return None
     if relationships is None:
         return None
     if getattr(relationships, "_setup_complete", True) is False:
@@ -1132,20 +1160,52 @@ class GatewayDispatcher:
                 live_actor_id = _coerce_envelope_scope_id(event.data.get(_actor_key))
                 if live_actor_id is not None:
                     break
+        frame_type = _frame_event_type_name(event)
+        # Resolve the gate's fan-out-invariant inputs ONCE (authorities,
+        # bound methods, pairwise checker, coerced scope ids, invite channel)
+        # instead of per recipient inside ``_live_dispatch_authorized``. The
+        # viewer-specific verdict calls still run per socket; only the
+        # resolution is hoisted. Skipped when the gate cannot reach those
+        # arms (no scope and no actor-driven block arm). A scoped fan-out
+        # always needs the bundle, so resolve it FIRST here and let the
+        # presence / channel-existence / bulk-block probes below consume
+        # its authorities instead of resolving ``get_servers()`` /
+        # ``get_relationships()`` a second time for the same fan-out.
+        authz_bundle = None
+        if live_scope is not None:
+            authz_bundle = _resolve_live_authz_bundle(live_scope)
         # PRESENCE_UPDATE is a scope-less fan-out whose snapshot audience
         # filtered blocks only at resolution time. Re-check the actor's CURRENT
         # block list ONCE for the whole fan-out and hand the verdict to the
         # per-recipient gate, so a just-blocked party is withheld on every open
         # socket (fail closed when the wired authority raises).
         presence_blocked = _PRESENCE_BLOCK_UNSET
-        frame_type = _frame_event_type_name(event)
         if frame_type == "PRESENCE_UPDATE":
-            presence_blocked = _live_presence_blocked_ids(live_actor_id)
+            presence_blocked = _live_presence_blocked_ids(
+                live_actor_id,
+                relationships=authz_bundle.relationships
+                if authz_bundle is not None
+                else _RELATIONSHIPS_UNSET,
+            )
+        if authz_bundle is None and (
+            live_actor_id is not None
+            and frame_type != "NOTIFICATION_UPDATE"
+            and not (frame_type == "PRESENCE_UPDATE" and presence_blocked is not None)
+        ):
+            authz_bundle = _resolve_live_authz_bundle(live_scope)
         # The membership-agnostic channel-existence probe is identical for
         # every recipient. Resolve it once for the whole fan-out instead of
         # once per connection; the viewer-specific get_channel() re-check
         # below still runs for every socket.
-        fanout_channel_exists = self._fanout_channel_exists_verdict(live_scope)
+        fanout_channel_exists = self._fanout_channel_exists_verdict(
+            live_scope,
+            servers=authz_bundle.servers
+            if authz_bundle is not None
+            else _FANOUT_SERVERS_UNSET,
+            channel_exists=authz_bundle.channel_exists
+            if authz_bundle is not None
+            else _FANOUT_CHANNEL_EXISTS_UNSET,
+        )
         # Two-way block sets for the WHOLE fan-out in one bulk read. The gate
         # otherwise runs an uncached ``is_blocked_by_either`` query per
         # recipient for every frame carrying an actor. Skipped when the gate
@@ -1156,21 +1216,13 @@ class GatewayDispatcher:
             frame_type == "NOTIFICATION_UPDATE"
             or (frame_type == "PRESENCE_UPDATE" and presence_blocked is not None)
         ):
-            fanout_blocked = _live_fanout_block_map(live_actor_id, connections)
-
-        # Resolve the gate's fan-out-invariant inputs ONCE (authorities,
-        # bound methods, pairwise checker, coerced scope ids, invite channel)
-        # instead of per recipient inside ``_live_dispatch_authorized``. The
-        # viewer-specific verdict calls still run per socket; only the
-        # resolution is hoisted. Skipped when the gate cannot reach those
-        # arms (no scope and no actor-driven block arm).
-        authz_bundle = None
-        if live_scope is not None or (
-            live_actor_id is not None
-            and frame_type != "NOTIFICATION_UPDATE"
-            and not (frame_type == "PRESENCE_UPDATE" and presence_blocked is not None)
-        ):
-            authz_bundle = _resolve_live_authz_bundle(live_scope)
+            fanout_blocked = _live_fanout_block_map(
+                live_actor_id,
+                connections,
+                relationships=authz_bundle.relationships
+                if authz_bundle is not None
+                else _RELATIONSHIPS_UNSET,
+            )
         fanout_invite_channel: Any = _INVITE_CHANNEL_UNSET
         if frame_type in _INVITE_PERMISSION_FRAMES and isinstance(event.data, dict):
             _invite = event.data.get("invite")
@@ -2154,7 +2206,12 @@ class GatewayDispatcher:
         return False if verified else True
 
     @staticmethod
-    def _fanout_channel_exists_verdict(scope: Optional[tuple]) -> Any:
+    def _fanout_channel_exists_verdict(
+        scope: Optional[tuple],
+        *,
+        servers: Any = _FANOUT_SERVERS_UNSET,
+        channel_exists: Any = _FANOUT_CHANNEL_EXISTS_UNSET,
+    ) -> Any:
         """Resolve the invariant channel-existence probe once per fan-out.
 
         ``_live_dispatch_authorized`` used to call
@@ -2165,7 +2222,10 @@ class GatewayDispatcher:
         viewer-specific ``get_channel`` re-check still runs per socket, so
         a viewer who lost access is still withheld. A missing authority,
         a missing probe, or a raising probe leaves the sentinel in place so
-        the gate keeps its existing per-recipient fallback policy.
+        the gate keeps its existing per-recipient fallback policy. A fan-out
+        supplies the bundle-resolved ``servers`` / ``channel_exists`` so
+        this probe shares the bundle's one ``get_servers()`` resolution
+        instead of resolving the authority a second time.
         """
         if not isinstance(scope, (list, tuple)) or len(scope) != 2:
             return _CHANNEL_EXISTS_UNSET
@@ -2173,13 +2233,21 @@ class GatewayDispatcher:
         channel_id = _replay_scope_id(scope[1])
         if server_id is None or channel_id is None:
             return _CHANNEL_EXISTS_UNSET
-        try:
-            import src.api as api
+        if servers is _FANOUT_SERVERS_UNSET:
+            try:
+                import src.api as api
 
-            servers = api.get_servers()
-        except Exception:
+                servers = api.get_servers()
+            except Exception:
+                return _CHANNEL_EXISTS_UNSET
+        elif servers is _AUTHZ_UNRESOLVED:
+            # The bundle's ``get_servers()`` already raised once for this
+            # fan-out; keep the same no-verdict fallback without re-resolving.
             return _CHANNEL_EXISTS_UNSET
-        channel_exists = getattr(servers, "channel_exists", None) if servers else None
+        if channel_exists is _FANOUT_CHANNEL_EXISTS_UNSET:
+            channel_exists = (
+                getattr(servers, "channel_exists", None) if servers else None
+            )
         if not callable(channel_exists):
             return _CHANNEL_EXISTS_UNSET
         try:

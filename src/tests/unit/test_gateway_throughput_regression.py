@@ -289,6 +289,95 @@ async def test_invite_fanout_resolves_invite_authority_once_not_per_recipient(
 
 
 @pytest.mark.asyncio
+async def test_fanout_pre_gate_probes_reuse_bundle_authorities_once(
+    monkeypatch,
+):
+    """Pre-gate probes share the one bundle resolution, not their own.
+
+    ``dispatch_event`` resolved the channel-existence verdict
+    (``get_servers``) and the bulk block map (``get_relationships``)
+    BEFORE building the authz bundle, which resolved both authorities
+    again -- so every server-channel fan-out paid two ``get_servers``
+    and two ``get_relationships`` resolutions (plus the attribute
+    lookups) although only one of each is fan-out-invariant. The bundle
+    is now resolved first and the probes consume its authorities; the
+    per-viewer ``get_channel`` verdicts must still run per socket and a
+    verified bulk block must still withhold that recipient.
+    """
+    import src.api as api
+
+    counts = {"servers": 0, "messaging": 0, "relationships": 0}
+    bulk_calls = []
+    exists_calls = []
+    get_channel_calls = []
+
+    class _Servers:
+        def channel_exists(self, channel_id):
+            exists_calls.append(channel_id)
+            return True
+
+        def get_channel(self, channel_id, user_id):
+            get_channel_calls.append((channel_id, user_id))
+            return object()
+
+    class _Messaging:
+        def is_participant(self, channel_id, user_id):
+            return True
+
+    class _Relationships:
+        def get_all_blocked_ids_bulk(self, user_ids):
+            bulk_calls.append(list(user_ids))
+            # 1002 blocked the actor (and vice versa) after the snapshot.
+            return {uid: ([555] if uid == 1002 else []) for uid in user_ids}
+
+        def is_blocked_by_either(self, recipient_id, actor_id):
+            raise AssertionError("bulk verdict must decide the block arm")
+
+    def _counted(name, value):
+        def _getter():
+            counts[name] += 1
+            return value
+
+        return _getter
+
+    monkeypatch.setattr(api, "get_servers", _counted("servers", _Servers()))
+    monkeypatch.setattr(api, "get_messaging", _counted("messaging", _Messaging()))
+    monkeypatch.setattr(
+        api, "get_relationships", _counted("relationships", _Relationships())
+    )
+
+    connections = []
+    for i in range(6):
+        conn = Connection(
+            websocket=AsyncMock(), connection_id=f"pregate-{i}", intents=ALL_INTENTS
+        )
+        conn.state = ConnectionState.READY
+        conn.user_id = 1000 + i
+        conn.is_selftest = True
+        connections.append(conn)
+
+    dispatcher = GatewayDispatcher(cast(SessionManager, _SessionManager(connections)))
+    event = Event(
+        event_type=EventType.MESSAGE_CREATE,
+        data={"author_id": 555, "channel_id": 99, "content": "hi"},
+        server_id=700,
+        channel_id=99,
+    )
+
+    sent = await dispatcher.dispatch_event(event, [1000, 1001, 1002, 1003, 1004, 1005])
+
+    # 1002's verified bulk block withholds only their frame.
+    assert sent == 5
+    # Each authority resolves exactly once per fan-out: the bundle feeds
+    # the gate, the existence verdict and the bulk block map alike.
+    assert counts == {"servers": 1, "messaging": 1, "relationships": 1}
+    assert bulk_calls == [[555, 1000, 1001, 1002, 1003, 1004, 1005]]
+    assert exists_calls == [99]
+    # Per-viewer verdicts still run for every non-blocked socket.
+    assert get_channel_calls == [(99, uid) for uid in range(1000, 1006) if uid != 1002]
+
+
+@pytest.mark.asyncio
 async def test_slow_consumer_queue_is_bounded_and_counts_shedding():
     conn = _connection("slow", queue_size=8, max_batch=4)
     await _pause_auto_flush(conn)
