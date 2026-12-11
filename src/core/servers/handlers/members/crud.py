@@ -47,7 +47,14 @@ class MemberCrudMixin:
         mem_cached = self.manager._cache_get(
             self.manager._member_cache_prefix, cache_key
         )
-        if mem_cached is not None:
+        # The prefixed tier is peer-written into the shared cache, and the
+        # sole legitimate writer stores a plain bool via ``_cache_set``.
+        # Returning the cached value verbatim laundered coerced types into
+        # a membership verdict: the string ``"false"``/``"0"`` is truthy, so
+        # a corrupt entry granted membership to a non-member on every read.
+        # Require exactly bool here; anything else is a cache miss and
+        # falls through to recomputation below.
+        if type(mem_cached) is bool:
             return mem_cached
 
         # 2. Try Valkey
@@ -55,8 +62,14 @@ class MemberCrudMixin:
 
         if valkey_available():
             valkey_cached = cache_get(cache_key)
-            if valkey_cached is not None:
-                is_member = bool(int(valkey_cached))
+            # The sole legitimate writer stores the canonical strings
+            # ``"1"``/``"0"`` on this bare key (see the writes below).
+            # ``bool(int(...))`` coerced anything else: ``2``/``"2"`` and
+            # ``1.9`` granted membership, while ``"true"`` raised an
+            # uncaught ValueError on every read until TTL expiry. Require
+            # exactly those strings; anything else is a cache miss.
+            if valkey_cached == "1" or valkey_cached == "0":
+                is_member = valkey_cached == "1"
                 self.manager._cache_set(
                     self.manager._member_cache_prefix, cache_key, is_member
                 )
@@ -64,12 +77,30 @@ class MemberCrudMixin:
 
         # 3. Check if user is the owner
         owner_id = self.manager._cache_get(self.manager._server_owner_cache_prefix, sid)
+        # Same peer-written tier discipline as the DB-row guard below:
+        # only a genuine int may attest to ownership. ``42.0 == 42`` and
+        # ``True == 1``, so a verbatim float/bool owner id would grant the
+        # owner shortcut to the coerced user id.
+        if owner_id is not None and type(owner_id) is not int:
+            owner_id = None
         if owner_id is None:
             # Check Valkey for owner
             owner_cache_key = f"server_owner:{sid}"
             if valkey_available():
                 owner_id_cached = cache_get(owner_cache_key)
-                if owner_id_cached:
+                # The sole legitimate writer stores ``str(owner_id)`` for a
+                # genuine positive int (see the DB-row branch below).
+                # ``int(...)`` laundered floats/bools/padded strings
+                # (``42.9`` -> 42, ``True`` -> 1, ``"042"`` -> 42) into a
+                # genuine-looking owner id and primed it into the int
+                # tier. Require the canonical decimal string instead and
+                # prime only that parsed genuine int.
+                if (
+                    type(owner_id_cached) is str
+                    and 0 < len(owner_id_cached) <= 20
+                    and owner_id_cached[0] != "0"
+                    and all("0" <= ch <= "9" for ch in owner_id_cached)
+                ):
                     owner_id = int(owner_id_cached)
                     self.manager._cache_set(
                         self.manager._server_owner_cache_prefix, sid, owner_id
