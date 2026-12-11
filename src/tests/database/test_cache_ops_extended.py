@@ -278,6 +278,10 @@ def _shared_backed_saved():
         name: set(bucket)
         for name, bucket in operations._shared_backed_prefix_index.items()
     }
+    saved_suffix_index = {
+        name: set(bucket)
+        for name, bucket in operations._shared_backed_suffix_index.items()
+    }
     saved_total = operations._shared_backed_index_total
     try:
         yield
@@ -286,6 +290,8 @@ def _shared_backed_saved():
         operations._shared_backed_keys.update(saved_keys)
         operations._shared_backed_prefix_index.clear()
         operations._shared_backed_prefix_index.update(saved_index)
+        operations._shared_backed_suffix_index.clear()
+        operations._shared_backed_suffix_index.update(saved_suffix_index)
         operations._shared_backed_index_total = saved_total
 
 
@@ -298,6 +304,10 @@ def _assert_shared_backed_index_consistent():
             key.partition(":")[0]
         ]
         assert key in bucket
+        suffix_bucket = operations._shared_backed_suffix_index[
+            key.rpartition(":")[2]
+        ]
+        assert key in suffix_bucket
 
 
 @pytest.mark.parametrize(
@@ -325,6 +335,57 @@ def test_clear_shared_backed_pattern_bucket_index(_shared_backed_saved, pattern)
     """
     operations._shared_backed_keys.clear()
     operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
+    operations._shared_backed_index_total = 0
+    keys = [
+        "presence:user:1",
+        "presence:user:12",
+        "presence:user:42",
+        "presence:other:42",
+        "session:1",
+        "msg:obj:42",
+        "user_api:current_user:TokenInfo:42",
+        "user_api:bot:7:42",
+    ]
+    for key in keys:
+        operations._mark_shared_backed(key)
+    operations._clear_shared_backed_pattern(pattern)
+    expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+    assert list(operations._shared_backed_keys) == expected
+    _assert_shared_backed_index_consistent()
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*:42",
+        "*user:42",
+        "*:TokenInfo:42",
+        "*TokenInfo:42",
+        "?:user:42",
+        "*:[0-9]:42",
+        "*:missing:99",
+        "*user:4?",
+        "*:user:[0-9]",
+        "*user:1[0-9]",
+        "*42",
+        "*:user:42*",
+    ],
+)
+def test_clear_shared_backed_pattern_suffix_bucket_index(
+    _shared_backed_saved, pattern
+):
+    """Leading-wildcard clears ending in a literal ``:<segment>`` tail.
+
+    Such patterns match-test only the last-segment bucket in
+    ``_shared_backed_suffix_index``; tails that are not a literal final
+    segment (``?``/``[...]``/trailing-star shapes) keep the full scan.
+    Either way the survivors must equal the ``fnmatch`` result and both
+    indexes stay consistent with the surviving registry.
+    """
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
     operations._shared_backed_index_total = 0
     keys = [
         "presence:user:1",
@@ -367,6 +428,7 @@ def test_shared_backed_index_fifo_eviction_and_single_clear(
     """FIFO eviction and single-key clears keep buckets in sync."""
     operations._shared_backed_keys.clear()
     operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
     operations._shared_backed_index_total = 0
     monkeypatch.setattr(operations, "_SHARED_BACKED_MAX_KEYS", 3)
     for key in ("a:1", "b:1", "a:2", "b:2"):

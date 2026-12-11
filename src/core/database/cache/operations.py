@@ -107,6 +107,13 @@ _SHARED_BACKED_MAX_KEYS = 4096
 # keep the full ``_matching_keys`` scan, as do non-identity-normcase
 # platforms (case-folded matching would make raw first segments unsound).
 _shared_backed_prefix_index: dict = {}
+# Mirror index keyed by the LAST ``:``-separated segment. Leading-wildcard
+# patterns (``*:TokenInfo:42``, ``*user:1999``) have no literal first
+# segment, so the prefix index cannot narrow them and they used to scan
+# every provenance entry; when such a pattern ends in a literal
+# ``:<segment>`` tail, every match carries that exact last segment, so the
+# suffix bucket is likewise a superset decided by ``_matching_keys``.
+_shared_backed_suffix_index: dict = {}
 _shared_backed_index_total = 0
 _IDENTITY_NORMCASE = os.path.normcase("AaZz09") == "AaZz09"
 _GLOB_META_CHARS = ("*", "?", "[")
@@ -115,6 +122,11 @@ _GLOB_META_CHARS = ("*", "?", "[")
 def _shared_backed_bucket(key: Any) -> str:
     text = key if isinstance(key, str) else str(key)
     return text.partition(":")[0]
+
+
+def _shared_backed_suffix(key: Any) -> str:
+    text = key if isinstance(key, str) else str(key)
+    return text.rpartition(":")[2]
 
 
 def _index_add_shared_backed_locked(key: Any) -> None:
@@ -126,6 +138,9 @@ def _index_add_shared_backed_locked(key: Any) -> None:
     if key not in bucket:
         bucket.add(key)
         _shared_backed_index_total += 1
+    _shared_backed_suffix_index.setdefault(
+        _shared_backed_suffix(key), set()
+    ).add(key)
 
 
 def _index_discard_shared_backed_locked(key: Any) -> None:
@@ -138,15 +153,48 @@ def _index_discard_shared_backed_locked(key: Any) -> None:
         _shared_backed_index_total -= 1
         if not bucket:
             del _shared_backed_prefix_index[bucket_name]
+    suffix_name = _shared_backed_suffix(key)
+    suffix_bucket = _shared_backed_suffix_index.get(suffix_name)
+    if suffix_bucket is not None and key in suffix_bucket:
+        suffix_bucket.discard(key)
+        if not suffix_bucket:
+            del _shared_backed_suffix_index[suffix_name]
 
 
 def _rebuild_shared_backed_index_locked() -> None:
     global _shared_backed_index_total
 
     _shared_backed_prefix_index.clear()
+    _shared_backed_suffix_index.clear()
     _shared_backed_index_total = 0
     for key in _shared_backed_keys:
         _index_add_shared_backed_locked(key)
+
+
+def _literal_suffix_last_segment(pattern: str):
+    """Exact last ``:`` segment every match of ``pattern`` must carry.
+
+    Only a literal tail after the last ``*``/``?`` qualifies: it is
+    truncated past any ``[...]`` group (whose body is alternation, not
+    literal text, and may itself contain ``:``), and the segment after its
+    last ``:`` must be non-empty and meta-free. Anything else (no tail, no
+    ``:``, an unterminated class) returns ``None`` and the caller keeps the
+    full scan. Soundness only requires the segment to be literal: every
+    matching key ends with that tail, hence with that last segment.
+    """
+    last_meta = max(pattern.rfind("*"), pattern.rfind("?"))
+    if last_meta < 0:
+        return None
+    tail = pattern[last_meta + 1 :]
+    if not tail:
+        return None
+    if "[" in tail:
+        tail = tail.rsplit("]", 1)[-1] if "]" in tail else ""
+        if not tail:
+            return None
+    if "[" in tail or "]" in tail or ":" not in tail:
+        return None
+    return tail.rpartition(":")[2] or None
 
 
 def _mark_shared_backed(key: str) -> None:
@@ -186,8 +234,11 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
     match-tests that segment's bucket in ``_shared_backed_prefix_index``
     (a superset of the matches; ``_matching_keys`` still decides exact
     membership), so namespaced clears -- and especially no-match ones --
-    no longer scan the whole registry. Leading-wildcard patterns and
-    non-identity-normcase platforms keep the full scan.
+    no longer scan the whole registry. Leading-wildcard patterns whose
+    literal tail ends in a ``:<segment>`` (``*:TokenInfo:42``) likewise
+    match-test only that last segment's bucket in
+    ``_shared_backed_suffix_index``; all other non-identity-normcase
+    platforms keep the full scan.
     """
     global _shared_backed_index_total
 
@@ -213,6 +264,7 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
             # C instead of match-testing and discarding entry by entry.
             _shared_backed_keys.clear()
             _shared_backed_prefix_index.clear()
+            _shared_backed_suffix_index.clear()
             _shared_backed_index_total = 0
             return
         candidates = None
@@ -237,6 +289,11 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                         if bucket_name.startswith(first_segment)
                         for key in bucket
                     ]
+        if candidates is None and _IDENTITY_NORMCASE and isinstance(pattern, str):
+            last_segment = _literal_suffix_last_segment(pattern)
+            if last_segment is not None:
+                bucket = _shared_backed_suffix_index.get(last_segment)
+                candidates = list(bucket) if bucket else []
         if candidates is not None and not candidates:
             # No bucket for the literal namespace: nothing can match, and
             # the pattern string itself is not a registered key either.
