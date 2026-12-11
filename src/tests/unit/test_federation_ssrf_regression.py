@@ -6,8 +6,9 @@ and ``validate_redirect_chain``:
 * private/loopback/link-local/metadata/CGNAT/multicast/reserved IPs,
 * DNS rebinding-style inputs (obfuscated numeric hosts, a second answer that
   flips to loopback, all-answers resolution) and IPv4-mapped/NAT64 literals,
-* redirect chains, including relative targets, cross-host hops, loops and the
-  hop limit — each hop is re-resolved, not trusted from the original check.
+* redirect chains, including relative targets, cross-host hops (refused:
+  the chain is pinned to the initial host), loops and the hop limit — each
+  same-host hop is re-resolved, not trusted from the original check.
 """
 
 import json
@@ -137,16 +138,19 @@ def test_relative_redirect_to_loopback_is_rejected():
             validate_redirect_chain("https://peer.example/start", ["//127.0.0.1/steal"])
 
 
-def test_cross_host_public_redirect_is_re_resolved():
+def test_cross_host_public_redirect_is_rejected_without_reresolution():
+    # Host pinning: a public but different host is still a different peer.
+    # The signed federation headers must never be carried there, and the
+    # hop is refused before any DNS resolution is spent on the new name.
     with patch(
         "src.utils.security.socket.getaddrinfo",
         return_value=_addresses(PUBLIC),
     ) as resolve:
-        endpoint = validate_redirect_chain(
-            "https://peer.example/start", ["/next", "https://cdn.example/final"]
-        )
-    assert endpoint.url == "https://cdn.example/final"
-    assert resolve.call_count == 3  # initial + two hops
+        with pytest.raises(FederationEndpointRejected, match="redirect changes host"):
+            validate_redirect_chain(
+                "https://peer.example/start", ["/next", "https://cdn.example/final"]
+            )
+    assert resolve.call_count == 2  # initial + same-host hop only
 
 
 def test_redirect_loop_is_rejected():

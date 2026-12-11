@@ -137,16 +137,16 @@ def test_dns_rebinding_on_redirect_is_rejected():
     assert resolve.call_count == 2
 
 
-def test_redirect_chain_accepts_all_public_hops():
+def test_redirect_chain_accepts_all_public_hops_on_same_host():
     with patch(
         "src.utils.security.socket.getaddrinfo",
         return_value=_addresses("93.184.216.34"),
     ):
         endpoint = validate_redirect_chain(
             "https://peer.example/start",
-            ["/next", "https://cdn.example/final"],
+            ["/next", "https://peer.example/final"],
         )
-    assert endpoint.url == "https://cdn.example/final"
+    assert endpoint.url == "https://peer.example/final"
     assert endpoint.address == "93.184.216.34"
 
 
@@ -229,6 +229,87 @@ def test_http_to_https_upgrade_allowed_when_https_not_required():
             require_https=False,
         )
     assert endpoint.url == "https://peer.example/final"
+
+
+def test_cross_host_redirect_is_rejected_despite_public_target():
+    # Host pinning (header leakage): the peer is vetted and IP-pinned, and
+    # the request carries x-plexijoin-signature/-timestamp/-nonce headers
+    # minted for it. A redirect to a different public host -- even one that
+    # would pass the SSRF gate -- must be refused, not followed with those
+    # credentials, or a hostile/compromised peer can bounce the signed
+    # envelope to a third party for replay inside the freshness window.
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        with pytest.raises(FederationEndpointRejected, match="redirect changes host"):
+            validate_redirect_chain(
+                "https://peer.example/start", ["https://cdn.example/final"]
+            )
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "//evil.example/steal",  # scheme-relative cross-host hop
+        "https://api.peer.example/final",  # subdomain is a different host
+        "https://93.184.216.34/final",  # IP-literal spelling of (maybe) the peer
+        "https://peer.example@evil.example/steal",  # userinfo decoy host
+    ],
+)
+def test_other_host_spellings_are_rejected(location):
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        with pytest.raises(FederationEndpointRejected, match="redirect changes host"):
+            validate_redirect_chain("https://peer.example/start", [location])
+
+
+def test_cross_host_hop_after_same_host_hops_is_rejected():
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        with pytest.raises(FederationEndpointRejected, match="redirect changes host"):
+            validate_redirect_chain(
+                "https://peer.example/start",
+                ["/next", "https://peer.example/mid", "https://evil.example/x"],
+            )
+
+
+def test_same_host_case_and_trailing_dot_spelling_is_allowed():
+    # Normalisation is for comparison only: PEER.EXAMPLE. is the same host
+    # as peer.example, so this hop stays pinned and is followed.
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        endpoint = validate_redirect_chain(
+            "https://peer.example/start", ["https://PEER.EXAMPLE./final"]
+        )
+    assert endpoint.url == "https://PEER.EXAMPLE./final"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://PEER.EXAMPLE:443/start",  # case + explicit default port
+        "https://peer.example./start",  # trailing-dot host
+        "/start#frag",  # fragment-only difference (never sent to a server)
+        "https://peer.example/start",  # exact spelling
+    ],
+)
+def test_redirect_loop_is_detected_across_equivalent_spellings(location):
+    # Loop detection keys on a canonicalised URL, not the raw Location
+    # spelling, so variants of the initial URL cannot evade it until the
+    # hop limit.
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_addresses("93.184.216.34"),
+    ):
+        with pytest.raises(FederationEndpointRejected, match="redirect loop"):
+            validate_redirect_chain("https://peer.example/start", [location])
 
 
 def test_pinned_target_connects_to_approved_address_and_keeps_sni():
