@@ -61,3 +61,8 @@ class MediasoupWSAdapter(ConnectionMixin, RoomsMixin, RecordingMixin):
         self._connections.clear()
         self._rooms.clear()
         self._message_handlers.clear()
+
+        # Latch closed only now: recording teardown and socket shutdown
+        # above still needed the live connections. From here on
+        # ``_connect`` must not create a new websocket session.
+        self._closed = True

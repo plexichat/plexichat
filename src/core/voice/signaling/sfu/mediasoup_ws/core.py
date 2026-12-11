@@ -59,6 +59,7 @@ class MediasoupWSAdapterCore(SFUAdapter):
         # garbage-collected mid-flight and silently end the SFU session.
         self._receiver_tasks: Dict[str, asyncio.Task] = {}
         self._ssl_context = self._create_ssl_context()
+        self._closed = False
         self._acoustic_defense = acoustic_defense
 
     def _acoustic_defense_to_dict(self) -> Dict[str, Any]:
