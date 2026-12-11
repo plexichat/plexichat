@@ -21,6 +21,63 @@ from src.core.security.hardening import HardeningViolation, bounded_int
 import utils.logger as logger
 
 
+def _update_won(cursor: Any) -> bool:
+    """True only when a guarded UPDATE provably affected a row.
+
+    Fail closed on an unreportable rowcount (``None``/missing, or a ``bool``
+    masquerading as an int): an unknown count is not proof this worker won
+    the claim, so the caller must neither count the row nor delete it.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
+    )
+
+
+def _due_row_identity(row: Any) -> tuple:
+    """Strict ``(id, expires_at)`` for a due-sweep row, else ``(None, None)``.
+
+    A malformed snapshot (missing/non-integer id or expiry, a ``bool``
+    masquerading as an int) fails closed: the row is skipped this pass
+    instead of binding a laundered value to a different artifact's claim.
+    """
+    try:
+        artifact_id = row.get("id")
+        expires_at = row.get("expires_at")
+    except AttributeError:
+        try:
+            artifact_id, expires_at = row[0], row[1]
+        except Exception:
+            return (None, None)
+    if isinstance(artifact_id, bool) or not isinstance(artifact_id, int):
+        try:
+            artifact_id = int(artifact_id)
+        except (TypeError, ValueError):
+            return (None, None)
+        if isinstance(artifact_id, bool):
+            return (None, None)
+    if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+        return (None, None)
+    return (artifact_id, expires_at)
+
+
+def _claimed_rev(db: Any, artifact_id: int) -> Optional[int]:
+    """Read back the revision this worker's claim stamped on the row."""
+    try:
+        row = db.fetch_one("SELECT rev FROM artifacts WHERE id = ?", (artifact_id,))
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        rev = row.get("rev") if hasattr(row, "get") else row[0]
+    except Exception:
+        return None
+    if isinstance(rev, bool) or not isinstance(rev, int):
+        return None
+    return rev
+
+
 def purge_expired(
     db: Any,
     config: Optional[Dict[str, Any]] = None,
@@ -56,7 +113,8 @@ def purge_expired(
     try:
         now = _now_ms()
         rows = db.fetch_all(
-            "SELECT id FROM artifacts WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            "SELECT id, expires_at FROM artifacts "
+            "WHERE expires_at IS NOT NULL AND expires_at <= ?",
             (now,),
         )
         removed = 0
@@ -65,7 +123,40 @@ def purge_expired(
         manager = ArtifactManager(db, _get_artifacts_config(config))
         for row in rows:
             try:
-                if manager.delete(int(row["id"]), purge_media=True):
+                artifact_id, snapshot_expires_at = _due_row_identity(row)
+                if artifact_id is None:
+                    continue
+                # Sibling-refresh guard: the SELECT above is only a hint.
+                # Every worker runs this sweep against the same shared
+                # table, and a sibling can refresh a due artifact's
+                # retention (a policy update recomputing ``expires_at``,
+                # or a per-server override change) after the snapshot but
+                # before the delete below. Claim each due row first with
+                # one conditional UPDATE restating the snapshot expiry
+                # (``expires_at`` unchanged and still past due bumps
+                # ``rev``): exactly one winner per row proceeds, and a
+                # just-refreshed row affects zero rows here, so neither
+                # its row nor its media / Sum workbook is touched. The
+                # delete restates the claimed revision and snapshot
+                # expiry, so a refresh landing after the claim also wins.
+                # The claim leaves ``expires_at`` untouched, so a row
+                # whose delete later fails is simply re-selected next pass.
+                cursor = db.execute(
+                    "UPDATE artifacts SET rev = rev + 1 "
+                    "WHERE id = ? AND expires_at = ? AND expires_at <= ?",
+                    (artifact_id, snapshot_expires_at, now),
+                )
+                if not _update_won(cursor):
+                    continue
+                claimed_rev = _claimed_rev(db, artifact_id)
+                if claimed_rev is None:
+                    continue
+                if manager.delete(
+                    artifact_id,
+                    purge_media=True,
+                    expected_expires_at=snapshot_expires_at,
+                    expected_rev=claimed_rev,
+                ):
                     removed += 1
             except Exception as exc:
                 logger.warning(f"Failed to purge artifact {row['id']}: {exc}")
@@ -463,10 +554,14 @@ def _apply_retention_windows(db: Any, config: Optional[Dict[str, Any]] = None) -
     # L16: apply the windows in batched writes instead of one UPDATE per
     # row (N+1 query storm on large backlogs). Fall back to per-row writes
     # if the batch fails so a single bad row cannot block the rest.
+    # The UPDATE restates ``expires_at IS NULL``: the SELECT above is a
+    # hint, and a sibling that set an expiry (or cleared the policy) after
+    # the snapshot must not have its value overwritten by this sweep's
+    # computed window.
     updated = 0
     try:
         cursor = db.execute_many(
-            "UPDATE artifacts SET expires_at = ? WHERE id = ?",
+            "UPDATE artifacts SET expires_at = ? WHERE id = ? AND expires_at IS NULL",
             pending,
         )
         rowcount = getattr(cursor, "rowcount", None)
@@ -478,7 +573,8 @@ def _apply_retention_windows(db: Any, config: Optional[Dict[str, Any]] = None) -
         for expires_at, artifact_id in pending:
             try:
                 db.execute(
-                    "UPDATE artifacts SET expires_at = ? WHERE id = ?",
+                    "UPDATE artifacts SET expires_at = ? "
+                    "WHERE id = ? AND expires_at IS NULL",
                     (expires_at, artifact_id),
                 )
                 updated += 1

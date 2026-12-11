@@ -307,6 +307,9 @@ class ArtifactManager(BaseManager):
         purge_media: bool = True,
         emit_event: bool = True,
         purging_user_id: Optional[SnowflakeID] = None,
+        *,
+        expected_expires_at: Optional[int] = None,
+        expected_rev: Optional[int] = None,
     ) -> bool:
         """Delete an artifact row plus its cascade-linked rows.
 
@@ -318,13 +321,42 @@ class ArtifactManager(BaseManager):
         broken playback references on a still-live artifact. Media errors never
         fail the delete.
 
+        ``expected_expires_at`` / ``expected_rev`` are the retention purge's
+        claim guards: when either is supplied the delete proceeds only while
+        the fetched row still carries the snapshot expiry and claimed
+        revision, and the guarded row delete restates them in SQL. A sibling
+        that refreshed the row's retention (new ``expires_at`` via a policy
+        update or a per-server override) after the purge's snapshot therefore
+        keeps its row, its cascade children and its media — no Sum workbook
+        purge or media cleanup runs for a row this delete did not win.
+        Malformed guard values fail closed.
+
         Returns ``True`` when the metadata row was removed.
         """
+        if expected_expires_at is not None and (
+            isinstance(expected_expires_at, bool)
+            or not isinstance(expected_expires_at, int)
+        ):
+            return False
+        if expected_rev is not None and (
+            isinstance(expected_rev, bool) or not isinstance(expected_rev, int)
+        ):
+            return False
         artifact = None
         try:
             artifact = get_artifact(self._db, artifact_id)
         except Exception:  # pragma: no cover - defensive
             artifact = None
+        if artifact is not None and (
+            expected_expires_at is not None or expected_rev is not None
+        ):
+            if (
+                expected_expires_at is not None
+                and artifact.expires_at != expected_expires_at
+            ):
+                return False
+            if expected_rev is not None and artifact.rev != expected_rev:
+                return False
         sum_purged = False
         if artifact is not None and artifact.artifact_type == ArtifactType.SUM:
             sum_purged = self._purge_sum_workbook(artifact)
@@ -340,11 +372,21 @@ class ArtifactManager(BaseManager):
             except Exception:  # pragma: no cover - defensive
                 still_present = False
             if still_present:
-                deleted = delete_artifact(self._db, artifact_id)
+                deleted = delete_artifact(
+                    self._db,
+                    artifact_id,
+                    expected_expires_at=expected_expires_at,
+                    expected_rev=expected_rev,
+                )
             else:
                 deleted = True
         else:
-            deleted = delete_artifact(self._db, artifact_id)
+            deleted = delete_artifact(
+                self._db,
+                artifact_id,
+                expected_expires_at=expected_expires_at,
+                expected_rev=expected_rev,
+            )
         if deleted and artifact is not None:
             if purge_media:
                 # L3: media cleanup is best-effort and runs only after the
