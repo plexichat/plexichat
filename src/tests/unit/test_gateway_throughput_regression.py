@@ -567,3 +567,99 @@ async def test_flush_task_wakes_early_on_burst():
 
     assert conn.write_calls >= 1
     assert len(cast(AsyncMock, conn.websocket.send_json).await_args_list) == 10
+
+
+@pytest.mark.asyncio
+async def test_raw_fanout_pre_gate_probes_reuse_bundle_authorities_once(
+    monkeypatch,
+):
+    """Raw fan-out pre-gate probes share the bundle, like dispatch_event.
+
+    ``dispatch_raw_to_users`` (the VOICE_SPEAKING hot path) resolved the
+    gate bundle once but never resolved the bulk block map or the
+    channel-existence verdict, so every recipient still paid the gate's
+    fallback: one uncached pairwise ``is_blocked_by_either`` query per
+    socket (plus a per-recipient memoized-probe lookup). Both probes now
+    resolve once from the bundle authorities -- one bulk read and one
+    existence probe per fan-out -- while per-viewer ``get_channel``
+    verdicts still run per socket and a verified bulk block withholds
+    only its recipient.
+    """
+    import src.api as api
+
+    from src.api.websocket.dispatcher import (
+        clear_live_dispatch_channel_exists_cache,
+    )
+    from src.api.websocket.opcodes import GatewayOpcode
+
+    clear_live_dispatch_channel_exists_cache()
+    counts = {"servers": 0, "messaging": 0, "relationships": 0}
+    bulk_calls = []
+    exists_calls = []
+    get_channel_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def channel_exists(self, channel_id):
+            exists_calls.append(channel_id)
+            return True
+
+        def get_channel(self, channel_id, user_id):
+            get_channel_calls.append((channel_id, user_id))
+            return object()
+
+    class _Messaging:
+        def is_participant(self, channel_id, user_id):
+            return True
+
+    class _Relationships:
+        def get_all_blocked_ids_bulk(self, user_ids):
+            bulk_calls.append(list(user_ids))
+            # 1002 blocked the actor (and vice versa) after the snapshot.
+            return {uid: ([555] if uid == 1002 else []) for uid in user_ids}
+
+        def is_blocked_by_either(self, recipient_id, actor_id):
+            checker_calls.append((recipient_id, actor_id))
+            return False
+
+    def _counted(name, value):
+        def _getter():
+            counts[name] += 1
+            return value
+
+        return _getter
+
+    monkeypatch.setattr(api, "get_servers", _counted("servers", _Servers()))
+    monkeypatch.setattr(api, "get_messaging", _counted("messaging", _Messaging()))
+    monkeypatch.setattr(
+        api, "get_relationships", _counted("relationships", _Relationships())
+    )
+
+    connections = []
+    for i in range(6):
+        conn = Connection(
+            websocket=AsyncMock(), connection_id=f"raw-pregate-{i}", intents=ALL_INTENTS
+        )
+        conn.state = ConnectionState.READY
+        conn.user_id = 1000 + i
+        conn.is_selftest = True
+        connections.append(conn)
+
+    dispatcher = GatewayDispatcher(cast(SessionManager, _SessionManager(connections)))
+    sent = await dispatcher.dispatch_raw_to_users(
+        [1000, 1001, 1002, 1003, 1004, 1005],
+        GatewayOpcode.VOICE_SPEAKING,
+        {"user_id": 555, "server_id": 700, "channel_id": 99, "speaking": True},
+    )
+
+    # 1002's verified bulk block withholds only their frame.
+    assert sent == 5
+    # Each authority resolves exactly once per fan-out: the bundle feeds
+    # both the gate and the pre-gate probes.
+    assert counts == {"servers": 1, "messaging": 1, "relationships": 1}
+    # One bulk read replaces the per-socket pairwise queries entirely.
+    assert bulk_calls == [[555, 1000, 1001, 1002, 1003, 1004, 1005]]
+    assert checker_calls == []
+    assert exists_calls == [99]
+    # Per-viewer verdicts still run for every non-blocked socket.
+    assert get_channel_calls == [(99, uid) for uid in range(1000, 1006) if uid != 1002]

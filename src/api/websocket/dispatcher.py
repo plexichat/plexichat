@@ -1553,6 +1553,34 @@ class GatewayDispatcher:
         authz_bundle = None
         if live_scope is not None or live_actor_id is not None:
             authz_bundle = _resolve_live_authz_bundle(live_scope)
+        # Pre-gate probes, resolved ONCE here exactly as in
+        # ``dispatch_event``: the membership-agnostic channel-existence
+        # verdict and the whole-fan-out bulk block map. Without them the
+        # gate fell back per recipient to the memoized existence probe and
+        # to one uncached pairwise ``is_blocked_by_either`` query per
+        # socket -- the speaking hot path paid that per frame. Both probes
+        # consume the bundle authorities above, so no authority resolves
+        # twice; an absent bundle (or a supplied unresolved miss) keeps
+        # each probe's existing no-verdict fallback. Per-viewer
+        # ``get_channel`` verdicts still run per socket below.
+        fanout_channel_exists = self._fanout_channel_exists_verdict(
+            live_scope,
+            servers=authz_bundle.servers
+            if authz_bundle is not None
+            else _FANOUT_SERVERS_UNSET,
+            channel_exists=authz_bundle.channel_exists
+            if authz_bundle is not None
+            else _FANOUT_CHANNEL_EXISTS_UNSET,
+        )
+        fanout_blocked = _BLOCKED_MAP_UNSET
+        if live_actor_id is not None:
+            fanout_blocked = _live_fanout_block_map(
+                live_actor_id,
+                connections,
+                relationships=authz_bundle.relationships
+                if authz_bundle is not None
+                else _RELATIONSHIPS_UNSET,
+            )
 
         tasks = []
         # One structural freeze for the whole fan-out (see dispatch_event).
@@ -1580,6 +1608,8 @@ class GatewayDispatcher:
                 live_scope,
                 live_actor_id,
                 thread_members=live_thread_members,
+                channel_exists_verdict=fanout_channel_exists,
+                blocked_map=fanout_blocked,
                 authz_bundle=authz_bundle,
                 frame_type=None,
             ):
