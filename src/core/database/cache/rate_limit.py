@@ -112,17 +112,28 @@ _FAIL_CLOSED_KEY_PREFIXES += ("websocket:handshake:",)
 # allowance on every anonymous callback and reopen unlimited floods. Keep the
 # whole namespace fail-closed like the other bearer-token budgets.
 _FAIL_CLOSED_KEY_PREFIXES += ("applications:interaction-callback:",)
+# The per-source admin-login throttle (``admin_login:<principal>``) is the
+# first budget charged on every admin password attempt, before the account
+# lookup. It is the ONLY budget on the unknown-username path (which burns a
+# dummy Argon2 verify to stay timing-uniform), and the per-source flood bound
+# in front of the account budget on the known-user path. Unregistered, a
+# Valkey fault plus the global ``fail_open_on_backend_error`` override hands
+# back an allowance on every attempt from that source, reopening unlimited
+# admin-login floods / dummy-Argon2 burns. Register it fail-closed like the
+# account budget; the fresh-install local-fallback carve-out below keeps a
+# deployment that never configured a shared store able to authenticate.
+_FAIL_CLOSED_KEY_PREFIXES += ("admin_login:",)
 
 # A deployment that never configured a shared store may use the documented
 # single-instance in-process counter, but that exception is deliberately
-# limited to the admin PASSWORD account budget: without it a fresh install
-# cannot authenticate at all. Every other bearer-credential budget (invite /
-# ticket guesses, admin 2FA, token verification, websocket handshakes,
-# interaction callbacks) must
+# limited to the admin login budgets (per-source and PASSWORD account):
+# without it a fresh install cannot authenticate at all. Every other
+# bearer-credential budget (invite / ticket guesses, admin 2FA, token
+# verification, websocket handshakes, interaction callbacks) must
 # keep its fail-closed guarantee even with no shared store -- a per-process
 # dict would multiply those budgets by the worker count, and the global
 # fail-open override would remove the bound entirely.
-_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES = ("admin_login_account:",)
+_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES = ("admin_login_account:", "admin_login:")
 
 
 def _shared_limiter_disabled() -> bool:
