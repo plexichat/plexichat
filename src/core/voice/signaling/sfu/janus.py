@@ -57,6 +57,7 @@ class JanusAdapter(SFUAdapter):
         self._timeout = timeout
         self._api_secret = api_secret
         self._session: Optional[httpx.AsyncClient] = None
+        self._closed = False
         self._session_id = None  # Latest created session id (fixation tracking)
         self._janus_sessions: Dict[str, int] = {}  # room_id -> session_id
         self._janus_handles: Dict[
@@ -93,6 +94,12 @@ class JanusAdapter(SFUAdapter):
 
     async def _get_session(self) -> httpx.AsyncClient:
         """Get or create the HTTP client used for the Janus REST API."""
+        if getattr(self, "_closed", False):
+            # close() dropped the client (``_session is None``); without
+            # this latch the lazy-create branch would resurrect a fresh
+            # HTTP session on an adapter operators believe is shut down.
+            # Reopening builds a new adapter.
+            raise RuntimeError("Janus adapter is closed")
         if self._session is None:
             self._session = httpx.AsyncClient(timeout=self._timeout)
         return self._session
@@ -772,6 +779,10 @@ class JanusAdapter(SFUAdapter):
         Janus is request/response only (no server-pushed scores on this
         transport), so quality is pulled from the room's participant list.
         """
+        if getattr(self, "_closed", False):
+            # close() stopped and dropped the reporter; rewiring here
+            # would resurrect its polling loop on a closed adapter.
+            raise RuntimeError("Janus adapter is closed")
         super().set_quality_mixin(quality_mixin)
         if self._quality_reporter is None:
             self._quality_reporter = QualityReporter(self)
@@ -923,6 +934,10 @@ class JanusAdapter(SFUAdapter):
         self._janus_recordings.clear()
         self._janus_recording_roots.clear()
 
+        # Latch closed only now: the session-destroy teardown above still
+        # needs ``_get_session()``. From here on no new HTTP client may
+        # be made.
+        self._closed = True
         if self._session:
             await self._session.aclose()
             self._session = None
