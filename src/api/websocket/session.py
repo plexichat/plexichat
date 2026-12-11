@@ -538,6 +538,21 @@ class Session:
                 (_size_key(event), size) for event, size in zip(kept, sizes)
             ]
             self.replay_bytes = sum(sizes)
+            # The watermark must never lag the buffer it ships with: a
+            # session constructed with replay frames but a stale ``sequence``
+            # (direct construction, or a local copy assembled by
+            # ``_merge_shared_session``) would seed a resuming socket's
+            # counter and replay ceiling below frames already buffered,
+            # reissuing their ``s`` on the next live dispatch. Hydration
+            # reconciled this at decode time only; enforce it here, at the
+            # boundary every construction path passes through. Kept frames
+            # all carry a plain-int ``s`` (sanitize dropped the rest).
+            if isinstance(self.sequence, int) and not isinstance(
+                self.sequence, bool
+            ):
+                buffered_max = max((event["s"] for event in kept), default=0)
+                if buffered_max > self.sequence:
+                    self.sequence = buffered_max
         else:
             self._replay_size_cache = []
             self.replay_bytes = 0
@@ -670,6 +685,25 @@ class Session:
         self.replay_events.append(event)
         self._replay_size_cache.append((_size_key(event), size))
         self.replay_bytes += size
+        # Keep the high-water mark at or above every buffered frame.
+        # ``record_event`` raises ``sequence`` itself, but this primitive is
+        # also the recording path for ``_merge_shared_session`` (appending a
+        # stale local worker's frames onto the shared snapshot) and for
+        # direct callers; without this, a frame appended here could sit
+        # above a lagging ``sequence`` that merge then persists verbatim
+        # (``max(shared.sequence, local.sequence)``), so a later RESUME on
+        # the merged copy seeds its counter/ceiling under that frame and
+        # reissues its ``s`` live. Only a plain-int ``s`` can be ordered;
+        # malformed frames keep the existing fail-closed read behaviour.
+        event_sequence = event.get("s") if isinstance(event, dict) else None
+        if (
+            isinstance(event_sequence, int)
+            and not isinstance(event_sequence, bool)
+            and isinstance(self.sequence, int)
+            and not isinstance(self.sequence, bool)
+            and event_sequence > self.sequence
+        ):
+            self.sequence = event_sequence
         evicted = False
         while self.replay_events and (
             len(self.replay_events) > self.max_replay_events
