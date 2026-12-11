@@ -4,22 +4,29 @@ Migration 036 indexed the invite list. The two live-count queries that gate
 every invite mint (advisory quota checks and the atomic INSERT's guard
 subqueries share these predicates)::
 
-    SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg)
-      + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) AS c
-    SELECT ((SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL LIMIT ?) seg)
-      + (SELECT COUNT(*) FROM (SELECT 1 FROM srv_invites
-      WHERE server_id = ? AND revoked = 0 AND expires_at > ? LIMIT ?) seg)) AS c
+    SELECT COUNT(*) AS c FROM (
+      SELECT 1 FROM srv_invites
+      WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL
+      UNION ALL
+      SELECT 1 FROM srv_invites
+      WHERE inviter_id = ? AND revoked = 0 AND expires_at > ?
+      LIMIT ?) seg
+    SELECT COUNT(*) AS c FROM (
+      SELECT 1 FROM srv_invites
+      WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL
+      UNION ALL
+      SELECT 1 FROM srv_invites
+      WHERE server_id = ? AND revoked = 0 AND expires_at > ?
+      LIMIT ?) seg
 
 The derived tables carry an alias because PostgreSQL rejects a subquery in
 FROM without one (SQLite accepts it), and these statements run on both.
 
-The counts are segmented by expiry (the NULL run and the ``> now`` tail are
-the two ranges the 037 indexes seek) and each segment is capped at the quota
-being checked: callers only compare against that cap, so the result
-saturates at ``2 * cap`` instead of counting every live invite.
+The counts are the UNION ALL of the two expiry segments the 037 indexes seek
+(the NULL run and the ``> now`` tail), with ``LIMIT ?`` on the compound at
+the quota being checked: callers only compare against that cap, so the
+result saturates at ``cap`` instead of counting every live invite. The
+derived tables carry the ``seg`` alias PostgreSQL requires.
 
 The inviter count had no index (full scan per mint, over a table that grows
 without bound because expired-but-unrevoked rows are never reaped); the
@@ -71,8 +78,8 @@ BASELINE_INDEX_DDL = (
 _UNCAPPED = 1_000_000_000
 
 COUNT_CASES = [
-    (_COUNT_LIVE_INVITES_BY_INVITER, (7, _UNCAPPED, 7, NOW, _UNCAPPED), INVITER_INDEX),
-    (_COUNT_LIVE_INVITES_BY_SERVER, (7, _UNCAPPED, 7, NOW, _UNCAPPED), SERVER_INDEX),
+    (_COUNT_LIVE_INVITES_BY_INVITER, (7, 7, NOW, _UNCAPPED), INVITER_INDEX),
+    (_COUNT_LIVE_INVITES_BY_SERVER, (7, 7, NOW, _UNCAPPED), SERVER_INDEX),
 ]
 
 # The pre-segmentation predicate, kept as the reference oracle for the
@@ -241,7 +248,7 @@ class TestSrvInvitesLiveCountIndexes:
             indexed.close()
 
     def test_capped_count_threshold_matches_uncapped(self, indexed_db):
-        # The segmented count saturates per segment at the cap, so at any
+        # The UNION ALL count saturates at the cap in total, so at any
         # real cap its ``>= cap`` verdict must match the uncapped oracle's,
         # and below the cap it must still return the exact count.
         _seed(indexed_db)
@@ -249,9 +256,9 @@ class TestSrvInvitesLiveCountIndexes:
         assert exact > 10, "threshold check needs live rows to be meaningful"
         for cap in (1, 3, 10, exact, exact + 1, _UNCAPPED):
             capped = indexed_db.execute(
-                _COUNT_LIVE_INVITES_BY_INVITER, (7, cap, 7, NOW, cap)
+                _COUNT_LIVE_INVITES_BY_INVITER, (7, 7, NOW, cap)
             ).fetchone()[0]
-            assert capped <= 2 * cap
+            assert capped <= cap
             assert (capped >= cap) == (exact >= cap), f"cap={cap}"
             if exact < cap:
                 assert capped == exact, f"cap={cap}"
