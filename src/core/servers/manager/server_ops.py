@@ -363,7 +363,19 @@ class ServerOpsMixin(ServerProtocol):
             cached = cache_get(cache_key)
             if cached:
                 logger.debug(f"get_server: cache hit for {server_id}")
-                return _dict_to_server(cached)
+                try:
+                    return _dict_to_server(cached)
+                except Exception:
+                    # Peer-written entry failed hydration validation
+                    # (coerced types / wrong shape). Purge it and fall
+                    # through to the DB row instead of crashing every
+                    # read of this server until the TTL expires.
+                    try:
+                        cache_delete(cache_key)
+                    except Exception as delete_error:
+                        logger.debug(
+                            f"get_server: corrupt cache purge failed: {delete_error}"
+                        )
 
         row = self._db.fetch_one(
             """SELECT s.*,
