@@ -121,3 +121,61 @@ def test_set_many_marks_only_landed_chunks(monkeypatch):
     assert operations.cache_get("k:1") is None  # landed + invalidated: evict
     assert mem_cache_get("k:1") is None
     assert operations.cache_get("k:3") == 3  # never landed: fallback served
+
+
+def test_failed_set_many_clears_stale_provenance_for_fallback(monkeypatch):
+    # An earlier shared-backed era left a provenance mark whose L1 copy has
+    # since expired; the mark outlives the copy (FIFO registry).
+    good = FakeValkey()
+    monkeypatch.setattr(operations, "get_client", lambda: good)
+    monkeypatch.setattr(operations, "is_available", lambda: True)
+    assert operations.cache_set_many([("k", "old")], ttl=30) is True
+    assert operations._is_shared_backed("k")
+
+    # The broker now rejects the rewrite: the caller's fallback mirror is a
+    # local-only copy that never reached the shared tier, exactly like a
+    # failed cache_set / decorator _store write, so the stale mark must go.
+    bad = FakeValkey(fail_on_call=1)
+    monkeypatch.setattr(operations, "get_client", lambda: bad)
+    assert operations.cache_set_many([("k", "new")], ttl=30) is False
+    mem_cache_set("k", "new", 30)
+    assert not operations._is_shared_backed("k")
+
+    # Healthy tier, definitive miss: legacy fall-through serves the
+    # local-only fallback instead of evicting it on the stale mark.
+    assert operations.cache_get("k") == "new"
+
+
+def test_partially_failed_set_many_clears_unlanded_keys_marks(monkeypatch):
+    monkeypatch.setattr(operations, "_SET_MANY_BATCH", 2)
+    operations._mark_shared_backed("k:3")  # stale mark from an earlier era
+    client = FakeValkey(fail_on_call=2)
+    monkeypatch.setattr(operations, "get_client", lambda: client)
+    monkeypatch.setattr(operations, "is_available", lambda: True)
+
+    items = [("k:1", 1), ("k:2", 2), ("k:3", 3)]
+    assert operations.cache_set_many(items, ttl=30) is False
+    # Landed chunk stays marked; the failed chunk's stale mark is cleared.
+    assert operations._is_shared_backed("k:1")
+    assert operations._is_shared_backed("k:2")
+    assert not operations._is_shared_backed("k:3")
+
+    for key, value in items:
+        mem_cache_set(key, value, 30)
+    client.delete("k:1", "k:2", "k:3")
+
+    assert operations.cache_get("k:1") is None  # landed + invalidated: evict
+    assert mem_cache_get("k:1") is None
+    assert operations.cache_get("k:3") == 3  # never landed: fallback served
+
+
+def test_unavailable_set_many_clears_stale_provenance(monkeypatch):
+    operations._mark_shared_backed("k")
+    monkeypatch.setattr(operations, "get_client", lambda: None)
+    monkeypatch.setattr(operations, "is_available", lambda: False)
+
+    # No shared tier to land on: the caller mirrors locally only, so the
+    # earlier mark (which would evict that copy on the next definitive
+    # shared miss) must be dropped, as cache_set does when stored=False.
+    assert operations.cache_set_many([("k", "v")], ttl=30) is False
+    assert not operations._is_shared_backed("k")
