@@ -131,16 +131,22 @@ return 1
 
 def _add_user_session_index_member_atomic(
     client: Any, user_id: int, session_id: str, ttl: int
-) -> bool:
+) -> Optional[bool]:
     """Prune + cap + SADD + EXPIRE the shared index in one atomic round trip.
 
-    Returns ``False`` only when the client exposes no script surface, so the
-    caller can degrade to the legacy sequence. Broker failures also return
-    ``False`` (the script is atomic, so no partial mutation survives); the
-    caller's legacy path then raises on a failed SADD and stays fail-closed.
+    Tri-state: ``True`` on script success; ``False`` ONLY when the client
+    exposes no script surface, so the caller may degrade to the legacy
+    sequence; ``None`` when a script surface exists but the script failed.
+    ``None`` is the no-fallback signal: the caller must not run the trailing
+    non-atomic prune/cap/SADD/EXPIRE after a failed script, because that
+    sequence decides from a stale SMEMBERS snapshot -- a sibling's fresh
+    atomic member could be SREM'd as surplus (or a stale member kept) in the
+    gap, reintroducing exactly the race the atomic script exists to close.
+    Conflating "script failed" with "no script surface" was the same
+    trailing-write race fixed for the recent-messages list rebuild.
     """
     eval_lua = getattr(client, "eval_lua", None)
-    if eval_lua is None:
+    if not callable(eval_lua):
         return False
     try:
         eval_lua(
@@ -156,7 +162,7 @@ def _add_user_session_index_member_atomic(
         )
     except Exception as e:
         logger.debug(f"Atomic session-index add failed for user {user_id}: {e}")
-        return False
+        return None
     return True
 
 
@@ -274,13 +280,28 @@ def cache_session(
             # expire. Refreshed on every write, so an active user keeps
             # their live index.
             index_ttl = int(max(1, session_ttl)) * _USER_SESSION_INDEX_TTL_FACTOR
-            if not _add_user_session_index_member_atomic(
+            added = _add_user_session_index_member_atomic(
                 client, user_id, session_id, index_ttl
-            ):
-                # Degrade safely for clients with no script surface (or a
-                # rejected script). The legacy read-then-write can overshoot
-                # the cap under concurrent writers, but keeps lightweight
-                # test doubles and single-node deployments working.
+            )
+            if added is None:
+                # Script surface exists but the atomic script failed: leave
+                # the shared index exactly as the sibling workers left it.
+                # The trailing legacy prune/cap would decide from a stale
+                # snapshot taken after the failure and could SREM a fresh
+                # sibling member as surplus. Report failure (as a failed
+                # legacy SADD did) so the caller knows the index member was
+                # not recorded; the payload TTL still bounds the session
+                # and a later cache_session retries the atomic add.
+                logger.debug(
+                    f"Session index add script failed for user {user_id}; "
+                    "leaving shared index untouched"
+                )
+                return False
+            if added is False:
+                # Degrade safely only for clients with no script surface.
+                # The legacy read-then-write can overshoot the cap under
+                # concurrent writers, but keeps lightweight test doubles
+                # and single-node deployments working.
                 _bound_user_session_index(client, user_id)
                 client.sadd(f"user_sessions:{user_id}", session_id)
                 try:

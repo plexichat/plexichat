@@ -100,6 +100,39 @@ class _FakeGlide:
             return -1
         return int(self.expiry[k])
 
+    def invoke_script(self, script, keys=None, args=None):
+        # Emulate the user-session-index Lua script atomically (the only
+        # EVAL this fixture's paths issue): prune stale, SADD, cap, EXPIRE.
+        # Without this the real wrapper's eval_lua fails on a missing
+        # invoke_script and the write silently degraded to the legacy
+        # fallback -- a failure mode production code must no longer take
+        # after a script failure, so the fake must model a working script.
+        def _t(value):
+            return value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
+
+        index = self._k((keys or [])[0])
+        incoming, cap, inspect_cap, ttl, prefix = (_t(a) for a in args)
+        cap = int(cap)
+        inspect_cap = int(inspect_cap)
+        members = {_t(m) for m in self.data.get(index, ())}
+        live = []
+        for position, sid in enumerate(sorted(members)):
+            if position < inspect_cap and prefix + "session:" + sid not in self.data:
+                members.discard(sid)  # stale: payload expired/evicted
+            else:
+                live.append(sid)
+        members.add(incoming)
+        surplus = len(members) - cap
+        for sid in live:
+            if surplus <= 0:
+                break
+            if sid != incoming and sid in members:
+                members.discard(sid)
+                surplus -= 1
+        self.data[index] = {self._b(m) for m in members}
+        self.expiry[index] = float(ttl)
+        return 1
+
 
 @pytest.fixture
 def wired_client(monkeypatch):
