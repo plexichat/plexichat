@@ -329,6 +329,82 @@ async def test_cleanup_skips_leave_dispatch_when_rejoin_raced(monkeypatch):
     assert dispatched == []
 
 
+def _install_sweeper(monkeypatch, swept):
+    """Run one sweeper iteration over ``swept`` then cancel its sleep."""
+    import asyncio as asyncio_module
+
+    import src.core.voice.signaling as signaling_module
+
+    async def _sweep_stale_connections(*args, **kwargs):
+        return list(swept)
+
+    async def _cancel_sleep(delay):
+        raise asyncio_module.CancelledError()
+
+    monkeypatch.setattr(
+        signaling_module, "sweep_stale_connections", _sweep_stale_connections
+    )
+    monkeypatch.setattr(
+        gateway_mod,
+        "asyncio",
+        SimpleNamespace(
+            sleep=_cancel_sleep, CancelledError=asyncio_module.CancelledError
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_sweep_leaves_row_and_dispatches_voice_leave(monkeypatch):
+    """A swept stale connection must not strand its membership.
+
+    The core sweep only disconnects signaling. Without the gateway
+    cleanup pass the ``voice_states`` row survived (blocking a
+    same-channel rejoin) and peers were never sent the leave frame.
+    """
+    import asyncio as asyncio_module
+
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(
+            channel_id=55, joined_at=111, self_mute=True, self_deaf=False
+        ),
+    )
+    dispatched = _install_leave_dispatch_recorder(monkeypatch)
+    _install_sweeper(monkeypatch, [7])
+
+    with pytest.raises(asyncio_module.CancelledError):
+        await gateway_mod._voice_stale_connection_sweeper()
+
+    assert holder["signaling"] == [7]
+    assert holder["leaves"] == [7]
+    assert holder["state"] is None
+    assert len(dispatched) == 1
+    assert dispatched[0]["user_id"] == 7
+    assert dispatched[0]["channel_id_for_recipients"] == 55
+    assert dispatched[0]["event_channel_id"] is None
+    assert dispatched[0]["voice_state"].self_mute is True
+
+
+@pytest.mark.asyncio
+async def test_stale_sweep_without_swept_users_skips_cleanup(monkeypatch):
+    """Nothing swept -> no voice teardown and no leave frame."""
+    import asyncio as asyncio_module
+
+    holder = _install_fake_voice(
+        monkeypatch,
+        state=SimpleNamespace(channel_id=55, joined_at=111),
+    )
+    dispatched = _install_leave_dispatch_recorder(monkeypatch)
+    _install_sweeper(monkeypatch, [])
+
+    with pytest.raises(asyncio_module.CancelledError):
+        await gateway_mod._voice_stale_connection_sweeper()
+
+    assert holder["signaling"] == []
+    assert holder["leaves"] == []
+    assert dispatched == []
+
+
 @pytest.mark.asyncio
 async def test_anonymous_disconnect_skips_cleanup(monkeypatch):
     async def _message_loop(connection, handler, dispatcher):

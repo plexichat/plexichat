@@ -67,7 +67,16 @@ def _identify_deadline_exceeded(
 
 
 async def _voice_stale_connection_sweeper() -> None:
-    """Periodically disconnect orphaned voice signaling connections."""
+    """Periodically disconnect orphaned voice signaling connections.
+
+    The core sweep only tears down signaling (SFU leave + token revoke);
+    it knows nothing about the ``voice_states`` row ``join_channel``
+    wrote or the leave frame peers need to clear their roster. Run the
+    same guarded cleanup the last-socket drop uses for every swept user
+    so the orphaned membership is also left and fanned out -- otherwise
+    the ghost row blocks a same-channel rejoin and peers keep showing
+    the departed user indefinitely.
+    """
     while True:
         try:
             from src.core.voice import signaling
@@ -75,6 +84,15 @@ async def _voice_stale_connection_sweeper() -> None:
             swept = await signaling.sweep_stale_connections()
             if swept:
                 logger.info(f"Voice stale-connection sweep disconnected users: {swept}")
+                for user_id in swept:
+                    # Per-user isolation: signaling is already gone, so
+                    # a cleanup failure skipped here is never re-swept.
+                    try:
+                        await _cleanup_voice_connection(user_id)
+                    except Exception as e:
+                        logger.debug(
+                            f"Voice cleanup for swept user {user_id}: {e}"
+                        )
         except asyncio.CancelledError:
             raise
         except Exception as e:
