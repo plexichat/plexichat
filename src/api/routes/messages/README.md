@@ -143,6 +143,6 @@ GET /channels/123/messages?limit=50&before=999&after=100
 ## Notes
 
 * Cached endpoints use `prefix="messages_api"` (`ttl=10`) and `prefix="channel_pins_api"` (`ttl=120`). See `messages_list.py:39`.
-* `read_by` uses `ReaderInfo` objects (`id`, `username`, `avatar_url`), not bare user IDs. See `src/api/schemas/messages.py:84`.
+* `read_by` uses `ReaderInfo` objects (`id`, `username`, `avatar_url`), not bare user IDs. See `src/api/schemas/messages.py:153`.
 * `PATCH /channels/{channel_id}/messages/{message_id}` takes `message_id: SnowflakeIDParam`, matching the sibling GET/DELETE routes; malformed IDs fail validation with `422`.
 * Broadcasts filter recipients by `channels.view` permission so private-channel content does not leak. See `messages_crud/broadcast.py:26`.

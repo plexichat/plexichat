@@ -216,7 +216,7 @@ print(parsed.exact_phrases)  # []
 suggestions = search.get_search_suggestions(user_id=1, partial_query="from:")
 ```
 
-`ParsedQuery` and `QueryFilter` are defined in `models.py:43` and `models.py:52`.
+`ParsedQuery` and `QueryFilter` are defined in `models.py:43` and `models.py:53`.
 
 ## Configuration
 

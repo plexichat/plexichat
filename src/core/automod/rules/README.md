@@ -4,11 +4,11 @@
 
 This package provides content-filtering rules for automated moderation. Each rule implements a `matches()` check that the `AutoModManager` evaluates per message.
 
-Use these rules through `AutoModManager` — see `plexichat/src/core/automod/manager/base.py:51` — rather than instantiating them directly in most cases.
+Use these rules through `AutoModManager` — see `plexichat/src/core/automod/manager/base.py:40` — rather than instantiating them directly in most cases.
 
 Related platform endpoints:
 
-*   WebSocket gateway: ` /gateway` — see `plexichat/src/api/websocket/gateway.py:378`. Use `/gateway`, not `/ws`.
+*   WebSocket gateway: ` /gateway` — see `plexichat/src/api/websocket/gateway.py:443`. Use `/gateway`, not `/ws`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
 *   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46`.
 
@@ -88,13 +88,13 @@ automod:
 
 For server binding and API routing, use the correct global keys — see `plexichat/src/config_defaults.py`:
 
-*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:70`.
-*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:130`.
-*   `tls` — see `plexichat/src/config_defaults.py:618`.
+*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:82`.
+*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:142`.
+*   `tls` — see `plexichat/src/config_defaults.py:661`.
 
 ## Gateway opcodes and intents
 
 If you forward rule violations to real-time clients, use the correct gateway values:
 
-*   Opcodes — see `plexichat/src/api/websocket/opcodes.py:40`: `50 RATCHET_UPDATE`, `60 ARTIFACT_SUBSCRIBE`, `61 ARTIFACT_UNSUBSCRIBE`, `62 ARTIFACT_OP`, `63 ARTIFACT_SYNC`, `64 SUM_SUBSCRIBE`, `65 SUM_UNSUBSCRIBE`, `66 SUM_OP`, `67 SUM_SYNC`, `68 ARTIFACT_OP_REJECTED`.
+*   Opcodes — see `plexichat/src/api/websocket/opcodes.py:42`: `50 RATCHET_UPDATE`, `60 ARTIFACT_SUBSCRIBE`, `61 ARTIFACT_UNSUBSCRIBE`, `62 ARTIFACT_OP`, `63 ARTIFACT_SYNC`, `64 SUM_SUBSCRIBE`, `65 SUM_UNSUBSCRIBE`, `66 SUM_OP`, `67 SUM_SYNC`, `68 ARTIFACT_OP_REJECTED`.
 *   Intents — see `plexichat/src/core/events/types.py:120`: `1<<20 ARTIFACTS` and `1<<21 SUMS`.

@@ -55,7 +55,7 @@ manager = EmbedManager(
 
 ### Dependencies between mixins
 
-Mixins declare dependencies on sibling methods through type annotations on `EmbedManagerProtocol` (`protocol.py:1`). At runtime, calls are resolved through the MRO. Type checkers use the protocol annotations to verify cross-mixin calls.
+Mixins declare dependencies on sibling methods through type annotations on `EmbedManagerProtocol` (`protocol.py:13`). At runtime, calls are resolved through the MRO. Type checkers use the protocol annotations to verify cross-mixin calls.
 
 ## API reference
 
@@ -77,7 +77,7 @@ Helper methods for permission and lookup:
 
 ### CRUD operations
 
-Defined in `EmbedCRUDMixin` (`crud.py:18`):
+Defined in `EmbedCRUDMixin` (`crud.py:33`):
 
 - `create_embed(user_id, title, description, url, ...)` — Create a new embed. Validates input and optionally attaches to a message. Raises `EmbedValidationError` if validation fails.
 - `update_embed(user_id, embed_id, ...)` — Update an existing embed. Only the creator can update. Raises `EmbedNotFoundError` or `PermissionDeniedError`.
@@ -96,7 +96,7 @@ Defined in `EmbedAttachmentMixin` (`attachment.py:20`):
 
 ### URL preview operations
 
-Defined in `EmbedURLPreviewMixin` (`url_preview.py:19`):
+Defined in `EmbedURLPreviewMixin` (`url_preview.py:35`):
 
 - `create_url_preview(user_id, url, message_id)` — Create an embed from Open Graph or Twitter Card metadata using `LinkPreviewService` with SSRF protection and rate limiting.
 - `parse_url_metadata(url, user_id)` — Fetch and sanitize URL metadata without creating an embed. Returns sanitized fields or an error object.

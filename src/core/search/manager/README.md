@@ -53,7 +53,7 @@ Do not change the order in `composer.py` without verifying that cross-mixin call
 
 ### Cross-mixin dependencies
 
-A method in one mixin often calls a method defined in another mixin. `SearchManagerBase` in `base.py:194` declares these cross-mixin methods as stubs (`...`) so that static type checkers such as pyright resolve them correctly:
+A method in one mixin often calls a method defined in another mixin. `SearchManagerBase` in `base.py:34` declares these cross-mixin methods as stubs (`...`) so that static type checkers such as pyright resolve them correctly:
 
 * `MessageSearchMixin` calls `_check_rate_limit` (RateLimitMixin), `_get_accessible_conversations` and `_can_access_server` (AccessControlMixin), and `_enrich_message_results` (EnrichmentMixin).
 * `UserSearchMixin` calls `_check_rate_limit` (RateLimitMixin), `_get_server_member_ids` (AccessControlMixin), and `_enrich_user_results` (EnrichmentMixin).

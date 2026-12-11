@@ -4,13 +4,13 @@ Protect direct message (DM) conversations from harassment and spam with rate lim
 
 ## Overview
 
-The DM anti-spam module inspects every DM sent through `POST /channels/{id}/messages` before the message is persisted. The route calls `_enforce_dm_spam_protection` in `src/api/routes/messages/messages_crud/base.py`, which delegates to `DMSpamDetector` in `detector.py:114`. The detector is initialized during server bootstrap alongside AutoMod through `setup()` in `__init__.py:14`.
+The DM anti-spam module inspects every DM sent through `POST /channels/{id}/messages` before the message is persisted. The route calls `_enforce_dm_spam_protection` in `src/api/routes/messages/messages_crud/base.py`, which delegates to `DMSpamDetector` in `detector.py:585`. The detector is initialized during server bootstrap alongside AutoMod through `setup()` in `__init__.py:14`.
 
-The detector fails open. If detection raises an exception, `check_message` in `detector.py:240` logs a warning and allows the message.
+The detector fails open. If detection raises an exception, `check_message` in `detector.py:740` logs a warning and allows the message.
 
 ## How it works
 
-`DMSpamDetector.check_message` in `detector.py:264` evaluates messages in the following order. Each step records the attempt before making a decision, so blocked attempts continue to apply pressure within the window.
+`DMSpamDetector.check_message` in `detector.py:740` evaluates messages in the following order. Each step records the attempt before making a decision, so blocked attempts continue to apply pressure within the window.
 
 1. **Rate limiting** – The detector counts messages per `(sender_id, recipient_id)` pair within a fixed window by using `AtomicWindowCounter.record_and_count` in `detector.py:74`. If the count exceeds the effective limit, the detector applies the recipient's `rate` filter action (`block` or `warn`).
 2. **Duplicate detection** – The detector hashes the message with SHA-256 (first 16 hex characters) and counts identical hashes per `(sender_id, recipient_id, content_hash)` within a fixed window. This scope prevents benign text that is repeated across different conversations from accumulating toward the limit.
@@ -27,14 +27,14 @@ The recipient configures filters in `dm_spam_filters`. `get_user_filters` in `de
 | `duplicate` | Maximum identical messages per window | `block` (default), `warn` | First matching filter determines the threshold and action. |
 | `pattern` | `fnmatch` glob against the full message content | `block` (default), `warn` | Filters are evaluated in deterministic order; the first match decides. |
 
-When the action is `warn`, `_enforce` in `detector.py:216` records the event as `*_warned` and allows the message. Any other action (including the default `block`) rejects the message and returns the reason.
+When the action is `warn`, `_enforce` in `detector.py:716` records the event as `*_warned` and allows the message. Any other action (including the default `block`) rejects the message and returns the reason.
 
 ## Counter storage
 
 Rate and duplicate counters use an atomic record-and-count primitive that is defined in `detector.py:32`:
 
 * **Valkey available** – The detector runs an `INCR` plus first-hit `EXPIRE` Lua script on Valkey. The operation is atomic on the server, so limits hold exactly across all worker processes.
-* **Valkey unavailable** – The detector falls back to a process-local dictionary that is protected by `threading.Lock` in `detector.py:94`. This enforces limits per worker only. The degradation is logged once as a warning through `_warn_valkey_down` in `detector.py:52`. The local store caps at 50,000 keys and evicts the oldest half when full.
+* **Valkey unavailable** – The detector falls back to a process-local dictionary that is protected by `threading.Lock` in `detector.py:94`. This enforces limits per worker only. The degradation is logged once as a warning through `_warn_valkey_down` in `detector.py:374`. The local store caps at 50,000 keys and evicts the oldest half when full.
 
 ## Configuration
 
@@ -47,7 +47,7 @@ Rate and duplicate counters use an atomic record-and-count primitive that is def
 | `DEFAULT_NEW_USER_RATE_LIMIT` | `5` | Stricter rate limit applied to new accounts. The effective limit is `min(rate_limit, 5)`. |
 | `DEFAULT_NEW_USER_AGE_MS` | `7` days | Account age threshold. Accounts younger than this value are considered new. |
 
-Recipient overrides are stored per filter in `threshold` and `window_seconds`. You can set overrides through `set_filter` in `detector.py:430`.
+Recipient overrides are stored per filter in `threshold` and `window_seconds`. You can set overrides through `set_filter` in `detector.py:1075`.
 
 ## Set up the module
 
@@ -108,7 +108,7 @@ filters = detector.get_filters(recipient_id)
 detector.remove_filter(recipient_id, filter_id)
 ```
 
-`set_filter` in `detector.py:430` performs a transactional upsert with proper `NULL` semantics for `target_user_id`, so updating a global filter never creates a duplicate row.
+`set_filter` in `detector.py:1075` performs a transactional upsert with proper `NULL` semantics for `target_user_id`, so updating a global filter never creates a duplicate row.
 
 ### View statistics
 

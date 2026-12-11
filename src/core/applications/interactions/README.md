@@ -23,17 +23,17 @@ Verify the following:
 
 ## Interaction lifecycle
 
-1. You call `create_interaction` in `handler.py:58` or `applications.handle_interaction`. The handler generates a token with `generate_interaction_token`, hashes it, and stores the hash in `app_interactions.token_hash`. Interaction data is encrypted with `encrypt_data` before storage in `handler.py:94`.
+1. You call `create_interaction` in `handler.py:221` or `applications.handle_interaction`. The handler generates a token with `generate_interaction_token`, hashes it, and stores the hash in `app_interactions.token_hash`. Interaction data is encrypted with `encrypt_data` before storage in `handler.py:94`.
 2. The handler dispatches an `INTERACTION_CREATE` event through the events module in `handler.py:382`.
-3. You verify the token and respond with `respond` in `handler.py:213` before the token expires. The handler enforces a single response by using an atomic `UPDATE ... WHERE responded = 0` guard in `handler.py:272` and raises `InteractionAlreadyRespondedError` on a race.
-4. You can create follow-up messages or edit the original response with `create_followup` in `handler.py:289` and `edit_original` in `handler.py:323`.
+3. You verify the token and respond with `respond` in `handler.py:384` before the token expires. The handler enforces a single response by using an atomic `UPDATE ... WHERE responded = 0` guard in `handler.py:272` and raises `InteractionAlreadyRespondedError` on a race.
+4. You can create follow-up messages or edit the original response with `create_followup` in `handler.py:460` and `edit_original` in `handler.py:494`.
 
 Interaction data and the response payload are encrypted at rest. The handler decrypts data on read in `handler.py:563` and surfaces `InteractionValidationError` if encryption is unavailable rather than storing plaintext.
 
 ## Token handling
 
 * Tokens are generated per interaction and bound to the interaction ID. Only the hash is stored.
-* `verify_interaction_token` in `handler.py:180` parses the token with `parse_oauth_token`, verifies the hash with `verify_token_hash`, and checks expiry against `interaction_timeout`. It raises `InteractionNotFoundError` for invalid tokens and `InteractionExpiredError` for expired tokens.
+* `verify_interaction_token` in `handler.py:345` parses the token with `parse_oauth_token`, verifies the hash with `verify_token_hash`, and checks expiry against `interaction_timeout`. It raises `InteractionNotFoundError` for invalid tokens and `InteractionExpiredError` for expired tokens.
 * If you pass `application_id` to `respond`, the handler verifies that the interaction belongs to that application in `handler.py:237`.
 
 ## Build components
@@ -137,7 +137,7 @@ If you need an ephemeral message, set `ephemeral=True` or include `flags=64`.
 
 ## Response validation
 
-`_validate_response` in `handler.py:446` enforces the following rules:
+`_validate_response` in `handler.py:629` enforces the following rules:
 
 | Interaction type | Allowed response types | Notes |
 |---|---|---|

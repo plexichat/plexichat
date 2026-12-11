@@ -85,7 +85,7 @@ auth.setup(db)
 messaging.setup(db)
 ```
 
-Use `messaging.get_manager()` (`__init__.py:97`) only after you call `setup()`.
+Use `messaging.get_manager()` (`__init__.py:106`) only after you call `setup()`.
 
 ## Create and manage conversations
 
@@ -106,7 +106,7 @@ msg = messaging.send_message(
 messages = messaging.get_messages(user_id=1, conversation_id=dm.id, limit=50)
 ```
 
-`create_dm()` (`__init__.py:104`) respects `dm_auto_create` and per-user `auto_create_dms` settings.
+`create_dm()` (`__init__.py:114`) respects `dm_auto_create` and per-user `auto_create_dms` settings.
 
 ### Group conversations
 

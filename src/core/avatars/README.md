@@ -24,7 +24,7 @@ Storage is in the database as BLOBs — see `plexichat/src/core/avatars/schema.p
 
 ## Configuration
 
-Configure avatars under the `avatars` key — see `plexichat/src/config_defaults.py:790` and `plexichat/src/core/avatars/manager/setup.py:14`:
+Configure avatars under the `avatars` key — see `plexichat/src/config_defaults.py:833` and `plexichat/src/core/avatars/manager/setup.py:14`:
 
 ```yaml
 avatars:
@@ -46,9 +46,9 @@ avatars:
 
 Global server keys use these paths — see `plexichat/src/config_defaults.py`:
 
-*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:70`. Do not use `api.host` or `api.port`.
-*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:130`. Do not use `api.prefix`.
-*   `tls` — see `plexichat/src/config_defaults.py:618`. Do not use `api.ssl`.
+*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:82`. Do not use `api.host` or `api.port`.
+*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:142`. Do not use `api.prefix`.
+*   `tls` — see `plexichat/src/config_defaults.py:661`. Do not use `api.ssl`.
 
 Image-processing limits are also enforced in code — see `plexichat/src/core/avatars/manager/processing.py:54`:
 
@@ -59,7 +59,7 @@ Image-processing limits are also enforced in code — see `plexichat/src/core/av
 
 Health and gateway paths for client integration:
 
-*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:378`.
+*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:443`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
 *   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46`.
 
@@ -141,5 +141,5 @@ When no avatar is set, the module generates a deterministic SVG — see `plexich
 
 If you update avatars in real time over the gateway, use these values:
 
-*   Opcodes — see `plexichat/src/api/websocket/opcodes.py:40`: `50 RATCHET_UPDATE`, `60 ARTIFACT_SUBSCRIBE`, `61 ARTIFACT_UNSUBSCRIBE`, `62 ARTIFACT_OP`, `63 ARTIFACT_SYNC`, `64 SUM_SUBSCRIBE`, `65 SUM_UNSUBSCRIBE`, `66 SUM_OP`, `67 SUM_SYNC`, `68 ARTIFACT_OP_REJECTED`.
+*   Opcodes — see `plexichat/src/api/websocket/opcodes.py:42`: `50 RATCHET_UPDATE`, `60 ARTIFACT_SUBSCRIBE`, `61 ARTIFACT_UNSUBSCRIBE`, `62 ARTIFACT_OP`, `63 ARTIFACT_SYNC`, `64 SUM_SUBSCRIBE`, `65 SUM_UNSUBSCRIBE`, `66 SUM_OP`, `67 SUM_SYNC`, `68 ARTIFACT_OP_REJECTED`.
 *   Intents — see `plexichat/src/core/events/types.py:120`: `1<<20 ARTIFACTS` and `1<<21 SUMS`.

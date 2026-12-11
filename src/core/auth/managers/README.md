@@ -38,7 +38,7 @@ You need:
 - `src.utils.encryption.EncryptionManager` — Hashes passwords with Argon2, encrypts data, and creates blind indexes.
 - `src.core.auth.models` — Defines `User`, `Session`, `TokenInfo`, `AuthResult`, `AuthStatus`, `AccountType`, and `AuditEventType`.
 - `src.core.auth.exceptions` — Defines all exceptions listed in [Handle errors](#handle-errors).
-- `src.core.auth.permissions` — Defines scopes in `PERMISSIONS` (`src/core/auth/permissions.py:42`) and helpers `has_permission`, `validate_permissions`, `merge_permissions`. Wildcard scopes such as `messages.*` are supported; the server-role layer rejects wildcards (`src/api/routes/admin/roles.py:200`).
+- `src.core.auth.permissions` — Defines scopes in `PERMISSIONS` (`src/core/auth/permissions.py:17`) and helpers `has_permission`, `validate_permissions`, `merge_permissions`. Wildcard scopes such as `messages.*` are supported; the server-role layer rejects wildcards (`src/api/routes/admin/roles.py:200`).
 - `src.core.auth.blacklist.BlacklistManager` — Blocks IPs.
 - `src.core.auth.deletion_log.DeletionLog` — Tracks account deletion events.
 - `src.core.auth.passkeys.PasskeyManager` — Implements WebAuthn/FIDO2.

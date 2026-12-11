@@ -4,7 +4,7 @@ Domain-specific collectors that gather personal data for DSAR exports (GDPR Arti
 
 ## Overview
 
-Each collector is responsible for one data domain. The `DataCollector` orchestrator in `../collector.py:40` instantiates all collectors and delegates to them when `collect_all(user_id)` is called. This keeps export logic isolated by domain and makes it straightforward to add or modify a category.
+Each collector is responsible for one data domain. The `DataCollector` orchestrator in `../collector.py:49` instantiates all collectors and delegates to them when `collect_all(user_id)` is called. This keeps export logic isolated by domain and makes it straightforward to add or modify a category.
 
 All collectors inherit from a common base class that provides `fetch_all`, `fetch_one`, and `serialize_rows` helpers, handle their own error logging, and return empty lists or dictionaries on failure so a single failing domain does not abort the entire export.
 
@@ -70,11 +70,11 @@ Each collector:
 
 * Inherits from `BaseCollector` and implements `collect(db, user_id) -> Dict[str, Any]`.
 * Redacts sensitive fields such as passwords, token secrets, and encrypted blobs. For example, encrypted values are returned as `(encrypted)` and avatar binary data is excluded.
-* Logs errors internally and returns an empty result for its domain on failure, so the overall export can still complete. Errors are surfaced in `export_metadata.warnings` by `DataCollector` (`../collector.py:98`).
+* Logs errors internally and returns an empty result for its domain on failure, so the overall export can still complete. Errors are surfaced in `export_metadata.warnings` by `DataCollector` (`../collector.py:87`).
 
 ### Orchestration
 
-`DataCollector` (`../collector.py:40`) maintains the same public API as the original monolithic collector:
+`DataCollector` (`../collector.py:49`) maintains the same public API as the original monolithic collector:
 
 ```python
 from src.core.dsar.collector import DataCollector
@@ -91,6 +91,6 @@ counts = collector.count_records(user_id=12345)
 
 1. Create a new file in this directory (for example, `my_domain.py`).
 2. Subclass `BaseCollector` and implement `collect(user_id)`.
-3. Register the collector in `DataCollector.__init__` (`../collector.py:49`).
-4. Add corresponding tables to `count_records` in `../collector.py:113` if you want preview counts.
+3. Register the collector in `DataCollector.__init__` (`../collector.py:56`).
+4. Add corresponding tables to `count_records` in `../collector.py:163` if you want preview counts.
 5. Add tests that verify the collector returns the expected shape and redacts sensitive fields.

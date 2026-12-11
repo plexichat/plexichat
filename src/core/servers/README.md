@@ -40,7 +40,7 @@ setup(db, auth_module, messaging_module, notifications_module, events_module)
 ```
 
 *   `db` is required. The remaining modules are optional and enable permission checks, messaging, and notifications.
-*   If you call any functional API before `setup()` completes, `_get_manager()` at `plexichat/src/core/servers/__init__.py:413` raises `RuntimeError`.
+*   If you call any functional API before `setup()` completes, `_get_manager()` at `plexichat/src/core/servers/__init__.py:450` raises `RuntimeError`.
 
 To use the class-based API directly, instantiate the manager:
 
@@ -126,7 +126,7 @@ See `plexichat/src/core/servers/models.py` for the full list, including `Server`
 | `server_name_min_length` | `2` | Minimum server name length. |
 | `server_name_max_length` | `100` | Maximum server name length. |
 
-On startup, `setup()` at `plexichat/src/core/servers/__init__.py:396` also calls `backfill_default_role_permissions()` at `plexichat/src/core/servers/__init__.py:342`. This function merges any new keys from `DEFAULT_EVERYONE_PERMISSIONS` into existing `@everyone` roles without overwriting explicit `False` values.
+On startup, `setup()` at `plexichat/src/core/servers/__init__.py:424` also calls `backfill_default_role_permissions()` at `plexichat/src/core/servers/__init__.py:369`. This function merges any new keys from `DEFAULT_EVERYONE_PERMISSIONS` into existing `@everyone` roles without overwriting explicit `False` values.
 
 ## Related documentation
 

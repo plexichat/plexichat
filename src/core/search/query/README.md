@@ -33,16 +33,16 @@ Supported filters (`parser.py:24`):
 | Negation | `-from:bob` | Prefix any filter with `-` to exclude matches. |
 | Exact phrase | `"hello world"` | Text inside double quotes must appear verbatim. |
 
-`get_filter_suggestions()` in `parser.py:176` returns autocomplete candidates for a partial token such as `has:`.
+`get_filter_suggestions()` in `parser.py:214` returns autocomplete candidates for a partial token such as `has:`.
 
 ### Filter processor — `filters.py:13`
 
 `FilterProcessor` applies a `ParsedQuery` to a list of `MessageSearchResult` objects for a specific `user_id`.
 
-* Each filter in `ParsedQuery.filters` is applied sequentially via `_apply_single_filter()` (`filters.py:57`).
+* Each filter in `ParsedQuery.filters` is applied sequentially via `_apply_single_filter()` (`filters.py:71`).
 * Negated filters invert the predicate.
 * Exact phrases are matched case-insensitively against `result.content` (`filters.py:52`).
-* User and channel identifiers are resolved through `_resolve_user()` (`filters.py:148`) and `_resolve_channel()` (`filters.py:187`), which check an in-memory `CappedDict` cache and then fall back to `auth_users` and `srv_channels` tables.
+* User and channel identifiers are resolved through `_resolve_user()` (`filters.py:162`) and `_resolve_channel()` (`filters.py:209`), which check an in-memory `CappedDict` cache and then fall back to `auth_users` and `srv_channels` tables.
 * Dates are normalized to `YYYY-MM-DD` and converted to millisecond timestamps (`filters.py:224`).
 
 ### Ranking engine — `ranking.py:31`
@@ -104,4 +104,4 @@ filtered = apply_filters(results, parsed, user_id=123, db=db)
 ranked = rank_results(filtered, parsed_query=parsed, now_ms=timestamp_ms())
 ```
 
-`rank_results()` in `ranking.py:213` dispatches automatically based on the result type (messages, users, or servers).
+`rank_results()` in `ranking.py:238` dispatches automatically based on the result type (messages, users, or servers).

@@ -28,8 +28,8 @@ Defined in `audit_handler.py:14`.
 
 | Method | Description |
 |---|---|
-| `log_audit(server_id, user_id, action, target_type, target_id, changes, reason)` | Insert an audit entry. Encrypts `changes` with `utils.encryption.encrypt_data` when available. See `audit_handler.py:19`. |
-| `get_audit_log(server_id, limit, action_type, before_id)` | Return up to `min(limit, 100)` entries ordered by `created_at DESC`. Supports filtering by `AuditLogAction` and pagination with `before_id`. See `audit_handler.py:63`. |
+| `log_audit(server_id, user_id, action, target_type, target_id, changes, reason)` | Insert an audit entry. Encrypts `changes` with `utils.encryption.encrypt_data` when available. See `audit_handler.py:132`. |
+| `get_audit_log(server_id, limit, action_type, before_id)` | Return up to `min(limit, 100)` entries ordered by `created_at DESC`. Supports filtering by `AuditLogAction` and pagination with `before_id`. See `audit_handler.py:157`. |
 
 Changes are stored as both plaintext JSON (`changes`) and an encrypted copy (`changes_encrypted`) for audit integrity.
 
@@ -41,14 +41,14 @@ Defined in `channel_handler.py:24`.
 
 | Method | Description |
 |---|---|
-| `validate_channel_name(name, channel_type)` | Normalize and validate the name. Text and announcement channels are lowercased and hyphenated; other types preserve spacing. Enforces `channel_name_max_length` from manager config. See `channel_handler.py:29`. |
+| `validate_channel_name(name, channel_type)` | Normalize and validate the name. Text and announcement channels are lowercased and hyphenated; other types preserve spacing. Enforces `channel_name_max_length` from manager config. See `channel_handler.py:44`. |
 | `create_channel(user_id, server_id, name, channel_type, category_id, topic, nsfw, slowmode_seconds, read_receipts_enabled)` | Create a channel after membership and `channels.manage` checks. Creates a messaging conversation for text channels and rolls it back on failure. See `channel_handler.py:61`. |
-| `create_category(user_id, server_id, name)` | Create a channel category. See `channel_handler.py:192`. |
-| `delete_category(user_id, category_id)` | Delete a category and null out `category_id` on member channels. See `channel_handler.py:222`. |
-| `get_channels(user_id, server_id, channel_type)` | Return channels the caller can view. Cached with `@cached(ttl=30, prefix="server_channels")` and batch-filters by `channels.view`. See `channel_handler.py:243`. |
-| `update_channel(user_id, channel_id, name, topic, nsfw, slowmode_seconds, read_receipts_enabled, category_id)` | Update channel fields. Validates `slowmode_seconds` in `0..21600`. See `channel_handler.py:285`. |
-| `delete_channel(user_id, channel_id)` | Soft-delete a channel, cascade-delete threads, remove permission overrides, and tombstone the linked conversation. See `channel_handler.py:400`. |
-| `move_channel(user_id, channel_id, position)` | Update channel position. See `channel_handler.py:470`. |
+| `create_category(user_id, server_id, name)` | Create a channel category. See `channel_handler.py:365`. |
+| `delete_category(user_id, category_id)` | Delete a category and null out `category_id` on member channels. See `channel_handler.py:422`. |
+| `get_channels(user_id, server_id, channel_type)` | Return channels the caller can view. Cached with `@cached(ttl=30, prefix="server_channels")` and batch-filters by `channels.view`. See `channel_handler.py:443`. |
+| `update_channel(user_id, channel_id, name, topic, nsfw, slowmode_seconds, read_receipts_enabled, category_id)` | Update channel fields. Validates `slowmode_seconds` in `0..21600`. See `channel_handler.py:525`. |
+| `delete_channel(user_id, channel_id)` | Soft-delete a channel, cascade-delete threads, remove permission overrides, and tombstone the linked conversation. See `channel_handler.py:759`. |
+| `move_channel(user_id, channel_id, position)` | Update channel position. See `channel_handler.py:844`. |
 
 Permission requirement: all mutating operations require `channels.manage` on the server or channel.
 
@@ -60,15 +60,15 @@ Permission requirement: all mutating operations require `channels.manage` on the
 
 | Method | Description |
 |---|---|
-| `validate_role_name(name)` | Strip and enforce `role_name_max_length`. See `roles/crud.py:27`. |
-| `create_role(user_id, server_id, name, permissions, color, hoist, mentionable)` | Create a role. Validates the permission dict, checks grantability, enforces `max_roles_per_server`, and clamps position below the creator's highest role. See `roles/crud.py:40`. |
-| `get_role(role_id, user_id)` | Return a role if the caller is a member of the server. See `roles/crud.py:122`. |
+| `validate_role_name(name)` | Strip and enforce `role_name_max_length`. See `roles/crud.py:90`. |
+| `create_role(user_id, server_id, name, permissions, color, hoist, mentionable)` | Create a role. Validates the permission dict, checks grantability, enforces `max_roles_per_server`, and clamps position below the creator's highest role. See `roles/crud.py:158`. |
+| `get_role(role_id, user_id)` | Return a role if the caller is a member of the server. See `roles/crud.py:313`. |
 | `get_roles(user_id, server_id)` | Return all roles ordered by `position DESC`. Requires `roles.manage`. See `roles/crud.py:134`. |
-| `update_role(user_id, role_id, name, permissions, color, hoist, mentionable, position)` | Update role fields with hierarchy and permission-grantability checks. Invalidates server permission caches. See `roles/crud.py:143`. |
-| `delete_role(user_id, role_id)` | Delete a role and its member assignments. Rejects the default role. See `roles/crud.py:275`. |
+| `update_role(user_id, role_id, name, permissions, color, hoist, mentionable, position)` | Update role fields with hierarchy and permission-grantability checks. Invalidates server permission caches. See `roles/crud.py:334`. |
+| `delete_role(user_id, role_id)` | Delete a role and its member assignments. Rejects the default role. See `roles/crud.py:565`. |
 | `move_role(user_id, role_id, position)` | Move a role in the hierarchy. Rejects the default role and positions at or above the actor's highest role. See `roles/crud.py:307`. |
 | `get_channel_override / set_channel_override / delete_channel_override` | Manage per-channel allow/deny overrides for a role or member. Invalidates `perms:*` and `has_perm:*` caches. See `roles/overrides.py:15`. |
-| `get_permissions / get_permissions_batch / has_permission` | Resolve effective permissions with base-role calculation, channel overrides, and timeout restrictions. `get_permissions` is two-level cached (in-memory + Valkey). See `roles/permissions.py:18`. |
+| `get_permissions / get_permissions_batch / has_permission` | Resolve effective permissions with base-role calculation, channel overrides, and timeout restrictions. `get_permissions` is two-level cached (in-memory + Valkey). See `roles/permissions.py:425`. |
 | `get_member_roles / assign_role / remove_role / assign_roles_from_whitelist` | Manage member-role assignments with hierarchy and administrator-escalation guards. See `roles/assignments.py:25`. |
 
 Key invariants:

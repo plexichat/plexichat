@@ -86,7 +86,7 @@ The function is defined in `__init__.py:108`. It returns a `FeedbackEntry` datac
 
 ## FeedbackEntry fields
 
-`FeedbackEntry` is defined in `__init__.py:17`.
+`FeedbackEntry` is defined in `__init__.py:100`.
 
 | Field | Type | Description |
 | --- | --- | --- |

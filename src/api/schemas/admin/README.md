@@ -58,7 +58,7 @@ Admin schemas do not define `channel_type` or `read_by`. Those fields belong to 
 
 ### Access tokens
 
-`AccessTokenResponse` includes `scope_mode` (`none` | `monitor` | `enforce`), `use_count_total`, `distinct_ip_count`, `denied_count_total`, and revocation fields. `AccessTokenDetailResponse` bundles the token with `scopes`, `recent_events`, `top_ips`, `top_paths`, `total_events`, and `distinct_ip_count`. Scope creation requires `scope_type` (`ip` | `cidr`) and a `value` (see `src/api/schemas/admin/access_tokens.py:75`).
+`AccessTokenResponse` includes `scope_mode` (`none` | `monitor` | `enforce`), `use_count_total`, `distinct_ip_count`, `denied_count_total`, and revocation fields. `AccessTokenDetailResponse` bundles the token with `scopes`, `recent_events`, `top_ips`, `top_paths`, `total_events`, and `distinct_ip_count`. Scope creation requires `scope_type` (`ip` | `cidr`) and a `value` (see `src/api/schemas/admin/access_tokens.py:31`).
 
 ### Logs and telemetry
 

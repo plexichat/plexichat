@@ -10,7 +10,7 @@ The client is disabled by default. Set `valkey.enabled: true` in your config to 
 
 ## Two handles, two interfaces
 
-GLIDE ships two packages over the same symbol surface, and the client keeps one handle for each. See the `ValkeyClientBase` docstring at `base.py:39`.
+GLIDE ships two packages over the same symbol surface, and the client keeps one handle for each. See the `ValkeyClientBase` docstring at `base.py:65`.
 
 | Handle | Package | Field | Interface | Threading rule |
 |--------|---------|-------|-----------|----------------|
@@ -48,7 +48,7 @@ client = ValkeyClient()
 await client.aget("key")   # ValkeyConnectionError: call aconnect() first
 ```
 
-That is deliberate. A silent `None` on an un-opened handle is indistinguishable from a genuine miss, which is how a rate limiter or a session lookup quietly degrades into a bypass. See `_ensure_aconnected` at `base.py:273`.
+That is deliberate. A silent `None` on an un-opened handle is indistinguishable from a genuine miss, which is how a rate limiter or a session lookup quietly degrades into a bypass. See `_ensure_aconnected` at `base.py:431`.
 
 ## Structure
 
@@ -233,8 +233,8 @@ Configure the client in `config.json` under the `valkey` key:
 
 ## Key handling
 
-* `_prefixed_key` (`base.py:283`) adds the configured prefix if it is not already present.
-* `_sanitize_key` (`base.py:288`) strips non-printable characters and truncates keys to 512 characters.
+* `_prefixed_key` (`base.py:445`) adds the configured prefix if it is not already present.
+* `_sanitize_key` (`base.py:450`) strips non-printable characters and truncates keys to 512 characters.
 * `eval_lua` / `aeval_lua` execute a Lua script with automatic key prefixing.
 
 Prefixing and sanitising are shared by both interfaces, so a key written through `aset` is readable through `get` and vice versa. Mixing interfaces is safe for correctness — only the threading rule above limits where each one may be called.

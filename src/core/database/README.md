@@ -6,9 +6,9 @@ The database module provides a unified interface for SQLite and PostgreSQL. It s
 
 Related platform endpoints:
 
-*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:378`. Use `/gateway`, not `/ws`.
+*   WebSocket gateway: `/gateway` — see `plexichat/src/api/websocket/gateway.py:443`. Use `/gateway`, not `/ws`.
 *   Readiness probe: `GET /api/v1/ready` — see `plexichat/src/api/routes/health.py:18`.
-*   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with root alias at `GET /health` — see `plexichat/src/api/app.py:574`.
+*   Deep health check: `GET /api/v1/health` — see `plexichat/src/api/routes/health.py:46` with root alias at `GET /health` — see `plexichat/src/api/app.py:910`.
 
 For gateway opcodes and intents, see `plexichat/src/api/websocket/opcodes.py:40` and `plexichat/src/core/events/types.py:120`.
 
@@ -38,7 +38,7 @@ pip install pg8000  # Only if you use PostgreSQL
 
 ## Configuration
 
-The module reads the `database` key — see `plexichat/src/config_defaults.py:79`:
+The module reads the `database` key — see `plexichat/src/config_defaults.py:91`:
 
 ```yaml
 database:
@@ -86,9 +86,9 @@ saturated pool fails fast instead of parking request threads.
 
 Global server keys use these paths — see `plexichat/src/config_defaults.py`:
 
-*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:70`. Do not use `api.host`, `api.port`, or `api.workers`.
-*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:130`. Do not use `api.prefix` or `prefix`.
-*   `tls` — see `plexichat/src/config_defaults.py:618`. Do not use `api.ssl`.
+*   `server.host`, `server.port`, `server.reload` — see `plexichat/src/config_defaults.py:82`. Do not use `api.host`, `api.port`, or `api.workers`.
+*   `api.api_prefix` — default `/api/v1` — see `plexichat/src/config_defaults.py:142`. Do not use `api.prefix` or `prefix`.
+*   `tls` — see `plexichat/src/config_defaults.py:661`. Do not use `api.ssl`.
 
 ### Switch to PostgreSQL
 
@@ -284,7 +284,7 @@ SQLite connections are not thread-safe by default. For multi-threaded use, creat
 *   Autocommit is disabled to match SQLite transaction semantics.
 *   Connection pooling is in-tree (`engines/pool.py`), shared with the SQLite engine.
 *   `?` placeholders are converted to `%s` automatically.
-*   Supports `sslmode` — default `prefer` — see `plexichat/src/config_defaults.py:88`.
+*   Supports `sslmode` — default `prefer` — see `plexichat/src/config_defaults.py:100`.
 
 ```yaml
 database:

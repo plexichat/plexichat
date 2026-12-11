@@ -4,9 +4,9 @@ This directory contains pluggable backends that index and search messages, users
 
 ## Overview
 
-Each backend implements the `BaseIndexer` abstract class defined in `base.py:33`. The manager creates one indexer at startup based on your configuration and database type. All backends expose the same interface, so you can switch backends without changing calling code.
+Each backend implements the `BaseIndexer` abstract class defined in `base.py:87`. The manager creates one indexer at startup based on your configuration and database type. All backends expose the same interface, so you can switch backends without changing calling code.
 
-`IndexerConfig` in `base.py:22` controls common behavior:
+`IndexerConfig` in `base.py:76` controls common behavior:
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -33,14 +33,14 @@ SQLite FTS5 creates these tables in `sqlite_fts.py:84`:
 
 ## Interface
 
-`BaseIndexer` in `base.py:33` defines the contract that every backend implements:
+`BaseIndexer` in `base.py:87` defines the contract that every backend implements:
 
 * Lifecycle: `initialize()`, `close()`, `health_check()`, `get_stats()`
 * Messages: `index_message()`, `index_messages_batch()`, `remove_message()`, `update_message()`, `search_messages()`, `search_messages_page()`
 * Users: `index_user()`, `remove_user()`, `search_users()`, `search_users_page()`
 * Servers: `index_server()`, `remove_server()`, `search_servers()`, `search_servers_page()`
 
-Cursor pagination helpers `_encode_offset_cursor()` and `_decode_offset_cursor()` in `base.py:357` encode offsets as URL-safe base64 JSON with a `kind` discriminator (`msg`, `usr`, `srv`).
+Cursor pagination helpers `_encode_offset_cursor()` and `_decode_offset_cursor()` in `base.py:438` encode offsets as URL-safe base64 JSON with a `kind` discriminator (`msg`, `usr`, `srv`).
 
 ## Usage
 

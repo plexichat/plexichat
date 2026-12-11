@@ -4,7 +4,7 @@ Register, validate, and manage slash commands and context-menu commands.
 
 ## Overview
 
-The commands package handles command registration for the applications platform. You use it through `CommandRegistry` in `registry.py:23` or through the top-level `applications` API. The package validates names, descriptions, options, and permission strings before writing to `app_commands`, and it enforces duplicate-name and quota limits.
+The commands package handles command registration for the applications platform. You use it through `CommandRegistry` in `registry.py:56` or through the top-level `applications` API. The package validates names, descriptions, options, and permission strings before writing to `app_commands`, and it enforces duplicate-name and quota limits.
 
 ## Components
 
@@ -27,9 +27,9 @@ Validation is defined in `validation.py:18`.
 
 ### Names
 
-* **Length** – Maximum `32` characters. See `MAX_COMMAND_NAME_LENGTH` in `validation.py:13`.
-* **Chat-input commands** (`CHAT_INPUT`) – Must match `^[\w-]{1,32}$` and must be lowercase. See `COMMAND_NAME_PATTERN` in `validation.py:11` and the check in `validation.py:46`. The registry lowercases names on write in `registry.py:121`.
-* **Context-menu commands** (`USER`, `MESSAGE`) – Must match `^[\w\s-]{1,32}$` and may include spaces. See `CONTEXT_MENU_NAME_PATTERN` in `validation.py:12`. The registry preserves original casing for these types in `registry.py:119`.
+* **Length** – Maximum `32` characters. See `MAX_COMMAND_NAME_LENGTH` in `validation.py:33`.
+* **Chat-input commands** (`CHAT_INPUT`) – Must match `^[\w-]{1,32}$` and must be lowercase. See `COMMAND_NAME_PATTERN` in `validation.py:19` and the check in `validation.py:61`. The registry lowercases names on write in `registry.py:121`.
+* **Context-menu commands** (`USER`, `MESSAGE`) – Must match `^[\w\s-]{1,32}$` and may include spaces. See `CONTEXT_MENU_NAME_PATTERN` in `validation.py:20`. The registry preserves original casing for these types in `registry.py:119`.
 
 ### Descriptions
 
@@ -39,7 +39,7 @@ Validation is defined in `validation.py:18`.
 ### Options
 
 * Only chat-input commands can have options. See `validation.py:118`.
-* Maximum `25` options per command. See `MAX_OPTIONS_PER_COMMAND` in `validation.py:15` and the check in `registry.py:93` context.
+* Maximum `25` options per command. See `MAX_OPTIONS_PER_COMMAND` in `validation.py:35` and the check in `registry.py:93` context.
 * Each option is validated through `validate_options` in `options.py`, which checks type, required fields, choice limits, channel types, and min or max constraints.
 
 ### Other fields
@@ -105,7 +105,7 @@ updated = registry.update_command(
 registry.delete_command(command_id)
 ```
 
-Updates validate the payload through `validate_command_update` in `validation.py:140` and check for duplicate names with the same case-sensitivity rules as registration in `registry.py:303`.
+Updates validate the payload through `validate_command_update` in `validation.py:164` and check for duplicate names with the same case-sensitivity rules as registration in `registry.py:303`.
 
 ### Bulk overwrite commands
 
@@ -121,7 +121,7 @@ commands = registry.bulk_overwrite_commands(
 )
 ```
 
-`bulk_overwrite_commands` in `registry.py:397` validates every command before any mutation and then deletes existing commands and inserts the new set within a single transaction (`begin_transaction`/`commit`/`rollback`). If validation fails, no commands are deleted.
+`bulk_overwrite_commands` in `registry.py:496` validates every command before any mutation and then deletes existing commands and inserts the new set within a single transaction (`begin_transaction`/`commit`/`rollback`). If validation fails, no commands are deleted.
 
 ## Build options
 

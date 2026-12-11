@@ -229,7 +229,7 @@ applications.uninstall_application(app_id, server_id, user_id)
 
 ## OAuth2 scopes
 
-Scopes are space-separated strings. The module validates scopes against `VALID_SCOPES` in `oauth/scopes.py:8` and returns an error when the set contains unknown scopes or is empty.
+Scopes are space-separated strings. The module validates scopes against `VALID_SCOPES` in `oauth/scopes.py:24` and returns an error when the set contains unknown scopes or is empty.
 
 | Scope | Description | Notes |
 |---|---|---|
@@ -245,8 +245,8 @@ Scopes are space-separated strings. The module validates scopes against `VALID_S
 | `webhook.incoming` | Create webhooks in channels the user manages. | — |
 
 * **Privileged scopes** are defined in `oauth/scopes.py:36` as `guilds.members.read` and `messages.read`. Only approved applications can request privileged scopes.
-* **Bot scopes** – When you include `bot` in the authorization request, you can also pass `permissions`. The `bot` scope is tracked in `BOT_REQUIRED_SCOPES` in `oauth/scopes.py:34`.
-* **Validation** – `validate_scopes` in `oauth/scopes.py:42` requires at least one scope and rejects invalid scopes. `parse_scopes` and `scopes_to_string` normalize scope sets.
+* **Bot scopes** – When you include `bot` in the authorization request, you can also pass `permissions`. The `bot` scope is tracked in `BOT_REQUIRED_SCOPES` in `oauth/scopes.py:50`.
+* **Validation** – `validate_scopes` in `oauth/scopes.py:58` requires at least one scope and rejects invalid scopes. `parse_scopes` and `scopes_to_string` normalize scope sets.
 
 To parse or serialize scopes:
 

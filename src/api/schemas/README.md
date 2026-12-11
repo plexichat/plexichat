@@ -78,16 +78,16 @@ async def list_items(
 
 `channel_type` identifies the kind of channel. The allowed values depend on the schema:
 
-* `servers.ChannelCreateRequest.channel_type` — `text`, `voice`, or `category` (default `text`). See `src/api/schemas/servers.py:85`.
+* `servers.ChannelCreateRequest.channel_type` — `text`, `voice`, or `category` (default `text`). See `src/api/schemas/servers.py:155`.
 * `servers.ChannelResponse.channel_type` — `text`, `voice`, or `category` (required).
-* `channels.DMChannelResponse.channel_type` — always `"dm"` (default `dm`). See `src/api/schemas/channels.py:44`.
+* `channels.DMChannelResponse.channel_type` — always `"dm"` (default `dm`). See `src/api/schemas/channels.py:66`.
 * `channels.NotesChannelResponse.channel_type` — always `"notes"` (default `notes`). See `src/api/schemas/channels.py:68`.
 
 When you create a server channel, set `topic`, `category_id`, `nsfw`, `slowmode_seconds`, and `read_receipts_enabled` as needed. For DMs, use `DMChannelCreateRequest` with `recipient_id`; for personal notes, the response always includes `name = "Personal Notes"`.
 
 ## Message and read receipts
 
-`MessageResponse` (`src/api/schemas/messages.py:94`) includes several read-related fields. They are distinct:
+`MessageResponse` (`src/api/schemas/messages.py:163`) includes several read-related fields. They are distinct:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -97,11 +97,11 @@ When you create a server channel, set `topic`, `category_id`, `nsfw`, `slowmode_
 | `delivery_count` | `int` | Number of users who received the message |
 | `status` | `Optional[str]` | Current-user status: `sent`, `delivered`, or `read` |
 
-Use `read_by` when you need per-reader detail; use `read` and `read_count` for summary state. `ReaderInfo` is defined at `src/api/schemas/messages.py:84`.
+Use `read_by` when you need per-reader detail; use `read` and `read_count` for summary state. `ReaderInfo` is defined at `src/api/schemas/messages.py:153`.
 
 ## Messaging settings
 
-`MessagingSettingsResponse` and `MessagingSettingsUpdateRequest` (`src/api/schemas/messages.py:153`) control per-user messaging behavior:
+`MessagingSettingsResponse` and `MessagingSettingsUpdateRequest` (`src/api/schemas/messages.py:222`) control per-user messaging behavior:
 
 `read_receipts_enabled`, `typing_indicators_enabled`, `compact_messages_enabled`, `allow_dms_from` (`everyone` | `friends` | `none`), `auto_create_dms`, `max_message_length`, `max_attachment_size`, and `max_attachments_per_message`.
 
