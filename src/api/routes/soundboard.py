@@ -636,6 +636,11 @@ async def play_sound(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SoundPlaybackResponse:
     """Trigger playback tracking for a sound in a voice channel."""
+    # A bot token's user_id is its human owner. Without this gate a narrow
+    # bot credential plays sounds under the owner's identity/permissions
+    # and burns the owner's cooldown. Match the sibling soundboard
+    # management guards in this module above.
+    require_user_token(current_user)
     soundboard = _get_soundboard()
     sid = _parse_server_id(server_id)
     sid_sound = _parse_int(sound_id, "sound ID")
