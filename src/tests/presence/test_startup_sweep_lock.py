@@ -160,16 +160,19 @@ def test_sweep_clears_shared_state_only_for_users_it_actually_swept(
     original_execute = manager._db.execute
     spliced = []
 
-    def _execute_with_sibling_heartbeat(sql, params=None):
+    def _execute_with_sibling_heartbeat(sql, params=None, **kwargs):
         if not spliced and sql.startswith("UPDATE pres_presence SET status"):
             spliced.append(True)
             original_execute(
                 "UPDATE pres_presence SET last_seen = ? WHERE user_id = ?",
                 (manager._get_timestamp(), live_user.id),
             )
-        return original_execute(sql, params)
+        return original_execute(sql, params, **kwargs)
 
-    manager._db.execute = _execute_with_sibling_heartbeat
+    # monkeypatch, not a bare attribute assignment: the sweep's db handle is
+    # shared with the session fixtures, so a leaked wrapper made every later
+    # ``execute(auto_commit=...)`` call fail once the suite ran out of order.
+    monkeypatch.setattr(manager._db, "execute", _execute_with_sibling_heartbeat)
 
     count = StatusMixin.sweep_all_offline(manager)
 
