@@ -109,13 +109,27 @@ def _sign_payload(
     timestamp: Optional[str] = None,
     nonce: Optional[str] = None,
 ) -> str:
-    """HMAC-SHA256 signature over the federation envelope."""
+    """HMAC-SHA256 signature over the federation envelope.
+
+    Envelope fields are encoded as UTF-8 rather than ASCII: identical bytes
+    for the ASCII timestamp/nonce the transports actually emit, but a
+    non-ASCII value no longer escapes as ``UnicodeEncodeError`` (the
+    receiving side pins envelope fields to ASCII and rejects anything else).
+    Non-string inputs are a programming error, reported as ``TypeError``
+    instead of a bare ``AttributeError`` from ``.encode``.
+    """
     import hashlib
     import hmac as _hmac
 
+    if not isinstance(shared_key, str):
+        raise TypeError("shared_key must be a string")
     material = body
     if timestamp is not None and nonce is not None:
-        material += b"\n" + timestamp.encode("ascii") + b"\n" + nonce.encode("ascii")
+        if not isinstance(timestamp, str) or not isinstance(nonce, str):
+            raise TypeError("timestamp and nonce must be strings")
+        material += (
+            b"\n" + timestamp.encode("utf-8") + b"\n" + nonce.encode("utf-8")
+        )
     return _hmac.new(shared_key.encode("utf-8"), material, hashlib.sha256).hexdigest()
 
 

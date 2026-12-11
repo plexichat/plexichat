@@ -211,3 +211,38 @@ class TestConnectionLifecycle:
         body = json.dumps({"a": 1}).encode()
         sig = _sign_payload("k", body)
         assert sig != _sign_payload("other", body)
+
+    def test_sign_payload_non_ascii_envelope_does_not_crash(self):
+        """Non-ASCII timestamp/nonce must not raise UnicodeEncodeError.
+
+        The manager's signer encoded envelope fields as ASCII, the one
+        federation signing site the earlier non-ASCII hardening missed
+        (the artifacts verifier and the inbound header gate were already
+        pinned). UTF-8 keeps ASCII envelopes byte-identical while a
+        non-ASCII value signs deterministically instead of crashing; the
+        receiving side still rejects non-ASCII envelopes outright.
+        """
+        from src.core.plexijoin.manager import _sign_payload
+
+        body = b'{"a": 1}'
+        ascii_sig = _sign_payload("k" * 32, body, "1700000000", "nonce-1")
+        # Non-ASCII envelope fields sign without UnicodeEncodeError and are
+        # distinct from the ASCII envelope (no aliasing onto a valid form).
+        assert _sign_payload("k" * 32, body, "é" * 10, "nonce-1") != ascii_sig
+        assert _sign_payload("k" * 32, body, "1700000000", "éé") != ascii_sig
+        # Deterministic: same non-ASCII envelope, same signature.
+        assert _sign_payload(
+            "k" * 32, body, "é" * 10, "nonce-1"
+        ) == _sign_payload("k" * 32, body, "é" * 10, "nonce-1")
+        # Non-string inputs are a TypeError, not a bare AttributeError.
+        for bad_args in (
+            (None, body, "1700000000", "nonce-1"),
+            ("k" * 32, body, 123, "nonce-1"),
+            ("k" * 32, body, "1700000000", 123),
+        ):
+            try:
+                _sign_payload(*bad_args)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError(f"expected TypeError for {bad_args!r}")
