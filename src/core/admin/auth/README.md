@@ -80,7 +80,7 @@ The module reads configuration from `config.get("admin_ui", {})`:
 ## Security considerations
 
 - Passwords are hashed with Argon2id via `src.utils.encryption` (`src/core/admin/auth/auth_mixin.py:37`)
-- OTP secrets are encrypted at rest using `encrypt_data` with a per-admin context (`src/core/admin/auth/otp_mixin.py:61`)
+- OTP secrets are encrypted at rest using `encrypt_data` with a per-admin context (`src/core/admin/auth/otp_setup_mixin.py:88`)
 - Challenge tokens are single-use and stored in Valkey with a 300-second TTL (`src/core/admin/auth/helpers.py:29`)
 - Rate limiting is enforced atomically via the database cache layer (`src/core/admin/auth/helpers.py:214`)
 - Password rotation invalidates all existing sessions (`src/core/admin/auth/password_mixin.py:136`)
