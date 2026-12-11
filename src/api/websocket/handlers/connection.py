@@ -128,13 +128,35 @@ class ConnectionHandler:
 
         return int(GatewayOpcode.HEARTBEAT_ACK), None, None
 
+    @staticmethod
+    def _is_fresh_unauthenticated(connection: Connection) -> bool:
+        """True only for a socket that has never been bound to an identity.
+
+        IDENTIFY/RESUME are valid solely on a fresh socket. A
+        ``state == READY`` check is insufficient: ``resume_session``
+        downgrades a superseded socket to DISCONNECTED without closing
+        its websocket or clearing ``user_id``/``session_id``/sequence,
+        and the gateway message loop only re-checks state before
+        ``receive()`` -- a frame queued on that dead socket is dispatched
+        while it is bound but no longer READY, so a READY-only guard let
+        it resurrect a new session or hijack another live one. The same
+        applies to a DISCONNECTING socket racing the heartbeat monitor's
+        close. Require a pre-auth state AND no identity bound.
+        """
+        return (
+            connection.state
+            in (ConnectionState.CONNECTING, ConnectionState.CONNECTED)
+            and getattr(connection, "user_id", None) is None
+            and getattr(connection, "session_id", None) is None
+        )
+
     async def handle_identify(
         self,
         connection: Connection,
         data: Optional[Dict[str, Any]],
     ) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[int]]:
         """Handle identify opcode."""
-        if connection.state == ConnectionState.READY:
+        if not self._is_fresh_unauthenticated(connection):
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         if not data:
@@ -255,13 +277,15 @@ class ConnectionHandler:
     ) -> Tuple[Optional[int], Optional[Dict[str, Any]], Optional[int]]:
         """Handle resume opcode."""
         # Mirror handle_identify(): RESUME is only valid on a fresh,
-        # unauthenticated socket. An already-READY connection resuming a
+        # unauthenticated socket. An already-bound connection resuming a
         # different session would disconnect that session's live socket,
         # rebind this connection to the other session (and overwrite its
         # auth-session binding during token verification) without ever
         # closing its own session -- two sessions claiming one socket.
-        # Refuse before any ticket is consumed.
-        if connection.state == ConnectionState.READY:
+        # "Bound" is wider than READY (see _is_fresh_unauthenticated):
+        # a superseded socket downgraded to DISCONNECTED still carries
+        # its identity. Refuse before any ticket is consumed.
+        if not self._is_fresh_unauthenticated(connection):
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         if data is None:

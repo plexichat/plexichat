@@ -111,6 +111,56 @@ class TestResumeHandler:
         assert resumed.connection_id == other_conn.connection_id
 
     @pytest.mark.asyncio
+    async def test_resume_on_disconnected_superseded_connection_is_rejected(
+        self,
+        opcode_handler,
+        session_manager,
+        authenticated_connection,
+        mock_websocket,
+        mock_auth_module,
+    ):
+        """A superseded (DISCONNECTED but still bound) socket cannot RESUME.
+
+        Mirrors the IDENTIFY case: ``resume_session`` sets the old socket
+        DISCONNECTED without closing it or clearing its binding, so a
+        ``state == READY``-only guard is bypassed by any frame already
+        queued on that socket when it was superseded -- it could then
+        resume (hijack) a different live session of the same user.
+        """
+        other_conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(other_conn)
+        other_session = session_manager.create_session(
+            other_conn, user_id=12345, intents=513
+        )
+        other_conn.set_identified(12345, other_session.session_id, 513)
+        original_session_id = authenticated_connection.session_id
+        authenticated_connection.set_disconnected()
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            authenticated_connection,
+            GatewayOpcode.RESUME,
+            {
+                "token": "test_token",
+                "session_id": other_session.session_id,
+                "seq": 0,
+            },
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert authenticated_connection.session_id == original_session_id
+        assert other_conn.is_authenticated is True
+        resumed = session_manager.get_session(other_session.session_id)
+        assert resumed is not None
+        assert resumed.connection_id == other_conn.connection_id
+        mock_auth_module.verify_token.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_resume_response_shape_matches_replay_ceiling(
         self, opcode_handler, session_manager, mock_websocket
     ):

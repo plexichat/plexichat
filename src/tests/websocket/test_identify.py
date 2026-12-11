@@ -137,6 +137,39 @@ class TestIdentifyHandler:
         assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
 
     @pytest.mark.asyncio
+    async def test_identify_on_disconnected_superseded_connection_fails(
+        self,
+        opcode_handler,
+        authenticated_connection,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """IDENTIFY requires a fresh socket, not merely a non-READY one.
+
+        ``resume_session`` downgrades a superseded socket to DISCONNECTED
+        without closing its websocket or clearing its identity binding, and
+        the gateway loop only re-checks state before ``receive()`` -- a
+        queued frame on that dead socket reaches the handler still bound
+        (``user_id``/``session_id`` set) but no longer READY. A
+        ``state == READY``-only guard lets it resurrect a new session.
+        """
+        authenticated_connection.set_disconnected()
+        original_session_id = authenticated_connection.session_id
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            authenticated_connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert authenticated_connection.session_id == original_session_id
+        assert authenticated_connection.state == ConnectionState.DISCONNECTED
+        mock_auth_module.verify_token.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_identify_with_empty_payload_fails(self, opcode_handler, connection):
         """Test identify with empty payload fails."""
         response_op, response_data, close_code = await opcode_handler.handle(
