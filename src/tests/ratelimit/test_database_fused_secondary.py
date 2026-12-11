@@ -395,6 +395,73 @@ class TestSteadyStateSkipsInsert:
         assert state is not None
         assert state["tokens"] == 1000 - 21
 
+    def test_token_bucket_refill_spend_is_one_update(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        # High refill rate: every steady-state check accrues refill, which
+        # used to cost SELECT + refill UPDATE + re-SELECT + spend UPDATE.
+        allowed, remaining, _ = storage.eval_token_bucket("u:1", 100000, 1000.0, 1)
+        assert allowed is True and remaining == 99999
+        assert adapter.inserts == 1
+
+        adapter.statements = 0
+        adapter.inserts = 0
+        for _ in range(20):
+            allowed, _, _ = storage.eval_token_bucket("u:1", 100000, 1000.0, 1)
+            assert allowed is True
+        # SELECT + folded refill/spend UPDATE per check (+ cap prune).
+        assert adapter.inserts == 0
+        assert adapter.statements <= 20 * 2 + 4
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        # 21 spends landed; accrued refill can only add tokens back.
+        assert 100000 - 21 <= state["tokens"] <= 100000
+
+    def test_token_bucket_denied_writes_nothing(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        allowed, _, _ = storage.eval_token_bucket("u:1", 10, 1.0, 10)
+        assert allowed is True  # drained to zero
+
+        adapter.statements = 0
+        adapter.inserts = 0
+        for _ in range(20):
+            allowed, remaining, _ = storage.eval_token_bucket("u:1", 10, 1.0, 1)
+            assert allowed is False and remaining == 0
+        # SELECT only per denied check (+ amortised cap prune): the old
+        # separate refill UPDATE + re-SELECT ran on every denial even
+        # though formula refill loses nothing by not persisting it.
+        assert adapter.inserts == 0
+        assert adapter.statements <= 20 + 4
+
+    def test_fused_denied_writes_nothing(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        allowed, _, _ = storage.eval_token_bucket("u:1", 10, 1.0, 10)
+        assert allowed is True  # drained to zero
+
+        adapter.statements = 0
+        adapter.inserts = 0
+        for _ in range(20):
+            allowed, remaining, _, applied = (
+                storage.eval_token_bucket_with_secondary(
+                    "u:1",
+                    10,
+                    1.0,
+                    1,
+                    5,
+                    None,
+                    _UNIX_NOW,
+                    10,
+                    apply_secondary=lambda s: apply_secondary_limits(
+                        s, _config(hourly_limit=5), 1, _UNIX_NOW
+                    ),
+                )
+            )
+            assert allowed is False and remaining == 0 and applied is True
+        assert adapter.inserts == 0
+        assert adapter.statements <= 20 + 4
+
     def test_update_bucket_steady_state_never_inserts(self) -> None:
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)

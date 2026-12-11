@@ -526,15 +526,16 @@ class DatabaseStorage(RateLimitStorage):
         same stale balance both land their absolute write and one
         deduction is still lost.
 
-        The deduction is therefore a single RELATIVE statement —
-        ``UPDATE ... SET tokens = tokens - ? ... WHERE key = ? AND
-        tokens >= ?`` — so the database itself serializes concurrent
-        spends and ``cursor.rowcount`` tells exactly whether *this*
-        worker got the tokens. Refill accrual is likewise applied as a
-        relative, capacity-clamped add (portable ``CASE`` instead of
-        ``LEAST``/``min()``, which differ between PostgreSQL and
-        SQLite) guarded by ``last_update <= ?`` so a refill computed
-        from a stale read can never clobber a concurrent spend; on
+        The deduction is therefore a single statement whose SET and
+        balance predicate both use the row's CURRENT values — refill
+        accrual recomputed in SQL as a capacity-clamped add (portable
+        ``CASE`` instead of ``LEAST``/``min()``, which differ between
+        PostgreSQL and SQLite), minus ``cost``, guarded by the clamped
+        balance being ``>= cost`` — so the database itself serializes
+        concurrent spends and ``cursor.rowcount`` tells exactly whether
+        *this* worker got the tokens. Folding refill into the spend
+        removes the separate refill UPDATE + re-read the plain path used
+        to pay on every check with accrued refill. On
         ``rowcount == 0`` we re-read and retry. Denied requests write
         nothing (refill is formula-based from ``last_update``, so no
         accrual is lost). ``?`` placeholders are converted to ``%s``
@@ -610,83 +611,73 @@ class DatabaseStorage(RateLimitStorage):
                 stored + elapsed * refill_rate,
             )
 
-            if refilled > stored:
-                # Persist accrual as a RELATIVE clamped add so a
-                # concurrent relative spend is preserved (both are
-                # order-independent increments), never overwritten.
-                # The ``last_update <= ?`` guard makes a stale refill
-                # back off (rowcount 0 -> re-read) instead of double
-                # -applying accrual another worker already persisted.
-                # Inequality (not equality) keeps this robust to REAL
-                # float4 rounding on PostgreSQL.
-                delta = refilled - stored
-                cap = float(capacity)
-                cursor = self._db.execute(
-                    """
-                    UPDATE ratelimit_buckets
-                    SET tokens = CASE WHEN tokens + ? > ?
-                                        THEN ? ELSE tokens + ? END,
-                        last_update = ?, expires_at = ?
-                    WHERE key = ? AND last_update <= ?
-                    """,
-                    (delta, cap, cap, delta, now, expires_at, key, last_update),
-                )
-                if cursor.rowcount == 0:
-                    # Another worker touched the row after our read:
-                    # re-read and recompute instead of spending stale.
-                    continue
-                row = self._db.fetch_one(
-                    "SELECT tokens FROM ratelimit_buckets WHERE key = ?",
-                    (key,),
-                )
-                if not row:
-                    return True, capacity, 0.0
-                stored = float(row["tokens"])
+            if refilled < cost:
+                # Denied: persist nothing. Refill accrues from
+                # last_update by formula, so skipping the old separate
+                # refill write loses no accrual and cannot overwrite a
+                # concurrent spend.
+                remaining = int(refilled)
+                if refill_rate > 0:
+                    reset_after = max(0.0, (cost - refilled) / refill_rate)
+                else:
+                    reset_after = float(ttl)
+                return False, remaining, reset_after
 
-            if stored >= cost:
-                # ATOMIC SPEND: relative decrement guarded by the
-                # balance predicate in the SAME statement. Concurrent
-                # spends serialize in the database; exactly one worker
-                # wins each token and rowcount reports who.
-                # CAS hardening: the spend must never move ``last_update``
-                # BACKWARDS. Between our refill re-read and this spend another
-                # worker may have persisted a later clock (its own ``now``).
-                # Writing our older ``now`` here would regress the refill
-                # clock, so the next request would re-accrue the same elapsed
-                # time and mint free tokens -- a budget multiplier under
-                # concurrent workers. Keep the GREATEST clock instead (portable
-                # CASE, mirroring the refill's clamped add) so a spend is
-                # order-independent with a concurrent refill/spend.
-                cursor = self._db.execute(
-                    """
-                    UPDATE ratelimit_buckets
-                    SET tokens = tokens - ?,
-                        last_update = CASE WHEN last_update > ? THEN last_update ELSE ? END,
-                        expires_at = ?
-                    WHERE key = ? AND tokens >= ?
-                    """,
-                    (float(cost), now, now, expires_at, key, float(cost)),
-                )
-                if cursor.rowcount == 0:
-                    # Another worker spent the tokens first: re-read
-                    # and retry.
-                    continue
-                # The spend landed (rowcount > 0): the database applied
-                # exactly one ``cost`` decrement. Report remaining from
-                # the balance this spend was computed against — the same
-                # contract as before (a re-SELECT here would race a
-                # concurrent spend and attribute *its* deduction to us).
-                return True, max(0, int(stored - cost)), 0.0
-
-            # Denied: persist nothing. Refill accrues from last_update
-            # by formula, so skipping the write loses no accrual and —
-            # critically — cannot overwrite a concurrent spend.
-            remaining = int(stored)
-            if refill_rate > 0:
-                reset_after = max(0.0, (cost - stored) / refill_rate)
-            else:
-                reset_after = float(ttl)
-            return False, remaining, reset_after
+            # ATOMIC REFILL+SPEND in ONE statement: the accrual is
+            # recomputed from the row's CURRENT tokens/last_update
+            # inside SQL (clamped at capacity, zero when the clock is
+            # in the future), the balance predicate guards the spend,
+            # and the clock advances to the greatest value seen. This
+            # replaces the separate refill UPDATE + re-SELECT + spend
+            # UPDATE (two statements and a re-read per check whenever
+            # any refill had accrued). Concurrent spends serialize in
+            # the database: each folded update sees the latest row, so
+            # accrual is applied exactly once (the clock moves with
+            # it) and exactly one worker wins each token; rowcount
+            # reports who. A rowcount of 0 means a concurrent spend
+            # drained the refilled balance (or the row vanished /
+            # carries NULL numerics): re-read and recompute.
+            cap = float(capacity)
+            rate = float(refill_rate)
+            accrual = (
+                "(CASE WHEN last_update < ? THEN (? - last_update) * ?"
+                " ELSE 0.0 END)"
+            )
+            accrual_params = (now, now, rate)
+            raw_refilled = f"(tokens + {accrual})"
+            clamped = (
+                f"(CASE WHEN {raw_refilled} > ? THEN ? ELSE {raw_refilled} END)"
+            )
+            clamped_params = [*accrual_params, cap, cap, *accrual_params]
+            spend_sql = (
+                "UPDATE ratelimit_buckets "
+                f"SET tokens = {clamped} - ?, "
+                "last_update = CASE WHEN last_update > ? "
+                "THEN last_update ELSE ? END, "
+                "expires_at = ? "
+                f"WHERE key = ? AND tokens IS NOT NULL "
+                f"AND last_update IS NOT NULL AND {clamped} >= ?"
+            )
+            spend_params = (
+                *clamped_params,
+                float(cost),
+                now,
+                now,
+                expires_at,
+                key,
+                *clamped_params,
+                float(cost),
+            )
+            cursor = self._db.execute(spend_sql, spend_params)
+            if cursor.rowcount == 0:
+                continue
+            # The spend landed (rowcount > 0): the database applied
+            # exactly the clamped refill minus one ``cost`` decrement.
+            # Report remaining from the balance this spend was computed
+            # against — the same contract as before (a re-SELECT here
+            # would race a concurrent spend and attribute *its*
+            # deduction to us).
+            return True, max(0, int(refilled - cost)), 0.0
 
         # CAS contention did not settle after retries: fail closed.
         raise RuntimeError(f"token bucket CAS did not converge for key {key!r}")
@@ -834,20 +825,11 @@ class DatabaseStorage(RateLimitStorage):
 
             if refilled < cost:
                 # Denied: secondary quotas are not consulted (composing
-                # contract). Persist refill accrual only -- the relative
-                # spend path does the same -- leaving ``data`` untouched.
-                if refilled > stored:
-                    stamp = max(last_update, now)
-                    cursor = self._db.execute(
-                        """UPDATE ratelimit_buckets
-                           SET tokens = ?, last_update = ?, expires_at = ?
-                           WHERE """
-                        + where,
-                        tuple([refilled, stamp, expires_at] + where_params),
-                    )
-                    if cursor.rowcount == 0:
-                        time.sleep(min(0.005, 0.0005 * (attempt + 1)))
-                        continue
+                # contract) and nothing is written. Refill accrues from
+                # last_update by formula on the next check, so persisting
+                # accrual here (the old behaviour) was a write per denied
+                # check with no admission effect; ``data`` stays untouched,
+                # exactly as before.
                 remaining = int(refilled)
                 if refill_rate > 0:
                     reset_after = max(0.0, (cost - refilled) / refill_rate)
