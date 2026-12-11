@@ -69,7 +69,7 @@ class _Host(MessageSearchMixin):
         return list(self._accessible.get(user_id, ()))
 
     class _FilterProcessor:
-        def apply_filters(self, results, parsed, user_id):
+        def apply_filters(self, results, parsed, user_id, **_kwargs):
             return results
 
     _filter_processor = _FilterProcessor()

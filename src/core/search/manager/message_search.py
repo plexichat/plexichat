@@ -181,7 +181,20 @@ class MessageSearchMixin(SearchManagerBase):
                 or f"<@!{mentions_user}>" in (r.content or "")
             ]
 
-        results = self._filter_processor.apply_filters(results, parsed, user_id)
+        # Fold each quoted phrase once for the whole request and thread the
+        # tuple (plus the filter stage's per-result content folds) into
+        # ranking, instead of folding phrases — and every surviving
+        # content — a second time in the ranking stage.
+        phrase_lowers = tuple(phrase.lower() for phrase in parsed.exact_phrases)
+        content_lowers: dict = {}
+
+        results = self._filter_processor.apply_filters(
+            results,
+            parsed,
+            user_id,
+            phrase_lowers=phrase_lowers,
+            content_lowers=content_lowers,
+        )
 
         # Re-verify per-result channel/conversation visibility server-side:
         # explicit filters (from:/in:) search globally and must never return
@@ -194,7 +207,11 @@ class MessageSearchMixin(SearchManagerBase):
         # none of those fields. Enriching the surplus rows was pure work that
         # ``results[:limit]`` immediately threw away.
         results = self._ranking_engine.rank_message_results(
-            results, parsed, self._get_timestamp()
+            results,
+            parsed,
+            self._get_timestamp(),
+            phrase_lowers=phrase_lowers,
+            content_lowers=content_lowers,
         )
         final = results[:limit]
         final = self._enrich_message_results(final, user_id)
@@ -290,6 +307,13 @@ class MessageSearchMixin(SearchManagerBase):
         # It is local to this call (and keyed to user_id inside the verifier),
         # so it cannot outlive a permission change or leak across users.
         access_cache = {}
+        # One phrase fold for the whole paged scan: the loop below runs the
+        # filter + ranking stages per backend page, and the invariant
+        # phrase folds (plus each examined result's content fold, keyed by
+        # ``id()``) are reused across pages instead of being recomputed
+        # per page per stage. The map is bounded by the scan cap below.
+        phrase_lowers = tuple(phrase.lower() for phrase in parsed.exact_phrases)
+        content_lowers: dict = {}
         while len(collected) < limit:
             if scanned >= _MAX_SCANNED_ROWS:
                 # Scan budget exhausted before filling this page: stop
@@ -329,13 +353,23 @@ class MessageSearchMixin(SearchManagerBase):
                     or f"<@!{mentions_user}>" in (r.content or "")
                 ]
 
-            filtered = self._filter_processor.apply_filters(filtered, parsed, user_id)
+            filtered = self._filter_processor.apply_filters(
+                filtered,
+                parsed,
+                user_id,
+                phrase_lowers=phrase_lowers,
+                content_lowers=content_lowers,
+            )
             # Per-result visibility re-check (see search_messages), memoized
             # across pages of this one request to avoid repeating the same
             # bulk ACL queries for recurring channel/conversation ids.
             filtered = self._verify_results_visible(user_id, filtered, access_cache)
             filtered = self._ranking_engine.rank_message_results(
-                filtered, parsed, self._get_timestamp()
+                filtered,
+                parsed,
+                self._get_timestamp(),
+                phrase_lowers=phrase_lowers,
+                content_lowers=content_lowers,
             )
             # A backend page is deliberately larger than the requested page so
             # post-filters can drop rows. Only rows that can actually land on

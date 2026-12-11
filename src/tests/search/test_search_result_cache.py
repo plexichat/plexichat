@@ -129,7 +129,7 @@ class _MessageHost(MessageSearchMixin):
 
     # The mixin calls self._filter_processor.apply_filters(...)
     class _FilterProcessor:
-        def apply_filters(self, results, parsed, user_id):
+        def apply_filters(self, results, parsed, user_id, **_kwargs):
             return results
 
     _filter_processor = _FilterProcessor()

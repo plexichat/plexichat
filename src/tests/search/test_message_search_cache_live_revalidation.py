@@ -34,7 +34,7 @@ SECRET = "PRIVATE-BODY-OF-CONV-7"
 
 
 class _PassFilters:
-    def apply_filters(self, results, parsed, user_id):
+    def apply_filters(self, results, parsed, user_id, **_kwargs):
         return results
 
 

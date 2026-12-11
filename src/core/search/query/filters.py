@@ -99,6 +99,8 @@ class FilterProcessor:
         results: List[MessageSearchResult],
         parsed_query: ParsedQuery,
         user_id: int,
+        phrase_lowers=None,
+        content_lowers=None,
     ) -> List[MessageSearchResult]:
         """
         Apply all filters from parsed query to results.
@@ -107,6 +109,20 @@ class FilterProcessor:
             results: List of search results to filter
             parsed_query: Parsed query with filters
             user_id: ID of user performing search
+            phrase_lowers: Optional pre-folded exact phrases, parallel to
+                ``parsed_query.exact_phrases``. Callers that also rank the
+                survivors (the search manager) fold each phrase once and
+                pass the tuple here and into the ranking engine instead of
+                paying the fold in both stages. A value whose length does
+                not match ``exact_phrases`` is ignored and the phrases are
+                folded here, so a stale caller-supplied tuple can never
+                silently change which phrases are matched.
+            content_lowers: Optional dict to fill with
+                ``id(result) -> folded content`` for every result examined
+                by the exact-phrase pass. The ranking stage reuses those
+                folds (keyed by ``id()`` while the result objects are
+                alive in the caller's list) instead of re-lowering each
+                surviving content a second time.
 
         Returns:
             Filtered list of results
@@ -127,10 +143,17 @@ class FilterProcessor:
         # short-circuits on the first missing phrase, so the kept set and
         # its order are identical to the sequential filtering.
         if parsed_query.exact_phrases:
-            phrase_lowers = [phrase.lower() for phrase in parsed_query.exact_phrases]
+            if phrase_lowers is None or len(phrase_lowers) != len(
+                parsed_query.exact_phrases
+            ):
+                phrase_lowers = [
+                    phrase.lower() for phrase in parsed_query.exact_phrases
+                ]
             kept = []
             for result in filtered:
                 content_lower = result.content.lower()
+                if content_lowers is not None:
+                    content_lowers[id(result)] = content_lower
                 if all(phrase_lower in content_lower for phrase_lower in phrase_lowers):
                     kept.append(result)
             filtered = kept
@@ -378,11 +401,21 @@ def apply_filters(
     db=None,
     auth_module=None,
     servers_module=None,
+    phrase_lowers=None,
+    content_lowers=None,
 ) -> List[MessageSearchResult]:
     """
     Apply filters to search results.
 
-    Convenience function using FilterProcessor.
+    Convenience function using FilterProcessor. ``phrase_lowers`` /
+    ``content_lowers`` are forwarded verbatim (see
+    ``FilterProcessor.apply_filters``).
     """
     processor = FilterProcessor(db, auth_module, servers_module)
-    return processor.apply_filters(results, parsed_query, user_id)
+    return processor.apply_filters(
+        results,
+        parsed_query,
+        user_id,
+        phrase_lowers=phrase_lowers,
+        content_lowers=content_lowers,
+    )
