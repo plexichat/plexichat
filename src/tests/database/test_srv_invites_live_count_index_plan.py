@@ -46,6 +46,7 @@ import src.core.migrations.migrations as pkg
 from src.core.servers.handlers.members.invites import (
     _COUNT_LIVE_INVITES_BY_INVITER,
     _COUNT_LIVE_INVITES_BY_SERVER,
+    _LIVE_INVITE_CAP_BREACHES,
 )
 from src.core.security.hardening import require_identifier
 
@@ -87,6 +88,11 @@ COUNT_CASES = [
 _UNCAPPED_COUNT_BY_INVITER = (
     "SELECT COUNT(*) AS c FROM srv_invites "
     "WHERE inviter_id = ? AND revoked = 0 "
+    "AND (expires_at IS NULL OR expires_at > ?)"
+)
+_UNCAPPED_COUNT_BY_SERVER = (
+    "SELECT COUNT(*) AS c FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 "
     "AND (expires_at IS NULL OR expires_at > ?)"
 )
 
@@ -262,6 +268,37 @@ class TestSrvInvitesLiveCountIndexes:
             assert (capped >= cap) == (exact >= cap), f"cap={cap}"
             if exact < cap:
                 assert capped == exact, f"cap={cap}"
+
+    def test_fused_cap_breach_probe_matches_counts(self, indexed_db):
+        # The fused advisory probe (_LIVE_INVITE_CAP_BREACHES) replaces the
+        # two sequential capped counts in _enforce_invite_quota: each arm
+        # must be true iff that scope's true live count reaches its cap,
+        # for NULL-heavy and mixed scopes alike.
+        _seed(indexed_db)
+        exact_u = indexed_db.execute(
+            _UNCAPPED_COUNT_BY_INVITER, (7, NOW)
+        ).fetchone()[0]
+        exact_s = indexed_db.execute(
+            _UNCAPPED_COUNT_BY_SERVER, (7, NOW)
+        ).fetchone()[0]
+        assert exact_u > 10 and exact_s > 10
+        for cap_u in (1, 3, exact_u, exact_u + 1):
+            for cap_s in (1, exact_s, exact_s + 1):
+                row = indexed_db.execute(
+                    _LIVE_INVITE_CAP_BREACHES,
+                    (7, 7, NOW, cap_u - 1, 7, 7, NOW, cap_s - 1),
+                ).fetchone()
+                assert bool(row[0]) == (exact_u >= cap_u), (cap_u, cap_s)
+                assert bool(row[1]) == (exact_s >= cap_s), (cap_u, cap_s)
+
+    def test_fused_cap_breach_probe_uses_covering_indexes(self, indexed_db):
+        _seed(indexed_db)
+        plan = _plan(
+            indexed_db, _LIVE_INVITE_CAP_BREACHES, (7, 7, NOW, 24, 7, 7, NOW, 99)
+        )
+        assert f"USING COVERING INDEX {INVITER_INDEX}" in plan, f"plan:\n{plan}"
+        assert f"USING COVERING INDEX {SERVER_INDEX}" in plan, f"plan:\n{plan}"
+        assert "SCAN srv_invites" not in plan, f"plan:\n{plan}"
 
     @pytest.mark.parametrize("query,params,index", COUNT_CASES)
     def test_real_schema_counts_are_covering(self, query, params, index):

@@ -61,6 +61,36 @@ _COUNT_LIVE_INVITES_BY_SERVER = (
     "LIMIT ?) seg"
 )
 
+# Fused advisory probe for _enforce_invite_quota when both caps are enabled
+# (the default mint path): one statement replaces the two sequential
+# _COUNT_LIVE_INVITES_* round trips. Each EXISTS arm walks the same UNION ALL
+# of the two 037 covering-index segments but stops at the cap-th live row
+# (``LIMIT 1 OFFSET cap-1``) instead of counting up to ``cap`` rows, so an arm
+# is true iff the true live count in that scope reaches its cap -- exactly
+# the ``c >= cap`` verdict the counted form produced, with no exact count
+# needed. Params: (inviter, inviter, now, max_per_user - 1,
+# server, server, now, max_per_server - 1); the caller only binds this
+# statement when both caps are positive, so offsets are never negative.
+# The user arm is reported first by the caller, preserving the sequential
+# form's error precedence; a saturated user scope now also pays the capped
+# server probe, which is bounded at max_per_server live index entries.
+_LIVE_INVITE_CAP_BREACHES = (
+    "SELECT EXISTS(SELECT 1 FROM ("
+    "SELECT 1 FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL "
+    "UNION ALL "
+    "SELECT 1 FROM srv_invites "
+    "WHERE inviter_id = ? AND revoked = 0 AND expires_at > ? "
+    "LIMIT 1 OFFSET ?) seg) AS u, "
+    "EXISTS(SELECT 1 FROM ("
+    "SELECT 1 FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL "
+    "UNION ALL "
+    "SELECT 1 FROM srv_invites "
+    "WHERE server_id = ? AND revoked = 0 AND expires_at > ? "
+    "LIMIT 1 OFFSET ?) seg) AS s"
+)
+
 # One statement re-checks BOTH live-invite caps at the instant of the insert.
 # A separate SELECT-then-INSERT (as this code used to do) is a TOCTOU: two
 # concurrent creators can both read a count below the cap and both insert,
@@ -383,28 +413,56 @@ class MemberInviteMixin:
         now_ms = self.manager._get_timestamp()
 
         max_per_user = int(cfg.get("max_active_per_user", 25))
-        if max_per_user > 0:
-            row = self.db.fetch_one(
-                _COUNT_LIVE_INVITES_BY_INVITER,
-                (user_id, user_id, now_ms, max_per_user),
+        max_per_server = int(cfg.get("max_active_per_server", 100))
+        if max_per_user > 0 and max_per_server > 0:
+            # Both caps enabled (the default): one fused probe round trip
+            # instead of two sequential capped counts; see
+            # _LIVE_INVITE_CAP_BREACHES. The user arm wins the error when
+            # both scopes are saturated, as the sequential form did.
+            cap_row = self.db.fetch_one(
+                _LIVE_INVITE_CAP_BREACHES,
+                (
+                    user_id,
+                    user_id,
+                    now_ms,
+                    max_per_user - 1,
+                    server_id,
+                    server_id,
+                    now_ms,
+                    max_per_server - 1,
+                ),
             )
-            if row and row["c"] >= max_per_user:
+            if cap_row and cap_row["u"]:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this user",
                     limit=max_per_user,
                 )
-
-        max_per_server = int(cfg.get("max_active_per_server", 100))
-        if max_per_server > 0:
-            row = self.db.fetch_one(
-                _COUNT_LIVE_INVITES_BY_SERVER,
-                (server_id, server_id, now_ms, max_per_server),
-            )
-            if row and row["c"] >= max_per_server:
+            if cap_row and cap_row["s"]:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this server",
                     limit=max_per_server,
                 )
+        else:
+            if max_per_user > 0:
+                row = self.db.fetch_one(
+                    _COUNT_LIVE_INVITES_BY_INVITER,
+                    (user_id, user_id, now_ms, max_per_user),
+                )
+                if row and row["c"] >= max_per_user:
+                    raise InviteLimitReachedError(
+                        "Active invite limit reached for this user",
+                        limit=max_per_user,
+                    )
+            if max_per_server > 0:
+                row = self.db.fetch_one(
+                    _COUNT_LIVE_INVITES_BY_SERVER,
+                    (server_id, server_id, now_ms, max_per_server),
+                )
+                if row and row["c"] >= max_per_server:
+                    raise InviteLimitReachedError(
+                        "Active invite limit reached for this server",
+                        limit=max_per_server,
+                    )
 
     def _raise_active_invite_limit(
         self,

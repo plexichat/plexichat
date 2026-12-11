@@ -174,15 +174,14 @@ FOLDS: tuple[FoldSpec, ...] = (
                 bind_marker="invite_id, code_hash, channel.server_id, channel_id, user_id,",
             ),
             QuerySpec(
-                # The advisory count is a UNION ALL of its two expiry
-                # segments, capped at the quota (see
-                # _COUNT_LIVE_INVITES_BY_INVITER); this fingerprint spans
-                # the compound join, which only that constant has (the
-                # atomic INSERT's guard copy ends in ``< ?``, not ``AS c``).
+                # The fused advisory probe is a UNION ALL of its two expiry
+                # segments per scope, stopping at the cap-th live row (see
+                # _LIVE_INVITE_CAP_BREACHES); this fingerprint spans its
+                # EXISTS/compound join, which only that constant has (the
+                # counted _COUNT_LIVE_INVITES_* forms start ``COUNT(*)``).
                 fingerprint=(
-                    "SELECT COUNT(*) AS c FROM (SELECT 1 FROM srv_invites "
-                    "WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL "
-                    "UNION ALL"
+                    "SELECT EXISTS(SELECT 1 FROM (SELECT 1 FROM srv_invites "
+                    "WHERE inviter_id"
                 ),
                 required=(
                     "WHERE inviter_id = ?",
@@ -191,7 +190,10 @@ FOLDS: tuple[FoldSpec, ...] = (
                 ),
                 scope_func=None,
                 bind_func="_enforce_invite_quota",
-                bind_marker="(user_id, user_id, now_ms, max_per_user)",
+                bind_marker=(
+                    "user_id, user_id, now_ms, max_per_user - 1, "
+                    "server_id, server_id, now_ms, max_per_server - 1"
+                ),
             ),
         ),
         fail_closed=(
