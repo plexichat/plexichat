@@ -67,6 +67,63 @@ def test_erasure_refuses_path_bound_to_another_request(scrubbed):
     assert unswept == [path], "the unsafe path must be reported for an operator"
 
 
+def test_erasure_refuses_symlink_alias_to_another_subjects_export(scrubbed, tmp_path):
+    """Binding must apply to the resolved name, not only the stored name.
+
+    An innocuous in-store link resolving to ``dsar_<victim>.json`` carries
+    no id in its stored name, so a stored-name-only check passed it to the
+    scrub, whose resolved fallback would delete the victim's export.
+    """
+    owner = 930000000000000004
+    victim = 930000000000000099
+    victim_path = tmp_path / "dsar" / "2026" / "11" / f"dsar_{victim}.json"
+    victim_path.parent.mkdir(parents=True)
+    victim_path.write_text("{}")
+    link = tmp_path / "escape.json"
+    try:
+        link.symlink_to(victim_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    db = _FakeDB([_row(owner, str(link), owner)])
+
+    unswept = AccountReaper(db)._purge_dsar_data(owner)
+
+    assert scrubbed == [], (
+        "another subject's export must not be scrubbed via a symlink alias"
+    )
+    assert unswept == [str(link)], "the unsafe path must be reported for an operator"
+    assert victim_path.exists()
+
+
+def test_erasure_refuses_own_named_symlink_to_another_subjects_export(
+    scrubbed, tmp_path
+):
+    """An own-id stored name must not launder a resolved victim name.
+
+    ``dsar_<own>.json`` as a symlink to ``dsar_<victim>.json`` passes a
+    stored-name binding; only binding the realpath name refuses it.
+    """
+    owner = 930000000000000005
+    victim = 930000000000000098
+    victim_path = tmp_path / "dsar" / "2026" / "11" / f"dsar_{victim}.json"
+    victim_path.parent.mkdir(parents=True)
+    victim_path.write_text("{}")
+    link = tmp_path / f"dsar_{owner}.json"
+    try:
+        link.symlink_to(victim_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    db = _FakeDB([_row(owner, str(link), owner)])
+
+    unswept = AccountReaper(db)._purge_dsar_data(owner)
+
+    assert scrubbed == [], (
+        "another subject's export must not be scrubbed via an own-named symlink"
+    )
+    assert unswept == [str(link)], "the unsafe path must be reported for an operator"
+    assert victim_path.exists()
+
+
 def test_erasure_still_scrubs_its_own_export(scrubbed):
     owner = 930000000000000003
     path = f"dsar/2026/11/dsar_{owner}.json"

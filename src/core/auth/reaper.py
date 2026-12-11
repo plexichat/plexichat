@@ -16,7 +16,8 @@ from .gateway_revocation import close_user_gateway_connections
 # scrub's legacy local fallback deletes an absolute path verbatim. Without an
 # id-binding check a row for one account could turn that account's erasure
 # into the deletion of a *different* subject's export file. The DSAR expiry
-# sweep (``DSARHarvester._expired_export_path_is_safe``) applies the same rule.
+# sweep (``DSARHarvester._expired_export_path_is_safe``) and the download
+# getter (``DSARManager._download_export_path_is_safe``) apply the same rule.
 _DSAR_EXPORT_NAME = re.compile(r"dsar_(\d+)\.(?:json|zip)\Z")
 
 # Stale auth-session rows are erased only after a grace window: revocation
@@ -50,21 +51,35 @@ def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
 
     Legacy paths that do not use the ``dsar_<id>.<ext>`` scheme are left to
     the caller's existing handling; only the id-bearing form is bound.
+
+    Both the stored name and the *resolved* name are bound, mirroring the
+    DSAR download/expiry helpers: ``realpath`` follows symlinks, so an
+    innocuous (or own-id) link name stored in the row could otherwise
+    resolve to another subject's ``dsar_<victim_id>`` export still inside
+    the store and turn this account's erasure into a cross-subject scrub.
     """
     path = request.get("storage_path") if isinstance(request, dict) else None
     if not path:
         return True
-    match = _DSAR_EXPORT_NAME.fullmatch(os.path.basename(str(path)))
-    if match is None:
+    path = str(path)
+    try:
+        resolved_name = os.path.basename(os.path.realpath(path))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    embedded_ids = []
+    for candidate_name in (os.path.basename(path), resolved_name):
+        match = _DSAR_EXPORT_NAME.fullmatch(candidate_name)
+        if match is not None:
+            embedded_ids.append(int(match.group(1)))
+    if not embedded_ids:
         return True
     from src.core.dsar.security import InvalidExportInput, validate_export_id
 
     try:
-        embedded = int(match.group(1))
         own = validate_export_id(request.get("id"))
     except (InvalidExportInput, ValueError, TypeError):
         return False
-    return embedded == own
+    return all(embedded == own for embedded in embedded_ids)
 
 
 class AccountReaper:
