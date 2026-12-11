@@ -546,7 +546,7 @@ DOCUMENTED_SAFE_INTERPOLATIONS: tuple[SafeInterpolation, ...] = (
     ),
     SafeInterpolation(
         "src/core/media/_thumbnails.py",
-        "_insert_thumbnail_rows",
+        "_insert_thumbnail_rows_with_urls",
         "row[2]",
         "Thumbnail size key from the rows this module built out of "
         "DEFAULT_THUMBNAIL_SIZES, not user text.",

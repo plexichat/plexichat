@@ -227,16 +227,20 @@ class _ScriptedClient:
         self.calls = []
         self.client_kwargs = None
 
-    def __call__(self, timeout=5.0, trust_env=None, follow_redirects=None):
+    def __call__(
+        self, timeout=5.0, trust_env=None, follow_redirects=None, cookies=None
+    ):
         # Mirror the kwargs the transport passes to the real httpx.Client. The
         # SSRF gate pins delivery to the approved IP, so the client must not
         # honour proxy environment variables or follow redirects to an
-        # unvetted authority. Record them so the tests can assert that posture
-        # rather than silently swallowing the security-critical arguments.
+        # unvetted authority, and it must not keep a peer's cookies. Record
+        # them so the tests can assert that posture rather than silently
+        # swallowing the security-critical arguments.
         self.client_kwargs = {
             "timeout": timeout,
             "trust_env": trust_env,
             "follow_redirects": follow_redirects,
+            "cookies": cookies,
         }
         return self
 
