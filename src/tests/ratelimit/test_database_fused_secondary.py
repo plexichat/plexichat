@@ -375,6 +375,26 @@ class TestSteadyStateSkipsInsert:
         assert state is not None
         assert state["hourly_count"] == 21
 
+    def test_token_bucket_steady_state_never_inserts(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        # First check on a fresh key still creates the full bucket.
+        allowed, remaining, _ = storage.eval_token_bucket("u:1", 1000, 0.0, 1)
+        assert allowed is True and remaining == 999
+        assert adapter.inserts == 1
+
+        adapter.statements = 0
+        adapter.inserts = 0
+        for _ in range(20):
+            allowed, _, _ = storage.eval_token_bucket("u:1", 1000, 0.0, 1)
+            assert allowed is True
+        # SELECT + relative spend UPDATE per check (+ amortised cap prune).
+        assert adapter.inserts == 0
+        assert adapter.statements <= 20 * 2 + 4
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        assert state["tokens"] == 1000 - 21
+
     def test_update_bucket_steady_state_never_inserts(self) -> None:
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)

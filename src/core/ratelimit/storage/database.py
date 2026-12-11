@@ -549,21 +549,31 @@ class DatabaseStorage(RateLimitStorage):
             now = time.time()
             expires_at = now + ttl
 
-            # First, ensure entry exists
-            self._db.insert_or_ignore(
-                "ratelimit_buckets",
-                ["key", "tokens", "last_update", "expires_at"],
-                (key, float(capacity), float(now), float(expires_at)),
-            )
-
+            # Read first: in steady state the row exists and the old
+            # unconditional insert-or-ignore (fresh FULL bucket) was a
+            # guaranteed no-op statement on every check. Only insert on
+            # a miss, with the same full-bucket defaults as before; a
+            # concurrent creator is handled by OR IGNORE and the
+            # relative spend below still serialises racers.
             row = self._db.fetch_one(
                 "SELECT tokens, last_update FROM ratelimit_buckets WHERE key = ?",
                 (key,),
             )
             if not row:
-                # Row vanished between insert and select (cleanup race):
-                # treat as a fresh full bucket without spending tokens.
-                return True, capacity, 0.0
+                self._db.insert_or_ignore(
+                    "ratelimit_buckets",
+                    ["key", "tokens", "last_update", "expires_at"],
+                    (key, float(capacity), float(now), float(expires_at)),
+                )
+                row = self._db.fetch_one(
+                    "SELECT tokens, last_update FROM ratelimit_buckets WHERE key = ?",
+                    (key,),
+                )
+                if not row:
+                    # Row vanished between insert and select (cleanup
+                    # race): treat as a fresh full bucket without
+                    # spending tokens.
+                    return True, capacity, 0.0
 
             try:
                 stored = float(row["tokens"])
