@@ -123,13 +123,29 @@ _FAIL_CLOSED_KEY_PREFIXES += ("applications:interaction-callback:",)
 # account budget; the fresh-install local-fallback carve-out below keeps a
 # deployment that never configured a shared store able to authenticate.
 _FAIL_CLOSED_KEY_PREFIXES += ("admin_login:",)
+# Exact-username discovery (``GET /users/search``) is an existence oracle:
+# 200 with a public profile for a real name, generic 404 otherwise. Its
+# per-user budget (``user_discovery:<user id>``, 10/min) is the only
+# dedicated bound on that oracle -- the discovery helper already documents
+# that a limiter which cannot be evaluated must deny (503) rather than
+# reopen unlimited enumeration, but that guard only fires on a raised
+# exception. A Valkey fault does not raise here: unregistered, it inherits
+# the global ``fail_open_on_backend_error`` override and hands back an
+# allowance on every lookup, so one config line plus a limiter outage
+# reopens unlimited username enumeration (and removes the in-process
+# fallback bound under --scale backend=N). Register it fail-closed like
+# the other guessing budgets; unlike admin login there is no
+# fresh-install authentication path riding on it, so it gets no
+# disabled-limiter local-fallback carve-out.
+_FAIL_CLOSED_KEY_PREFIXES += ("user_discovery:",)
 
 # A deployment that never configured a shared store may use the documented
 # single-instance in-process counter, but that exception is deliberately
 # limited to the admin login budgets (per-source and PASSWORD account):
 # without it a fresh install cannot authenticate at all. Every other
 # bearer-credential budget (invite / ticket guesses, admin 2FA, token
-# verification, websocket handshakes, interaction callbacks) must
+# verification, websocket handshakes, interaction callbacks, username
+# discovery) must
 # keep its fail-closed guarantee even with no shared store -- a per-process
 # dict would multiply those budgets by the worker count, and the global
 # fail-open override would remove the bound entirely.
