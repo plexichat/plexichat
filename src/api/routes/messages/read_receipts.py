@@ -531,6 +531,9 @@ async def acknowledge_messages(
     If message_id is provided, marks all messages up to and including that message as read.
     If not provided, marks all messages in the channel as read.
     """
+    # A bot token's user_id is its human owner; read-state writes and the
+    # MESSAGE_ACK broadcast must not run under the owner's identity.
+    require_user_token(current_user)
     msg_manager = api.get_messaging()
     servers_mod = api.get_servers()
 
@@ -899,6 +902,7 @@ async def acknowledge_messages_bulk(
 
     Accepts a dictionary mapping channel_id to optional message_id.
     """
+    require_user_token(current_user)
     msg_manager = api.get_messaging()
     if not msg_manager:
         raise HTTPException(
@@ -1201,6 +1205,7 @@ async def mark_unread(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> MarkUnreadResponse:
     """Mark messages as unread in a channel."""
+    require_user_token(current_user)
     msg_manager = api.get_messaging()
     servers_mod = api.get_servers()
 
@@ -1287,6 +1292,7 @@ async def mark_all_server_read(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> BulkReadResponse:
     """Mark all channels in a server as read."""
+    require_user_token(current_user)
     msg_manager = api.get_messaging()
     servers_mod = api.get_servers()
 
