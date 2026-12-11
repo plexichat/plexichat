@@ -538,24 +538,22 @@ class Session:
                 (_size_key(event), size) for event, size in zip(kept, sizes)
             ]
             self.replay_bytes = sum(sizes)
-            # The watermark must never lag the buffer it ships with: a
-            # session constructed with replay frames but a stale ``sequence``
-            # (direct construction, or a local copy assembled by
-            # ``_merge_shared_session``) would seed a resuming socket's
-            # counter and replay ceiling below frames already buffered,
-            # reissuing their ``s`` on the next live dispatch. Hydration
-            # reconciled this at decode time only; enforce it here, at the
-            # boundary every construction path passes through. Kept frames
-            # all carry a plain-int ``s`` (sanitize dropped the rest).
-            if isinstance(self.sequence, int) and not isinstance(
-                self.sequence, bool
-            ):
-                buffered_max = max((event["s"] for event in kept), default=0)
-                if buffered_max > self.sequence:
-                    self.sequence = buffered_max
         else:
             self._replay_size_cache = []
             self.replay_bytes = 0
+        # The watermark must never lag the buffer it ships with, and must
+        # itself be the plain int every consumer (and the peer snapshot
+        # decode) requires: a session constructed with buffered frames but
+        # a stale ``sequence`` (direct construction, or a local copy
+        # assembled by ``_merge_shared_session``) would seed a resuming
+        # socket's counter and replay ceiling below frames already
+        # buffered, reissuing their ``s`` on the next live dispatch, and a
+        # malformed mark (bool/float/str assigned outside the validated
+        # decode path) would propagate verbatim. Hydration reconciled the
+        # lag at decode time only; enforce it here, at the boundary every
+        # construction path passes through. Kept frames all carry a
+        # plain-int ``s`` (sanitize dropped the rest).
+        self._raise_sequence_to_buffered_max()
 
     @staticmethod
     def _sanitize_with_sizes(
@@ -643,24 +641,31 @@ class Session:
         ignored exactly as on the replay read path, and the mark never
         moves backwards (frames evicted from the window leave it
         legitimately ahead of the buffer).
+
+        A malformed mark itself (bool/float/str/negative assigned outside
+        the validated decode path) is healed rather than propagated:
+        bailing here left it verbatim for ``_session_to_payload`` to
+        publish -- a value the peer decode rejects, making the whole
+        snapshot unresumable -- and for the bare ``max()`` folds in merge
+        and resume to install or crash on. The heal base is ``0``, so the
+        result is at least the newest buffered plain-int frame.
         """
-        if not isinstance(self.sequence, int) or isinstance(self.sequence, bool):
-            return
-        events = self.replay_events
-        if not isinstance(events, (list, tuple)):
-            return
+        current = self.sequence
+        if isinstance(current, bool) or not isinstance(current, int):
+            current = 0
         buffered_max = 0
-        for event in events:
-            if isinstance(event, dict):
-                event_sequence = event.get("s")
-                if (
-                    isinstance(event_sequence, int)
-                    and not isinstance(event_sequence, bool)
-                    and event_sequence > buffered_max
-                ):
-                    buffered_max = event_sequence
-        if buffered_max > self.sequence:
-            self.sequence = buffered_max
+        events = self.replay_events
+        if isinstance(events, (list, tuple)):
+            for event in events:
+                if isinstance(event, dict):
+                    event_sequence = event.get("s")
+                    if (
+                        isinstance(event_sequence, int)
+                        and not isinstance(event_sequence, bool)
+                        and event_sequence > buffered_max
+                    ):
+                        buffered_max = event_sequence
+        self.sequence = max(current, buffered_max)
 
     def _replay_sizes_current(self) -> Optional[List[Optional[int]]]:
         """Validate the size cache against the live buffer.
@@ -1561,6 +1566,10 @@ class SessionManager:
         from the replay buffer; sequence numbers are monotonic per session,
         so frames at or below the watermark are already represented there.
         """
+        # Heal a malformed shared mark first: the ``max`` folds below must
+        # never compare against (or install) a bool/float/str watermark
+        # carried by a directly constructed/assigned copy.
+        shared._raise_sequence_to_buffered_max()
         # Dedupe against the sequences actually present in the shared
         # buffer, not only its ``sequence`` watermark: a snapshot whose
         # watermark lags its buffer (peer-written fields of one record)
@@ -1587,7 +1596,16 @@ class SessionManager:
             ):
                 shared.add_replay_event(event)
                 existing_sequences.add(event_sequence)
-        shared.sequence = max(shared.sequence, local.sequence)
+        # Fold the local mark only when it is the plain int every consumer
+        # requires; a malformed local mark heals from the merged buffer
+        # below instead of being installed on the shared snapshot (where
+        # the bare ``max`` raised ``TypeError`` for a string mark, or
+        # published a bool/float mark a peer decode would reject).
+        local_sequence = local.sequence
+        if isinstance(local_sequence, int) and not isinstance(
+            local_sequence, bool
+        ):
+            shared.sequence = max(shared.sequence, local_sequence)
         # The appended frames above already raised the mark, but frames the
         # shared buffer already carried (folded into ``base_sequence`` as
         # the dedupe gate) were never folded into the final watermark: a
@@ -2299,6 +2317,11 @@ class SessionManager:
             # The client may have received fewer events than this worker has
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.
+            # Heal a malformed mark before the bare ``max``: comparing a
+            # string mark against the client's int raised ``TypeError``
+            # mid-resume, and a bool/float mark survived to seed the
+            # socket counter/ceiling below verbatim.
+            session._raise_sequence_to_buffered_max()
             session.sequence = max(session.sequence, int(sequence))
             # Seed the counter/ceiling below from a mark reconciled with
             # the buffer it ships with (see _session_to_payload): a local
@@ -2411,9 +2434,22 @@ class SessionManager:
                     _replay_scope_id(authz_scope[1]),
                 ]
             session.add_replay_event(recorded)
+            # Heal/sanitize the mark first (a malformed in-memory mark must
+            # not reach the bare ``max`` below), then advance it past this
+            # live frame. Only a plain-int ``s`` may raise the mark --
+            # exactly as ``add_replay_event`` and every other ``s``
+            # consumer order it. The previous ``(int, float)`` gate let a
+            # float frame truncate-raise the watermark, a bool frame claim
+            # ``s=1``, and ``int(nan)`` raise ``ValueError`` out of the
+            # dispatch path. A plain-int frame still advances the mark
+            # even when ``add_replay_event`` dropped it oversized: it was
+            # delivered live and must never be reissued.
+            session._raise_sequence_to_buffered_max()
             event_sequence = event.get("s")
-            if isinstance(event_sequence, (int, float)):
-                session.sequence = max(session.sequence, int(event_sequence))
+            if isinstance(event_sequence, int) and not isinstance(
+                event_sequence, bool
+            ):
+                session.sequence = max(session.sequence, event_sequence)
             session.update_activity()
             self._persist_session(session)
 
