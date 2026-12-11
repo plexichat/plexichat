@@ -83,6 +83,56 @@ class _ThumbnailsMixin:
         with lock:
             cache.pop(int(file_id), None)
 
+    def _has_live_thumbnail_listing(self, file_id: int) -> bool:
+        """Whether a non-expired listing entry exists, without copying it.
+
+        The fan-out patch path used ``_get_cached_thumbnail_urls`` only as
+        an existence check, paying a full ``dict`` copy of the listing
+        (plus the LRU touch) per file before discarding the result. This
+        probe does the same expiry/eviction bookkeeping under one lock
+        with no copy; the batched patch that follows re-checks liveness
+        under its own lock, so a concurrent expiry/invalidate between
+        probe and patch still cannot install a stale merged listing.
+        """
+        cache, lock, clock = self._thumbnail_cache_state()
+        key = int(file_id)
+        with lock:
+            entry = cache.get(key)
+            if entry is None:
+                return False
+            if entry[0] <= clock():
+                del cache[key]
+                return False
+            return True
+
+    def _record_thumbnail_urls(self, file_id: int, urls: Dict[int, str]) -> bool:
+        """Merge ``size -> url`` pairs into a warmed listing, if any.
+
+        One lock acquisition and one listing copy for the whole batch,
+        preserving the entry's expiry. The fan-out used to call the
+        single-size recorder per inserted size: K lock acquisitions and
+        K full-listing copies for one file's fan-out. Returns ``False``
+        when there is no live entry -- patched sizes alone must never be
+        installed as a partial listing -- so the caller invalidates
+        (a no-op then) and the next listing repopulates from the DB.
+        """
+        cache, lock, clock = self._thumbnail_cache_state()
+        key = int(file_id)
+        with lock:
+            entry = cache.get(key)
+            if entry is None:
+                return False
+            expires, cached_urls = entry
+            if expires <= clock():
+                del cache[key]
+                return False
+            patched = dict(cached_urls)
+            for size, url in urls.items():
+                patched[int(size)] = url
+            cache[key] = (expires, patched)
+            cache.move_to_end(key)
+            return True
+
     def _record_thumbnail_url(self, file_id: int, size: int, url: str) -> bool:
         """Merge one verified ``size -> url`` into a warmed listing, if any.
 
@@ -95,21 +145,7 @@ class _ThumbnailsMixin:
         a partial listing, so the caller invalidates (a no-op then) and
         the next listing repopulates the cache from the DB.
         """
-        cache, lock, clock = self._thumbnail_cache_state()
-        key = int(file_id)
-        with lock:
-            entry = cache.get(key)
-            if entry is None:
-                return False
-            expires, urls = entry
-            if expires <= clock():
-                del cache[key]
-                return False
-            patched = dict(urls)
-            patched[int(size)] = url
-            cache[key] = (expires, patched)
-            cache.move_to_end(key)
-            return True
+        return self._record_thumbnail_urls(file_id, {int(size): url})
 
     def _insert_thumbnail_rows(self, rows):
         """Insert thumbnail rows as one batched statement; return inserted rows.
@@ -121,9 +157,23 @@ class _ThumbnailsMixin:
         ``execute_many``) fall back to per-row inserts so one bad row keeps
         the old partial-success semantics instead of losing the fan-out.
         """
+        inserted, _patch_urls = self._insert_thumbnail_rows_with_urls(rows)
+        return inserted
+
+    def _insert_thumbnail_rows_with_urls(self, rows):
+        """``_insert_thumbnail_rows`` plus the URLs resolved for patching.
+
+        Returns ``(inserted, urls)`` where ``urls`` maps ``(file_id, size)``
+        to the ``get_url`` result already computed to patch a warmed
+        listing. The sync fan-out used to re-resolve every inserted size
+        after the insert (K patch resolutions + K caller resolutions);
+        it now reuses these and only resolves for a cold/failed file,
+        whose sizes were never resolved for patching. Cold files resolve
+        nothing here, exactly as before.
+        """
         rows = list(rows)
         if not rows:
-            return []
+            return [], {}
         execute_many = getattr(self._db, "execute_many", None)
         inserted = None
         if execute_many is not None:
@@ -152,25 +202,35 @@ class _ThumbnailsMixin:
         # partial listing), so the next listing populates from the DB.
         # A failed row may be a peer-inserted duplicate the warmed entry
         # lacks, so any failure for a file invalidates it conservatively.
-        inserted_file_ids = {row[1] for row in inserted}
-        for file_id in inserted_file_ids | failed_file_ids:
-            if (
-                file_id in failed_file_ids
-                or self._get_cached_thumbnail_urls(file_id) is None
-            ):
+        # One grouping pass replaces the former per-file rescan of every
+        # inserted row (O(F*N)); a repeated size keeps its last path,
+        # matching the sequential per-row patch it replaces.
+        paths_by_file: Dict[int, Dict[int, str]] = {}
+        for row in inserted:
+            paths_by_file.setdefault(row[1], {})[row[2]] = row[5]
+        patch_urls: Dict[tuple, str] = {}
+        for file_id in paths_by_file.keys() | failed_file_ids:
+            if file_id in failed_file_ids:
                 self._invalidate_thumbnail_urls(file_id)
                 continue
+            if not self._has_live_thumbnail_listing(file_id):
+                continue
             try:
-                for row in inserted:
-                    if row[1] != file_id:
-                        continue
-                    if not self._record_thumbnail_url(
-                        file_id, row[2], self._storage.get_url(row[5])
-                    ):
-                        break
+                urls = {
+                    size: self._storage.get_url(path)
+                    for size, path in paths_by_file[file_id].items()
+                }
+                for size, url in urls.items():
+                    patch_urls[(file_id, size)] = url
+                if not self._record_thumbnail_urls(file_id, urls):
+                    # Entry expired/vanished between probe and patch;
+                    # nothing was installed, and the next listing
+                    # repopulates it.
+                    continue
             except Exception:
                 self._invalidate_thumbnail_urls(file_id)
-        return inserted
+                continue
+        return inserted, patch_urls
 
     # ── sync generation (legacy paths) ─────────────────────────────────────────
 
@@ -206,10 +266,19 @@ class _ThumbnailsMixin:
                     logger.warning(f"Failed to store thumbnail size: {fe}")
             # Files still store in parallel above; only the bookkeeping
             # rows are folded into one batched insert (one commit).
-            inserted = set(self._insert_thumbnail_rows([row for _, _, row in stored]))
+            # Reuse the URLs the insert already resolved to patch a warmed
+            # listing instead of resolving every size a second time; a
+            # cold/failed file resolved none, so it falls back as before.
+            inserted_rows, patch_urls = self._insert_thumbnail_rows_with_urls(
+                [row for _, _, row in stored]
+            )
+            inserted = set(inserted_rows)
             for size, thumb_path, row in stored:
                 if row in inserted:
-                    thumbnails[size] = self._storage.get_url(thumb_path)
+                    url = patch_urls.get((file_id, size))
+                    thumbnails[size] = (
+                        url if url is not None else self._storage.get_url(thumb_path)
+                    )
         except Exception as e:
             logger.warning(f"Failed to generate thumbnails: {e}")
         return thumbnails

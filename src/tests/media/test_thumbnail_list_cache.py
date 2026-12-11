@@ -343,6 +343,101 @@ def test_infected_soft_delete_invalidates_cached_thumbnail_listing():
 
 
 @pytest.mark.media
+def test_batched_insert_patches_many_sizes_and_files_once_each():
+    """A multi-size, multi-file fan-out patches each warmed listing once.
+
+    The per-size patch loop copied the whole listing (and took the cache
+    lock) once per inserted size, plus one discarded full copy for the
+    warmed check, and rescanned every inserted row for every file.
+    Grouping by file with a single batched merge resolves each distinct
+    inserted size exactly once -- a repeated size keeps its last row's
+    path, matching the sequential patch -- and patches every file in
+    the batch without any re-query.
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    db.rows[7777] = [{"size": 64, "storage_path": "thumbnails/7777/64.jpg"}]
+    manager = _make_manager(db)
+    manager.get_thumbnails(4242)  # warm {64, 128}
+    manager.get_thumbnails(7777)  # warm {64}
+    url_before = manager._storage.url_calls
+    fetch_before = db.fetch_all_calls
+
+    manager._insert_thumbnail_rows(
+        [
+            (1, 4242, 256, 8, 8, "thumbnails/4242/256.jpg", 1700000000000),
+            (2, 4242, 512, 8, 8, "thumbnails/4242/512.jpg", 1700000000000),
+            (3, 4242, 512, 8, 8, "thumbnails/4242/512-alt.jpg", 1700000000001),
+            (4, 7777, 128, 8, 8, "thumbnails/7777/128.jpg", 1700000000000),
+        ]
+    )
+
+    assert set(manager.get_thumbnails(4242)) == {64, 128, 256, 512}
+    assert manager.get_thumbnails(4242)[512] == "/media/thumbnails/4242/512-alt.jpg"
+    assert set(manager.get_thumbnails(7777)) == {64, 128}
+    assert db.fetch_all_calls == fetch_before, "both listings patched, not re-queried"
+    # 256 + deduped 512 + 7777's 128: one resolution per distinct size.
+    assert manager._storage.url_calls == url_before + 3
+
+
+class _FanoutProcessor:
+    def create_thumbnails(self, image_data, sizes):
+        return {size: (b"thumb", 8, 8) for size in sizes}
+
+
+def _fanout_manager(db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = _generating_manager(db)
+    manager._image_processor = _FanoutProcessor()
+    manager._executor = ThreadPoolExecutor(max_workers=2)
+    return manager
+
+
+@pytest.mark.media
+def test_sync_generate_reuses_patch_urls_without_reresolving():
+    """The sync fan-out reuses URLs resolved to patch the warmed listing.
+
+    Before: the insert patch resolved one ``get_url`` per size and the
+    caller resolved every size again (2K resolutions for K sizes). Now
+    the caller reuses the patch resolutions when warm (K total) and
+    still resolves exactly K via its fallback when cold.
+    """
+    # Warmed: patch resolutions are reused, nothing is resolved twice.
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _fanout_manager(db)
+    try:
+        manager.get_thumbnails(4242)  # warm {64, 128}
+        url_before = manager._storage.url_calls
+        fetch_before = db.fetch_all_calls
+
+        out = manager._generate_thumbnails(4242, b"img")
+
+        assert set(out) == set(SIZES)
+        assert out[256] == "/media/thumbnails/4242/256.jpg"
+        assert manager._storage.url_calls == url_before + len(SIZES)
+        assert set(manager.get_thumbnails(4242)) == {64, 128} | set(SIZES)
+        assert db.fetch_all_calls == fetch_before
+    finally:
+        manager._executor.shutdown(wait=True)
+
+    # Cold: no listing to patch, so the caller fallback resolves K once.
+    db = _StubDB()
+    db.rows[4242] = []
+    manager = _fanout_manager(db)
+    try:
+        out = manager._generate_thumbnails(4242, b"img")
+
+        assert set(out) == set(SIZES)
+        assert manager._storage.url_calls == len(SIZES)
+        assert set(manager.get_thumbnails(4242)) == set(SIZES)
+        assert db.fetch_all_calls == 1
+    finally:
+        manager._executor.shutdown(wait=True)
+
+
+@pytest.mark.media
 def test_thumbnail_listing_cache_expires_and_is_bounded():
     manager = _make_manager()
     now = [1000.0]
