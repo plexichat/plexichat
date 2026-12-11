@@ -412,11 +412,19 @@ class OTPMixin(SessionMixin, PasswordMixin):
             # logins both read the same "last used" value), so the UPDATE must
             # itself refuse a code another request already consumed. Mirror
             # verify_otp_setup/disable_otp and only issue a session when the
-            # claim actually lands.
+            # claim actually lands. Re-assert BOTH secret columns of the
+            # verified snapshot (mirroring verify_otp_setup): on a legacy
+            # row whose secret sits in the plaintext column (encrypted
+            # empty), a sibling rotating only ``totp_secret`` between the
+            # read and this write left the encrypted predicate (``'' = ''``)
+            # satisfied, so the stale caller minted a session over the new
+            # second factor. The encrypted predicate stays last so existing
+            # fake-DB doubles keyed on the final parameter keep working.
             now_ms = int(time.time() * 1000)
             cursor = db.execute(
                 "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ?, last_login = ? "
-                "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+                "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
                 "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
                 "AND totp_enabled = 1 AND COALESCE(totp_secret_encrypted, '') = ?",
                 (
@@ -424,6 +432,7 @@ class OTPMixin(SessionMixin, PasswordMixin):
                     now_ms,
                     now_ms,
                     admin_id,
+                    plaintext_secret or "",
                     code,
                     _admin_totp_window_floor_ms(now_ms),
                     encrypted_secret or "",
