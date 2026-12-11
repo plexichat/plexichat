@@ -20,6 +20,7 @@ Configuration (in oauth section of config.yaml):
     max_states_per_ip: 10        # Max pending states per IP (0 = unlimited)
 """
 
+import re
 import secrets
 import hashlib
 from dataclasses import dataclass, field
@@ -104,6 +105,36 @@ def _is_well_formed_oauth_redirect_uri(value: object) -> bool:
     return not any(
         ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
     )
+
+
+# Mirrors the route's code_challenge grammar (_PKCE_CHALLENGE_RE in
+# api/routes/auth/oauth.py): an S256 challenge is BASE64URL(SHA256(verifier))
+# and the route accepts 43-128 unreserved characters for it.
+_PKCE_CHALLENGE_PATTERN = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+
+
+def _is_well_formed_oauth_pkce_challenge(value: object) -> bool:
+    """True only for ``None`` (no PKCE bound) or a well-formed challenge.
+
+    SECURITY: ``create_state`` binds a flow to its PKCE challenge exactly as
+    it binds it to its provider/redirect URI: the value is stored in a TEXT
+    column and later returned on the verified state for the callback to
+    check the ``code_verifier`` against. Before this check a non-string
+    challenge collapsed via SQLite TEXT affinity onto its string form
+    (``12345`` minted a state bound to ``"12345"``) or crashed the DB binding
+    (list/dict), an empty challenge minted a state the callback treats as
+    carrying no PKCE binding at all (``if state_record.pkce_challenge:``
+    skips verifier checking -- a silent PKCE downgrade), and a
+    whitespace/control-bearing, short or oversized challenge minted a state
+    bound to a value no S256 derivation can produce. Direct/internal callers
+    bypass the HTTP route's challenge grammar, so this boundary accepts only
+    ``None`` or a 43-128 char unreserved string.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    return _PKCE_CHALLENGE_PATTERN.fullmatch(value) is not None
 
 
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
@@ -472,6 +503,12 @@ class OAuthStateManager:
         if not _is_well_formed_oauth_redirect_uri(redirect_uri):
             logger.warning("OAuth state creation refused: malformed redirect_uri")
             return None
+        # SECURITY: fail closed before any INSERT on a malformed PKCE
+        # challenge -- see _is_well_formed_oauth_pkce_challenge. No state row
+        # may be minted under a collapsed/crashing/PKCE-skippable binding.
+        if not _is_well_formed_oauth_pkce_challenge(pkce_challenge):
+            logger.warning("OAuth state creation refused: malformed pkce_challenge")
+            return None
         # The per-IP pending-state cap is enforced AUTHORITATIVELY by the
         # guarded INSERT below. _check_ip_rate_limit used to be a separate
         # SELECT here; combined with the later plain INSERT it was a
@@ -722,6 +759,19 @@ class OAuthStateManager:
         if row["redirect_uri"] != redirect_uri:
             logger.warning(f"OAuth state redirect_uri mismatch for state {row['id']}")
             return False, None, "State token redirect URI mismatch"
+
+        # SECURITY: a stored non-None PKCE challenge that is not well-formed
+        # (a row minted before the create-side gate, or written by a corrupt
+        # writer) must never reach the callback -- an empty stored challenge
+        # would be returned on the record and make the callback skip PKCE
+        # verifier checking entirely. Fail closed before consumption, exactly
+        # as for a malformed provider/redirect -- see
+        # _is_well_formed_oauth_pkce_challenge.
+        if not _is_well_formed_oauth_pkce_challenge(row["pkce_challenge"]):
+            logger.warning(
+                f"OAuth state PKCE challenge mismatch for state {row['id']}"
+            )
+            return False, None, "State token PKCE challenge mismatch"
 
         # Mark as used (atomic update)
         result = self._db.execute(
