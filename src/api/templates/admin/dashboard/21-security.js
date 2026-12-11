@@ -178,7 +178,9 @@ async function rotateAccessToken() {
 
 async function revokeSelectedAccessToken() {
     if (!selectedAccessTokenId) return;
-    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/revoke`, {method:'POST'}); loadAccessTokenDetail(selectedAccessTokenId); loadSecurity(); } catch(e) { showToast('Failed', 'error'); }
+    const confirmPassword = prompt('Enter your password to revoke this token:');
+    if (!confirmPassword) return;
+    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/revoke`, {method:'POST', body:JSON.stringify({confirm_password:confirmPassword})}); loadAccessTokenDetail(selectedAccessTokenId); loadSecurity(); } catch(e) { showToast('Failed', 'error'); }
 }
 
 async function unrevokeSelectedAccessToken() {

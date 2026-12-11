@@ -19,6 +19,7 @@ from src.api.schemas.admin import (
     AccessTokenResponse,
     AccessTokenUpdateRequest,
     AccessTokenRotateRequest,
+    AccessTokenRevokeRequest,
     AccessTokenUnrevokeRequest,
     AccessTokenScopeCreateRequest,
     AccessTokenScopeRemoveRequest,
@@ -880,12 +881,27 @@ async def remove_access_token_scope(
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def revoke_access_token(request: Request, token_id: SnowflakeIDParam):
+async def revoke_access_token(
+    request: Request,
+    token_id: SnowflakeIDParam,
+    body: AccessTokenRevokeRequest | None = None,
+):
     """
     Revoke a specific API access token.
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.tokens")
+    # Revoking disables a bearer secret (and every system depending on
+    # it) exactly like lock-user/force-logout disable an account, and it
+    # is the direct inverse of unrevoke -- which already requires this
+    # step-up. Every other token-lifecycle mutation here (create,
+    # update, rotate, scope add/remove, unrevoke) enforces the same
+    # fail-closed fresh-password check; revoke was the lone sibling a
+    # stolen admin session + tokens scope could use without it, e.g. to
+    # mass-kill production credentials. Require it before any write; the
+    # optional body means older clients receive the uniform 401 step-up
+    # error rather than a 422. The value is never logged.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     success = auth.revoke_api_access_token(token_id, admin_id)

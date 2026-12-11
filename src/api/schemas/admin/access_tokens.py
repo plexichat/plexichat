@@ -96,6 +96,23 @@ class AccessTokenRotateRequest(BaseModel):
     confirm_password: Optional[str] = Field(None, max_length=200)
 
 
+class AccessTokenRevokeRequest(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    # Step-up re-authentication for disabling a bearer secret: revoking a
+    # token kills every automation/credential relying on it, exactly like
+    # lock-user/force-logout disabling an account, and its inverse
+    # (unrevoke) already requires the same fresh-password check. A stolen
+    # admin session plus the tokens scope must not be enough to mass-kill
+    # credentials (or to revoke and then selectively resurrect via a
+    # second stolen-session call sequence). Optional at the schema level
+    # so older clients that post no body still parse and receive a uniform
+    # 401 step-up error instead of a 422; the route enforces it server-side.
+    # Same 200-char ceiling as every other admin password field so it
+    # cannot push an unbounded value into the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
 class AccessTokenUnrevokeRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
