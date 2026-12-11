@@ -12,6 +12,11 @@ from typing import Any, Dict, List
 from ..base import BaseCollector
 
 
+def _escape_like_literal(text: str) -> str:
+    """Escape LIKE metacharacters so ``text`` is matched literally."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class VoiceCollector(BaseCollector):
     """Collects voice state, call, and artifact data."""
 
@@ -45,9 +50,9 @@ class VoiceCollector(BaseCollector):
                 SELECT * FROM voice_calls
                 WHERE initiator_id = ?
                    OR (consented_participants IS NOT NULL
-                       AND consented_participants LIKE '%' || ? || '%')
+                       AND consented_participants LIKE '%' || ? || '%' ESCAPE '\\')
                 """,
-                (user_id, str(user_id)),
+                (user_id, _escape_like_literal(str(user_id))),
             )
             if not rows:
                 return []

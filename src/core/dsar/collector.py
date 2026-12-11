@@ -46,6 +46,11 @@ from .collectors import (
 )
 
 
+def _escape_like_literal(text: str) -> str:
+    """Escape LIKE metacharacters so ``text`` is matched literally."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class DataCollector:
     """
     Orchestrates all domain collectors for DSAR exports.
@@ -331,9 +336,9 @@ class DataCollector:
                 FROM voice_calls
                 WHERE initiator_id = ?
                    OR (consented_participants IS NOT NULL
-                       AND consented_participants LIKE '%' || ? || '%')
+                       AND consented_participants LIKE '%' || ? || '%' ESCAPE '\\')
                 """,
-                (user_id, str(user_id)),
+                (user_id, _escape_like_literal(str(user_id))),
             )
             count = 0
             for row in rows or []:
