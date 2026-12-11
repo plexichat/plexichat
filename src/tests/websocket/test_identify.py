@@ -208,6 +208,47 @@ class TestIdentifyHandler:
         assert connection not in session_manager.get_user_connections(12345)
 
     @pytest.mark.asyncio
+    async def test_identify_bound_during_verify_keeps_its_auth_session(
+        self,
+        opcode_handler,
+        connection,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """A concurrent bind's auth-session id survives a losing verify.
+
+        ``_verify_token`` records the verified ``TokenInfo.session_id`` on
+        the connection after the awaited verify. If the socket was bound
+        concurrently during that window, writing this attempt's auth
+        session over the winner's corrupts revoke matching: revoking the
+        winner's login would no longer match its socket. The post-verify
+        re-check already refuses to overwrite the identity; the auth
+        binding must likewise be left alone.
+        """
+        verdict = mock_auth_module.verify_token.return_value
+        assert verdict.session_id == "auth-session"
+
+        def _bind_during_verify(*args, **kwargs):
+            connection.set_identified(999, "f" * 32, 513)
+            connection.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert connection.user_id == 999
+        assert connection.session_id == "f" * 32
+        assert connection.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
     async def test_identify_disconnected_during_verify_fails(
         self,
         opcode_handler,

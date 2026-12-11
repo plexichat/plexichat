@@ -497,7 +497,30 @@ class ConnectionHandler:
             principal_id = token_info.user_id
 
         if bind_connection is not None:
-            bind_connection.auth_session_id = getattr(token_info, "session_id", None)
+            # Re-check freshness at the binding point: the entry check ran
+            # before the awaited verify, so the socket may have been bound
+            # concurrently (identity set) or closed (dead state) during that
+            # window. Binding unconditionally would overwrite the concurrent
+            # identity's auth-session id -- a later single-session revoke
+            # would then fail to match that socket (or match on the wrong
+            # login) -- or record this attempt's binding on a dead socket.
+            # The handlers' post-verify re-check refuses the bind with
+            # ALREADY_AUTHENTICATED; here we simply must not clobber.
+            # A missing ``state`` (bare test doubles) counts as fresh.
+            bind_state = getattr(bind_connection, "state", None)
+            still_fresh = (
+                getattr(bind_connection, "user_id", None) is None
+                and getattr(bind_connection, "session_id", None) is None
+                and (
+                    bind_state is None
+                    or bind_state
+                    in (ConnectionState.CONNECTING, ConnectionState.CONNECTED)
+                )
+            )
+            if still_fresh:
+                bind_connection.auth_session_id = getattr(
+                    token_info, "session_id", None
+                )
 
         return principal_id
 
