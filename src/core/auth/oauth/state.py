@@ -47,6 +47,35 @@ DEFAULT_MAX_STATES_PER_IP = 10
 _MIN_STATE_TOKEN_BYTES = 16
 _MIN_NONCE_TOKEN_BYTES = 16
 
+# Mirrors _MAX_OAUTH_IDENTITY_LENGTH in core/auth/managers/oauth.py: the
+# provider bound enforced at the oauth_login identity lookup. The provider
+# name is stored in a TEXT column and later compared for exact equality, so
+# the state boundary enforces the same bound.
+_MAX_OAUTH_PROVIDER_LENGTH = 512
+_MALFORMED_PROVIDER_LITERALS = frozenset({"none", "true", "false", "null"})
+
+
+def _is_well_formed_oauth_provider(value: object) -> bool:
+    """True only for a bounded opaque-string provider name.
+
+    SECURITY: ``create_state``/``verify_state`` bind a flow to its provider
+    the way ``oauth_login`` binds an identity to ``(provider, external_id)``.
+    Accepting a non-string provider collapses distinct malformed assertions
+    onto one stored row -- SQLite TEXT affinity binds boolean ``True`` and
+    integer ``1`` alike as ``"1"``, minting a state a later ``"1"`` verify
+    accepts -- while list/dict/None providers crash the binding outright.
+    Direct/internal callers bypass the HTTP route's provider allow-list, so
+    this boundary accepts only a non-empty ``str`` of bounded length with no
+    whitespace/control characters and no stringified missing-value literal.
+    """
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > _MAX_OAUTH_PROVIDER_LENGTH:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    return value.lower() not in _MALFORMED_PROVIDER_LITERALS
+
 
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
 # code did a plain ``SELECT COUNT(*) ... >= max`` (_check_ip_rate_limit) and a
@@ -402,6 +431,12 @@ class OAuthStateManager:
             OAuthState with state_token set (only available on creation),
             or None if rate limited.
         """
+        # SECURITY: fail closed before any INSERT on a malformed provider --
+        # see _is_well_formed_oauth_provider. No state row may be minted
+        # under a collapsed/crashing provider binding.
+        if not _is_well_formed_oauth_provider(provider):
+            logger.warning("OAuth state creation refused: malformed provider")
+            return None
         # The per-IP pending-state cap is enforced AUTHORITATIVELY by the
         # guarded INSERT below. _check_ip_rate_limit used to be a separate
         # SELECT here; combined with the later plain INSERT it was a
@@ -588,9 +623,17 @@ class OAuthStateManager:
         if self._get_config("cleanup_on_verify", DEFAULT_CLEANUP_ON_VERIFY):
             self.cleanup_expired()
 
-        if not state_token:
+        # SECURITY: a non-string state token crashes _hash_token (.encode)
+        # and a malformed provider must refuse before lookup/consumption --
+        # see _is_well_formed_oauth_provider. Fail closed without consuming
+        # the genuine state a malformed attempt was aimed at.
+        if not isinstance(state_token, str) or not state_token:
             logger.debug("OAuth state verification failed: missing state token")
             return False, None, "Missing state token"
+
+        if not _is_well_formed_oauth_provider(provider):
+            logger.warning("OAuth state verification failed: malformed provider")
+            return False, None, "State token provider mismatch"
 
         state_hash = self._hash_token(state_token)
         now = self._current_time()
