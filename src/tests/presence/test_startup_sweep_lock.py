@@ -109,6 +109,82 @@ def test_sweep_leaves_live_sibling_rows_and_index_alone(
     assert f"presence:{live_user.id}" not in fake.deleted
 
 
+def test_sweep_clears_shared_state_only_for_users_it_actually_swept(
+    manager, auth_manager, pii_gen, monkeypatch
+):
+    """A sibling heartbeat spliced between the sweep SELECT and UPDATE.
+
+    Both rows are stale at SELECT time, so both land in the snapshot. The
+    live sibling heartbeats (fresh ``last_seen``) before the guarded UPDATE
+    runs, so only the ghost row is swept (rowcount 1 of 2). The shared-state
+    cleanup must then clear only the ghost: the revived sibling keeps its
+    ``presence:online_users`` membership and its presence/focus snapshots,
+    exactly as its DB row keeps its live status.
+    """
+    import src.core.presence.manager.status as status_mod
+
+    live_user = _make_user(auth_manager, pii_gen, "revived")
+    stale_user = _make_user(auth_manager, pii_gen, "ghost2")
+    manager.set_status(live_user.id, UserStatus.ONLINE)
+    manager.set_status(stale_user.id, UserStatus.ONLINE)
+    _backdate_last_seen(manager, live_user.id)
+    _backdate_last_seen(manager, stale_user.id)
+
+    class _FakeClient:
+        def __init__(self):
+            self.online = {str(live_user.id), str(stale_user.id)}
+            self.deleted = []
+
+        def acquire_lock(self, key, timeout=5.0, lock_timeout=15000):
+            return "token-123"
+
+        def release_lock(self, key, token):
+            return True
+
+        def srem(self, key, *values):
+            assert key == "presence:online_users"
+            for value in values:
+                self.online.discard(value)
+            return len(values)
+
+        def delete(self, key):
+            self.deleted.append(key)
+            return 1
+
+    fake = _FakeClient()
+    monkeypatch.setattr(status_mod, "valkey_available", lambda: True)
+    monkeypatch.setattr(status_mod, "get_valkey_client", lambda: fake)
+
+    # Splice the sibling heartbeat between the sweep's snapshot SELECT and
+    # its guarded UPDATE: revive the live row just before the UPDATE runs.
+    original_execute = manager._db.execute
+    spliced = []
+
+    def _execute_with_sibling_heartbeat(sql, params=None):
+        if not spliced and sql.startswith("UPDATE pres_presence SET status"):
+            spliced.append(True)
+            original_execute(
+                "UPDATE pres_presence SET last_seen = ? WHERE user_id = ?",
+                (manager._get_timestamp(), live_user.id),
+            )
+        return original_execute(sql, params)
+
+    manager._db.execute = _execute_with_sibling_heartbeat
+
+    count = StatusMixin.sweep_all_offline(manager)
+
+    assert spliced == [True]
+    assert count == 1
+    assert manager.get_status(live_user.id) is UserStatus.ONLINE
+    assert manager.get_status(stale_user.id) is UserStatus.OFFLINE
+    # Only the actually-swept ghost lost shared state.
+    assert fake.online == {str(live_user.id)}
+    assert f"presence:{stale_user.id}" in fake.deleted
+    assert f"presence:focus:{stale_user.id}" in fake.deleted
+    assert f"presence:{live_user.id}" not in fake.deleted
+    assert f"presence:focus:{live_user.id}" not in fake.deleted
+
+
 def test_sweep_skipped_when_lock_held_elsewhere(manager, monkeypatch):
     """When another worker holds the distributed lock, this worker must NOT
     touch any rows (returns 0) and must not release a lock it doesn't own."""

@@ -366,7 +366,45 @@ class StatusMixin(PresenceManagerBase):
                 break
             count += chunk_count
             if client is not None and chunk_count:
-                self._clear_swept_shared_state(client, swept_ids)
+                # Clear shared state ONLY for users this pass actually
+                # swept. ``swept_ids`` is the pre-UPDATE snapshot: a
+                # sibling heartbeat landing between that SELECT and the
+                # guarded UPDATE revives its row (fresh ``last_seen``),
+                # so on a partial chunk the snapshot overstates what was
+                # swept. Clearing the whole snapshot would SREM the live
+                # sibling from ``presence:online_users`` and delete its
+                # presence/focus snapshots even though its DB row was
+                # never clobbered -- and the focus snapshot is only
+                # rewritten on the next focus change, so that loss does
+                # not self-heal on heartbeat. When every selected id was
+                # updated (rowcount == snapshot size) the snapshot IS the
+                # swept set; on a partial chunk, re-read which selected
+                # rows are now offline+stale and clear only those. A
+                # failed re-read fails closed (clear nothing this pass;
+                # snapshots carry TTLs and the online set is revalidated
+                # on heartbeat).
+                actually_swept = swept_ids
+                if chunk_count < len(swept_ids):
+                    try:
+                        confirmed = self._db.fetch_all(
+                            f"SELECT user_id FROM pres_presence "
+                            f"WHERE user_id IN ({placeholders}) "
+                            f"AND status = ? AND last_seen < ?",
+                            (*swept_ids, offline, cutoff),
+                        )
+                        actually_swept = []
+                        for row in confirmed or []:
+                            try:
+                                actually_swept.append(int(row["user_id"]))
+                            except (TypeError, ValueError, KeyError):
+                                continue
+                    except Exception as e:
+                        logger.warning(
+                            f"Presence startup sweep swept-set re-read failed: {e}"
+                        )
+                        actually_swept = []
+                if actually_swept:
+                    self._clear_swept_shared_state(client, actually_swept)
             # Updated rows no longer match the stale predicate, so the next
             # SELECT advances to the remaining stale rows. A chunk that
             # matched nothing was revived between SELECT and UPDATE; stop
