@@ -15,7 +15,9 @@ claim; and a failing SWR refresh leaving the stale copy servable for a
 successful retry. The sync twins of every async scenario live here too,
 plus the falsy-adoption racing an invalidation, a sibling publishing
 while the refresh queued for its (empty-token) claim, and a raising
-release on the SWR path itself.
+release on the SWR path itself. A final section races queued-publication
+adoption (granted and empty-token claims) against an invalidation landing
+either during the adoption read or during the queued wait itself.
 """
 
 import asyncio
@@ -1287,3 +1289,416 @@ def test_sync_swr_empty_token_adopts_value_published_while_queued(monkeypatch):
 
     assert load("user:42") == sibling
     assert calls == ["user:42"]
+
+
+# ---------------------------------------------------------------------------
+# queued-publication adoption racing invalidation
+# ---------------------------------------------------------------------------
+# The tests above publish while queued and then adopt cleanly. The three
+# races below interleave a mutation (``cache_delete``, which bumps the
+# generation) with that adoption:
+#   * granted claim, invalidation lands *during* the adoption read
+#     (between the shared read returning the sibling value and the L1
+#     mirror being installed);
+#   * empty-token claim, same during-read invalidation;
+#   * granted claim, invalidation lands *while queued* -- inside the
+#     acquire, after the sibling published but before the adoption read --
+#     so the adoption must miss and the fallback compute must be fenced
+#     too, while the claim is still released with its own token.
+
+
+@pytest.mark.asyncio
+async def test_async_granted_queued_adoption_racing_invalidation_is_fenced(
+    monkeypatch,
+):
+    """Granted queued adoption fenced by a mid-read invalidation.
+
+    The refresh won its token after the sibling published, but a mutation
+    deletes the key while the adoption read is returning the sibling
+    value. The adoption must not resurrect L1/shared state, must not
+    recompute, and must still release its own token in ``finally``.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_granted_adopt_race",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:43")
+    key = generate_cache_key(load.cache_key_prefix, "user:43")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:43"}
+
+    async def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_grant_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    def invalidate_during_adoption_read():
+        invalidated.append(operations.cache_delete(key))
+
+    backend.on_get = invalidate_during_adoption_read
+
+    assert await load("user:43") == first
+    await _drain_background_tasks()
+
+    assert invalidated == [True]
+    assert calls == ["user:43"], "fenced granted adoption recomputed"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "fenced granted adoption leaked its claim"
+    assert key not in _mem_cache, "fenced granted adoption resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced granted adoption resurrected shared"
+    assert backend.set_calls == [(key, 60)], "adoption re-wrote the shared tier"
+
+    phase["queued"] = False
+    assert await load("user:43") == {"v": 2, "key": "user:43"}
+    assert calls == ["user:43", "user:43"]
+    assert backend.store[key] == {"v": 2, "key": "user:43"}
+
+
+def test_sync_granted_queued_adoption_racing_invalidation_is_fenced(monkeypatch):
+    """Sync twin: granted queued adoption fenced by a mid-read invalidation."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_granted_adopt_race",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:44")
+    key = generate_cache_key(load.cache_key_prefix, "user:44")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:44"}
+
+    def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", queued_grant_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    def invalidate_during_adoption_read():
+        invalidated.append(operations.cache_delete(key))
+
+    backend.on_get = invalidate_during_adoption_read
+
+    assert load("user:44") == first
+    _wait_for_sync_refresh()
+
+    assert invalidated == [True]
+    assert calls == ["user:44"], "fenced granted sync adoption recomputed"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "fenced granted sync adoption leaked its claim"
+    assert key not in _mem_cache, "fenced granted sync adoption resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store
+
+    phase["queued"] = False
+    assert load("user:44") == {"v": 2, "key": "user:44"}
+    assert calls == ["user:44", "user:44"]
+    assert backend.store[key] == {"v": 2, "key": "user:44"}
+
+
+@pytest.mark.asyncio
+async def test_async_empty_token_queued_adoption_racing_invalidation_is_fenced(
+    monkeypatch,
+):
+    """Empty-token queued adoption fenced by a mid-read invalidation.
+
+    The sibling published while this worker queued and the claim came
+    back empty; a mutation then deletes the key mid-adoption-read. No
+    resurrection, no recompute, and no release of a claim never taken
+    (the sibling's holder entry stays untouched).
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_empty_adopt_race",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:45")
+    key = generate_cache_key(load.cache_key_prefix, "user:45")
+    claim_key = decorators._cross_worker_claim_key(key)
+    warm_release = list(backend.release_attempts)
+    sibling = {"v": 99, "key": "user:45"}
+
+    async def empty_token_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        if phase["queued"]:
+            backend.store[key] = sibling
+            backend.holders[claim_key] = "tok-sibling"
+        return ""
+
+    monkeypatch.setattr(backend, "aacquire_lock", empty_token_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    def invalidate_during_adoption_read():
+        invalidated.append(operations.cache_delete(key))
+
+    backend.on_get = invalidate_during_adoption_read
+
+    assert await load("user:45") == first
+    await _drain_background_tasks()
+
+    assert invalidated == [True]
+    assert calls == ["user:45"], "fenced empty-token adoption recomputed"
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, "fenced empty-token adoption resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store
+
+    phase["queued"] = False
+    assert await load("user:45") == {"v": 2, "key": "user:45"}
+    assert calls == ["user:45", "user:45"]
+
+
+def test_sync_empty_token_queued_adoption_racing_invalidation_is_fenced(monkeypatch):
+    """Sync twin: empty-token queued adoption fenced by mid-read invalidation."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_empty_adopt_race",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:46")
+    key = generate_cache_key(load.cache_key_prefix, "user:46")
+    claim_key = decorators._cross_worker_claim_key(key)
+    warm_release = list(backend.release_attempts)
+    sibling = {"v": 99, "key": "user:46"}
+
+    def empty_token_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        if phase["queued"]:
+            backend.store[key] = sibling
+            backend.holders[claim_key] = "tok-sibling"
+        return ""
+
+    monkeypatch.setattr(backend, "acquire_lock", empty_token_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    def invalidate_during_adoption_read():
+        invalidated.append(operations.cache_delete(key))
+
+    backend.on_get = invalidate_during_adoption_read
+
+    assert load("user:46") == first
+    _wait_for_sync_refresh()
+
+    assert invalidated == [True]
+    assert calls == ["user:46"], "fenced sync empty-token adoption recomputed"
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, "fenced sync empty-token adoption resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store
+
+    phase["queued"] = False
+    assert load("user:46") == {"v": 2, "key": "user:46"}
+    assert calls == ["user:46", "user:46"]
+
+
+@pytest.mark.asyncio
+async def test_async_invalidation_while_queued_fences_adoption_and_fallback_compute(
+    monkeypatch,
+):
+    """Invalidation during the queued wait fences adoption *and* compute.
+
+    The sibling publishes while this worker queues, then a mutation
+    deletes the key before the worker is granted its token. The
+    adoption read now misses, so the refresh falls back to computing --
+    but that compute started under the pre-invalidation generation, so
+    its store must be fenced too. The granted claim is still released.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_granted_queued_inval",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:47")
+    key = generate_cache_key(load.cache_key_prefix, "user:47")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:47"}
+
+    async def queued_invalidate_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            # Sibling published while we queued; a mutation then landed
+            # before the claim was granted to us.
+            backend.store[key] = sibling
+            invalidated.append(operations.cache_delete(key))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_invalidate_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert await load("user:47") == first
+    await _drain_background_tasks()
+
+    assert invalidated == [True]
+    # Adoption missed (the publication was deleted), so the refresh did
+    # compute -- but its store was fenced by the generation bump.
+    assert calls == ["user:47", "user:47"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "claim leaked after queued invalidation"
+    assert key not in _mem_cache, "fenced fallback compute resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced fallback compute rewrote shared"
+
+    phase["queued"] = False
+    assert await load("user:47") == {"v": 3, "key": "user:47"}
+    assert calls == ["user:47", "user:47", "user:47"]
+    assert backend.store[key] == {"v": 3, "key": "user:47"}
+
+
+def test_sync_invalidation_while_queued_fences_adoption_and_fallback_compute(
+    monkeypatch,
+):
+    """Sync twin: queued invalidation fences adoption and fallback compute."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_granted_queued_inval",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:48")
+    key = generate_cache_key(load.cache_key_prefix, "user:48")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:48"}
+
+    def queued_invalidate_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.cache_delete(key))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", queued_invalidate_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:48") == first
+    _wait_for_sync_refresh()
+
+    assert invalidated == [True]
+    assert calls == ["user:48", "user:48"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "claim leaked after queued invalidation"
+    assert key not in _mem_cache, "fenced fallback compute resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced fallback compute rewrote shared"
+
+    phase["queued"] = False
+    assert load("user:48") == {"v": 3, "key": "user:48"}
+    assert calls == ["user:48", "user:48", "user:48"]
+    assert backend.store[key] == {"v": 3, "key": "user:48"}
