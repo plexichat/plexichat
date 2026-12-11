@@ -309,3 +309,42 @@ class TestScrubRemoteExport:
 
         assert removed is False
         assert victim.exists(), "scrub followed a symlink out of the export root"
+
+    def test_scrub_refuses_symlink_to_other_subjects_in_root_export(
+        self, dsar_env, tmp_path, monkeypatch
+    ):
+        """An in-root symlink alias must not scrub another subject's export.
+
+        Containment alone is not binding: ``safe_join`` resolves the link
+        to a target still inside the export root, and the id-binding
+        check only inspects the *stored* (link) name. A link named
+        ``escape.json`` -- or even ``dsar_<own_id>.json`` -- pointing at
+        ``dsar/<...>/dsar_<victim_id>.json`` therefore passed both, the
+        backend delete refused the symlink component, and the local
+        fallback then removed the *resolved* victim path. The fallback
+        must refuse symlinked paths and bind the resolved object name
+        to this request, leaving the artifact for an operator sweep.
+        """
+        from src.core.dsar.manager import DSARManager
+
+        db, user = dsar_env
+        root = tmp_path / "exports" / "dsar"
+        root.mkdir(parents=True)
+        _set_export_root(monkeypatch, root)
+        victim = root / "dsar" / "2026" / "11" / "dsar_9100000099.json"
+        victim.parent.mkdir(parents=True)
+        victim.write_text('{"secret": true}')
+        link = root / "escape.json"
+        try:
+            link.symlink_to(victim)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable")
+        request_id = _insert_request(
+            db, user.id, backend="local", path=str(link), status="ready"
+        )
+
+        removed = DSARManager(db)._scrub_export_files(_row(db, request_id))
+
+        assert removed is False
+        assert victim.exists(), "scrub followed an in-root symlink to another export"
+        assert link.is_symlink(), "scrub must leave a refused symlink unswept"

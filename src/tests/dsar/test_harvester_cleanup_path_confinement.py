@@ -103,6 +103,27 @@ def test_expired_sweep_still_deletes_in_root_export(export_env):
     assert db.updated, "a safe row must still be flipped to expired"
 
 
+def test_expired_sweep_rejects_symlink_alias_to_other_subjects_in_root_export(export_env):
+    """Expiry binding must apply to the resolved name, not only the link name.
+
+    An innocuous in-root link resolving to another subject's
+    ``dsar_<victim_id>.json`` is inside the root, so containment plus a
+    stored-name check would claim and scrub it as this row's export.
+    """
+    victim_id = 9300000005
+    victim = export_env / "dsar" / "2026" / "11" / f"dsar_{victim_id}.json"
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    victim.write_text("{}")
+    link = export_env / "escape.json"
+    try:
+        link.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    db = _cleanup([_row(9300000099, str(link))])
+    assert victim.exists(), "expiry sweep must not scrub another subject's artifact via a symlink alias"
+    assert not db.updated, "an unsafe row must not be flipped to expired"
+
+
 def test_expired_sweep_rejects_guessed_cross_subject_id(export_env):
     victim_id = 9300000004
     victim = export_env / "dsar" / "2026" / "11" / f"dsar_{victim_id}.json"

@@ -96,6 +96,28 @@ def test_download_rejects_traversal_path(export_env):
     assert _download(_row(9400000003, "dsar/../../../etc/passwd")) is None
 
 
+def test_download_rejects_symlink_alias_to_other_subjects_in_root_export(export_env):
+    """The id binding must apply to the resolved name, not only the link name.
+
+    A stored ``dsar_<own_id>.json`` that is a symlink to another
+    subject's in-root ``dsar_<victim_id>.json`` resolves inside the
+    export root and carries an innocuous stored name, so containment +
+    stored-name binding alone would serve the victim's bytes.
+    """
+    own = 9400000010
+    victim_id = 9400000099
+    rel = f"dsar/2026/11/dsar_{own}.json"
+    victim = export_env / "dsar" / "2026" / "11" / f"dsar_{victim_id}.json"
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    victim.write_text("{}")
+    link = export_env / rel
+    try:
+        link.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    assert _download(_row(own, rel)) is None
+
+
 def test_download_rejects_guessed_cross_subject_id(export_env):
     other = 9400000099
     assert _download(_row(9400000004, f"dsar/2026/11/dsar_{other}.json")) is None

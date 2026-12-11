@@ -340,13 +340,18 @@ class DSARHarvester:
 
         # Id binding: when the artifact name uses the current DSAR scheme it
         # must carry this row's own id, never a guessed subject's id.
-        match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", Path(storage_path).name)
-        if match:
-            try:
-                if int(match.group(1)) != validate_export_id(request.get("id")):
+        # Bind the resolved name as well as the stored name: ``safe_join``
+        # resolves symlinks, so an innocuous link inside the root pointing
+        # at another subject's ``dsar_<id>`` export would otherwise pass
+        # containment while naming the victim's object.
+        for candidate_name in (Path(storage_path).name, Path(resolved).name):
+            match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", candidate_name)
+            if match:
+                try:
+                    if int(match.group(1)) != validate_export_id(request.get("id")):
+                        return False
+                except (InvalidExportInput, ValueError):
                     return False
-            except (InvalidExportInput, ValueError):
-                return False
         return True
 
     # ---- Multi-node safe expiry sweep -----------------------------------

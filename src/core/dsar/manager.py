@@ -438,13 +438,18 @@ class DSARManager:
 
         # Mirror the cleanup rule: an object named dsar_<id>.<ext> must belong
         # to this row's own request, never a guessed subject's export.
-        match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", Path(storage_path).name)
-        if match:
-            try:
-                if int(match.group(1)) != validate_export_id(request.get("id")):
+        # Bind BOTH the stored name and the resolved name: ``safe_join``
+        # resolves symlinks, so an innocuous (or own-id) link name pointing
+        # at another subject's in-root export otherwise passes containment
+        # and the stored-name check while naming the victim's object.
+        for candidate_name in (Path(storage_path).name, Path(resolved).name):
+            match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", candidate_name)
+            if match:
+                try:
+                    if int(match.group(1)) != validate_export_id(request.get("id")):
+                        return False
+                except (InvalidExportInput, ValueError, TypeError):
                     return False
-            except (InvalidExportInput, ValueError, TypeError):
-                return False
         return True
 
     def get_export_file(
@@ -954,12 +959,40 @@ class DSARManager:
                         f"the export root"
                     )
                 else:
-                    os.remove(confined_path)
-                    removed = True
-                    logger.info(
-                        f"DSAR: scrubbed export file (local fallback) "
-                        f"for request {request.get('id')} at {storage_path}"
+                    # ``safe_join`` returns the realpath, so removing it
+                    # deletes the symlink *target*, not the link. An
+                    # in-root link (innocuous or own-id name) pointing at
+                    # another subject's ``dsar_<id>`` export is still
+                    # inside the root and passes containment + the
+                    # stored-name binding, yet would delete the victim.
+                    # Refuse symlinked final components (legit exports are
+                    # regular files; LocalStorage rejects symlinks on
+                    # write) and bind the resolved object name to this
+                    # request, covering interior directory links.
+                    resolved_match = re.fullmatch(
+                        r"dsar_(\d+)\.(?:json|zip)", Path(confined_path).name
                     )
+                    resolved_bound_elsewhere = False
+                    if resolved_match:
+                        try:
+                            resolved_bound_elsewhere = int(
+                                resolved_match.group(1)
+                            ) != validate_export_id(request.get("id"))
+                        except (InvalidExportInput, ValueError, TypeError):
+                            resolved_bound_elsewhere = True
+                    if os.path.islink(path) or resolved_bound_elsewhere:
+                        logger.warning(
+                            f"DSAR: refusing to scrub export for request "
+                            f"{request.get('id')}: storage_path {path!r} is a "
+                            f"symlink or resolves to another request's export"
+                        )
+                    else:
+                        os.remove(confined_path)
+                        removed = True
+                        logger.info(
+                            f"DSAR: scrubbed export file (local fallback) "
+                            f"for request {request.get('id')} at {storage_path}"
+                        )
         except Exception as e:
             logger.warning(
                 f"DSAR: local fallback delete failed for "
