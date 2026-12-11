@@ -417,7 +417,10 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
     cleared, exactly as ``cache_set`` clears it when its shared write does
     not store. Without the clear, the caller's fresh local-only mirror
     would be evicted by the next definitive shared miss on the strength of
-    a mark describing a superseded copy.
+    a mark describing a superseded copy. Provenance follows each key's
+    LAST occurrence in the batch: a repeated key whose final write never
+    landed is local-only even if an earlier occurrence landed, because the
+    caller's fallback mirror installs that final value.
     """
     if isinstance(items, dict):
         pairs = list(items.items())
@@ -437,7 +440,7 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
             _clear_shared_backed(key)
         return False
 
-    landed: set = set()
+    landed_positions: set = set()
     try:
         wire_pairs = []
         for key, value in pairs:
@@ -457,19 +460,29 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
             for key, wire in chunk:
                 args.extend((wire, cache_ttl))
             client.eval_lua(_SET_MANY_LUA, keys=keys, args=args)
-            # The chunk landed atomically on the shared tier: record
-            # provenance per chunk, so a multi-chunk batch that fails midway
-            # still marks exactly the keys that became shared-backed.
+            # The chunk landed atomically on the shared tier: record its
+            # positions BEFORE marking, so a marking failure cannot lose
+            # track of keys that did land. Positions rather than key names:
+            # a key repeated across a chunk boundary is shared-backed only
+            # through its LAST occurrence (the value a caller fallback
+            # mirror installs), so an earlier landed occurrence must not
+            # spare a later, unlanded rewrite of the same key.
+            landed_positions.update(range(start, start + len(chunk)))
+            # Record provenance per chunk, so a multi-chunk batch that
+            # fails midway still marks exactly the keys that became
+            # shared-backed.
             for key in keys:
                 _mark_shared_backed(key)
-                landed.add(key)
         return True
     except Exception as e:
-        # Keys that never landed in this attempt keep no mark (see the
-        # docstring): clear any stale earlier mark for them, while keys in
-        # chunks that did land above stay shared-backed.
-        for key, _value in pairs:
-            if key not in landed:
+        # Keys whose last occurrence never landed in this attempt keep no
+        # mark (see the docstring): clear any stale earlier mark for them,
+        # while keys whose final write landed above stay shared-backed.
+        last_position: dict = {}
+        for position, (key, _value) in enumerate(pairs):
+            last_position[key] = position
+        for key, position in last_position.items():
+            if position not in landed_positions:
                 _clear_shared_backed(key)
         get_cache_stats()["errors"] += 1
         logger.warning(f"Cache SET MANY failed for {len(pairs)} keys: {e}")

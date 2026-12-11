@@ -179,3 +179,35 @@ def test_unavailable_set_many_clears_stale_provenance(monkeypatch):
     # shared miss) must be dropped, as cache_set does when stored=False.
     assert operations.cache_set_many([("k", "v")], ttl=30) is False
     assert not operations._is_shared_backed("k")
+
+
+def test_partially_failed_set_many_clears_mark_when_repeated_key_rewrite_unlanded(
+    monkeypatch,
+):
+    # A key repeated across a chunk boundary: the first occurrence lands,
+    # the rewrite in the failed chunk does not. The caller's fallback
+    # mirror installs the LAST value, so provenance must follow the last
+    # occurrence -- the earlier landed copy must not keep the key marked,
+    # or the next definitive shared miss would evict the fresh local-only
+    # rewrite on the strength of a superseded copy's mark.
+    monkeypatch.setattr(operations, "_SET_MANY_BATCH", 2)
+    client = FakeValkey(fail_on_call=2)
+    monkeypatch.setattr(operations, "get_client", lambda: client)
+    monkeypatch.setattr(operations, "is_available", lambda: True)
+
+    items = [("k", "old"), ("k:2", 2), ("k", "new")]
+    assert operations.cache_set_many(items, ttl=30) is False
+    # Shared tier holds only the first chunk (k=old); the k rewrite failed.
+    assert client.store == {"k": "old", "k:2": 2}
+    assert not operations._is_shared_backed("k")
+    assert operations._is_shared_backed("k:2")
+
+    for key, value in items:
+        mem_cache_set(key, value, 30)
+    client.delete("k", "k:2")
+
+    # Definitive shared miss: the local-only rewrite is served (legacy
+    # fall-through), while the landed sibling is evicted as shared-backed.
+    assert operations.cache_get("k") == "new"
+    assert operations.cache_get("k:2") is None
+    assert mem_cache_get("k:2") is None
