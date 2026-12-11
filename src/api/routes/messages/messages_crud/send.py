@@ -304,17 +304,12 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                         )
 
             else:
-                # DM/group conversation: server automod does not apply, but
-                # DM spam protection MUST (rate/duplicate/pattern checks).
-                self._enforce_dm_spam_protection(
-                    cid, current_user.user_id, content_value, messaging
-                )
                 # A server channel's linked ``conversation_id`` also lands here
                 # (``_resolve_server_id`` sees no channel row), so the
                 # ``if server_id:`` automod gate above never ran for it. Apply
-                # that same fast gate against the real backing channel; a
-                # genuine DM has no backing channel and is left to
-                # participation + the DM spam check above.
+                # that same fast gate against the real backing channel first;
+                # a genuine DM has no backing channel and is left to
+                # participation + the DM spam check below.
                 self._enforce_alias_automod(
                     cid,
                     automod_content,
@@ -324,6 +319,22 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                     automod,
                     _channel_ctx=_channel_ctx,
                 )
+                # DM/group conversation: server automod does not apply, but
+                # DM spam protection MUST (rate/duplicate/pattern checks).
+                # Skip its conversation probe when the alias gate just
+                # primed a backing channel for this id: server-channel
+                # conversations are GROUP-typed, so the DM-only detector
+                # could never fire on them, and the probe (participant
+                # check + conversation row read) was pure waste on every
+                # alias send. A primed ``None`` (genuine DM/group) or no
+                # priming at all (unwired store early return) still runs it.
+                _alias_backed = _channel_ctx.get("alias_channel_info")
+                if _alias_backed is None or str(
+                    _channel_ctx.get("alias_id")
+                ) != str(cid):
+                    self._enforce_dm_spam_protection(
+                        cid, current_user.user_id, content_value, messaging
+                    )
 
             msg, server_id = await self._send_message_with_fallback(
                 cid,
