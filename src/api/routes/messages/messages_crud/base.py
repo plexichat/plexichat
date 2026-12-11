@@ -631,7 +631,9 @@ class MessagesCRUDBase:
         one; DM/group conversations ARE their own channel id).
 
         A channel resolved earlier in the request is reused so no second
-        ``get_channel_conversation_id`` lookup is issued.
+        ``get_channel_conversation_id`` lookup is issued. A
+        ``conversation_by_channel`` mapping primed by the alias automod gate
+        (from its reverse lookup) is reused the same way.
         """
         if _channel_ctx is not None and "channel" in _channel_ctx:
             channel = _channel_ctx["channel"]
@@ -639,6 +641,15 @@ class MessagesCRUDBase:
                 linked = getattr(channel, "conversation_id", None)
                 if linked:
                     return int(linked)
+        if _channel_ctx is not None:
+            by_channel = _channel_ctx.get("conversation_by_channel")
+            if isinstance(by_channel, dict):
+                try:
+                    linked = by_channel.get(int(channel_id))
+                    if linked:
+                        return int(linked)
+                except (TypeError, ValueError):
+                    pass
         if servers_mod:
             getter = getattr(servers_mod, "get_channel_conversation_id", None)
             if getter is not None:
@@ -897,9 +908,40 @@ class MessagesCRUDBase:
             # Permission/view state is deliberately not cached here.
             _channel_ctx["alias_id"] = int(addressed_id)
             _channel_ctx["alias_channel_info"] = info
+            # The reverse lookup also determines the backing channel's
+            # linked conversation whenever it matched on the conversation
+            # link: the real lookup matches ``conversation_id = ? OR
+            # id = ?`` (link first), so an addressed id that differs from
+            # the backing channel id can only have matched via the link,
+            # i.e. the addressed id IS that conversation. An explicit
+            # ``conversation_id`` in the mapping, when a manager supplies
+            # one, is authoritative either way. Prime the automod context
+            # with it so building recent-messages context does not re-probe
+            # ``get_channel_conversation_id`` for the same channel. When
+            # the addressed id *is* the backing channel id the lookup
+            # matched on the id branch and determines nothing about the
+            # link, so nothing is primed and the probe still runs.
+            known_conversation = (
+                info.get("conversation_id") if isinstance(info, dict) else None
+            )
+            if not known_conversation and int(addressed_id) != channel_id:
+                known_conversation = int(addressed_id)
+            if known_conversation:
+                try:
+                    by_channel = _channel_ctx.setdefault("conversation_by_channel", {})
+                    if isinstance(by_channel, dict):
+                        by_channel[channel_id] = int(known_conversation)
+                except (TypeError, ValueError):
+                    pass
 
         automod_context = self._build_automod_context(
-            channel_id, user_id, content, servers_mod, messaging, source
+            channel_id,
+            user_id,
+            content,
+            servers_mod,
+            messaging,
+            source,
+            _channel_ctx,
         )
         violations: list = []
         try:

@@ -12,6 +12,15 @@ discarded it, so ``check_channel_slowmode`` re-ran that membership/view probe.
 The resolved channel is now handed to the slowmode gate (which still
 authoritatively re-resolves any absent/mismatched object, as the real manager
 does). These tests pin call counts and values, not timings.
+
+The alias automod gate also re-probed ``get_channel_conversation_id`` for the
+backing channel while building its recent-messages context, even though the
+reverse lookup it had just run already determines the linked conversation
+when the addressed id differs from the backing channel id (the lookup can
+only have matched on the conversation link). That known mapping is now
+carried through the per-request context; when the addressed id *is* the
+backing channel id the linked conversation is not determined by the lookup
+and the probe still runs.
 """
 
 import pytest
@@ -45,6 +54,8 @@ class _Servers:
         self.slowmode_calls = 0
         self.slowmode_channel_ids = []
         self.slowmode_retry = 0
+        self.conversation_id_calls = []
+        self.linked_conversation_id = 777
         self._setup_complete = True
         self.channel = _Channel(10, 5, 777)
 
@@ -57,7 +68,8 @@ class _Servers:
         return self.alias_info
 
     def get_channel_conversation_id(self, channel_id):
-        return 777
+        self.conversation_id_calls.append(int(channel_id))
+        return self.linked_conversation_id
 
     def has_permission(self, user_id, server_id, permission, channel_id=None):
         self.permission_calls += 1
@@ -92,6 +104,7 @@ class _Messaging:
     def __init__(self):
         self.send_calls = []
         self.get_messages_calls = 0
+        self.get_messages_conversations = []
 
     def send_message(self, **kwargs):
         self.send_calls.append(kwargs)
@@ -99,6 +112,7 @@ class _Messaging:
 
     def get_messages(self, user_id, conversation_id, limit=50):
         self.get_messages_calls += 1
+        self.get_messages_conversations.append(int(conversation_id))
         return []
 
 
@@ -136,6 +150,12 @@ async def test_alias_send_reuses_reverse_lookup_and_keeps_live_authz():
     assert servers.by_conv_calls == [alias]
     assert ctx["alias_id"] == alias
     assert ctx["alias_channel_info"]["id"] == 10
+    # The reverse lookup already determined the linked conversation (the
+    # addressed id 777 differs from backing channel 10, so it matched on the
+    # conversation link): building the automod recent-messages context must
+    # not re-probe get_channel_conversation_id for the backing channel.
+    assert servers.conversation_id_calls == []
+    assert messaging.get_messages_conversations == [alias]
 
     msg, server_id = await router._send_message_with_fallback(
         alias, 2, "hello", None, None, None, servers, messaging, ctx
@@ -152,7 +172,28 @@ async def test_alias_send_reuses_reverse_lookup_and_keeps_live_authz():
     # The channel the alias gate just live-resolved is handed to slowmode,
     # so slowmode does not re-probe get_channel a second time for id 10.
     assert servers.slowmode_channel_ids == [10]
+    assert servers.conversation_id_calls == []
     assert messaging.send_calls[0]["conversation_id"] == alias
+
+
+def test_alias_automod_id_spelling_still_probes_linked_conversation():
+    # When the addressed id IS the backing channel id, the reverse lookup
+    # matched on the id branch and says nothing about the linked
+    # conversation, so the automod context must still resolve it with the
+    # authoritative get_channel_conversation_id probe (no guessing).
+    router = MessagesCRUDRouter()
+    servers = _Servers()
+    servers.linked_conversation_id = 888
+    messaging = _Messaging()
+    ctx = {}
+
+    router._enforce_alias_automod(
+        10, "hello", 2, servers, messaging, _Automod(), _channel_ctx=ctx
+    )
+
+    assert servers.conversation_id_calls == [10]
+    assert messaging.get_messages_conversations == [888]
+    assert "conversation_by_channel" not in ctx
 
 
 @pytest.mark.asyncio
