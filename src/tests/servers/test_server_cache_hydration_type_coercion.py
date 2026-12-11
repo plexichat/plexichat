@@ -82,7 +82,9 @@ def test_minimal_snapshot_still_hydrates():
     assert server.default_channel_id is None
 
 
-@pytest.mark.parametrize("bad", ["123", 123.9, 123.0, True, None, [123], float("nan"), 0, -1])
+@pytest.mark.parametrize(
+    "bad", ["123", 123.9, 123.0, True, None, [123], float("nan"), 0, -1]
+)
 def test_coerced_id_rejected(bad):
     with pytest.raises((ValueError, KeyError, TypeError)):
         _dict_to_server(_payload(id=bad))
@@ -150,9 +152,7 @@ def test_corrupt_entry_is_a_purged_miss_not_a_crash(monkeypatch):
     monkeypatch.setattr(
         server_ops_mod, "cache_get", lambda key: _payload(owner_id="42")
     )
-    monkeypatch.setattr(
-        server_ops_mod, "cache_delete", lambda key: deleted.append(key)
-    )
+    monkeypatch.setattr(server_ops_mod, "cache_delete", lambda key: deleted.append(key))
 
     result = manager.get_server(123, 42)
 

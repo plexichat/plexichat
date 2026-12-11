@@ -136,9 +136,7 @@ def test_resume_with_malformed_mark_seeds_plain_int(
     assert second.resume_replay_ceiling == 7
 
 
-def test_record_event_ignores_malformed_frame_sequence(
-    session_manager, mock_websocket
-):
+def test_record_event_ignores_malformed_frame_sequence(session_manager, mock_websocket):
     """Only a plain-int ``s`` may raise the watermark (as everywhere else)."""
     conn = Connection(
         websocket=mock_websocket,
@@ -157,9 +155,7 @@ def test_record_event_ignores_malformed_frame_sequence(
     assert session.sequence == 0
 
     # int(nan) raises ValueError; a malformed frame must never crash dispatch.
-    session_manager.record_event(
-        session.session_id, {"s": float("nan"), "t": "NAN"}
-    )
+    session_manager.record_event(session.session_id, {"s": float("nan"), "t": "NAN"})
     assert session.sequence == 0
 
     session_manager.record_event(session.session_id, {"s": 3, "t": "THREE"})

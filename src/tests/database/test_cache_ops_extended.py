@@ -296,17 +296,11 @@ def _shared_backed_saved():
 
 
 def _assert_shared_backed_index_consistent():
-    assert operations._shared_backed_index_total == len(
-        operations._shared_backed_keys
-    )
+    assert operations._shared_backed_index_total == len(operations._shared_backed_keys)
     for key in operations._shared_backed_keys:
-        bucket = operations._shared_backed_prefix_index[
-            key.partition(":")[0]
-        ]
+        bucket = operations._shared_backed_prefix_index[key.partition(":")[0]]
         assert key in bucket
-        suffix_bucket = operations._shared_backed_suffix_index[
-            key.rpartition(":")[2]
-        ]
+        suffix_bucket = operations._shared_backed_suffix_index[key.rpartition(":")[2]]
         assert key in suffix_bucket
 
 
@@ -372,9 +366,7 @@ def test_clear_shared_backed_pattern_bucket_index(_shared_backed_saved, pattern)
         "*:user:42*",
     ],
 )
-def test_clear_shared_backed_pattern_suffix_bucket_index(
-    _shared_backed_saved, pattern
-):
+def test_clear_shared_backed_pattern_suffix_bucket_index(_shared_backed_saved, pattern):
     """Leading-wildcard clears ending in a literal ``:<segment>`` tail.
 
     Such patterns match-test only the last-segment bucket in

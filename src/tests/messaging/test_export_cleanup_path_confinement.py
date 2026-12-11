@@ -85,7 +85,9 @@ def test_cleanup_does_not_delete_other_exports_artifact_inside_store(export_env)
     victim.write_text("victim transcript")
     _expired_record("export_" + "D" * 43, victim)
     _svc()._cleanup_expired()
-    assert victim.exists(), "cleanup deleted another subject's export via a tampered record"
+    assert victim.exists(), (
+        "cleanup deleted another subject's export via a tampered record"
+    )
     assert session.exists(), "cleanup must not rmdir the victim's session directory"
 
 

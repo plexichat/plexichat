@@ -102,9 +102,7 @@ def _is_well_formed_oauth_redirect_uri(value: object) -> bool:
         return False
     if not value or len(value) > _MAX_OAUTH_REDIRECT_URI_LENGTH:
         return False
-    return not any(
-        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
-    )
+    return not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
 # Mirrors the route's code_challenge grammar (_PKCE_CHALLENGE_RE in
@@ -712,9 +710,7 @@ class OAuthStateManager:
         # Fail closed without consuming the genuine state a malformed
         # attempt was aimed at.
         if not _is_well_formed_oauth_redirect_uri(redirect_uri):
-            logger.warning(
-                "OAuth state verification failed: malformed redirect_uri"
-            )
+            logger.warning("OAuth state verification failed: malformed redirect_uri")
             return False, None, "State token redirect URI mismatch"
 
         state_hash = self._hash_token(state_token)
@@ -768,9 +764,7 @@ class OAuthStateManager:
         # as for a malformed provider/redirect -- see
         # _is_well_formed_oauth_pkce_challenge.
         if not _is_well_formed_oauth_pkce_challenge(row["pkce_challenge"]):
-            logger.warning(
-                f"OAuth state PKCE challenge mismatch for state {row['id']}"
-            )
+            logger.warning(f"OAuth state PKCE challenge mismatch for state {row['id']}")
             return False, None, "State token PKCE challenge mismatch"
 
         # Mark as used (atomic update)

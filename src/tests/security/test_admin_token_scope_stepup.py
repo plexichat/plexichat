@@ -21,7 +21,6 @@ audit log.
 
 import asyncio
 from contextlib import contextmanager
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
@@ -117,9 +116,7 @@ def _call_remove(body):
         try:
             response = asyncio.run(
                 routes.remove_access_token_scope(
-                    _build_request(
-                        "DELETE", "/security/access-tokens/42/scopes/7"
-                    ),
+                    _build_request("DELETE", "/security/access-tokens/42/scopes/7"),
                     SnowflakeIDParam(TOKEN_ID),
                     SnowflakeIDParam(SCOPE_ID),
                     body,

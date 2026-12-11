@@ -175,11 +175,7 @@ class _SplicingDB:
         return getattr(self._real, name)
 
     def execute(self, sql, params=()):
-        if (
-            self.hook is not None
-            and self.predicate is not None
-            and self.predicate(sql)
-        ):
+        if self.hook is not None and self.predicate is not None and self.predicate(sql):
             hook, self.hook = self.hook, None
             hook()
         return self._real.execute(sql, params)
@@ -224,9 +220,7 @@ def test_sibling_redeem_between_snapshot_and_delete_survives(db, tmp_path, monke
     path, now_ms = _insert_expired_session(db, tmp_path, "redeem-race", "completed")
 
     splicing = _SplicingDB(db)
-    splicing.predicate = lambda sql: sql.startswith(
-        "DELETE FROM media_upload_sessions"
-    )
+    splicing.predicate = lambda sql: sql.startswith("DELETE FROM media_upload_sessions")
 
     def sibling_redeems():
         db.execute(
@@ -260,9 +254,7 @@ def test_sibling_chunk_progress_between_snapshot_and_delete_survives(
     path, now_ms = _insert_expired_session(db, tmp_path, "progress-race")
 
     splicing = _SplicingDB(db)
-    splicing.predicate = lambda sql: sql.startswith(
-        "DELETE FROM media_upload_sessions"
-    )
+    splicing.predicate = lambda sql: sql.startswith("DELETE FROM media_upload_sessions")
 
     def sibling_records_progress():
         db.execute(

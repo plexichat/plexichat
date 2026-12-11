@@ -363,6 +363,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         2,
         "wait out a lock TTL; poll pub/sub for a message",
     ),
+    "voice/test_mediasoup_ws_close_no_resurrection.py": (
+        1,
+        "yield once so the receiver task observes the exhausted fake stream and deregisters the connection before assertions",
+    ),
     "voice/test_security.py": (
         1,
         "space TURN credential issuance so they differ",

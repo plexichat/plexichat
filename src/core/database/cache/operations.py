@@ -132,15 +132,11 @@ def _shared_backed_suffix(key: Any) -> str:
 def _index_add_shared_backed_locked(key: Any) -> None:
     global _shared_backed_index_total
 
-    bucket = _shared_backed_prefix_index.setdefault(
-        _shared_backed_bucket(key), set()
-    )
+    bucket = _shared_backed_prefix_index.setdefault(_shared_backed_bucket(key), set())
     if key not in bucket:
         bucket.add(key)
         _shared_backed_index_total += 1
-    _shared_backed_suffix_index.setdefault(
-        _shared_backed_suffix(key), set()
-    ).add(key)
+    _shared_backed_suffix_index.setdefault(_shared_backed_suffix(key), set()).add(key)
 
 
 def _index_discard_shared_backed_locked(key: Any) -> None:
@@ -277,9 +273,7 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
             literal = pattern[:literal_end]
             if literal:
                 if ":" in literal:
-                    bucket = _shared_backed_prefix_index.get(
-                        literal.partition(":")[0]
-                    )
+                    bucket = _shared_backed_prefix_index.get(literal.partition(":")[0])
                     candidates = list(bucket) if bucket else []
                 else:
                     first_segment = literal
@@ -300,9 +294,7 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
             _shared_backed_keys.pop(pattern, None)
             _index_discard_shared_backed_locked(pattern)
             return
-        matched_from = (
-            candidates if candidates is not None else _shared_backed_keys
-        )
+        matched_from = candidates if candidates is not None else _shared_backed_keys
         for key in _matching_keys(matched_from, pattern):
             _shared_backed_keys.pop(key, None)
             _index_discard_shared_backed_locked(key)

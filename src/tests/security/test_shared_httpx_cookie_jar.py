@@ -125,9 +125,7 @@ def _cross_host_pair(first_url, second_url, cookie_header):
     def handler(request):
         seen.append(request.headers.get("cookie"))
         if len(seen) == 1:
-            return httpx.Response(
-                200, headers={"Set-Cookie": cookie_header}, text="ok"
-            )
+            return httpx.Response(200, headers={"Set-Cookie": cookie_header}, text="ok")
         return httpx.Response(200, text="ok")
 
     client = _planted_client(handler)
@@ -205,18 +203,14 @@ def test_oauth_callback_client_uses_discarding_jar():
         return ctx
 
     auth = MagicMock()
-    auth.oauth_login.return_value = AuthResult(
-        status=AuthStatus.FAILED, message="nope"
-    )
+    auth.oauth_login.return_value = AuthResult(status=AuthStatus.FAILED, message="nope")
     state = SimpleNamespace(
         nonce=None, nonce_value=None, cookie_issued=False, pkce_challenge=None
     )
     request = SimpleNamespace(
         cookies={}, client=("1.2.3.4", 1), headers={"User-Agent": "test-agent"}
     )
-    body = OAuthCallbackRequest(
-        code="code", state="state", redirect_uri="http://x/cb"
-    )
+    body = OAuthCallbackRequest(code="code", state="state", redirect_uri="http://x/cb")
 
     def _config_get(key, default=None):
         if key == "oauth":
@@ -230,17 +224,13 @@ def test_oauth_callback_client_uses_discarding_jar():
 
     with (
         patch.object(oauth_mod, "_redirect_uri_is_allowed", return_value=True),
-        patch.object(
-            oauth_mod, "verify_oauth_state", return_value=(True, state, None)
-        ),
+        patch.object(oauth_mod, "verify_oauth_state", return_value=(True, state, None)),
         patch.object(oauth_mod.httpx, "AsyncClient", side_effect=spy_client),
         patch.object(oauth_mod.api, "get_auth", return_value=auth),
         patch.object(oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"),
         patch.object(oauth_mod.config_util, "get", side_effect=_config_get),
     ):
         with pytest.raises(HTTPException):
-            asyncio.run(
-                oauth_mod.oauth_callback(request, MagicMock(), "google", body)
-            )
+            asyncio.run(oauth_mod.oauth_callback(request, MagicMock(), "google", body))
 
     assert isinstance(captured.get("cookies"), DiscardingCookieJar)

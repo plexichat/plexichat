@@ -1602,9 +1602,7 @@ class SessionManager:
         # the bare ``max`` raised ``TypeError`` for a string mark, or
         # published a bool/float mark a peer decode would reject).
         local_sequence = local.sequence
-        if isinstance(local_sequence, int) and not isinstance(
-            local_sequence, bool
-        ):
+        if isinstance(local_sequence, int) and not isinstance(local_sequence, bool):
             shared.sequence = max(shared.sequence, local_sequence)
         # The appended frames above already raised the mark, but frames the
         # shared buffer already carried (folded into ``base_sequence`` as
@@ -2446,9 +2444,7 @@ class SessionManager:
             # delivered live and must never be reissued.
             session._raise_sequence_to_buffered_max()
             event_sequence = event.get("s")
-            if isinstance(event_sequence, int) and not isinstance(
-                event_sequence, bool
-            ):
+            if isinstance(event_sequence, int) and not isinstance(event_sequence, bool):
                 session.sequence = max(session.sequence, event_sequence)
             session.update_activity()
             self._persist_session(session)

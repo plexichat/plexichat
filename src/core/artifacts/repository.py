@@ -414,19 +414,11 @@ def delete_artifact_cascade(
         rowcount = getattr(cursor, "rowcount", None)
         # Fail closed on an unreportable count: an unknown rowcount is not
         # proof this worker won the conditional delete.
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount < 1
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
             return False
         try:
-            db.execute(
-                "DELETE FROM artifact_ops WHERE artifact_id = ?", (artifact_id,)
-            )
-            db.execute(
-                "DELETE FROM voice_calls WHERE artifact_id = ?", (artifact_id,)
-            )
+            db.execute("DELETE FROM artifact_ops WHERE artifact_id = ?", (artifact_id,))
+            db.execute("DELETE FROM voice_calls WHERE artifact_id = ?", (artifact_id,))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f"Cascade cleanup failed for artifact {artifact_id}: {e}")
         return True

@@ -35,9 +35,7 @@ def _make_user(auth_manager):
 
 def _assert_no_token_minted(db, name):
     assert (
-        db.fetch_one(
-            "SELECT id FROM auth_api_access_tokens WHERE name = ?", (name,)
-        )
+        db.fetch_one("SELECT id FROM auth_api_access_tokens WHERE name = ?", (name,))
         is None
     )
 

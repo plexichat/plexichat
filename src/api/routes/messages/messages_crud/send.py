@@ -329,9 +329,9 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                 # alias send. A primed ``None`` (genuine DM/group) or no
                 # priming at all (unwired store early return) still runs it.
                 _alias_backed = _channel_ctx.get("alias_channel_info")
-                if _alias_backed is None or str(
-                    _channel_ctx.get("alias_id")
-                ) != str(cid):
+                if _alias_backed is None or str(_channel_ctx.get("alias_id")) != str(
+                    cid
+                ):
                     self._enforce_dm_spam_protection(
                         cid, current_user.user_id, content_value, messaging
                     )

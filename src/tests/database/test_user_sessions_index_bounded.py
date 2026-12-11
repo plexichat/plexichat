@@ -108,7 +108,9 @@ class _FakeGlide:
         # fallback -- a failure mode production code must no longer take
         # after a script failure, so the fake must model a working script.
         def _t(value):
-            return value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
+            return (
+                value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
+            )
 
         index = self._k((keys or [])[0])
         incoming, cap, inspect_cap, ttl, prefix = (_t(a) for a in args)

@@ -71,9 +71,7 @@ class TestMalformedRedirectUriCreateFailsClosed:
         assert result is None
         assert _state_count(db) == before
 
-    def test_collapsed_redirect_state_cannot_be_verified_as_string(
-        self, db, manager
-    ):
+    def test_collapsed_redirect_state_cannot_be_verified_as_string(self, db, manager):
         """An int redirect must not mint a state verifiable as its string form."""
         before = _state_count(db)
 

@@ -103,7 +103,9 @@ def test_expired_sweep_still_deletes_in_root_export(export_env):
     assert db.updated, "a safe row must still be flipped to expired"
 
 
-def test_expired_sweep_rejects_symlink_alias_to_other_subjects_in_root_export(export_env):
+def test_expired_sweep_rejects_symlink_alias_to_other_subjects_in_root_export(
+    export_env,
+):
     """Expiry binding must apply to the resolved name, not only the link name.
 
     An innocuous in-root link resolving to another subject's
@@ -120,7 +122,9 @@ def test_expired_sweep_rejects_symlink_alias_to_other_subjects_in_root_export(ex
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
     db = _cleanup([_row(9300000099, str(link))])
-    assert victim.exists(), "expiry sweep must not scrub another subject's artifact via a symlink alias"
+    assert victim.exists(), (
+        "expiry sweep must not scrub another subject's artifact via a symlink alias"
+    )
     assert not db.updated, "an unsafe row must not be flipped to expired"
 
 

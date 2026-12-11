@@ -123,9 +123,7 @@ def test_gap_reappears_if_namespace_registration_is_reverted(monkeypatch) -> Non
         rate_limit_mod,
         "_FAIL_CLOSED_KEY_PREFIXES",
         tuple(
-            p
-            for p in rate_limit_mod._FAIL_CLOSED_KEY_PREFIXES
-            if p != "admin_login:"
+            p for p in rate_limit_mod._FAIL_CLOSED_KEY_PREFIXES if p != "admin_login:"
         ),
     )
     key = _admin_login_key("203.0.113.9")

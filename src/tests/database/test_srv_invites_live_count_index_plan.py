@@ -276,12 +276,8 @@ class TestSrvInvitesLiveCountIndexes:
         # must be true iff that scope's true live count reaches its cap,
         # for NULL-heavy and mixed scopes alike.
         _seed(indexed_db)
-        exact_u = indexed_db.execute(
-            _UNCAPPED_COUNT_BY_INVITER, (7, NOW)
-        ).fetchone()[0]
-        exact_s = indexed_db.execute(
-            _UNCAPPED_COUNT_BY_SERVER, (7, NOW)
-        ).fetchone()[0]
+        exact_u = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
+        exact_s = indexed_db.execute(_UNCAPPED_COUNT_BY_SERVER, (7, NOW)).fetchone()[0]
         assert exact_u > 10 and exact_s > 10
         for cap_u in (1, 3, exact_u, exact_u + 1):
             for cap_s in (1, exact_s, exact_s + 1):
@@ -323,12 +319,8 @@ class TestSrvInvitesLiveCountIndexes:
         # cap-1) per scope: the row lands iff each scope's true live count
         # is below its cap, with a non-positive cap disabling that scope.
         _seed(indexed_db)
-        exact_u = indexed_db.execute(
-            _UNCAPPED_COUNT_BY_INVITER, (7, NOW)
-        ).fetchone()[0]
-        exact_s = indexed_db.execute(
-            _UNCAPPED_COUNT_BY_SERVER, (7, NOW)
-        ).fetchone()[0]
+        exact_u = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
+        exact_s = indexed_db.execute(_UNCAPPED_COUNT_BY_SERVER, (7, NOW)).fetchone()[0]
         assert exact_u > 10 and exact_s > 10
         cases = [
             (exact_u + 1, exact_s + 1, 1),

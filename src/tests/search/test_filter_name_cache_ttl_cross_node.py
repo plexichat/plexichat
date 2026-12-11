@@ -36,9 +36,7 @@ class _FakeDB:
 
     def __init__(self, users=None, channels=None):
         self.users = {name.lower(): uid for name, uid in (users or {}).items()}
-        self.channels = {
-            name.lower(): cid for name, cid in (channels or {}).items()
-        }
+        self.channels = {name.lower(): cid for name, cid in (channels or {}).items()}
         self.lookups = []
 
     def fetch_one(self, sql, params):

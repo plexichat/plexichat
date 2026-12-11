@@ -70,9 +70,7 @@ class TestMalformedProviderCreateFailsClosed:
         assert result is None
         assert _state_count(db) == before
 
-    def test_collapsed_provider_state_cannot_be_verified_as_string(
-        self, db, manager
-    ):
+    def test_collapsed_provider_state_cannot_be_verified_as_string(self, db, manager):
         """``True``/``1`` must not mint a state verifiable as ``"1"``."""
         before = _state_count(db)
         for bad in (True, 1):

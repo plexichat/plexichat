@@ -173,10 +173,7 @@ class TranscriptExportService(BaseService):
         JSON shared with other workers) or an in-store symlink alias from
         serving or deleting another subject's transcript export.
         """
-        return (
-            artifact.stem == export_id
-            and artifact.suffix[1:] in _EXPORT_FORMATS
-        )
+        return artifact.stem == export_id and artifact.suffix[1:] in _EXPORT_FORMATS
 
     @staticmethod
     def _ensure_private_dir(path: Path) -> None:

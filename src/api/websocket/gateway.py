@@ -90,9 +90,7 @@ async def _voice_stale_connection_sweeper() -> None:
                     try:
                         await _cleanup_voice_connection(user_id)
                     except Exception as e:
-                        logger.debug(
-                            f"Voice cleanup for swept user {user_id}: {e}"
-                        )
+                        logger.debug(f"Voice cleanup for swept user {user_id}: {e}")
         except asyncio.CancelledError:
             raise
         except Exception as e:

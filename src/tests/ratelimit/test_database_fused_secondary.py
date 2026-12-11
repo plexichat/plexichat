@@ -443,20 +443,18 @@ class TestSteadyStateSkipsInsert:
         adapter.statements = 0
         adapter.inserts = 0
         for _ in range(20):
-            allowed, remaining, _, applied = (
-                storage.eval_token_bucket_with_secondary(
-                    "u:1",
-                    10,
-                    1.0,
-                    1,
-                    5,
-                    None,
-                    _UNIX_NOW,
-                    10,
-                    apply_secondary=lambda s: apply_secondary_limits(
-                        s, _config(hourly_limit=5), 1, _UNIX_NOW
-                    ),
-                )
+            allowed, remaining, _, applied = storage.eval_token_bucket_with_secondary(
+                "u:1",
+                10,
+                1.0,
+                1,
+                5,
+                None,
+                _UNIX_NOW,
+                10,
+                apply_secondary=lambda s: apply_secondary_limits(
+                    s, _config(hourly_limit=5), 1, _UNIX_NOW
+                ),
             )
             assert allowed is False and remaining == 0 and applied is True
         assert adapter.inserts == 0

@@ -86,9 +86,7 @@ def _no_valkey(monkeypatch, cached=None):
 
 def _valkey(monkeypatch, values):
     monkeypatch.setattr("src.core.database.valkey_available", lambda: True)
-    monkeypatch.setattr(
-        "src.core.database.cache_get", lambda key: values.get(key)
-    )
+    monkeypatch.setattr("src.core.database.cache_get", lambda key: values.get(key))
     monkeypatch.setattr("src.core.database.cache_set", lambda *a, **k: True)
 
 
@@ -100,9 +98,7 @@ def test_coerced_prefixed_membership_verdict_is_a_miss(monkeypatch, bad):
     """A string/int/list verdict must not be returned verbatim: the DB
     (non-member) decides, so a truthy coerced value cannot grant."""
     _no_valkey(monkeypatch)
-    service = _service(
-        mem={("srv_member:", _member_key()): bad}, member_row=None
-    )
+    service = _service(mem={("srv_member:", _member_key()): bad}, member_row=None)
     assert service.is_member(SID, UID) is False
     assert service.db.member_calls == 1
 
@@ -111,15 +107,11 @@ def test_plain_bool_prefixed_verdict_still_hydrates(monkeypatch):
     """Non-vacuity: a genuine bool prime is served without a DB probe,
     for both the grant and the denial."""
     _no_valkey(monkeypatch)
-    grant = _service(
-        mem={("srv_member:", _member_key()): True}, member_row=None
-    )
+    grant = _service(mem={("srv_member:", _member_key()): True}, member_row=None)
     assert grant.is_member(SID, UID) is True
     assert grant.db.member_calls == 0
 
-    deny = _service(
-        mem={("srv_member:", _member_key()): False}, member_row={"one": 1}
-    )
+    deny = _service(mem={("srv_member:", _member_key()): False}, member_row={"one": 1})
     assert deny.is_member(SID, UID) is False
     assert deny.db.member_calls == 0
 
@@ -140,9 +132,7 @@ def test_coerced_bare_membership_verdict_is_a_miss(monkeypatch, bad):
 
 
 @pytest.mark.parametrize("raw,expected", [("1", True), ("0", False)])
-def test_canonical_bare_membership_verdict_still_hydrates(
-    monkeypatch, raw, expected
-):
+def test_canonical_bare_membership_verdict_still_hydrates(monkeypatch, raw, expected):
     _valkey(monkeypatch, {_member_key(): raw})
     service = _service(member_row=None if expected else {"one": 1})
     assert service.is_member(SID, UID) is expected
@@ -166,17 +156,13 @@ def test_coerced_cached_owner_id_does_not_grant(monkeypatch, bad, uid):
     a non-int owner prime is now a miss and the genuine DB owner (7) and
     the absent membership row decide."""
     _no_valkey(monkeypatch)
-    service = _service(
-        mem={("srv_owner:", SID): bad}, member_row=None, owner_value=7
-    )
+    service = _service(mem={("srv_owner:", SID): bad}, member_row=None, owner_value=7)
     assert service.is_member(SID, uid) is False
 
 
 def test_genuine_int_cached_owner_still_grants(monkeypatch):
     _no_valkey(monkeypatch)
-    service = _service(
-        mem={("srv_owner:", SID): UID}, member_row=None, owner_value=7
-    )
+    service = _service(mem={("srv_owner:", SID): UID}, member_row=None, owner_value=7)
     assert service.is_member(SID, UID) is True
     assert service.db.owner_calls == 0
 

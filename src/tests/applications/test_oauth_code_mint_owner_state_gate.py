@@ -62,9 +62,7 @@ def _disable(db: Any, user_id: int, sql: str) -> None:
 
 def test_mint_rejects_locked_owner(app_manager, test_user, db):
     app, _secret, flow = _setup(app_manager, test_user, "locked")
-    _disable(
-        db, test_user.id, "UPDATE auth_users SET account_locked = 1 WHERE id = ?"
-    )
+    _disable(db, test_user.id, "UPDATE auth_users SET account_locked = 1 WHERE id = ?")
     before = _code_count(db, test_user.id)
 
     with pytest.raises(InvalidGrantError, match="owner is not active"):
@@ -101,9 +99,7 @@ def test_mint_still_mints_and_exchanges_for_active_owner(app_manager, test_user,
     """Non-vacuity: a live owner's code mint and exchange are unaffected."""
     app, secret, flow = _setup(app_manager, test_user, "active")
 
-    code = flow.create_authorization_code(
-        app.id, test_user.id, REDIRECT, ["identify"]
-    )
+    code = flow.create_authorization_code(app.id, test_user.id, REDIRECT, ["identify"])
     assert code.code
 
     token = flow.exchange_code(app.id, secret, cast(Any, code.code), REDIRECT)

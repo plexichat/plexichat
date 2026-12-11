@@ -117,9 +117,7 @@ class TestMalformedStoredPkceVerifyFailsClosed:
             (stored_challenge, state.id),
         )
 
-        ok, record, _err = manager.verify_state(
-            state.state_token, PROVIDER, REDIRECT
-        )
+        ok, record, _err = manager.verify_state(state.state_token, PROVIDER, REDIRECT)
 
         assert ok is False
         assert record is None

@@ -386,7 +386,14 @@ def invalidate_user_sessions(user_id: int) -> int:
             return 0
 
     invalidated = len(session_ids)
-    invalidated += _invalidate_mem_user_sessions(user_id)
+    if broker:
+        # Every L1 session entry is a mirror of a shared payload (cache_set
+        # always writes both tiers), so the local sweep only clears them.
+        # Counting them would report one logout as several invalidated
+        # sessions and inflate a "had sessions" verdict.
+        _invalidate_mem_user_sessions(user_id, count=False)
+    else:
+        invalidated += _invalidate_mem_user_sessions(user_id)
     # Mirror cache_delete's generation/SWR bump without touching the shared
     # tier again (already torn down above).
     for sid in session_ids:
@@ -398,8 +405,13 @@ def invalidate_user_sessions(user_id: int) -> int:
     return invalidated
 
 
-def _invalidate_mem_user_sessions(user_id: int) -> int:
+def _invalidate_mem_user_sessions(user_id: int, count: bool = True) -> int:
     """Clear the user's session entries from the in-memory fallback tier.
+
+    Without a shared tier this tier *is* the store, so its removals are
+    counted. With a healthy broker the caller has already counted the live
+    shared payloads and asks for ``count=False``; the mirrors are still
+    evicted but not added to the total.
 
     Returns the number of memory-tier sessions invalidated. The shared
     ``user_sessions`` index is deleted wholesale by the caller's authoritative
@@ -407,14 +419,14 @@ def _invalidate_mem_user_sessions(user_id: int) -> int:
     SREM *after* the local pop reintroduced exactly the local/broker divergence
     this path is meant to prevent.
     """
-    count = 0
+    counted = 0
     for key in mem_cache_matching_keys("session:*"):
         entry = mem_cache_get(key)
         if not isinstance(entry, dict) or entry.get("user_id") != user_id:
             continue
-        if mem_cache_delete(key):
-            count += 1
-    return count
+        if mem_cache_delete(key) and count:
+            counted += 1
+    return counted
 
 
 def invalidate_user_servers(user_id: int) -> int:

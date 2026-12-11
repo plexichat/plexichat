@@ -128,9 +128,7 @@ def _sign_payload(
     if timestamp is not None and nonce is not None:
         if not isinstance(timestamp, str) or not isinstance(nonce, str):
             raise TypeError("timestamp and nonce must be strings")
-        material += (
-            b"\n" + timestamp.encode("utf-8") + b"\n" + nonce.encode("utf-8")
-        )
+        material += b"\n" + timestamp.encode("utf-8") + b"\n" + nonce.encode("utf-8")
     return _hmac.new(shared_key.encode("utf-8"), material, hashlib.sha256).hexdigest()
 
 
@@ -233,6 +231,10 @@ _PLEXIJOIN_HTTP_CLIENT_LOOP: Any = None
 # keeps a warm connection usable only for the peer it was opened to, while
 # still reusing the client -- and its SSL context -- per peer.
 _PLEXIJOIN_HTTP_CLIENTS: Dict[Tuple[Any, str], Any] = {}
+# Every federation request carries an explicit deadline. A peer that accepts
+# the TCP/TLS connection and then stalls must not pin a request task (or a
+# pooled connection) forever.
+_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS = 10.0
 _PLEXIJOIN_HTTP_CLIENT_LOCK = threading.Lock()
 _PLEXIJOIN_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
 
@@ -295,7 +297,7 @@ def _get_http_client(hostname: Any = "") -> Any:
         client = _PLEXIJOIN_HTTP_CLIENTS.get(key)
         if client is None or client.is_closed:
             client = httpx.AsyncClient(
-                timeout=10.0,
+                timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
                 trust_env=False,
                 verify=_tls_verify(),
                 follow_redirects=False,
@@ -707,7 +709,10 @@ class PlexiJoinManager:
             # hostname: a rebinding remote must not be able to answer with
             # a different (internal) address for the actual request.
             response = await client.get(
-                request_url, headers=pin_headers, extensions=extensions
+                request_url,
+                headers=pin_headers,
+                extensions=extensions,
+                timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
             )
             _count_http_send()
             is_reachable = response.status_code == 200
@@ -1166,6 +1171,7 @@ class PlexiJoinManager:
                 content=body,
                 headers=headers,
                 extensions=extensions,
+                timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
             )
             _count_http_send()
             ok = 200 <= response.status_code < 300

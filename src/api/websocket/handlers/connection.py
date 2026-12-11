@@ -144,8 +144,7 @@ class ConnectionHandler:
         close. Require a pre-auth state AND no identity bound.
         """
         return (
-            connection.state
-            in (ConnectionState.CONNECTING, ConnectionState.CONNECTED)
+            connection.state in (ConnectionState.CONNECTING, ConnectionState.CONNECTED)
             and getattr(connection, "user_id", None) is None
             and getattr(connection, "session_id", None) is None
         )

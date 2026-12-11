@@ -136,7 +136,9 @@ def test_guarded_delete_rejects_stale_snapshot_directly(db, artifact_builder):
     artifact = artifact_builder(db, author_id=1, expires_at=_past_ms())
     append_artifact_op(db, artifact.id, "edit", 1, {"delta": "x"})
     future = _future_ms()
-    db.execute("UPDATE artifacts SET expires_at = ? WHERE id = ?", (future, artifact.id))
+    db.execute(
+        "UPDATE artifacts SET expires_at = ? WHERE id = ?", (future, artifact.id)
+    )
 
     manager = ArtifactManager(db, {})
     assert (
@@ -154,9 +156,7 @@ def test_guarded_delete_rejects_stale_snapshot_directly(db, artifact_builder):
     assert list_artifact_ops(db, artifact.id) != []
 
 
-def test_retention_window_apply_does_not_overwrite_sibling_expiry(
-    db, artifact_builder
-):
+def test_retention_window_apply_does_not_overwrite_sibling_expiry(db, artifact_builder):
     # _apply_retention_windows SELECTs rows with NULL expires_at and a
     # policy; its UPDATE must restate that so a sibling-set expiry survives.
     artifact = artifact_builder(

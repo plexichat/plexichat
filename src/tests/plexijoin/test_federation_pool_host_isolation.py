@@ -234,7 +234,9 @@ def test_artifact_transport_error_drops_only_that_peers_client(
 
     # Peer B still reuses its pooled client; peer A builds a fresh one.
     monkeypatch.setattr(
-        _SyncClient, "post", lambda self, url, **kw: self.posts.append((url, kw)) or _SyncResponse()
+        _SyncClient,
+        "post",
+        lambda self, url, **kw: self.posts.append((url, kw)) or _SyncResponse(),
     )
     _artifact_send(artifact_transport, "peer-b.example")
     _artifact_send(artifact_transport, "peer-a.example")

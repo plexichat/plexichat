@@ -231,9 +231,9 @@ class TestConnectionLifecycle:
         assert _sign_payload("k" * 32, body, "é" * 10, "nonce-1") != ascii_sig
         assert _sign_payload("k" * 32, body, "1700000000", "éé") != ascii_sig
         # Deterministic: same non-ASCII envelope, same signature.
-        assert _sign_payload(
+        assert _sign_payload("k" * 32, body, "é" * 10, "nonce-1") == _sign_payload(
             "k" * 32, body, "é" * 10, "nonce-1"
-        ) == _sign_payload("k" * 32, body, "é" * 10, "nonce-1")
+        )
         # Non-string inputs are a TypeError, not a bare AttributeError.
         for bad_args in (
             (None, body, "1700000000", "nonce-1"),

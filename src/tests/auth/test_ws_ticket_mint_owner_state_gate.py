@@ -50,7 +50,9 @@ def _disable(db, user_id, sql):
 
 def test_mint_rejects_locked_owner(auth_manager, test_user, db):
     result = _login(auth_manager, test_user)
-    _disable(db, result.user.id, "UPDATE auth_users SET account_locked = 1 WHERE id = ?")
+    _disable(
+        db, result.user.id, "UPDATE auth_users SET account_locked = 1 WHERE id = ?"
+    )
     before = _ticket_count(db, result.user.id)
 
     with pytest.raises(TokenInvalidError, match="Ticket owner disabled"):
@@ -116,7 +118,9 @@ def test_lifecycle_mirror_mint_rejects_locked_owner(auth_manager, test_user, db)
     Called unbound so the MRO-first TicketMixin copy cannot mask the mirror.
     """
     result = _login(auth_manager, test_user)
-    _disable(db, result.user.id, "UPDATE auth_users SET account_locked = 1 WHERE id = ?")
+    _disable(
+        db, result.user.id, "UPDATE auth_users SET account_locked = 1 WHERE id = ?"
+    )
     before = _ticket_count(db, result.user.id)
 
     with pytest.raises(TokenInvalidError, match="Ticket owner disabled"):

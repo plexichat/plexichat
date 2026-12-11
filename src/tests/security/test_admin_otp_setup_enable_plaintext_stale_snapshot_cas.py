@@ -46,7 +46,9 @@ def _connection(old_secret):
         "must_setup_otp INTEGER, backup_codes TEXT, backup_codes_hash TEXT, "
         "otp_last_used_code TEXT, otp_last_used_at INTEGER)"
     )
-    conn.execute("CREATE TABLE admin_sessions (id INTEGER PRIMARY KEY, admin_id INTEGER)")
+    conn.execute(
+        "CREATE TABLE admin_sessions (id INTEGER PRIMARY KEY, admin_id INTEGER)"
+    )
     # Legacy pending setup: plaintext secret only, OTP not yet enabled.
     conn.execute(
         "INSERT INTO admin_users VALUES "

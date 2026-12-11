@@ -640,14 +640,11 @@ class DatabaseStorage(RateLimitStorage):
             cap = float(capacity)
             rate = float(refill_rate)
             accrual = (
-                "(CASE WHEN last_update < ? THEN (? - last_update) * ?"
-                " ELSE 0.0 END)"
+                "(CASE WHEN last_update < ? THEN (? - last_update) * ? ELSE 0.0 END)"
             )
             accrual_params = (now, now, rate)
             raw_refilled = f"(tokens + {accrual})"
-            clamped = (
-                f"(CASE WHEN {raw_refilled} > ? THEN ? ELSE {raw_refilled} END)"
-            )
+            clamped = f"(CASE WHEN {raw_refilled} > ? THEN ? ELSE {raw_refilled} END)"
             clamped_params = [*accrual_params, cap, cap, *accrual_params]
             spend_sql = (
                 "UPDATE ratelimit_buckets "

@@ -570,8 +570,7 @@ class LifecycleMixin(AuthManagerProtocol):
         fetch_one = getattr(self._db, "fetch_one", None)
         if fetch_one is not None:
             owner_row = fetch_one(
-                "SELECT account_locked, deletion_status "
-                "FROM auth_users WHERE id = ?",
+                "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
                 (user_id,),
             )
             if (

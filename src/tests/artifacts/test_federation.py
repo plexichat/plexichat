@@ -70,14 +70,16 @@ def test_sign_payload_non_ascii_envelope_does_not_crash():
     assert _sign_payload("correct-key", body, "é" * 10, "nonce-1") != ascii_sig
     assert _sign_payload("correct-key", body, "1700000000", "éé") != ascii_sig
     # Deterministic: same non-ASCII envelope, same signature.
-    assert _sign_payload(
+    assert _sign_payload("correct-key", body, "é" * 10, "nonce-1") == _sign_payload(
         "correct-key", body, "é" * 10, "nonce-1"
-    ) == _sign_payload("correct-key", body, "é" * 10, "nonce-1")
+    )
     # Verifier still fails closed, so a non-ASCII-signed envelope is not
     # accepted even though the signer can now produce it deterministically.
     non_ascii_sig = _sign_payload("correct-key", body, "é" * 10, "nonce-1")
     assert (
-        verify_payload_signature("correct-key", body, non_ascii_sig, "é" * 10, "nonce-1")
+        verify_payload_signature(
+            "correct-key", body, non_ascii_sig, "é" * 10, "nonce-1"
+        )
         is False
     )
     # Non-string inputs are a TypeError, not a bare AttributeError.

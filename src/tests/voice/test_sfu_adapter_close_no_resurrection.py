@@ -118,7 +118,9 @@ def test_set_quality_mixin_after_close_does_not_resurrect_reporter(
         (JanusAdapter, "http://localhost:8088/janus"),
     ],
 )
-def test_fresh_adapter_after_close_still_creates_client(created_clients, adapter_cls, url):
+def test_fresh_adapter_after_close_still_creates_client(
+    created_clients, adapter_cls, url
+):
     closed_adapter = adapter_cls(api_url=url)
     asyncio.run(closed_adapter.close())
 

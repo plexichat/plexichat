@@ -3,7 +3,7 @@ Filter processor - Apply parsed filters to search results.
 """
 
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from datetime import datetime, timezone
 
 import utils.config as config
@@ -60,7 +60,7 @@ class FilterProcessor:
         self._user_cache_expires: Dict[str, float] = {}
         self._channel_cache_expires: Dict[str, float] = {}
 
-    def _lookup_name_cache(self, cache, expires, key):
+    def _lookup_name_cache(self, cache, expires, key) -> Any:
         """Return the live id for ``key``, or ``_NAME_CACHE_MISS``.
 
         An entry past its TTL deadline is dropped and reported as a
@@ -90,7 +90,9 @@ class FilterProcessor:
         if cap and len(expires) > cap:
             now = self._clock()
             for stale in [
-                k for k, deadline in expires.items() if deadline <= now or k not in cache
+                k
+                for k, deadline in expires.items()
+                if deadline <= now or k not in cache
             ]:
                 expires.pop(stale, None)
 
@@ -269,7 +271,7 @@ class FilterProcessor:
         if alias == "me":
             return caller_id
 
-        cached_user_id = self._lookup_name_cache(
+        cached_user_id: Optional[int] = self._lookup_name_cache(
             self._user_cache, self._user_cache_expires, identifier
         )
         if cached_user_id is not _NAME_CACHE_MISS:
@@ -298,10 +300,18 @@ class FilterProcessor:
                 (identifier,),
             )
             if row:
+                # Re-parse the stored id through the canonical gate: the row
+                # value is untyped here, and every id this processor returns
+                # must honour the same ASCII/snowflake boundary as the filter
+                # token it was resolved from.
+                resolved_user_id = parse_id(str(row["id"]), "user_id")
                 self._store_name_cache(
-                    self._user_cache, self._user_cache_expires, identifier, row["id"]
+                    self._user_cache,
+                    self._user_cache_expires,
+                    identifier,
+                    resolved_user_id,
                 )
-                return row["id"]
+                return resolved_user_id
 
         return None
 
@@ -321,7 +331,7 @@ class FilterProcessor:
         if not identifier:
             return None
 
-        cached_channel_id = self._lookup_name_cache(
+        cached_channel_id: Optional[int] = self._lookup_name_cache(
             self._channel_cache, self._channel_cache_expires, identifier
         )
         if cached_channel_id is not _NAME_CACHE_MISS:
@@ -344,10 +354,14 @@ class FilterProcessor:
                 (identifier,),
             )
             if row:
+                resolved_channel_id = parse_id(str(row["id"]), "channel_id")
                 self._store_name_cache(
-                    self._channel_cache, self._channel_cache_expires, identifier, row["id"]
+                    self._channel_cache,
+                    self._channel_cache_expires,
+                    identifier,
+                    resolved_channel_id,
                 )
-                return row["id"]
+                return resolved_channel_id
 
         return None
 

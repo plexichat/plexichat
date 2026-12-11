@@ -82,7 +82,10 @@ def test_successful_broker_teardown_drops_local_and_reports_count(monkeypatch):
     _wire(monkeypatch, client)
     mem_cache_set("session:s-9102", {"user_id": 9102, "v": "live"}, 60)
 
-    assert session_cache.invalidate_user_sessions(9102) == 2
+    # One session, one count: the L1 entry is the mirror cache_set writes
+    # behind the shared payload, so counting both tiers would report a single
+    # logout as two invalidated sessions.
+    assert session_cache.invalidate_user_sessions(9102) == 1
     assert ("session:s-9102", "user_sessions:9102") in client.delete_calls
     assert "session:s-9102" not in client.data
     assert "user_sessions:9102" not in client.data
