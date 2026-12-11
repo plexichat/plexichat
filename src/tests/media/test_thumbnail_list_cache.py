@@ -452,3 +452,77 @@ def test_thumbnail_listing_cache_expires_and_is_bounded():
         manager._cache_thumbnail_urls(file_id, {64: "/media/x.jpg"})
     cache, _lock, _clock = manager._thumbnail_cache_state()
     assert len(cache) <= 256
+
+
+class _CountingDict(dict):
+    """Dict recording every key iteration of the stored listing.
+
+    ``dict(listing)`` (the former patch/probe copy) iterates the keys;
+    a plain ``get``/``update`` under the lock does not.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.iterated = 0
+
+    def __iter__(self):
+        for key in super().__iter__():
+            self.iterated += 1
+            yield key
+
+    def keys(self):
+        self.iterated += 1000
+        return super().keys()
+
+
+def _manager_with_counting_listing(size_count=512):
+    manager = _make_manager()
+    manager._cache_thumbnail_urls(4242, {64: "/media/thumbnails/4242/64.jpg"})
+    cache, lock, clock = manager._thumbnail_cache_state()
+    counting = _CountingDict(
+        {size: f"/media/thumbnails/4242/{size}.jpg" for size in range(size_count)}
+    )
+    with lock:
+        cache[4242] = (clock() + 30.0, counting)
+    return manager, cache, counting
+
+
+@pytest.mark.media
+def test_record_thumbnail_urls_patches_in_place_without_copying_listing():
+    """Patching a warmed listing costs no full-listing copy.
+
+    The cached dict never escapes (readers get a copy, writers store a
+    copy) and every access holds the cache lock, so the patch updates
+    it in place: same dict object, same expiry, zero key iterations --
+    previously one ``dict(listing)`` copy per patch batch. A snapshot
+    handed out before the patch stays untouched.
+    """
+    manager, cache, counting = _manager_with_counting_listing()
+    snapshot = manager._get_cached_thumbnail_urls(4242)
+    counting.iterated = 0
+    expires_before = cache[4242][0]
+
+    assert manager._record_thumbnail_urls(4242, {9999: "/media/new.jpg"}) is True
+
+    assert counting.iterated == 0, "patch must not iterate/copy the listing"
+    assert cache[4242][1] is counting, "patch must reuse the cached dict object"
+    assert cache[4242][0] == expires_before
+    assert counting[9999] == "/media/new.jpg"
+    assert 9999 not in snapshot, "pre-patch copies must not see the patch"
+    assert manager._record_thumbnail_url(7777, 64, "/media/cold.jpg") is False
+
+
+@pytest.mark.media
+def test_create_thumbnail_single_size_probe_avoids_listing_copy():
+    """A cached single-size hit iterates none of the listing's keys.
+
+    ``create_thumbnail`` formerly copied the whole listing just to read
+    one size; the single-size probe reads only that entry, still with
+    no existence query when hit.
+    """
+    manager, _cache, counting = _manager_with_counting_listing()
+
+    assert manager.create_thumbnail(4242, 128) == "/media/thumbnails/4242/128.jpg"
+    assert manager._db.fetch_one_calls == 0, "cached size needs no existence query"
+    assert manager._get_cached_thumbnail_url(4242, 424242) is None
+    assert counting.iterated == 0, "single-size probe must not copy the listing"

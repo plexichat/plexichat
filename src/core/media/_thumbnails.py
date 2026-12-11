@@ -69,6 +69,30 @@ class _ThumbnailsMixin:
             cache.move_to_end(key)
             return dict(urls)
 
+    def _get_cached_thumbnail_url(self, file_id: int, size: int):
+        """Cached URL for one ``size``, or ``None`` on miss/expired.
+
+        ``create_thumbnail`` used ``_get_cached_thumbnail_urls`` only to
+        look up a single size, paying a full copy of the listing per call
+        and discarding all but one entry. URLs are immutable strings, so
+        the stored value can be returned directly under the same lock,
+        expiry and LRU bookkeeping with no listing copy. The ``size``
+        key is used as given (listing keys are ints), matching the
+        former ``size in cached`` membership test exactly.
+        """
+        cache, lock, clock = self._thumbnail_cache_state()
+        key = int(file_id)
+        with lock:
+            entry = cache.get(key)
+            if entry is None:
+                return None
+            expires, urls = entry
+            if expires <= clock():
+                del cache[key]
+                return None
+            cache.move_to_end(key)
+            return urls.get(size)
+
     def _cache_thumbnail_urls(self, file_id: int, urls: Dict[int, str]) -> None:
         cache, lock, clock = self._thumbnail_cache_state()
         key = int(file_id)
@@ -108,14 +132,24 @@ class _ThumbnailsMixin:
     def _record_thumbnail_urls(self, file_id: int, urls: Dict[int, str]) -> bool:
         """Merge ``size -> url`` pairs into a warmed listing, if any.
 
-        One lock acquisition and one listing copy for the whole batch,
-        preserving the entry's expiry. The fan-out used to call the
-        single-size recorder per inserted size: K lock acquisitions and
-        K full-listing copies for one file's fan-out. Returns ``False``
-        when there is no live entry -- patched sizes alone must never be
-        installed as a partial listing -- so the caller invalidates
-        (a no-op then) and the next listing repopulates from the DB.
+        One lock acquisition for the whole batch, preserving the entry's
+        expiry. The fan-out used to call the single-size recorder per
+        inserted size: K lock acquisitions and K full-listing copies for
+        one file's fan-out; the batched recorder then still copied the
+        listing once per patch. The cached dict never escapes the cache
+        (``_get_cached_thumbnail_urls`` hands out a copy and
+        ``_cache_thumbnail_urls`` stores one) and every access holds the
+        cache lock, so the merge now updates it in place under the lock
+        instead of copying it -- readers copy under the same lock, so
+        they still see either the whole old or the whole new listing.
+        Returns ``False`` when there is no live entry -- patched sizes
+        alone must never be installed as a partial listing -- so the
+        caller invalidates (a no-op then) and the next listing
+        repopulates from the DB.
         """
+        # Convert keys before touching the cache: a bad size must leave
+        # a live listing untouched, not half-patched.
+        converted = {int(size): url for size, url in urls.items()}
         cache, lock, clock = self._thumbnail_cache_state()
         key = int(file_id)
         with lock:
@@ -126,10 +160,7 @@ class _ThumbnailsMixin:
             if expires <= clock():
                 del cache[key]
                 return False
-            patched = dict(cached_urls)
-            for size, url in urls.items():
-                patched[int(size)] = url
-            cache[key] = (expires, patched)
+            cached_urls.update(converted)
             cache.move_to_end(key)
             return True
 
@@ -381,9 +412,9 @@ class _ThumbnailsMixin:
                     f"Please try again in {int(rl_result.retry_after or 1)}s"
                 )
 
-        cached = self._get_cached_thumbnail_urls(file_id)
-        if cached is not None and size in cached:
-            return cached[size]
+        cached_url = self._get_cached_thumbnail_url(file_id, size)
+        if cached_url is not None:
+            return cached_url
 
         existing = self._db.fetch_one(
             "SELECT storage_path FROM media_thumbnails WHERE media_file_id = ? AND size = ?",
