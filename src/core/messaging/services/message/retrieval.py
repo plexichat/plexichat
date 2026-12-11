@@ -463,8 +463,21 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
                 if client and valkey_available():
                     list_key = f"msg:recent:{conversation_id}"
                     mids = [str(m.id) for m in messages]
-                    if not self._rebuild_recent_list_atomic(client, list_key, mids):
-                        # Degrade safely to the legacy non-atomic path.
+                    if (
+                        self._rebuild_recent_list_atomic(client, list_key, mids)
+                        is False
+                    ):
+                        # Legacy non-atomic path, ONLY for a client with no
+                        # script surface. A failed script (None) must not
+                        # fall through to this trailing DELETE + RPUSH: a
+                        # sibling worker's atomic rebuild can land a fresh
+                        # complete list in the gap, and the unconditional
+                        # DELETE / append-from-empty here would destroy or
+                        # corrupt it with this worker's stale page -- the
+                        # same trailing-delete race the atomic script exists
+                        # to close (cf. Snowflake node-id lease release).
+                        # The recent list is a best-effort cache, so on a
+                        # script failure it is simply left untouched.
                         client.delete(list_key)
                         if mids:
                             client.rpush(list_key, *mids)
@@ -519,27 +532,37 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
         )
 
     @staticmethod
-    def _rebuild_recent_list_atomic(client, list_key: str, mids: list) -> bool:
+    def _rebuild_recent_list_atomic(
+        client, list_key: str, mids: list
+    ) -> Optional[bool]:
         """Rebuild the recent-messages list atomically via Lua when possible.
 
-        Returns True on success; False (after a debug log) when the client
-        cannot run scripts so the caller can fall back to the legacy path.
+        Tri-state: ``True`` on script success; ``False`` ONLY when the
+        client exposes no script surface, so the caller may degrade to the
+        legacy DELETE + RPUSH path; ``None`` when a script surface exists
+        but the script failed. ``None`` is the no-fallback signal: the
+        caller must not run the trailing non-atomic DELETE + RPUSH after a
+        failed script, because a sibling's fresh atomic rebuild may have
+        landed in between and the trailing delete/append would destroy or
+        corrupt it. Conflating "script failed" with "no script surface"
+        was exactly the trailing-delete race in the Snowflake node-id
+        lease release.
         """
         if not mids:
             return False
+        eval_lua = getattr(client, "eval_lua", None)
+        if not callable(eval_lua):
+            return False
         try:
-            eval_lua = getattr(client, "eval_lua", None)
-            if eval_lua is None:
-                return False
             eval_lua(
                 _REBUILD_RECENT_LIST_SCRIPT,
                 [list_key],
                 [len(mids), *mids, 3600],
             )
-            return True
         except Exception as e:
             logger.debug(f"Atomic recent-list rebuild failed for {list_key}: {e}")
-            return False
+            return None
+        return True
 
     def search_messages(
         self,
