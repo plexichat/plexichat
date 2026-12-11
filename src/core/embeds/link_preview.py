@@ -21,7 +21,11 @@ from urllib.parse import quote, urlparse, urljoin
 
 import utils.logger as logger
 import utils.config as config
-from src.utils.security import URLValidator, bracket_ip_literal
+from src.utils.security import (
+    DiscardingCookieJar,
+    URLValidator,
+    bracket_ip_literal,
+)
 
 
 def _log_safe_preview_url(url: object) -> str:
@@ -397,6 +401,10 @@ class LinkPreviewService:
                     # trust; keep the embed fetcher aligned so the pin is the
                     # only route to the network.
                     trust_env=False,
+                    # Never store/replay cookies: this pooled client fetches
+                    # arbitrary hosts at pinned IPs, so a Set-Cookie from one
+                    # virtual host would replay to another on the same IP.
+                    cookies=DiscardingCookieJar(),
                     timeout=httpx.Timeout(
                         self._config["timeout_seconds"],
                         connect=min(5, self._config["timeout_seconds"]),

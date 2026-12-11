@@ -7,6 +7,7 @@ Provides:
 - Content-Type verification
 """
 
+import http.cookiejar
 import os
 import socket
 import ipaddress
@@ -52,6 +53,32 @@ def bracket_ip_literal(host: str) -> str:
     if host.startswith("["):
         return host
     return f"[{host}]"
+
+
+class DiscardingCookieJar(http.cookiejar.CookieJar):
+    """A cookie jar that never stores or sends cookies.
+
+    Shared httpx clients keep a persistent jar by default. For the
+    IP-pinned transports (link previews, federation) the jar is keyed by
+    the pinned-IP request URL, not the real ``Host``: a ``Set-Cookie``
+    planted by one virtual host is replayed to a different virtual host
+    sharing that IP, below every per-request header gate. These fetches
+    are one-shot machine requests, never a browser session, so response
+    cookies must go nowhere.
+
+    Pass the jar instance itself (not wrapped in ``httpx.Cookies``):
+    httpx re-wraps a ``Cookies`` object into a fresh plain jar, silently
+    discarding this subclass.
+    """
+
+    def extract_cookies(self, response, request):  # noqa: ARG002 - stateless
+        return None
+
+    def add_cookie_header(self, request):  # noqa: ARG002 - stateless
+        return None
+
+    def set_cookie(self, cookie):  # noqa: ARG002 - stateless
+        return None
 
 
 def pinned_request_target(

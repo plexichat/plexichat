@@ -48,7 +48,7 @@ import utils.logger as logger
 
 from src.core.artifacts.repository import get_artifact
 from src.core.plexijoin.manager import RemoteURLBlockedError, resolve_remote_target
-from src.utils.security import pinned_request_target
+from src.utils.security import DiscardingCookieJar, pinned_request_target
 from src.core.webhooks.url_safety import redact_url
 
 # Inbound route paths (relative to the remote instance's base URL) that receive
@@ -216,6 +216,9 @@ class HttpFederationTransport:
                         timeout=self._timeout,
                         trust_env=False,
                         follow_redirects=False,
+                        # Pooled across peers at pinned IPs: never store or
+                        # replay a peer's Set-Cookie to another peer/vhost.
+                        cookies=DiscardingCookieJar(),
                     )
                     self._http_client = client
                     self._client_constructions += 1

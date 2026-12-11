@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from src.core.admin.logging import AdminLogEntry
 from src.core.security.hardening import HardeningViolation, require_identifier
 from src.core.webhooks.url_safety import redact_url
+from src.utils.security import DiscardingCookieJar
 
 from .validation import (
     bound_direction,
@@ -269,6 +270,9 @@ def _get_http_client() -> Any:
                 trust_env=False,
                 verify=_tls_verify(),
                 follow_redirects=False,
+                # Pooled across remotes at pinned IPs: never store or replay
+                # one remote's Set-Cookie to another remote/vhost.
+                cookies=DiscardingCookieJar(),
             )
             _PLEXIJOIN_HTTP_CLIENT_LOOP = loop
             _PLEXIJOIN_TRANSPORT_STATS["client_constructions"] += 1
