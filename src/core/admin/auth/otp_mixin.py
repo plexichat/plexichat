@@ -239,15 +239,23 @@ class OTPMixin(SessionMixin, PasswordMixin):
         # verified against can be rotated by a sibling worker between the read
         # above and this write. Consume the window and re-assert the verified
         # secret so a stale decision can never claim a new credential.
+        # Re-assert BOTH secret columns of the snapshot (mirroring
+        # begin_otp_setup / regenerate_backup_codes): a legacy row whose
+        # pending secret sits in the plaintext column (encrypted empty)
+        # rotated to a different plaintext secret is not caught by the
+        # encrypted predicate alone. The encrypted predicate stays last so
+        # existing fake-DB doubles keyed on the final parameter keep working.
         cursor = db.execute(
             "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
-            "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+            "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+            "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
             "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
             "AND COALESCE(totp_secret_encrypted, '') = ?",
             (
                 code,
                 now_ms,
                 admin_id,
+                plaintext_secret or "",
                 code,
                 _admin_totp_window_floor_ms(now_ms),
                 encrypted_secret or "",
@@ -284,12 +292,24 @@ class OTPMixin(SessionMixin, PasswordMixin):
         # Enabling OTP and installing its recovery codes is ONE credential
         # transition, bound to the exact secret snapshot verified above: a
         # concurrent re-enrolment must not be enabled (or have its recovery
-        # codes replaced) by this stale decision.
+        # codes replaced) by this stale decision. Bind BOTH secret columns
+        # of the verified snapshot (see the claim above): on a legacy
+        # plaintext-secret row, rotating only ``totp_secret`` left the
+        # encrypted predicate (``'' = ''``) satisfied, so this stale caller
+        # enabled OTP and installed its recovery codes over the new pending
+        # secret -- and minted a session. The encrypted predicate stays
+        # last for the same fake-DB compatibility.
         cursor = db.execute(
             "UPDATE admin_users SET totp_enabled = 1, must_setup_otp = 0, "
             "backup_codes = NULL, backup_codes_hash = ? "
-            "WHERE id = ? AND COALESCE(totp_secret_encrypted, '') = ?",
-            (json.dumps(hashed_codes), admin_id, encrypted_secret or ""),
+            "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+            "AND COALESCE(totp_secret_encrypted, '') = ?",
+            (
+                json.dumps(hashed_codes),
+                admin_id,
+                plaintext_secret or "",
+                encrypted_secret or "",
+            ),
         )
         if not _conditional_update_consumed(cursor):
             return AdminLoginResult(
