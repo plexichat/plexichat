@@ -1040,11 +1040,6 @@ class PresenceHandler:
 
         assert connection.user_id is not None
 
-        # A stop ends the indicator recipients hold, so it releases the
-        # dispatch claim: the next start must dispatch immediately even
-        # inside the coalescing window.
-        self._typing_dispatch_coalescer.forget(connection.user_id, channel_id)
-
         # Coalesce sub-second stop bursts symmetrically with starts:
         # recipients already hold the cleared indicator from the stop
         # that claimed this (user, channel) moments ago, so a repeat
@@ -1052,8 +1047,19 @@ class PresenceHandler:
         # SREM + DB DELETE), the audience/block resolution and the
         # dispatch entirely. The claiming stop always runs the full
         # path below; a claiming start forgets this claim (above).
+        # Claim BEFORE releasing the start claim: a suppressed repeat
+        # provably has no start claim to release (the claiming stop
+        # already forgot it, and any claiming start since then would
+        # have forgotten this stop claim), so repeats skip the forget's
+        # lock/key work entirely -- the same claim-first ordering the
+        # start path above already uses.
         if not self._typing_stop_coalescer.claim(connection.user_id, channel_id):
             return None, None, None
+
+        # A stop ends the indicator recipients hold, so it releases the
+        # dispatch claim: the next start must dispatch immediately even
+        # inside the coalescing window.
+        self._typing_dispatch_coalescer.forget(connection.user_id, channel_id)
 
         # Clear typing in presence module
         if self._presence:
