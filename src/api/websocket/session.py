@@ -629,6 +629,39 @@ class Session:
         kept, _ = Session._sanitize_with_sizes(events, max_events)
         return kept
 
+    def _raise_sequence_to_buffered_max(self) -> None:
+        """Raise ``sequence`` to the newest buffered plain-int ``s``.
+
+        Construction and ``add_replay_event`` maintain this invariant for
+        frames arriving through them, but a buffer assembled or mutated
+        outside those paths (a stale copy appended to directly, an aliased
+        event dict whose ``s`` was rewritten) can lag ``sequence`` again.
+        Consumers that seed a socket counter/replay ceiling from
+        ``sequence`` or publish it in a shared snapshot must reconcile
+        first, or the lagging mark reissues a buffered ``s`` live and cuts
+        that frame out of the replay window. Malformed ``s`` values are
+        ignored exactly as on the replay read path, and the mark never
+        moves backwards (frames evicted from the window leave it
+        legitimately ahead of the buffer).
+        """
+        if not isinstance(self.sequence, int) or isinstance(self.sequence, bool):
+            return
+        events = self.replay_events
+        if not isinstance(events, (list, tuple)):
+            return
+        buffered_max = 0
+        for event in events:
+            if isinstance(event, dict):
+                event_sequence = event.get("s")
+                if (
+                    isinstance(event_sequence, int)
+                    and not isinstance(event_sequence, bool)
+                    and event_sequence > buffered_max
+                ):
+                    buffered_max = event_sequence
+        if buffered_max > self.sequence:
+            self.sequence = buffered_max
+
     def _replay_sizes_current(self) -> Optional[List[Optional[int]]]:
         """Validate the size cache against the live buffer.
 
@@ -1039,6 +1072,11 @@ class SessionManager:
         return f"gateway:session:{session_id}"
 
     def _session_to_payload(self, session: Session) -> Dict[str, Any]:
+        # Never publish a snapshot whose watermark lags its own buffer: a
+        # sibling hydrating it would seed its counter/ceiling under a
+        # buffered frame (construction reconciles, a directly mutated
+        # buffer does not).
+        session._raise_sequence_to_buffered_max()
         return {
             "session_id": session.session_id,
             "user_id": session.user_id,
@@ -1550,6 +1588,12 @@ class SessionManager:
                 shared.add_replay_event(event)
                 existing_sequences.add(event_sequence)
         shared.sequence = max(shared.sequence, local.sequence)
+        # The appended frames above already raised the mark, but frames the
+        # shared buffer already carried (folded into ``base_sequence`` as
+        # the dedupe gate) were never folded into the final watermark: a
+        # shared copy whose buffer runs ahead of its sequence merged here
+        # persisted a mark below its own newest frame.
+        shared._raise_sequence_to_buffered_max()
         # Keep the local socket link only while that socket is still live
         # HERE: RESUME still has to move/close it. A stale local id must not
         # overwrite the fresher owner recorded by a sibling's resume -- that
@@ -2256,6 +2300,11 @@ class SessionManager:
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.
             session.sequence = max(session.sequence, int(sequence))
+            # Seed the counter/ceiling below from a mark reconciled with
+            # the buffer it ships with (see _session_to_payload): a local
+            # copy refreshed only from itself can carry buffered frames
+            # above a lagging sequence.
+            session._raise_sequence_to_buffered_max()
             session.update_activity()
 
             user_conns = self._user_connections.setdefault(session.user_id, set())
