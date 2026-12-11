@@ -77,6 +77,35 @@ def _is_well_formed_oauth_provider(value: object) -> bool:
     return value.lower() not in _MALFORMED_PROVIDER_LITERALS
 
 
+# Mirrors MAX_REDIRECT_URI_LENGTH in core/applications/validation.py (and the
+# webhook redirect bound): a redirect URI is stored in a TEXT column and later
+# compared for exact equality, so the state boundary enforces the same bound.
+_MAX_OAUTH_REDIRECT_URI_LENGTH = 2048
+
+
+def _is_well_formed_oauth_redirect_uri(value: object) -> bool:
+    """True only for a bounded opaque-string redirect URI.
+
+    SECURITY: ``create_state``/``verify_state`` bind a flow to its redirect
+    URI exactly as they bind it to its provider. Before this check a
+    non-string redirect crashed the INSERT (``None`` against NOT NULL,
+    list/dict against the DB binding) or collapsed via SQLite TEXT affinity
+    onto its string form (``12345`` minted a state a later ``"12345"``
+    verify accepts), and an empty/whitespace/control-bearing value minted a
+    state bound to no real callback. Direct/internal callers bypass the HTTP
+    route's redirect allow-list, so this boundary accepts only a non-empty
+    ``str`` of bounded length with no whitespace/control characters. Whether
+    the URI is *allowed* for the provider stays the route's allow-list job.
+    """
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > _MAX_OAUTH_REDIRECT_URI_LENGTH:
+        return False
+    return not any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    )
+
+
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
 # code did a plain ``SELECT COUNT(*) ... >= max`` (_check_ip_rate_limit) and a
 # separate INSERT later in create_state(). Under concurrency two creators could
@@ -437,6 +466,12 @@ class OAuthStateManager:
         if not _is_well_formed_oauth_provider(provider):
             logger.warning("OAuth state creation refused: malformed provider")
             return None
+        # SECURITY: fail closed before any INSERT on a malformed redirect
+        # URI -- see _is_well_formed_oauth_redirect_uri. No state row may be
+        # minted under a collapsed/crashing/empty callback binding.
+        if not _is_well_formed_oauth_redirect_uri(redirect_uri):
+            logger.warning("OAuth state creation refused: malformed redirect_uri")
+            return None
         # The per-IP pending-state cap is enforced AUTHORITATIVELY by the
         # guarded INSERT below. _check_ip_rate_limit used to be a separate
         # SELECT here; combined with the later plain INSERT it was a
@@ -634,6 +669,16 @@ class OAuthStateManager:
         if not _is_well_formed_oauth_provider(provider):
             logger.warning("OAuth state verification failed: malformed provider")
             return False, None, "State token provider mismatch"
+
+        # SECURITY: a malformed redirect URI must refuse before
+        # lookup/consumption -- see _is_well_formed_oauth_redirect_uri.
+        # Fail closed without consuming the genuine state a malformed
+        # attempt was aimed at.
+        if not _is_well_formed_oauth_redirect_uri(redirect_uri):
+            logger.warning(
+                "OAuth state verification failed: malformed redirect_uri"
+            )
+            return False, None, "State token redirect URI mismatch"
 
         state_hash = self._hash_token(state_token)
         now = self._current_time()
