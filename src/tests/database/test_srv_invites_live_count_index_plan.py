@@ -44,6 +44,7 @@ import pytest
 
 import src.core.migrations.migrations as pkg
 from src.core.servers.handlers.members.invites import (
+    _ATOMIC_INVITE_INSERT_SQL,
     _COUNT_LIVE_INVITES_BY_INVITER,
     _COUNT_LIVE_INVITES_BY_SERVER,
     _LIVE_INVITE_CAP_BREACHES,
@@ -290,6 +291,76 @@ class TestSrvInvitesLiveCountIndexes:
                 ).fetchone()
                 assert bool(row[0]) == (exact_u >= cap_u), (cap_u, cap_s)
                 assert bool(row[1]) == (exact_s >= cap_s), (cap_u, cap_s)
+
+    def _atomic_insert_params(self, cap_u, cap_s, user=7, server=7):
+        # Bindings mirror create_invite: row values, then per scope
+        # (cap, scope, scope, now, max(cap - 1, 0) offset).
+        return (
+            99999,
+            "atomic-probe",
+            server,
+            1,
+            user,
+            86400,
+            0,
+            0,
+            NOW,
+            None,
+            cap_u,
+            user,
+            user,
+            NOW,
+            max(cap_u - 1, 0),
+            cap_s,
+            server,
+            server,
+            NOW,
+            max(cap_s - 1, 0),
+        )
+
+    def test_atomic_insert_guard_matches_uncapped_oracle(self, indexed_db):
+        # The authoritative INSERT guard is NOT EXISTS(... LIMIT 1 OFFSET
+        # cap-1) per scope: the row lands iff each scope's true live count
+        # is below its cap, with a non-positive cap disabling that scope.
+        _seed(indexed_db)
+        exact_u = indexed_db.execute(
+            _UNCAPPED_COUNT_BY_INVITER, (7, NOW)
+        ).fetchone()[0]
+        exact_s = indexed_db.execute(
+            _UNCAPPED_COUNT_BY_SERVER, (7, NOW)
+        ).fetchone()[0]
+        assert exact_u > 10 and exact_s > 10
+        cases = [
+            (exact_u + 1, exact_s + 1, 1),
+            (exact_u, exact_s + 1, 0),
+            (exact_u + 1, exact_s, 0),
+            (exact_u, exact_s, 0),
+            (1, 1, 0),
+            (0, 0, 1),
+            (-5, 0, 1),
+            (0, exact_s, 0),
+            (exact_u, 0, 0),
+        ]
+        for cap_u, cap_s, expected in cases:
+            indexed_db.execute("SAVEPOINT atomic_probe")
+            try:
+                cursor = indexed_db.execute(
+                    _ATOMIC_INVITE_INSERT_SQL,
+                    self._atomic_insert_params(cap_u, cap_s),
+                )
+                assert cursor.rowcount == expected, (cap_u, cap_s)
+            finally:
+                indexed_db.execute("ROLLBACK TO atomic_probe")
+                indexed_db.execute("RELEASE atomic_probe")
+
+    def test_atomic_insert_guard_uses_covering_indexes(self, indexed_db):
+        _seed(indexed_db)
+        plan = _plan(
+            indexed_db, _ATOMIC_INVITE_INSERT_SQL, self._atomic_insert_params(25, 100)
+        )
+        assert f"USING COVERING INDEX {INVITER_INDEX}" in plan, f"plan:\n{plan}"
+        assert f"USING COVERING INDEX {SERVER_INDEX}" in plan, f"plan:\n{plan}"
+        assert "SCAN srv_invites" not in plan, f"plan:\n{plan}"
 
     def test_fused_cap_breach_probe_uses_covering_indexes(self, indexed_db):
         _seed(indexed_db)
