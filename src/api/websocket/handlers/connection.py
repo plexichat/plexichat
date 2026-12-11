@@ -218,6 +218,21 @@ class ConnectionHandler:
         if user_id is None:
             return None, None, int(GatewayCloseCode.AUTHENTICATION_FAILED)
 
+        # Re-check freshness at the binding point: the entry check ran
+        # before the awaited verify, and the socket may have been bound
+        # by a concurrent dispatch or closed by the heartbeat monitor
+        # during that window. Binding now would overwrite the concurrent
+        # identity (two sessions, one socket) or resurrect a dead socket
+        # to READY. ``auth_session_id`` alone does not fail this check --
+        # ``_verify_token`` just bound it for this attempt.
+        if not self._is_fresh_unauthenticated(connection):
+            if (
+                getattr(connection, "user_id", None) is None
+                and getattr(connection, "session_id", None) is None
+            ):
+                connection.auth_session_id = None
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
         # Enforce the per-user connection cap before creating a session. A
         # user flooding new IDENTIFY frames from additional tabs must be
         # rejected with RATE_LIMITED instead of silently exceeding the limit.
@@ -323,6 +338,19 @@ class ConnectionHandler:
         )
         if user_id is None:
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
+
+        # Re-check freshness at the binding point (mirrors IDENTIFY):
+        # the entry check ran before the awaited verify, and the socket
+        # may have been bound concurrently or closed during that window.
+        # Resuming now would hijack the target session and rebind a
+        # socket that is no longer fresh -- or resurrect a dead one.
+        if not self._is_fresh_unauthenticated(connection):
+            if (
+                getattr(connection, "user_id", None) is None
+                and getattr(connection, "session_id", None) is None
+            ):
+                connection.auth_session_id = None
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         # The verified token's auth-session binding (recorded on the
         # connection by ``_verify_token``) must match the login that

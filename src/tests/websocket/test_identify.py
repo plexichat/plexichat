@@ -170,6 +170,84 @@ class TestIdentifyHandler:
         mock_auth_module.verify_token.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_identify_bound_during_verify_is_not_overwritten(
+        self,
+        opcode_handler,
+        connection,
+        session_manager,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """A socket bound while the ticket verify is in flight stays bound.
+
+        The fresh-socket check runs before the ``await``ed token verify.
+        If the connection acquires an identity during that window (a
+        concurrent dispatch on the same socket), creating a session
+        afterwards would silently overwrite that identity -- two gateway
+        sessions claiming one socket, the first orphaned.
+        """
+        verdict = mock_auth_module.verify_token.return_value
+
+        def _bind_during_verify(*args, **kwargs):
+            connection.set_identified(999, "f" * 32, 513)
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert connection.user_id == 999
+        assert connection.session_id == "f" * 32
+        assert connection not in session_manager.get_user_connections(12345)
+
+    @pytest.mark.asyncio
+    async def test_identify_disconnected_during_verify_fails(
+        self,
+        opcode_handler,
+        connection,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """A socket closed while verifying must not be resurrected to READY.
+
+        Mirrors the heartbeat monitor closing the socket (identify
+        deadline / missed heartbeats) during the ``await``ed verify: the
+        entry fresh check already passed, so without a re-check the
+        handler would ``set_identified`` a DISCONNECTED socket back to
+        READY and create a live session on a dead transport.
+        """
+        verdict = mock_auth_module.verify_token.return_value
+
+        def _disconnect_during_verify(*args, **kwargs):
+            connection.set_disconnected()
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _disconnect_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert connection.user_id is None
+        assert connection.session_id is None
+        assert connection.state == ConnectionState.DISCONNECTED
+        # The just-verified auth binding must not linger on the dead,
+        # unauthenticated socket (a later revoke must not match it).
+        assert connection.auth_session_id is None
+
+    @pytest.mark.asyncio
     async def test_identify_with_empty_payload_fails(self, opcode_handler, connection):
         """Test identify with empty payload fails."""
         response_op, response_data, close_code = await opcode_handler.handle(
