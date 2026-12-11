@@ -106,12 +106,16 @@ async function confirmCreateToken() {
         return;
     }
 
+    const confirmPassword = prompt('Enter your password to create this token:');
+    if (!confirmPassword) return;
+
     const expiry = document.getElementById('create-token-expires').value;
     const expirySeconds = {'30d': 30 * 86400, '90d': 90 * 86400, '1y': 365 * 86400}[expiry];
     const body = {
         name,
         description: document.getElementById('create-token-description').value.trim(),
         scope_mode: document.getElementById('create-token-scope-mode').value,
+        confirm_password: confirmPassword,
     };
     if (expirySeconds) body.expires_at = Math.floor(Date.now() / 1000) + expirySeconds;
 
@@ -126,7 +130,7 @@ async function confirmCreateToken() {
                 try {
                     await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(tokenId)}/scopes`, {
                         method:'POST',
-                        body:JSON.stringify({scope_type: value.includes('/') ? 'cidr' : 'ip', value}),
+                        body:JSON.stringify({scope_type: value.includes('/') ? 'cidr' : 'ip', value, confirm_password: confirmPassword}),
                     });
                 } catch (e) {
                     failedScopes.push(value);
@@ -189,12 +193,16 @@ async function addAccessTokenScope() {
     const type = document.getElementById('access-token-scope-type').value;
     const value = document.getElementById('access-token-scope-value').value;
     if (!value) return;
-    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/scopes`, {method:'POST', body:JSON.stringify({scope_type:type, value})}); document.getElementById('access-token-scope-value').value = ''; loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
+    const confirmPassword = prompt('Enter your password to add this token scope:');
+    if (!confirmPassword) return;
+    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/scopes`, {method:'POST', body:JSON.stringify({scope_type:type, value, confirm_password:confirmPassword})}); document.getElementById('access-token-scope-value').value = ''; loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
 }
 
 async function removeAccessTokenScope(btn) {
     if (!selectedAccessTokenId) return;
-    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/scopes/${btn.dataset.id}`, {method:'DELETE'}); loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
+    const confirmPassword = prompt('Enter your password to remove this token scope:');
+    if (!confirmPassword) return;
+    try { await api(`/api/v1/admin/security/access-tokens/${encodeURIComponent(selectedAccessTokenId)}/scopes/${btn.dataset.id}`, {method:'DELETE', body:JSON.stringify({confirm_password:confirmPassword})}); loadAccessTokenDetail(selectedAccessTokenId); } catch(e) { showToast('Failed', 'error'); }
 }
 
 async function unblockIP(btn) {

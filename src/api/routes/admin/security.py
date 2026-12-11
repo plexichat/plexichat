@@ -21,6 +21,7 @@ from src.api.schemas.admin import (
     AccessTokenRotateRequest,
     AccessTokenUnrevokeRequest,
     AccessTokenScopeCreateRequest,
+    AccessTokenScopeRemoveRequest,
     AccessTokenScopeResponse,
     AccessTokenDetailResponse,
     AccessTokenUsageEventResponse,
@@ -753,6 +754,13 @@ async def add_access_token_scope(
                 request, "security.token.scope.add", "access_token_scope_add_denied"
             )
         raise
+    # Editing a token's IP allow-list is the same policy surface the
+    # PATCH step-up guards: adding a broad CIDR (or the caller's own IP)
+    # to an enforce-mode token widens where its bearer secret may be
+    # used from, bypassing that gate. Require the same fail-closed
+    # step-up before any write; the value is never logged (the audit
+    # rows below record only scope_type/value/scope_id).
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
@@ -810,7 +818,10 @@ async def add_access_token_scope(
     },
 )
 async def remove_access_token_scope(
-    request: Request, token_id: SnowflakeIDParam, scope_id: SnowflakeIDParam
+    request: Request,
+    token_id: SnowflakeIDParam,
+    scope_id: SnowflakeIDParam,
+    body: AccessTokenScopeRemoveRequest | None = None,
 ):
     """Remove an IP or CIDR scope rule from an API access token."""
     check_host_restriction(request)
@@ -824,6 +835,14 @@ async def remove_access_token_scope(
                 "access_token_scope_remove_denied",
             )
         raise
+    # Removing the last scope rule on an enforce-mode token leaves it
+    # scopeless, and the verifier only denies on scope mismatch when
+    # scopes exist -- so this DELETE alone disables IP enforcement
+    # exactly like PATCH scope_mode="none" does. Require the same
+    # fail-closed step-up before any write; the optional body means
+    # clients that send no DELETE body receive the uniform 401 step-up
+    # error rather than a 422. The value is never logged.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     success = auth.remove_api_access_token_scope(token_id, scope_id)

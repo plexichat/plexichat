@@ -115,6 +115,28 @@ class AccessTokenScopeCreateRequest(BaseModel):
 
     scope_type: str = Field(..., pattern="^(ip|cidr)$")
     value: UIText = Field(..., min_length=1, max_length=128)
+    # Step-up re-authentication for editing a token's IP allow-list: adding
+    # a broad CIDR (or the attacker's own IP) to an enforce-mode token
+    # widens where its bearer secret may be used from, the same policy
+    # weakening the PATCH step-up guards. Optional at the schema level so
+    # older clients still parse and receive a uniform 401 instead of a
+    # 422; the route requires it server-side. Same 200-char ceiling as
+    # every other admin password field.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
+class AccessTokenScopeRemoveRequest(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    # Step-up re-authentication for removing an IP scope rule: deleting
+    # the last scope rule on an enforce-mode token leaves it with no
+    # scopes at all, which the verifier treats as unrestricted -- the
+    # exact bypass the PATCH step-up guards against scope_mode="none".
+    # Optional body so older clients that send no DELETE body still parse
+    # and receive a uniform 401 step-up error instead of a 422; the route
+    # enforces it server-side. Same 200-char ceiling as every other admin
+    # password field.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class AccessTokenScopeResponse(BaseModel):

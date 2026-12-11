@@ -120,6 +120,9 @@ def test_remove_scope_audit_uses_server_actor_not_body(monkeypatch):
     monkeypatch.setattr(security, "check_host_restriction", lambda r: None)
     monkeypatch.setattr(security, "require_admin_permission", lambda r, p: _ADMIN_ID)
     monkeypatch.setattr(security, "log_admin_mutation", _sink(seen))
+    # Step-up is covered by test_admin_token_scope_stepup.py; stub it so
+    # this test stays about the audit actor.
+    monkeypatch.setattr(security, "_require_admin_reauth", lambda *a, **k: None)
     monkeypatch.setattr(
         "src.core.auth.remove_api_access_token_scope",
         lambda token_id, scope_id: removed.append((token_id, scope_id)) or True,
