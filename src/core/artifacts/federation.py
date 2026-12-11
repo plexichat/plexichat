@@ -200,7 +200,9 @@ class HttpFederationTransport:
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="plexijoin-artifact",
         )
-        # One connection-pooled client is shared by every federation POST.
+        # One connection-pooled client per peer hostname is shared by every
+        # federation POST to that peer (never across peers: see
+        # ``_get_http_client``).
         # Building a fresh httpx.Client inside _post_with_retry made each
         # artifact op (and every retry) pay a new TCP + TLS handshake to the
         # peer, then discard the warm connection. httpx.Client is safe for
@@ -209,44 +211,94 @@ class HttpFederationTransport:
         # in the request extensions, so a pooled client never pins one peer to
         # another peer's approved address.
         self._http_client: Any = None
+        # Key of the client named by ``_http_client`` (compat handle for the
+        # most recently used peer's client). The real cache is per-hostname:
+        # see ``_get_http_client``.
+        self._http_client_host = ""
+        self._http_clients: Dict[str, Any] = {}
         self._http_client_lock = threading.Lock()
         self._client_constructions = 0
 
-    def _get_http_client(self) -> Any:
-        """Return the shared, connection-pooled federation HTTP client."""
-        client = self._http_client
-        if client is None:
-            with self._http_client_lock:
-                client = self._http_client
-                if client is None:
-                    import httpx
+    @staticmethod
+    def _peer_pool_key(hostname: Any) -> str:
+        """Pool key for one peer: case- and trailing-dot-insensitive."""
+        return str(hostname or "").lower().rstrip(".")
 
-                    # Same transport flags the per-call client had: no env
-                    # proxy (the SSRF gate pinned the address) and no automatic
-                    # redirects (never leave the vetted peer).
-                    client = httpx.Client(
-                        timeout=self._timeout,
-                        trust_env=False,
-                        follow_redirects=False,
-                        # Pooled across peers at pinned IPs: never store or
-                        # replay a peer's Set-Cookie to another peer/vhost.
-                        cookies=DiscardingCookieJar(),
-                    )
-                    self._http_client = client
-                    self._client_constructions += 1
+    def _get_http_client(self, hostname: Any = "") -> Any:
+        """Return the pooled federation client for ``hostname``.
+
+        One client (one connection pool) per peer hostname, never shared
+        across peers. Federation requests are IP-pinned, so the URL httpx
+        pools by is ``https://<pinned-ip>:443`` and the real peer survives
+        only in the Host header and the ``sni_hostname`` extension.
+        httpcore's pool keys connections by that URL origin alone
+        (scheme/host/port) and applies SNI only when a connection is first
+        opened, so a single shared client could hand peer B's signed
+        envelope a warm TLS connection opened (and certificate-checked)
+        for peer A whenever both names resolve to the same address. The
+        no-argument form builds the default-host client for callers/tests
+        that do not name a peer. ``_http_clients`` is created lazily via
+        ``getattr`` so bare ``__new__`` stubs that only set
+        ``_http_client``/``_http_client_lock`` keep working.
+        """
+        clients = getattr(self, "_http_clients", None)
+        if clients is None:
+            clients = {}
+            self._http_clients = clients
+        key = self._peer_pool_key(hostname)
+        client = clients.get(key)
+        if client is not None:
+            self._http_client = client
+            self._http_client_host = key
+            return client
+        with self._http_client_lock:
+            client = clients.get(key)
+            if client is None:
+                import httpx
+
+                # Same transport flags the per-call client had: no env
+                # proxy (the SSRF gate pinned the address) and no automatic
+                # redirects (never leave the vetted peer).
+                client = httpx.Client(
+                    timeout=self._timeout,
+                    trust_env=False,
+                    follow_redirects=False,
+                    # Pooled across peers at pinned IPs: never store or
+                    # replay a peer's Set-Cookie to another peer/vhost.
+                    cookies=DiscardingCookieJar(),
+                )
+                clients[key] = client
+                self._client_constructions += 1
+            self._http_client = client
+            self._http_client_host = key
         return client
 
-    def _drop_http_client(self) -> None:
-        """Fail-closed reconnect: retire a client after a transport error.
+    def _drop_http_client(self, hostname: Any = None) -> None:
+        """Fail-closed reconnect: retire one peer's client after a transport error.
 
-        A failed POST may leave the pooled handle unusable. Drop it so the
-        retry (or the next artifact op) builds a fresh client instead of
-        reusing a dead socket. Closing is best effort and never masks the
-        error that triggered the reset.
+        A failed POST may leave that peer's pooled handle unusable. Drop it
+        (only that peer's entry -- other peers' clients stay valid) so the
+        retry (or the next artifact op for that peer) builds a fresh client
+        instead of reusing a dead socket. Closing is best effort and never
+        masks the error that triggered the reset. With no hostname, drops
+        the most recently used peer's client.
         """
+        clients = getattr(self, "_http_clients", None)
+        if clients is None:
+            clients = {}
+            self._http_clients = clients
+        key = (
+            self._peer_pool_key(getattr(self, "_http_client_host", ""))
+            if hostname is None
+            else self._peer_pool_key(hostname)
+        )
         with self._http_client_lock:
-            client = self._http_client
-            self._http_client = None
+            client = clients.pop(key, None)
+            if client is None and self._http_client is not None:
+                # A stub/compat handle not (yet) in the dict.
+                client = self._http_client
+            if getattr(self, "_http_client", None) is client:
+                self._http_client = None
         if client is not None:
             try:
                 client.close()
@@ -371,7 +423,7 @@ class HttpFederationTransport:
                 # request to HTTP_PROXY/HTTPS_PROXY — an authority the gate
                 # never vetted — and automatic redirects could reconnect to
                 # another unvetted authority. Stay on the pinned address.
-                client = self._get_http_client()
+                client = self._get_http_client(hostname)
                 response = client.post(
                     request_url,
                     content=body,
@@ -394,7 +446,7 @@ class HttpFederationTransport:
                 # Fail closed: a transport error may have poisoned the pooled
                 # handle. Retire it so the retry reconnects with a fresh
                 # client instead of reusing a possibly dead socket.
-                self._drop_http_client()
+                self._drop_http_client(hostname)
                 logger.warning(
                     "FederationArtifactBridge: transport POST to %s failed: %s",
                     redact_url(remote_url),
