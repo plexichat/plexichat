@@ -410,8 +410,14 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
     provenance (see ``_shared_backed_keys``) so a caller-mirrored L1 copy is
     evicted by a definitive shared miss after a sibling invalidation --
     exactly the rule ``cache_set`` applies to its own writes. A failed chunk
-    records nothing: its keys never landed shared (the Lua script is atomic
-    per chunk), so caller fallback mirrors keep the legacy fall-through.
+    records nothing new: its keys never landed shared (the Lua script is
+    atomic per chunk), so caller fallback mirrors keep the legacy
+    fall-through -- and any provenance mark left over from an earlier
+    shared-backed era for a key that did not land in this attempt is
+    cleared, exactly as ``cache_set`` clears it when its shared write does
+    not store. Without the clear, the caller's fresh local-only mirror
+    would be evicted by the next definitive shared miss on the strength of
+    a mark describing a superseded copy.
     """
     if isinstance(items, dict):
         pairs = list(items.items())
@@ -424,8 +430,14 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
 
     client = get_client()
     if not (client and is_available()):
+        # Nothing landed shared (the ``cache_set`` stored=False rule):
+        # drop any earlier mark so the caller's local-only fallback keeps
+        # the legacy fall-through.
+        for key, _value in pairs:
+            _clear_shared_backed(key)
         return False
 
+    landed: set = set()
     try:
         wire_pairs = []
         for key, value in pairs:
@@ -450,8 +462,15 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
             # still marks exactly the keys that became shared-backed.
             for key in keys:
                 _mark_shared_backed(key)
+                landed.add(key)
         return True
     except Exception as e:
+        # Keys that never landed in this attempt keep no mark (see the
+        # docstring): clear any stale earlier mark for them, while keys in
+        # chunks that did land above stay shared-backed.
+        for key, _value in pairs:
+            if key not in landed:
+                _clear_shared_backed(key)
         get_cache_stats()["errors"] += 1
         logger.warning(f"Cache SET MANY failed for {len(pairs)} keys: {e}")
         return False
