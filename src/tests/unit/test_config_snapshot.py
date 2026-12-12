@@ -64,3 +64,27 @@ def test_signature_detects_tampering():
     # No key configured on a signed snapshot -> reject (must know the key).
     assert fetch_snapshot(client) is not None  # unsigned read is allowed
     assert fetch_snapshot(client, sign_key="wrong") is None
+
+
+def test_fetch_fails_closed_on_non_ascii_or_non_string_signature():
+    """A tampered non-ASCII/non-string signature returns None, never raises.
+
+    ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII str operands
+    and on non-str operands, so a stored payload carrying such a signature
+    used to escape ``fetch_snapshot`` as a crash instead of the documented
+    fail-closed ``None``.
+    """
+    import json
+
+    for bad_signature in ("é" * 64, 123, ["x"], {"sig": "x"}):
+        client = _FakeClient()
+        publish_snapshot(client, {"a": 1}, sign_key="topsecret")
+        payload = json.loads(client.store["plexichat:config:snapshot"])
+        payload["signature"] = bad_signature
+        client.store["plexichat:config:snapshot"] = json.dumps(payload)
+        assert fetch_snapshot(client, sign_key="topsecret") is None
+        # The untampered signature still verifies after the same tampering
+        # attempt on a fresh snapshot.
+        good = _FakeClient()
+        publish_snapshot(good, {"a": 1}, sign_key="topsecret")
+        assert fetch_snapshot(good, sign_key="topsecret") is not None

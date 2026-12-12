@@ -98,8 +98,16 @@ def fetch_snapshot(
     if config_sha256(doc) != sha:
         return None
     if sign_key:
-        if not signature or not hmac.compare_digest(
-            signature, _sign(version, sha, sign_key)
+        # SECURITY: fail closed on a malformed signature instead of raising.
+        # The signature comes from the stored (potentially tampered) payload:
+        # ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII str
+        # operands and on non-str operands, so a non-ASCII or non-string
+        # signature must be rejected here rather than escape past the
+        # fail-closed contract above. Compare UTF-8 encodings.
+        if not isinstance(signature, str) or not signature:
+            return None
+        if not hmac.compare_digest(
+            signature.encode("utf-8"), _sign(version, sha, sign_key).encode("utf-8")
         ):
             return None
     return Snapshot(version=version, sha=sha, doc=doc, signature=signature)
