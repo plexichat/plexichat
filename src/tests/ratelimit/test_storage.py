@@ -341,7 +341,21 @@ class _FakeLockingDb:
     type = "sqlite"
 
     class _Cursor:
-        rowcount = 1
+        def __init__(self, tokens: float):
+            self._rows = [{"tokens": tokens}]
+            self.rowcount = 1
+            self.description = [("tokens",)]
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def _miss(self):
+            self._rows = []
+            self.rowcount = 0
+            return self
+
+        def close(self):
+            pass
 
     def __init__(self, lock_failures: int):
         self.lock_failures = lock_failures
@@ -357,11 +371,19 @@ class _FakeLockingDb:
     def fetch_one(self, *_args, **_kwargs):
         return self._row
 
-    def execute(self, *_args, **_kwargs):
+    def execute(self, query="", params=(), **_kwargs):
         if self.lock_failures > 0:
             self.lock_failures -= 1
             raise RuntimeError("database is locked")
-        return self._Cursor()
+        # Model the folded refill+spend probe: a landed UPDATE returns the
+        # post-spend balance, and a non-positive balance matches no row.
+        if "UPDATE RATELIMIT_BUCKETS" in str(query).upper():
+            # This stand-in has no SQL parser; the retry tests always spend a
+            # single token from a full bucket.
+            if self._row["tokens"] < 1.0:
+                return self._Cursor(self._row["tokens"])._miss()
+            self._row["tokens"] = max(0.0, self._row["tokens"] - 1.0)
+        return self._Cursor(self._row["tokens"])
 
     def commit(self):
         pass
