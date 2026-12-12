@@ -812,3 +812,97 @@ class TestResumeAuthSessionBinding:
         assert conn2.user_id == 999
         assert conn2.session_id == "f" * 32
         assert conn2.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_failed_resume_does_not_clobber_auth_only_concurrent_binding(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+    ):
+        """A winner that bound only ``auth_session_id`` is not cleared.
+
+        The identity-based guard alone misses this case: a concurrent
+        attempt whose ``_verify_token`` already bound its auth session
+        has not set ``user_id``/``session_id`` yet, so the failed
+        RESUME's clear would still pass the identity check and strip
+        the winner's binding.
+        """
+        conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn)
+
+        def _bind_auth_only_and_refuse(session_id, user_id, auth_session_id=None):
+            conn.auth_session_id = "concurrent-auth-session"
+            return False
+
+        session_manager.can_resume_session = _bind_auth_only_and_refuse
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": "a" * 32, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data["d"] is False
+        assert close_code is None
+        assert conn.user_id is None
+        assert conn.session_id is None
+        assert conn.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_failed_resume_session_does_not_clobber_auth_only_binding(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """Auth-only winner during ``resume_session`` survives its failure.
+
+        Mirrors the ``can_resume_session`` case: the value-conditional
+        clear must leave a concurrently bound auth session (different
+        from this attempt's verified one) intact.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+
+        def _bind_auth_only_and_fail(connection, _session_id, _seq):
+            connection.auth_session_id = "concurrent-auth-session"
+            return None
+
+        session_manager.resume_session = _bind_auth_only_and_fail
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data["d"] is False
+        assert close_code is None
+        assert conn2.user_id is None
+        assert conn2.session_id is None
+        assert conn2.auth_session_id == "concurrent-auth-session"
