@@ -1,4 +1,12 @@
-"""Session eviction batches local drops under one lock acquisition."""
+"""Session eviction keeps its local drops batched under one acquisition.
+
+The shared Valkey delete runs outside the lock, so each selected target is
+revalidated under the lock immediately before its turn (a resume/refresh can
+land while an earlier target's delete is in flight). The local pops are then
+still applied in a single batched acquisition -- that is the property these
+tests pin: one acquisition to select, one revalidation per target, one for the
+whole pop phase (never one acquisition per pop).
+"""
 
 from src.api.websocket import session as session_mod
 from src.api.websocket.session import Session, SessionManager
@@ -45,15 +53,18 @@ def _prepare(monkeypatch, cap, delete):
 def test_eviction_uses_one_batch_lock(monkeypatch):
     mgr, counting = _prepare(monkeypatch, 1, lambda sid: True)
     mgr._evict_sessions_if_needed()
-    # One acquisition to select targets, one for the batched local drops.
-    assert counting.enters == 2
+    # One acquisition to select targets, one per selected target to revalidate
+    # it before its shared delete (4 of the 5 are shed for a cap of 1), and one
+    # for the whole batched pop phase.
+    assert counting.enters == 1 + 4 + 1
     assert len(mgr._sessions) == 1
 
 
 def test_eviction_failed_shared_delete_keeps_local(monkeypatch):
     mgr, counting = _prepare(monkeypatch, 1, lambda sid: sid != "s1")
     mgr._evict_sessions_if_needed()
-    assert counting.enters == 2
+    # Same shape as above; the failed shared delete for s1 only skips its pop.
+    assert counting.enters == 1 + 4 + 1
     assert "s1" in mgr._sessions
     assert len(mgr._sessions) == 2
 
@@ -75,5 +86,5 @@ def test_eviction_identity_guard_skips_replaced_session(monkeypatch):
     mgr._lock = counting
 
     mgr._evict_sessions_if_needed()
-    assert counting.enters == 2
+    assert counting.enters == 1 + 4 + 1
     assert mgr._sessions.get("s1") is state["replacement"]
