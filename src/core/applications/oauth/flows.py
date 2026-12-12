@@ -1062,6 +1062,16 @@ class OAuth2Flow:
         scopes = self._require_scopes_for_app(
             application_id, self._require_scopes(scopes)
         )
+        # SECURITY: this helper performs the actual token INSERT, so it is
+        # the last line of defence for live owner/app state as well as for
+        # scope. ``exchange_code`` and ``refresh_token`` gate before calling
+        # it, but a direct call minted a long-lived access/refresh pair for a
+        # locked, being-deleted, or missing owner -- or for an application
+        # whose backing bot was disabled -- reviving the moment the lockout
+        # lapsed or a deletion was cancelled. Re-read both live states here
+        # and fail closed, mirroring the authorization-code mint gate.
+        _require_app_backing_bot_active(self._db, application_id)
+        _require_code_owner_active(self._db, user_id)
         token_id = generate_snowflake_id()
         now = self._current_time()
         expires_at = now + int(self._config.get("token_expiry_seconds", 604800)) * 1000
