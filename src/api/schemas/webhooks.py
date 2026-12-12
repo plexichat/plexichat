@@ -51,6 +51,24 @@ class WebhookUpdateRequest(BaseModel):
     )
 
 
+class WebhookRegenerateTokenRequest(BaseModel):
+    """Step-up body for rotating a webhook's bearer token."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    # Regenerating mints a fresh bearer secret, hands it to the caller, and
+    # invalidates the old token (and every integration holding it) -- the
+    # same secret-minting rotation the admin access-token routes gate with a
+    # fresh-password step-up. A stolen user session alone must not be
+    # enough to rotate a webhook token and exfiltrate the replacement.
+    # Optional at the schema level so older clients that post no body still
+    # parse and receive the uniform 401 step-up error instead of a 422; the
+    # route enforces it server-side. Same 200-char ceiling as the other
+    # password-confirmation fields so it cannot push an unbounded value
+    # into the KDF. The value is never logged.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
 class WebhookResponse(BaseModel):
     """Webhook response model."""
 

@@ -22,6 +22,7 @@ from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.webhooks import (
     WebhookCreateRequest,
     WebhookUpdateRequest,
+    WebhookRegenerateTokenRequest,
     WebhookResponse,
     WebhookExecuteRequest,
     WebhookMessageResponse,
@@ -91,6 +92,47 @@ def _parse_webhook_id(raw, field: str = "webhook_id") -> int:
         raise ValueError(str(exc)) from exc
 
 
+# Minting a replacement webhook token hands a fresh bearer secret to the
+# caller and invalidates the old one -- exactly the secret-minting rotation
+# the admin access-token create/rotate routes gate with a fresh-password
+# step-up (``_require_admin_reauth`` in admin/security.py), and the same
+# current-password challenge the self-service username/email/password
+# changes require. A valid session alone is not enough: anyone holding a
+# stolen user session could rotate a webhook token, exfiltrate the new
+# secret, and kill every legitimate integration holding the old one.
+# Missing, wrong, and error-path confirmations collapse to one public 401;
+# the submitted secret and underlying exception text are never logged or
+# returned. Fail closed if the auth module is unavailable.
+_USER_REAUTH_REQUIRED_ERROR = "Step-up authentication required"
+
+
+def _require_user_reauth(user_id, confirm_password) -> None:
+    """Fail closed unless ``confirm_password`` re-authenticates this user."""
+
+    def _deny() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": {"code": 401, "message": _USER_REAUTH_REQUIRED_ERROR}
+            },
+        )
+
+    if not isinstance(confirm_password, str) or not confirm_password:
+        raise _deny()
+    try:
+        auth = api.get_auth()
+        if not auth:
+            raise _deny()
+        verified = bool(auth.verify_user_password(user_id, confirm_password))
+    except HTTPException:
+        raise
+    except Exception:
+        # Never surface or log the secret (or an exception that may echo it).
+        verified = False
+    if not verified:
+        raise _deny()
+
+
 # NOTE: the webhook write routes used to call ``invalidate_pattern("webhooks:*")``
 # after every create/update/delete/regenerate. Nothing in the codebase ever
 # caches under a ``webhooks:`` key (the core webhook manager is uncached), so
@@ -137,19 +179,27 @@ def _webhook_to_response(webhook, include_token: bool = False) -> WebhookRespons
     summary="Regenerate webhook token",
     responses={
         400: {"model": ErrorResponse, "description": "Invalid webhook ID"},
-        401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        401: {
+            "model": ErrorResponse,
+            "description": "Invalid or expired token, or step-up authentication required",
+        },
         403: {"model": ErrorResponse, "description": "Permission denied"},
         404: {"model": ErrorResponse, "description": "Webhook not found"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def regenerate_webhook_token(
-    webhook_id: str, current_user: TokenInfo = Depends(get_current_user)
+    webhook_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+    body: WebhookRegenerateTokenRequest | None = None,
 ) -> WebhookResponse:
     """
     Generate a new secure token for a webhook.
 
     Invalidates the old token and returns the updated webhook with the new token.
+    Requires a fresh current-password step-up (``confirm_password``): this
+    rotation mints and returns a fresh bearer secret, so a stolen session
+    alone must not be able to rotate it and exfiltrate the replacement.
     """
     require_user_token(current_user)
     webhooks = api.get_webhooks()
@@ -171,6 +221,14 @@ async def regenerate_webhook_token(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": {"code": 400, "message": "Invalid webhook ID"}},
             )
+
+        # Step-up before any write: rotating hands the caller a working new
+        # bearer secret and kills the old one. The optional body means older
+        # clients that post nothing receive the uniform 401 step-up error
+        # rather than a 422. The value is never logged.
+        _require_user_reauth(
+            current_user.user_id, getattr(body, "confirm_password", None)
+        )
 
         try:
             webhook = webhooks.regenerate_token(current_user.user_id, wid)

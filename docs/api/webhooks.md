@@ -216,16 +216,18 @@ curl -X PATCH http://localhost:8000/api/v1/webhooks/123456789012345678 \
 
 `POST /api/v1/webhooks/{webhook_id}/regenerate-token`
 
-Generates a fresh token and invalidates the old one immediately. The response includes the new `token` and `url`; update every caller that holds the old value.
+Generates a fresh token and invalidates the old one immediately. The response includes the new `token` and `url`; update every caller that holds the old value. Because this rotation mints and returns a fresh bearer secret, it requires a fresh current-password step-up: send `confirm_password` in the JSON body. A missing or wrong confirmation is refused with `401 Step-up authentication required` before any rotation happens.
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/webhooks/123456789012345678/regenerate-token \
-  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm_password": "YOUR_CURRENT_PASSWORD"}'
 ```
 
 **Response `200 OK`**: a [webhook object](#webhook-object) with the new `token` and `url`.
 
-Errors: `400 Invalid webhook ID`, `401` auth error, `403 Permission denied`, `404 Webhook not found`.
+Errors: `400 Invalid webhook ID`, `401` auth error or step-up required, `403 Permission denied`, `404 Webhook not found`.
 
 Token format is `webhook.{webhook_id}.{random_secret}`; the secret is 48 random bytes encoded with `secrets.token_urlsafe`, and only its SHA-256 hash is stored (`src/core/webhooks/manager/token.py`). On execution, the bare secret is also accepted and formatted with the webhook ID before verification.
 
