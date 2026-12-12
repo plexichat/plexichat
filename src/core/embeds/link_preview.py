@@ -337,6 +337,14 @@ class MetaTagParser(HTMLParser):
             self._title_content.append(data)
 
 
+# Bound on owned per-hostname pooled clients (see
+# ``LinkPreviewService._get_http_client``). Preview URLs are user-supplied,
+# so an unbounded cache would retain a connection pool (and SSL context)
+# per distinct hostname forever; least-recently-used entries beyond this
+# cap are closed and evicted.
+_MAX_POOLED_CLIENTS_PER_HOST_CACHE = 128
+
+
 class LinkPreviewService:
     """
     Secure link preview service.
@@ -358,6 +366,13 @@ class LinkPreviewService:
         self._url_validator = URLValidator()
         self._config = self._load_config()
         self._http_client = None
+        # Owned (non-injected) clients are pooled per hostname -- see
+        # ``_get_http_client``. ``_http_client`` stays as the compat handle
+        # naming the most recently used owned client (or an externally
+        # assigned injected client, e.g. a test fake).
+        self._http_client_host = ""
+        self._http_clients: "OrderedDict[str, Any]" = OrderedDict()
+        self._http_client_lock = threading.Lock()
         self._resolution_cache = ResolutionCache(
             ttl_seconds=self._config["resolution_cache_ttl_seconds"],
             max_entries=self._config["resolution_cache_max_entries"],
@@ -382,40 +397,117 @@ class LinkPreviewService:
         user_config = config.get("embeds", {}).get("url_preview", {})
         return {**DEFAULT_CONFIG, **user_config}
 
-    def _get_http_client(self):
-        """Get or create HTTP client."""
-        if self._http_client is None:
+    @staticmethod
+    def _peer_pool_key(hostname: Any) -> str:
+        """Pool key for one preview host: case/trailing-dot insensitive."""
+        return str(hostname or "").lower().rstrip(".")
+
+    @staticmethod
+    def _client_is_closed(client: Any) -> bool:
+        # Only a literal True counts: duck-typed fakes/Mocks may expose a
+        # non-bool ``is_closed`` attribute that is not a closed flag.
+        return getattr(client, "is_closed", False) is True
+
+    def _get_http_client(self, hostname: Any = "") -> Any:
+        """Return the pooled HTTP client for ``hostname``'s fetches.
+
+        One owned client (one connection pool) per hostname, never shared
+        across hosts. Fetches are IP-pinned, so the URL httpx pools by is
+        ``https://<pinned-ip>:443`` and the real host survives only in the
+        ``Host`` header and the ``sni_hostname`` extension. httpcore pools
+        connections by that URL origin alone (scheme/host/port) and
+        applies SNI only when a connection is first opened, so a single
+        shared client could hand a fetch minted for host B a warm TLS
+        connection opened (and certificate-checked) for host A whenever
+        both names resolve to the same address -- returning A's vhost
+        response for B's URL and never verifying B's certificate. This
+        mirrors the webhook deliverer and the federation transports'
+        per-peer pools. The no-argument form returns the most recently
+        used owned client (building the default-host client when none
+        exists yet). An externally assigned ``_http_client`` (the test
+        seam: fakes assigned directly) is returned unchanged for every
+        host; its pooling is the caller's responsibility. ``_http_clients``
+        is created lazily via ``getattr`` so bare ``__new__`` stubs that
+        only set ``_http_client`` keep working.
+        """
+        clients = getattr(self, "_http_clients", None)
+        if clients is None:
+            clients = OrderedDict()
+            self._http_clients = clients
+        key = self._peer_pool_key(hostname)
+        lock = getattr(self, "_http_client_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._http_client_lock = lock
+        evicted: List[Any] = []
+        with lock:
+            client = clients.get(key)
+            if client is not None and not self._client_is_closed(client):
+                clients.move_to_end(key)
+                self._http_client = client
+                self._http_client_host = key
+                return client
+            injected = getattr(self, "_http_client", None)
+            if (
+                injected is not None
+                and not self._client_is_closed(injected)
+                and all(injected is not owned for owned in clients.values())
+            ):
+                # Externally assigned client (test seam), not an owned
+                # pooled client for some other hostname.
+                return injected
+            if (
+                not key
+                and injected is not None
+                and not self._client_is_closed(injected)
+            ):
+                # No-argument compat: most recently used owned client.
+                owned_key = getattr(self, "_http_client_host", "")
+                if owned_key in clients:
+                    clients.move_to_end(owned_key)
+                return injected
             try:
                 import httpx
-
-                self._http_client = httpx.Client(
-                    follow_redirects=False,  # We handle redirects manually for security
-                    # The request URL is rewritten to the SSRF-approved IP (see
-                    # _fetch_with_redirects). With httpx's default
-                    # trust_env=True, HTTP_PROXY/HTTPS_PROXY from the
-                    # environment would receive that pinned request instead:
-                    # the TCP connection lands on an authority the SSRF gate
-                    # never vetted, and a proxy can answer without forwarding.
-                    # Every other pinned transport (webhooks, federation,
-                    # artifacts, Web Push, static client) already disables env
-                    # trust; keep the embed fetcher aligned so the pin is the
-                    # only route to the network.
-                    trust_env=False,
-                    # Never store/replay cookies: this pooled client fetches
-                    # arbitrary hosts at pinned IPs, so a Set-Cookie from one
-                    # virtual host would replay to another on the same IP.
-                    cookies=DiscardingCookieJar(),
-                    timeout=httpx.Timeout(
-                        self._config["timeout_seconds"],
-                        connect=min(5, self._config["timeout_seconds"]),
-                    ),
-                    limits=httpx.Limits(
-                        max_connections=10, max_keepalive_connections=5
-                    ),
-                )
             except ImportError:
                 raise RuntimeError("httpx is required for link previews")
-        return self._http_client
+            # The request URL is rewritten to the SSRF-approved IP (see
+            # _fetch_with_redirects). With httpx's default trust_env=True,
+            # HTTP_PROXY/HTTPS_PROXY from the environment would receive
+            # that pinned request instead: the TCP connection lands on an
+            # authority the SSRF gate never vetted, and a proxy can answer
+            # without forwarding. Every other pinned transport (webhooks,
+            # federation, artifacts, Web Push, static client) already
+            # disables env trust; keep the embed fetcher aligned so the
+            # pin is the only route to the network.
+            client = httpx.Client(
+                follow_redirects=False,  # We handle redirects manually for security
+                trust_env=False,
+                # Never store/replay cookies: this pooled client fetches
+                # arbitrary hosts at pinned IPs, so a Set-Cookie from one
+                # virtual host would replay to another on the same IP.
+                cookies=DiscardingCookieJar(),
+                timeout=httpx.Timeout(
+                    self._config["timeout_seconds"],
+                    connect=min(5, self._config["timeout_seconds"]),
+                ),
+                limits=httpx.Limits(
+                    max_connections=10, max_keepalive_connections=5
+                ),
+            )
+            clients[key] = client
+            # Bound retained pools: evict least-recently-used hosts.
+            while len(clients) > _MAX_POOLED_CLIENTS_PER_HOST_CACHE:
+                _old_key, old_client = clients.popitem(last=False)
+                if old_client is not client:
+                    evicted.append(old_client)
+            self._http_client = client
+            self._http_client_host = key
+        for old_client in evicted:
+            try:
+                old_client.close()
+            except Exception:  # best effort: eviction must not fail a fetch
+                logger.debug("Could not close evicted link-preview client")
+        return client
 
     @staticmethod
     def _normalize_url(url: str) -> str:
@@ -722,7 +814,6 @@ class LinkPreviewService:
         if resolved_ip is None:
             resolved_ip = hostname
 
-        client = self._get_http_client()
         max_redirects = self._config["max_redirects"]
         max_size = self._config["max_body_size"]
 
@@ -767,6 +858,11 @@ class LinkPreviewService:
             if parsed.scheme == "https":
                 extensions["sni_hostname"] = current_hostname
 
+            # Pooled per hostname (see _get_http_client): each hop,
+            # including a cross-host redirect hop, must fetch through the
+            # client/pool opened for that hop's own hostname, never a warm
+            # connection from another host that shares the pinned IP.
+            client = self._get_http_client(current_hostname)
             try:
                 with client.stream(
                     "GET",
