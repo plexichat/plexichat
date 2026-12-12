@@ -157,15 +157,30 @@ _FAIL_CLOSED_KEY_PREFIXES += ("user_discovery:",)
 # configured-but-unavailable store or to a backend fault, both of which
 # still deny.
 _FAIL_CLOSED_KEY_PREFIXES += ("search:per_user:",)
+# The per-user search-suggestions budget (``search:suggestions:<user id>``,
+# 300/min) is the only bound on autocomplete cache misses: each distinct
+# prefix runs a GROUP BY over the caller's whole search history (see
+# ``_check_suggestion_rate_limit`` in src/api/routes/search.py). Unregistered,
+# a Valkey fault inherits the global ``fail_open_on_backend_error`` override
+# and hands back a full allowance on every keystroke, reopening that read
+# amplifier, and a configured-but-unavailable store degrades to a
+# per-process dict multiplied by the worker count. Register it fail-closed
+# like ``search:per_user:`` and share its disabled-limiter local-fallback
+# carve-out: the carve-out only applies when no shared store was ever
+# configured (the documented single-instance deployment, where the
+# in-process counter is the normal backing), never to a
+# configured-but-unavailable store or to a backend fault.
+_FAIL_CLOSED_KEY_PREFIXES += ("search:suggestions:",)
 
 # A deployment that never configured a shared store may use the documented
 # single-instance in-process counter, but that exception is deliberately
 # limited to the admin login budgets (per-source and PASSWORD account)
-# and the per-user search budget: without it a fresh install cannot
-# authenticate at all, and a no-store self-test cannot search. Every other
+# and the per-user search / search-suggestions budgets: without it a fresh
+# install cannot authenticate at all, and a no-store self-test cannot
+# search. Every other
 # bearer-credential budget (invite / ticket guesses, admin 2FA, token
 # verification, websocket handshakes, interaction callbacks, username
-# discovery, per-user search) must
+# discovery, per-user search, search suggestions) must
 # keep its fail-closed guarantee even with no shared store -- a per-process
 # dict would multiply those budgets by the worker count, and the global
 # fail-open override would remove the bound entirely.
@@ -173,6 +188,7 @@ _DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES = (
     "admin_login_account:",
     "admin_login:",
     "search:per_user:",
+    "search:suggestions:",
 )
 
 

@@ -89,7 +89,15 @@ SUGGESTION_RATE_LIMIT = 300
 
 
 def _check_suggestion_rate_limit(user_id: int) -> None:
-    """Throttle autocomplete; fail open if the cache tier is unavailable."""
+    """Throttle autocomplete; fail closed if the limiter cannot be evaluated.
+
+    A limiter that cannot be evaluated must deny (503), never admit: this
+    budget (``search:suggestions:<user id>``) is the only bound on
+    cache-miss GROUP BY scans over the caller's search history, so a
+    fail-open here reopens that read amplifier on any limiter fault. The
+    namespace is registered fail-closed in the shared limiter for the
+    swallowed-fault corridor; this guard covers a raised exception.
+    """
     try:
         from src.core.database import check_rate_limit
 
@@ -97,8 +105,16 @@ def _check_suggestion_rate_limit(user_id: int) -> None:
             f"search:suggestions:{user_id}", SUGGESTION_RATE_LIMIT, 60
         )
     except Exception as exc:
-        logger.debug(f"Suggestion rate-limit unavailable: {exc}")
-        return
+        logger.error(f"Suggestion rate-limit unavailable: {exc}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Search suggestions temporarily unavailable",
+                }
+            },
+        ) from exc
     if not allowed:
         raise HTTPException(
             status_code=429,
