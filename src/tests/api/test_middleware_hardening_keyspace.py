@@ -123,12 +123,14 @@ class TestPreflightSecurityHeaders:
         assert "x-frame-options" in headers
 
     def test_allowed_preflight_carries_security_headers(self, test_client):
-        # The app's CORSMiddleware was built from this same cached snapshot; the
-        # live config object can be a different one when another test patched
-        # it earlier on this worker, which turned the preflight into a 400.
-        from src.api.middleware.policy_cache import get_cors_origins
+        # Pick the Origin from the allowlist the app under test actually baked
+        # in, not the raw policy-cache list: that one keeps entries the config
+        # validator drops (a wildcard without the operator opt-in, non-strings,
+        # empties), so a test seeded from it could ask for an Origin the
+        # middleware must reject and read the resulting 400 as a header gap.
+        from src.api.config import get_api_config
 
-        origin = next(iter(get_cors_origins()), None)
+        origin = next(iter(get_api_config().cors_origins), None)
         if not origin:
             pytest.skip("no CORS origins configured")
         response = test_client.options(
