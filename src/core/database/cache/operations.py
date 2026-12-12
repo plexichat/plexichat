@@ -655,6 +655,13 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
     already asked to invalidate. The generation is bumped up front so a
     refresh captured before the delete cannot write stale data back while it
     runs; the local eviction happens only once the shared delete succeeds.
+    Eviction is per landed delete chunk: when a later chunk fails, the keys
+    of chunks that already landed are deleted from the shared tier for good,
+    so their local provenance/L1 copies are dropped then and there -- a
+    local-only L1 copy would otherwise keep serving the invalidated value
+    through the legacy fall-through (it has no shared-backed mark to trigger
+    the definitive-miss eviction). Keys in the failed/later chunks keep
+    their local state so the whole invalidation can be retried.
     """
     client = get_client()
     if not client or not is_available():
@@ -664,6 +671,7 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
 
     bump_generation_and_clear_flights(pattern)
 
+    landed_keys: list = []
     try:
         if _is_exact_key_pattern(pattern):
             # At most one key can match: DEL it directly instead of scanning
@@ -674,15 +682,24 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
         count = 0
         if keys:
             for start in range(0, len(keys), _INVALIDATE_DELETE_BATCH):
-                count += int(
-                    client.delete(*keys[start : start + _INVALIDATE_DELETE_BATCH])
-                )
+                chunk = keys[start : start + _INVALIDATE_DELETE_BATCH]
+                count += int(client.delete(*chunk))
+                # The chunk's shared copies are gone for good: record its
+                # keys before the next chunk, so a later failure can drop
+                # exactly the landed keys' local state (see docstring).
+                landed_keys.extend(chunk)
     except ValkeyOperationError as e:
+        # Drop local state only for chunks that landed: their shared copies
+        # no longer exist, so keeping L1 would serve invalidated values --
+        # for local-only copies, indefinitely (no mark to evict them on the
+        # next definitive miss). The failed/later chunks keep local L1 so
+        # both tiers agree there and a retry can finish the invalidation.
+        for key in landed_keys:
+            _clear_shared_backed(key)
+            mem_cache_delete(key)
         stats = get_cache_stats()
         stats["errors"] += 1
         logger.warning(f"Cache INVALIDATE pattern failed for {pattern}: {e}")
-        # The shared copy is still live: keep local L1 so both tiers agree and
-        # a subsequent miss cannot rehydrate an invalidated value (fail closed).
         return 0
 
     _clear_shared_backed_pattern(pattern)
