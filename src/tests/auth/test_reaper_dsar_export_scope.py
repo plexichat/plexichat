@@ -124,6 +124,78 @@ def test_erasure_refuses_own_named_symlink_to_another_subjects_export(
     assert victim_path.exists()
 
 
+def _set_export_root(monkeypatch, root):
+    """Point ``dsar.local_path`` at ``root`` for one test."""
+    import utils.config as config
+
+    cfg = {"dsar": {"local_path": str(root)}}
+    monkeypatch.setattr(config, "get", lambda key, default=None: cfg.get(key, default))
+
+
+def test_erasure_refuses_relative_symlink_alias_to_another_subjects_export(
+    scrubbed, tmp_path, monkeypatch
+):
+    """Relative stored paths must resolve against the export root.
+
+    The normal stored form is backend-relative (``dsar/2026/11/...``), so
+    resolving it with a bare ``realpath`` binds the name under the process
+    CWD, not inside the export store: an innocuous in-store link resolving
+    to ``dsar_<victim>.json`` carried no id in either checked name and was
+    passed to the scrub. Mirror the download/expiry helpers, which resolve
+    via ``safe_join(export_root, storage_path)``.
+    """
+    owner = 930000000000000006
+    victim = 930000000000000097
+    root = tmp_path / "exports" / "dsar"
+    _set_export_root(monkeypatch, root)
+    victim_path = root / "dsar" / "2026" / "11" / f"dsar_{victim}.json"
+    victim_path.parent.mkdir(parents=True)
+    victim_path.write_text("{}")
+    link = victim_path.parent / "escape.json"
+    try:
+        link.symlink_to(victim_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    rel = "dsar/2026/11/escape.json"
+    db = _FakeDB([_row(owner, rel, owner)])
+
+    unswept = AccountReaper(db)._purge_dsar_data(owner)
+
+    assert scrubbed == [], (
+        "another subject's export must not be scrubbed via a relative symlink alias"
+    )
+    assert unswept == [rel], "the unsafe path must be reported for an operator"
+    assert victim_path.exists()
+
+
+def test_erasure_refuses_relative_own_named_symlink_to_another_subjects_export(
+    scrubbed, tmp_path, monkeypatch
+):
+    """A relative own-id stored name must not launder a resolved victim name."""
+    owner = 930000000000000007
+    victim = 930000000000000096
+    root = tmp_path / "exports" / "dsar"
+    _set_export_root(monkeypatch, root)
+    victim_path = root / "dsar" / "2026" / "11" / f"dsar_{victim}.json"
+    victim_path.parent.mkdir(parents=True)
+    victim_path.write_text("{}")
+    link = victim_path.parent / f"dsar_{owner}.json"
+    try:
+        link.symlink_to(victim_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    rel = f"dsar/2026/11/dsar_{owner}.json"
+    db = _FakeDB([_row(owner, rel, owner)])
+
+    unswept = AccountReaper(db)._purge_dsar_data(owner)
+
+    assert scrubbed == [], (
+        "another subject's export must not be scrubbed via a relative own-named link"
+    )
+    assert unswept == [rel], "the unsafe path must be reported for an operator"
+    assert victim_path.exists()
+
+
 def test_erasure_still_scrubs_its_own_export(scrubbed):
     owner = 930000000000000003
     path = f"dsar/2026/11/dsar_{owner}.json"
