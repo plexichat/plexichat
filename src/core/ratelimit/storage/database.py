@@ -533,14 +533,20 @@ class DatabaseStorage(RateLimitStorage):
         PostgreSQL and SQLite), minus ``cost``, guarded by the clamped
         balance being ``>= cost`` — so the database itself serializes
         concurrent spends and ``cursor.rowcount`` tells exactly whether
-        *this* worker got the tokens. Folding refill into the spend
-        removes the separate refill UPDATE + re-read the plain path used
-        to pay on every check with accrued refill. On
-        ``rowcount == 0`` we re-read and retry. Denied requests write
-        nothing (refill is formula-based from ``last_update``, so no
-        accrual is lost). ``?`` placeholders are converted to ``%s``
-        for PostgreSQL by the Database layer, keeping this portable
-        across both dialects without ``SELECT FOR UPDATE``.
+        *this* worker got the tokens. Folding refill into the spend removes
+        the separate refill UPDATE + re-read the plain path used to pay on
+        every check with accrued refill, and issuing that folded UPDATE FIRST
+        (with ``RETURNING tokens``) removes the remaining SELECT-first read on
+        every allowed check: one statement per allowed spend, reporting the
+        exact post-spend balance this statement wrote. Only a zero-row probe
+        (missing row, NULL numerics, or a clamped balance below ``cost``)
+        falls through to the SELECT below to create/clock-normalize the row
+        or compute the denial. Denied requests still write nothing (refill is
+        formula-based from ``last_update``, so no accrual is lost); they now
+        pay the failed UPDATE probe plus that SELECT instead of the SELECT
+        alone. ``?`` placeholders are converted to ``%s`` for PostgreSQL by
+        the Database layer, keeping this portable across both dialects
+        without ``SELECT FOR UPDATE``.
         """
         max_cas_attempts = 10
         for _ in range(max_cas_attempts):
@@ -550,12 +556,120 @@ class DatabaseStorage(RateLimitStorage):
             now = time.time()
             expires_at = now + ttl
 
-            # Read first: in steady state the row exists and the old
-            # unconditional insert-or-ignore (fresh FULL bucket) was a
-            # guaranteed no-op statement on every check. Only insert on
-            # a miss, with the same full-bucket defaults as before; a
-            # concurrent creator is handled by OR IGNORE and the
-            # relative spend below still serialises racers.
+            # ATOMIC REFILL+SPEND probe FIRST, in ONE statement: the
+            # accrual is recomputed from the row's CURRENT
+            # tokens/last_update inside SQL (clamped at capacity, zero
+            # when the clock is in the future), the balance predicate
+            # guards the spend, and the clock advances to the greatest
+            # value seen. Concurrent spends serialize in the database:
+            # each folded update sees the latest row, so accrual is
+            # applied exactly once (the clock moves with it) and
+            # exactly one worker wins each token. ``RETURNING tokens``
+            # yields the balance THIS spend wrote — no re-read, and no
+            # race attributing a concurrent spend's deduction to us.
+            # A zero-row result means the row is missing / carries NULL
+            # numerics / the clamped balance cannot pay ``cost``
+            # (concurrent drain included): diagnose via SELECT below.
+            cap = float(capacity)
+            rate = float(refill_rate)
+            accrual = (
+                "(CASE WHEN last_update < ? THEN (? - last_update) * ? ELSE 0.0 END)"
+            )
+            accrual_params = (now, now, rate)
+            raw_refilled = f"(tokens + {accrual})"
+            clamped = f"(CASE WHEN {raw_refilled} > ? THEN ? ELSE {raw_refilled} END)"
+            clamped_params = [*accrual_params, cap, cap, *accrual_params]
+            spend_sql = (
+                "UPDATE ratelimit_buckets "
+                f"SET tokens = {clamped} - ?, "
+                "last_update = CASE WHEN last_update > ? "
+                "THEN last_update ELSE ? END, "
+                "expires_at = ? "
+                f"WHERE key = ? AND tokens IS NOT NULL "
+                f"AND last_update IS NOT NULL AND {clamped} >= ? "
+                "RETURNING tokens"
+            )
+            spend_params = (
+                *clamped_params,
+                float(cost),
+                now,
+                now,
+                expires_at,
+                key,
+                *clamped_params,
+                float(cost),
+            )
+            cursor = self._db.execute(spend_sql, spend_params)
+            raw_rows = None
+            columns: list = []
+            try:
+                raw_rows = cursor.fetchall()
+                columns = [d[0] for d in (cursor.description or [])]
+            except Exception:
+                # Driver cannot surface RETURNING rows: the write itself
+                # already ran (execute would have raised otherwise), so
+                # report from a read once the cursor is closed below.
+                raw_rows = None
+            finally:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+                # The Database layer commits a RETURNING write and returns
+                # its pooled connection when the cursor is exhausted or
+                # closed; keep the explicit release for doubles that do not
+                # implement that wrapper.
+                release = getattr(self._db, "_release_conn", None)
+                if callable(release):
+                    try:
+                        release()
+                    except Exception:
+                        pass
+            if raw_rows is None:
+                # The spend landed but its row could not be read back: a
+                # second spend here would double-charge, so report the
+                # balance the committed write left behind.
+                reread = self._db.fetch_one(
+                    "SELECT tokens FROM ratelimit_buckets WHERE key = ?",
+                    (key,),
+                )
+                if reread:
+                    try:
+                        return True, max(0, int(float(reread["tokens"]))), 0.0
+                    except (TypeError, ValueError):
+                        pass
+                return True, capacity, 0.0
+            if raw_rows:
+                row0 = raw_rows[0]
+                try:
+                    if hasattr(row0, "keys"):
+                        new_tokens = float(dict(row0)["tokens"])
+                    elif columns:
+                        new_tokens = float(dict(zip(columns, row0))["tokens"])
+                    else:
+                        new_tokens = float(row0[0])
+                except Exception:
+                    new_tokens = None
+                if new_tokens is not None:
+                    return True, max(0, int(new_tokens)), 0.0
+                # Unparsable RETURNING row: the spend DID land (a row came
+                # back), so report from a read rather than spending again.
+                reread = self._db.fetch_one(
+                    "SELECT tokens FROM ratelimit_buckets WHERE key = ?",
+                    (key,),
+                )
+                if reread:
+                    try:
+                        return True, max(0, int(float(reread["tokens"]))), 0.0
+                    except (TypeError, ValueError):
+                        pass
+                return True, capacity, 0.0
+
+            # Slow path (zero-row probe): read to create the row on a
+            # miss (same full-bucket defaults as before; a concurrent
+            # creator is handled by OR IGNORE and the next probe still
+            # serialises racers), normalize a legacy NULL clock, or
+            # compute the denial from the current row.
             row = self._db.fetch_one(
                 "SELECT tokens, last_update FROM ratelimit_buckets WHERE key = ?",
                 (key,),
@@ -575,6 +689,10 @@ class DatabaseStorage(RateLimitStorage):
                     # race): treat as a fresh full bucket without
                     # spending tokens.
                     return True, capacity, 0.0
+                # Fresh row: loop so the probe spends it through the
+                # same folded UPDATE (capacity < cost denies below via
+                # the SELECT on the next pass if the probe misses).
+                continue
 
             try:
                 stored = float(row["tokens"])
@@ -585,7 +703,8 @@ class DatabaseStorage(RateLimitStorage):
                 # Legacy row with no clock: normalize it under an
                 # ``IS NULL`` guard (portable across SQLite/PostgreSQL)
                 # so a concurrent spend that set the clock makes us
-                # retry instead of clobbering it.
+                # retry instead of clobbering it, then loop to spend
+                # the normalized row through the probe.
                 refilled_legacy = min(float(capacity), stored)
                 cursor = self._db.execute(
                     """
@@ -597,13 +716,12 @@ class DatabaseStorage(RateLimitStorage):
                 )
                 if cursor.rowcount == 0:
                     continue
-                stored = refilled_legacy
+                continue
+
+            try:
+                last_update = float(row["last_update"])
+            except (TypeError, ValueError):
                 last_update = now
-            else:
-                try:
-                    last_update = float(row["last_update"])
-                except (TypeError, ValueError):
-                    last_update = now
 
             elapsed = max(0.0, now - last_update)
             refilled = min(
@@ -623,58 +741,10 @@ class DatabaseStorage(RateLimitStorage):
                     reset_after = float(ttl)
                 return False, remaining, reset_after
 
-            # ATOMIC REFILL+SPEND in ONE statement: the accrual is
-            # recomputed from the row's CURRENT tokens/last_update
-            # inside SQL (clamped at capacity, zero when the clock is
-            # in the future), the balance predicate guards the spend,
-            # and the clock advances to the greatest value seen. This
-            # replaces the separate refill UPDATE + re-SELECT + spend
-            # UPDATE (two statements and a re-read per check whenever
-            # any refill had accrued). Concurrent spends serialize in
-            # the database: each folded update sees the latest row, so
-            # accrual is applied exactly once (the clock moves with
-            # it) and exactly one worker wins each token; rowcount
-            # reports who. A rowcount of 0 means a concurrent spend
-            # drained the refilled balance (or the row vanished /
-            # carries NULL numerics): re-read and recompute.
-            cap = float(capacity)
-            rate = float(refill_rate)
-            accrual = (
-                "(CASE WHEN last_update < ? THEN (? - last_update) * ? ELSE 0.0 END)"
-            )
-            accrual_params = (now, now, rate)
-            raw_refilled = f"(tokens + {accrual})"
-            clamped = f"(CASE WHEN {raw_refilled} > ? THEN ? ELSE {raw_refilled} END)"
-            clamped_params = [*accrual_params, cap, cap, *accrual_params]
-            spend_sql = (
-                "UPDATE ratelimit_buckets "
-                f"SET tokens = {clamped} - ?, "
-                "last_update = CASE WHEN last_update > ? "
-                "THEN last_update ELSE ? END, "
-                "expires_at = ? "
-                f"WHERE key = ? AND tokens IS NOT NULL "
-                f"AND last_update IS NOT NULL AND {clamped} >= ?"
-            )
-            spend_params = (
-                *clamped_params,
-                float(cost),
-                now,
-                now,
-                expires_at,
-                key,
-                *clamped_params,
-                float(cost),
-            )
-            cursor = self._db.execute(spend_sql, spend_params)
-            if cursor.rowcount == 0:
-                continue
-            # The spend landed (rowcount > 0): the database applied
-            # exactly the clamped refill minus one ``cost`` decrement.
-            # Report remaining from the balance this spend was computed
-            # against — the same contract as before (a re-SELECT here
-            # would race a concurrent spend and attribute *its*
-            # deduction to us).
-            return True, max(0, int(refilled - cost)), 0.0
+            # Affordable on this read but the probe missed: a concurrent
+            # spend drained the balance (or NULL numerics surfaced).
+            # Recompute against the fresh row instead of spending stale.
+            continue
 
         # CAS contention did not settle after retries: fail closed.
         raise RuntimeError(f"token bucket CAS did not converge for key {key!r}")
