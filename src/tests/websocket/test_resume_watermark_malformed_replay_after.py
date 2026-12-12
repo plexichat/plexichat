@@ -48,7 +48,8 @@ def _session_with_buffer(session_manager, mock_websocket):
 
 
 @pytest.mark.parametrize(
-    "malformed", ["9", " 9 ", "+9", 9.0, 9.9, True, None, float("nan"), float("inf"), -5]
+    "malformed",
+    ["9", " 9 ", "+9", 9.0, 9.9, True, None, float("nan"), float("inf"), -5],
 )
 def test_bounded_resume_sequence_rejects_coerced_types(malformed):
     """Only a plain non-negative int is a RESUME cursor; no ``int()`` coercion."""
@@ -76,9 +77,7 @@ def test_get_replay_events_malformed_after_replays_from_start(
     assert [event["s"] for event in replayed] == [5, 7]
 
 
-@pytest.mark.parametrize(
-    "malformed", ["5", None, True, float("nan"), float("inf"), -1]
-)
+@pytest.mark.parametrize("malformed", ["5", None, True, float("nan"), float("inf"), -1])
 def test_manager_get_replay_events_malformed_after_replays_from_start(
     session_manager, mock_websocket, malformed
 ):
@@ -90,7 +89,9 @@ def test_manager_get_replay_events_malformed_after_replays_from_start(
     assert [event["s"] for event in replayed] == [5, 7]
 
 
-def test_get_replay_events_plain_int_after_still_offsets(session_manager, mock_websocket):
+def test_get_replay_events_plain_int_after_still_offsets(
+    session_manager, mock_websocket
+):
     session = _session_with_buffer(session_manager, mock_websocket)
 
     assert [e["s"] for e in session.get_replay_events(5)] == [7]

@@ -413,7 +413,12 @@ class OTPSetupMixin:
               AND COALESCE(totp_secret_encrypted, '') = ?
               AND COALESCE(password_hash, '') = ?
             """,
-            (admin_id, plaintext_secret or "", encrypted_secret or "", password_hash or ""),
+            (
+                admin_id,
+                plaintext_secret or "",
+                encrypted_secret or "",
+                password_hash or "",
+            ),
         )
         if not _conditional_update_consumed(cursor):
             return False, "OTP changed concurrently; retry"

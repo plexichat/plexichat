@@ -365,8 +365,7 @@ class DataCollector:
                 except (ValueError, TypeError):
                     parsed = None
                 if isinstance(parsed, list) and any(
-                    _same_subject(participant, subject_id)
-                    for participant in parsed
+                    _same_subject(participant, subject_id) for participant in parsed
                 ):
                     count += 1
             counts["voice_voice_calls"] = count

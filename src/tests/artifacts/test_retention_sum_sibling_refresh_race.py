@@ -129,9 +129,7 @@ def test_guarded_sum_delete_losing_to_sibling_refresh_never_purges_workbook(
     assert survivor.expires_at == future
 
 
-def test_guarded_sum_delete_winning_purges_workbook_blobs_only(
-    db, artifact_builder
-):
+def test_guarded_sum_delete_winning_purges_workbook_blobs_only(db, artifact_builder):
     artifact = _sum_artifact(db, artifact_builder)
     stub = _SumDomainStub(artifact_id=artifact.id)
 

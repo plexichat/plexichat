@@ -149,9 +149,7 @@ def test_verify_fails_closed_on_undecodable_hmac_sidecar(
     (tmp_path / "manifest.json.epoch").write_bytes(b"\xff\xfe")
     assert read_key_epoch(tmp_path) is None
 
-    (tmp_path / "manifest.json").write_bytes(
-        b'{"files": {"index.html": "\xff"}}'
-    )
+    (tmp_path / "manifest.json").write_bytes(b'{"files": {"index.html": "\xff"}}')
     assert files_match_manifest(tmp_path) is False
 
 

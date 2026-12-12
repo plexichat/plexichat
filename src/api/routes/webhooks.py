@@ -112,9 +112,7 @@ def _require_user_reauth(user_id, confirm_password) -> None:
     def _deny() -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "error": {"code": 401, "message": _USER_REAUTH_REQUIRED_ERROR}
-            },
+            detail={"error": {"code": 401, "message": _USER_REAUTH_REQUIRED_ERROR}},
         )
 
     if not isinstance(confirm_password, str) or not confirm_password:

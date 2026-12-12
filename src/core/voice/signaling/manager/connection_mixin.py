@@ -542,7 +542,7 @@ class ConnectionManagementMixin:
         swept_users: List[int] = []
         for user_id, session_id, snapshot_conn in stale_snapshot:
             current = self._connections.get(user_id)
-            if current is not snapshot_conn:
+            if current is None or current is not snapshot_conn:
                 continue
             if self._get_timestamp() - current.last_activity < max_idle_ms:
                 continue

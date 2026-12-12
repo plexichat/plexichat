@@ -319,9 +319,7 @@ def test_put_prune_does_not_scan_warm_cache():
     from collections import OrderedDict
 
     clock = [0.0]
-    cache = TypingAudienceCache(
-        max_entries=64, ttl_seconds=10, clock=lambda: clock[0]
-    )
+    cache = TypingAudienceCache(max_entries=64, ttl_seconds=10, clock=lambda: clock[0])
     for cid in range(64):
         cache.put(GUILD, cid, [1, cid])
 

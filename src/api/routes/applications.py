@@ -91,9 +91,7 @@ def _require_user_reauth(user_id, confirm_password) -> None:
     def _deny() -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "error": {"code": 401, "message": _USER_REAUTH_REQUIRED_ERROR}
-            },
+            detail={"error": {"code": 401, "message": _USER_REAUTH_REQUIRED_ERROR}},
         )
 
     if not isinstance(confirm_password, str) or not confirm_password:
@@ -747,9 +745,7 @@ async def regenerate_secret(
     # it). The optional body means older clients that post nothing receive
     # the uniform 401 step-up error rather than a 422. The value is never
     # logged.
-    _require_user_reauth(
-        current_user.user_id, getattr(body, "confirm_password", None)
-    )
+    _require_user_reauth(current_user.user_id, getattr(body, "confirm_password", None))
     try:
         result = applications.regenerate_client_secret(
             application_id=app_id,

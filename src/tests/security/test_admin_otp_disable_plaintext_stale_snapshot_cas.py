@@ -54,9 +54,7 @@ def _connection(old_secret):
         f"({_ADMIN_ID}, ?, ?, NULL, 1, 0, NULL, NULL, NULL, NULL)",
         (_PASSWORD_HASH, old_secret),
     )
-    conn.execute(
-        "INSERT INTO admin_sessions VALUES (1, ?)", (_ADMIN_ID,)
-    )
+    conn.execute("INSERT INTO admin_sessions VALUES (1, ?)", (_ADMIN_ID,))
     conn.commit()
     return conn
 

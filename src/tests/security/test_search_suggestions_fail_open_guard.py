@@ -54,7 +54,9 @@ class _FaultyClient:
         raise rate_limit_mod.ValkeyOperationError("limiter store down")
 
 
-def _install_faulty_backend(monkeypatch: pytest.MonkeyPatch, *, fail_open: bool) -> None:
+def _install_faulty_backend(
+    monkeypatch: pytest.MonkeyPatch, *, fail_open: bool
+) -> None:
     import utils.config as config
 
     monkeypatch.delenv("PLEXICHAT_REQUIRE_FAIL_CLOSED", raising=False)
@@ -71,7 +73,9 @@ def _install_faulty_backend(monkeypatch: pytest.MonkeyPatch, *, fail_open: bool)
     )
 
 
-def _install_unavailable_store(monkeypatch: pytest.MonkeyPatch, *, shared_disabled: bool) -> None:
+def _install_unavailable_store(
+    monkeypatch: pytest.MonkeyPatch, *, shared_disabled: bool
+) -> None:
     monkeypatch.delenv("PLEXICHAT_REQUIRE_FAIL_CLOSED", raising=False)
     monkeypatch.setattr(rate_limit_mod, "get_client", lambda: None)
     monkeypatch.setattr(rate_limit_mod, "is_available", lambda: False)

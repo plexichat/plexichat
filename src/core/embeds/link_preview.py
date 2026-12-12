@@ -490,9 +490,7 @@ class LinkPreviewService:
                     self._config["timeout_seconds"],
                     connect=min(5, self._config["timeout_seconds"]),
                 ),
-                limits=httpx.Limits(
-                    max_connections=10, max_keepalive_connections=5
-                ),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
             )
             clients[key] = client
             # Bound retained pools: evict least-recently-used hosts.

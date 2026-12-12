@@ -239,8 +239,8 @@ class TestStaleSweepRechecksSnapshot:
         return manager, channel_id, first_id, second_id, second_info, conns
 
     def test_sweep_spares_connection_refreshed_after_scan(self, w5a):
-        manager, _channel, first_id, second_id, second_info, conns = (
-            self._stale_pair(w5a)
+        manager, _channel, first_id, second_id, second_info, conns = self._stale_pair(
+            w5a
         )
         spliced = []
 
@@ -267,9 +267,7 @@ class TestStaleSweepRechecksSnapshot:
         assert signaling.validate_media_token(second_info.token, second_id) is True
 
     def test_sweep_spares_session_rejoined_after_scan(self, w5a):
-        manager, channel_id, first_id, second_id, _info, conns = self._stale_pair(
-            w5a
-        )
+        manager, channel_id, first_id, second_id, _info, conns = self._stale_pair(w5a)
         spliced = []
         rejoined = {}
 
@@ -295,9 +293,7 @@ class TestStaleSweepRechecksSnapshot:
         new_conn = manager._connections.get(second_id)
         assert new_conn is not None
         assert new_conn is not conns[second_id]
-        assert signaling.validate_media_token(
-            rejoined["info"].token, second_id
-        ) is True
+        assert signaling.validate_media_token(rejoined["info"].token, second_id) is True
 
 
 class TestH4ChannelBinding:

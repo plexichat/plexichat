@@ -417,9 +417,12 @@ class AtomicWindowCounter:
                 # retries the script. An unreadable script result
                 # (TypeError/ValueError from int()) is the same failure.
                 try:
-                    current = int(
-                        eval_lua(_INCR_EXPIRE_SCRIPT, [key], [int(window_s)])
-                    )
+                    raw_current = eval_lua(_INCR_EXPIRE_SCRIPT, [key], [int(window_s)])
+                    if not isinstance(raw_current, (int, float, str, bytes)):
+                        raise TypeError(
+                            f"unexpected counter result type {type(raw_current).__name__}"
+                        )
+                    current = int(raw_current)
                 except (ValkeyOperationError, TypeError, ValueError) as e:
                     logger.warning(
                         "DM spam counter script failed for %s: %s; "

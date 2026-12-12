@@ -287,9 +287,7 @@ class TestSrvInvitesLiveCountIndexes:
                     _LIVE_INVITE_CAP_BREACHES,
                     (7, 7, NOW, cap_u - 1, 7, 7, NOW, cap_s - 1),
                 ).fetchone()
-                expected = (
-                    1 if exact_u >= cap_u else (2 if exact_s >= cap_s else 0)
-                )
+                expected = 1 if exact_u >= cap_u else (2 if exact_s >= cap_s else 0)
                 assert row[0] == expected, (cap_u, cap_s)
 
     def _atomic_insert_params(self, cap_u, cap_s, user=7, server=7):

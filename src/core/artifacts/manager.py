@@ -403,7 +403,7 @@ class ArtifactManager(BaseManager):
                 expected_expires_at=expected_expires_at,
                 expected_rev=expected_rev,
             )
-        if deleted and sum_workbook_pending:
+        if deleted and sum_workbook_pending and artifact is not None:
             # The guarded delete removed the artifact row, so this caller
             # owns the linked workbook now: purge its blobs/metadata with
             # ``purge_artifact=False`` (the row is already gone). A purge
@@ -689,9 +689,7 @@ class ArtifactManager(BaseManager):
         try:
             manager = sum_domain.get_manager()
             return bool(
-                manager.purge_workbook_by_id(
-                    workbook_id, purge_artifact=purge_artifact
-                )
+                manager.purge_workbook_by_id(workbook_id, purge_artifact=purge_artifact)
             )
         except RuntimeError:
             # Sum is optional on legacy installations. If Sum metadata exists,

@@ -163,8 +163,7 @@ class ConnectionHandler:
         if (
             getattr(connection, "user_id", None) is None
             and getattr(connection, "session_id", None) is None
-            and getattr(connection, "auth_session_id", None)
-            == attempt_auth_session_id
+            and getattr(connection, "auth_session_id", None) == attempt_auth_session_id
         ):
             connection.auth_session_id = None
 
@@ -245,9 +244,7 @@ class ConnectionHandler:
         # to READY. ``auth_session_id`` alone does not fail this check --
         # ``_verify_token`` just bound it for this attempt.
         if not self._is_fresh_unauthenticated(connection):
-            self._clear_own_auth_session_binding(
-                connection, attempt_auth_session_id
-            )
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         # Enforce the per-user connection cap before creating a session. A
@@ -363,9 +360,7 @@ class ConnectionHandler:
         # Resuming now would hijack the target session and rebind a
         # socket that is no longer fresh -- or resurrect a dead one.
         if not self._is_fresh_unauthenticated(connection):
-            self._clear_own_auth_session_binding(
-                connection, attempt_auth_session_id
-            )
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         # The verified token's auth-session binding (recorded on the
@@ -385,18 +380,14 @@ class ConnectionHandler:
             # the checks -- including a winner that bound only
             # ``auth_session_id`` so far -- nulling it would strip the
             # winning attempt's binding and break revoke matching for it.
-            self._clear_own_auth_session_binding(
-                connection, attempt_auth_session_id
-            )
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         session = self._session_manager.resume_session(connection, session_id, seq)
         if not session:
             # Same guard as the can_resume failure above: only clear this
             # attempt's own binding, never a concurrent winner's.
-            self._clear_own_auth_session_binding(
-                connection, attempt_auth_session_id
-            )
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         logger.info(f"User {user_id} resumed session {session_id}")

@@ -193,6 +193,9 @@ class TypingWriteCoalescer:
             # union the old whole-LRU scan selected, at O(channels for
             # this user) instead of O(tracked pairs). Only entries
             # actually present are counted.
+            # Reached only when a user is addressed: the both-None and
+            # key-only shapes returned above.
+            assert user_id is not None
             doomed = set(self._keys_by_user.get(int(user_id), ()))
             if key is not None:
                 doomed.add((int(key[0]), int(key[1])))

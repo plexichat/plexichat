@@ -137,6 +137,10 @@ def _resolve_recipients(
     if not _module_is_live(messaging):
         messaging = None
 
+    # Bound on every path: the preresolved-server branch trusts the caller's
+    # scope without a channel lookup, and the chain below reads this only
+    # when that branch did not run.
+    channel = None
     if servers_mod:
         if preresolved_server_id:
             # The caller resolved this server channel (directly or via its

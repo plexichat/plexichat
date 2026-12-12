@@ -16,7 +16,6 @@ from src.core.security.hardening import (
 )
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import (
-    _canonical_subject_id,
     assert_export_ready,
     assert_export_subject_active,
 )

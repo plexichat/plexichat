@@ -54,9 +54,7 @@ def _token_count(db: Any, user_id: int) -> int:
 
 def test_direct_mint_rejects_locked_owner(app_manager, test_user, db):
     app, flow = _setup(app_manager, test_user, "locked")
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1 WHERE id = ?", (test_user.id,)
-    )
+    db.execute("UPDATE auth_users SET account_locked = 1 WHERE id = ?", (test_user.id,))
     before = _token_count(db, test_user.id)
 
     with pytest.raises(InvalidGrantError, match="owner is not active"):
@@ -88,9 +86,7 @@ def test_direct_mint_rejects_missing_owner(app_manager, test_user, db):
     assert _token_count(db, 999999999) == 0
 
 
-def test_direct_mint_rejects_disabled_backing_bot(
-    app_manager, auth_manager, test_user
-):
+def test_direct_mint_rejects_disabled_backing_bot(app_manager, auth_manager, test_user):
     app, flow = _setup(app_manager, test_user, "disabled-bot")
     bot = auth_manager.create_bot(
         owner_id=test_user.id,

@@ -95,13 +95,9 @@ def test_bool_client_watermark_does_not_claim_sequence_one(
     assert resumed.sequence == 0
 
 
-def test_plain_int_client_watermark_still_raises_mark(
-    session_manager, mock_websocket
-):
+def test_plain_int_client_watermark_still_raises_mark(session_manager, mock_websocket):
     """A genuine plain-int client mark still advances the watermark."""
-    resumed, second = _resumed_with_client_seq(
-        session_manager, mock_websocket, 50
-    )
+    resumed, second = _resumed_with_client_seq(session_manager, mock_websocket, 50)
 
     assert resumed is not None
     assert resumed.sequence == 50
