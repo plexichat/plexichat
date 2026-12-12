@@ -79,6 +79,12 @@ _PRESENCE_BLOCK_FAIL_CLOSED = object()
 #: recipient for every frame carrying an actor.
 _BLOCKED_MAP_UNSET = object()
 
+#: Fan-out-supplied bulk ``channels.view`` verdict for
+#: ``_live_dispatch_authorized``: a ``(servers, server_id, channel_id,
+#: frozenset_of_allowed_user_ids)`` tuple resolved once per fan-out. Without
+#: it the gate runs one pairwise ``get_channel`` verdict per recipient.
+_CHANNEL_VIEW_UNSET = object()
+
 #: Sentinel for ``_live_dispatch_authorized``'s fan-out-supplied frame type:
 #: distinguishes "not supplied, derive from the event" from a supplied
 #: ``None`` (a raw frame with no event type).
@@ -506,6 +512,95 @@ def _live_fanout_block_map(
     return resolved
 
 
+def _live_fanout_channel_view_set(
+    connections: List[Any],
+    scope: Any,
+    *,
+    servers: Any,
+    bulk_resolver: Any,
+    get_channel: Any,
+    channel_exists_verdict: Any,
+) -> Any:
+    """Resolve ``channels.view`` for a whole server-channel fan-out in one read.
+
+    The live gate re-checks every recipient with ``get_channel(channel_id,
+    user_id)`` -- a channel-row read plus membership plus a full permission
+    snapshot per socket. For a server-channel fan-out (MESSAGE_CREATE and
+    the raw-opcode fan-out share one ``(server_id, channel_id)`` scope) the
+    servers manager's set-based resolver answers the identical per-user
+    verdicts for the whole audience with a fixed number of bounded queries,
+    so one call replaces N pairwise verdicts.
+
+    The bulk answer is trusted only when the fan-out can prove it matches
+    the pairwise gate exactly:
+
+    * the scope names a concrete server channel and the fan-out's
+      channel-existence verdict for THIS servers authority is conclusively
+      ``True`` (a missing/false verdict keeps every existing fallback,
+      including fail-open when the channel is gone);
+    * the resolver returns a collection of genuine ``int`` ids (anything
+      else -- a mock's auto-created value, a bool laundered in as ``1`` --
+      discards the verdict);
+    * ONE live probe ``get_channel`` call for a bulk-allowed recipient
+      returns a channel row for THIS server. That proves the channel row
+      is live (not soft-deleted, which the bulk resolver does not consult)
+      and belongs to the scope server, the two facts a bare bulk
+      ``channels.view`` resolution cannot vouch for. A falsy, raising, or
+      wrong-server probe discards the verdict.
+
+    Any doubt returns ``_CHANNEL_VIEW_UNSET`` and the gate keeps its
+    per-recipient pairwise ``get_channel`` path unchanged.
+    """
+    if not isinstance(scope, (list, tuple)) or len(scope) != 2:
+        return _CHANNEL_VIEW_UNSET
+    server_id = _replay_scope_id(scope[0])
+    channel_id = _replay_scope_id(scope[1])
+    if type(server_id) is not int or type(channel_id) is not int:
+        return _CHANNEL_VIEW_UNSET
+    if servers is None or servers is _AUTHZ_UNRESOLVED:
+        return _CHANNEL_VIEW_UNSET
+    if not (
+        isinstance(channel_exists_verdict, tuple)
+        and len(channel_exists_verdict) == 2
+        and channel_exists_verdict[0] is servers
+        and channel_exists_verdict[1] is True
+    ):
+        return _CHANNEL_VIEW_UNSET
+    if not callable(bulk_resolver) or not callable(get_channel):
+        return _CHANNEL_VIEW_UNSET
+    recipient_ids = {
+        uid
+        for conn in connections
+        if isinstance((uid := getattr(conn, "user_id", None)), int)
+        and not isinstance(uid, bool)
+    }
+    if not recipient_ids:
+        return _CHANNEL_VIEW_UNSET
+    try:
+        resolved = bulk_resolver(sorted(recipient_ids), server_id, channel_id)
+    except Exception as e:
+        logger.debug(f"Live fan-out bulk channel-view re-check failed: {e}")
+        return _CHANNEL_VIEW_UNSET
+    if not isinstance(resolved, (set, frozenset, list, tuple)):
+        return _CHANNEL_VIEW_UNSET
+    if any(type(uid) is not int for uid in resolved):
+        return _CHANNEL_VIEW_UNSET
+    allowed = frozenset(resolved) & recipient_ids
+    if not allowed:
+        return _CHANNEL_VIEW_UNSET
+    try:
+        probe = get_channel(channel_id, min(allowed))
+    except Exception as e:
+        logger.debug(f"Live fan-out channel-view probe failed: {e}")
+        return _CHANNEL_VIEW_UNSET
+    if not probe:
+        return _CHANNEL_VIEW_UNSET
+    probe_server_id = getattr(probe, "server_id", None)
+    if type(probe_server_id) is not int or probe_server_id != server_id:
+        return _CHANNEL_VIEW_UNSET
+    return (servers, server_id, channel_id, allowed)
+
+
 def _checker_blocked(
     checker: Any, recipient_id: Optional[int], actor_id: Optional[int]
 ) -> bool:
@@ -570,6 +665,7 @@ class _LiveAuthzBundle:
         "is_server_channel",
         "has_permission",
         "channel_exists",
+        "get_channel_view_user_ids",
         "relationships",
     )
 
@@ -586,6 +682,7 @@ class _LiveAuthzBundle:
         self.is_server_channel: Any = _BUNDLE_UNSET
         self.has_permission: Any = None
         self.channel_exists: Any = None
+        self.get_channel_view_user_ids: Any = None
         # Raw relationships authority (or ``None`` on a resolution miss),
         # retained so the fan-out's pre-gate bulk-block / presence probes
         # consume this one resolution instead of resolving it again.
@@ -622,6 +719,9 @@ def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
         # each arm's existing fail-open fallback.
         bundle.has_permission = getattr(servers, "has_permission", None)
         bundle.channel_exists = getattr(servers, "channel_exists", None)
+        bundle.get_channel_view_user_ids = getattr(
+            servers, "get_channel_view_user_ids", None
+        )
     if messaging is not _AUTHZ_UNRESOLVED and messaging:
         bundle.is_participant = getattr(messaging, "is_participant", None)
     # Pairwise block checker, resolved once for the bulk-less fallback arm.
@@ -1223,6 +1323,22 @@ class GatewayDispatcher:
                 if authz_bundle is not None
                 else _RELATIONSHIPS_UNSET,
             )
+        # Bulk channels.view verdict for the whole fan-out in one set-based
+        # read, replacing one pairwise get_channel verdict per socket in
+        # the gate's server-channel arm. Consumes only the bundle-resolved
+        # authorities above (no second get_servers()); an untrusted bulk
+        # answer leaves the sentinel in place and the gate keeps its
+        # per-recipient pairwise call.
+        fanout_channel_view = _CHANNEL_VIEW_UNSET
+        if authz_bundle is not None:
+            fanout_channel_view = _live_fanout_channel_view_set(
+                connections,
+                live_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_channel_view_user_ids,
+                get_channel=authz_bundle.get_channel,
+                channel_exists_verdict=fanout_channel_exists,
+            )
         fanout_invite_channel: Any = _INVITE_CHANNEL_UNSET
         if frame_type in _INVITE_PERMISSION_FRAMES and isinstance(event.data, dict):
             _invite = event.data.get("invite")
@@ -1248,6 +1364,7 @@ class GatewayDispatcher:
                 channel_exists_verdict=fanout_channel_exists,
                 presence_blocked=presence_blocked,
                 blocked_map=fanout_blocked,
+                channel_view_verdict=fanout_channel_view,
                 authz_bundle=authz_bundle,
                 frame_type=frame_type,
                 invite_channel=fanout_invite_channel,
@@ -1581,6 +1698,19 @@ class GatewayDispatcher:
                 if authz_bundle is not None
                 else _RELATIONSHIPS_UNSET,
             )
+        # Bulk channels.view verdict, resolved once exactly as in
+        # ``dispatch_event``; unset keeps the gate's per-socket pairwise
+        # get_channel verdict below.
+        fanout_channel_view = _CHANNEL_VIEW_UNSET
+        if authz_bundle is not None:
+            fanout_channel_view = _live_fanout_channel_view_set(
+                connections,
+                live_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_channel_view_user_ids,
+                get_channel=authz_bundle.get_channel,
+                channel_exists_verdict=fanout_channel_exists,
+            )
 
         tasks = []
         # One structural freeze for the whole fan-out (see dispatch_event).
@@ -1610,6 +1740,7 @@ class GatewayDispatcher:
                 thread_members=live_thread_members,
                 channel_exists_verdict=fanout_channel_exists,
                 blocked_map=fanout_blocked,
+                channel_view_verdict=fanout_channel_view,
                 authz_bundle=authz_bundle,
                 frame_type=None,
             ):
@@ -1919,6 +2050,7 @@ class GatewayDispatcher:
         channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,
         presence_blocked: Any = _PRESENCE_BLOCK_UNSET,
         blocked_map: Any = _BLOCKED_MAP_UNSET,
+        channel_view_verdict: Any = _CHANNEL_VIEW_UNSET,
         authz_bundle: Any = None,
         frame_type: Any = _FRAME_TYPE_UNSET,
         invite_channel: Any = _INVITE_CHANNEL_UNSET,
@@ -2198,6 +2330,25 @@ class GatewayDispatcher:
                         return True
                 if not verdict[1]:
                     return True
+            # Fan-out bulk verdict: one set-based channels.view resolution
+            # replaces the pairwise get_channel call for every recipient.
+            # The fan-out supplies it only after a conclusive existence
+            # verdict and a live-channel probe (see
+            # ``_live_fanout_channel_view_set``); the authority/scope match
+            # here keeps a replaced source or a different scope from
+            # inheriting it. Anything else keeps the pairwise call below.
+            view_verdict = channel_view_verdict
+            if (
+                isinstance(view_verdict, tuple)
+                and len(view_verdict) == 4
+                and view_verdict[0] is servers
+                and view_verdict[1] == server_id
+                and view_verdict[2] == channel_id
+                and isinstance(view_verdict[3], frozenset)
+            ):
+                if user_id not in view_verdict[3]:
+                    return False
+                return _thread_ok()
             try:
                 allowed = bool(get_channel(channel_id, user_id))
             except Exception as e:
