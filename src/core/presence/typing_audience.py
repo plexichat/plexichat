@@ -177,7 +177,21 @@ class TypingAudienceCache:
             }
 
     def _prune_stale_locked(self) -> None:
-        """Drop entries from earlier epochs so TTL expiry is exact, not lazy."""
+        """Drop entries from earlier epochs so TTL expiry is exact, not lazy.
+
+        Stale entries always form a prefix of the LRU: ``put`` prunes before
+        inserting, so after every put all retained entries share that put's
+        epoch, and entries written in a later epoch are only ever appended
+        (or moved to the end by a same-epoch ``get``) behind them. Popping
+        from the front until the current epoch therefore removes exactly the
+        stale set the old whole-LRU scan removed, at O(1) when nothing is
+        stale -- the common same-epoch put -- instead of walking all entries
+        under the lock on every put.
+        """
         current = self._epoch()
-        for key in [k for k in self._entries if k[0] != current]:
-            self._entries.pop(key, None)
+        entries = self._entries
+        while entries:
+            key = next(iter(entries))
+            if key[0] == current:
+                break
+            del entries[key]
