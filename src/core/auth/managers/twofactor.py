@@ -298,7 +298,12 @@ class TwoFactorMixin(AuthManagerProtocol):
                 if current > max_attempts:
                     raise TwoFactorInvalidError("Too many attempts; try again later")
                 return
-            except ValkeyOperationError:
+            except (ValkeyOperationError, TypeError, ValueError):
+                # An unreadable script result (TypeError/ValueError from
+                # int()) is the same backend fault as a failed EVAL: deny
+                # here and never fall through to the process-local LRU
+                # below, which would split one window across tiers --
+                # mirroring the antispam counter fix.
                 logger.error(
                     "2FA attempt limiter: cache backend error — failing closed"
                 )

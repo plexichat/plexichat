@@ -327,7 +327,14 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
         remaining = max(0, limit - current)
         allowed = current <= limit
         return allowed, remaining
-    except ValkeyOperationError as e:
+    except (ValkeyOperationError, TypeError, ValueError) as e:
+        # An unreadable script result (TypeError/ValueError from int()) is
+        # the same backend fault as a failed EVAL: the atomic script either
+        # recorded nothing or its count cannot be trusted, so this path must
+        # never fall through to a recording fallback tier (the in-memory
+        # dict above serves only the no-shared-store path). It denies below,
+        # or honours the operator fail-open override for legacy keys exactly
+        # like a ValkeyOperationError -- mirroring the antispam counter fix.
         logger.warning(f"Rate limit check failed for {key}: {e}")
         # A limiter backend error must not silently reopen an abuse corridor.
         # Security-critical namespaces NEVER fail open, and the deployment-wide
