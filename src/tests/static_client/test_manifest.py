@@ -8,15 +8,18 @@ forward slashes with backslashes, making every nested file (``assets/*``,
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from pathlib import Path
 
 from src.static_client.manifest import (
+    VERIFY_ERROR,
     VERIFY_HASH_MISMATCH,
     VERIFY_HMAC_MISMATCH,
     VERIFY_OK,
     files_match_manifest,
     generate_manifest,
+    read_key_epoch,
     write_manifest,
     verify_manifest,
     verify_manifest_detailed,
@@ -121,3 +124,52 @@ def test_files_match_manifest_fails_closed_on_bad_hash_values(
     # A non-dict manifest document is likewise just a failed match.
     (tmp_path / "manifest.json").write_text("[]", encoding="utf-8")
     assert files_match_manifest(tmp_path) is False
+
+
+def test_verify_fails_closed_on_undecodable_hmac_sidecar(
+    tmp_path: Path,
+) -> None:
+    """An invalid-UTF-8 ``.hmac`` sidecar is VERIFY_ERROR, never a crash.
+
+    ``read_text(encoding="utf-8")`` raises ``UnicodeDecodeError`` on
+    undecodable bytes; that used to escape ``verify_manifest_detailed``
+    (only ``OSError``/``JSONDecodeError`` were caught) instead of failing
+    closed. Same for the epoch sidecar and an undecodable unsigned
+    manifest read by ``files_match_manifest``.
+    """
+    _write(tmp_path / "index.html", b"<html></html>")
+    files = generate_manifest(tmp_path)
+    write_manifest(tmp_path, files, _signing_key())
+    assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_OK
+
+    (tmp_path / "manifest.json.hmac").write_bytes(b"\xff\xfe\x80\n")
+    assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_ERROR
+    assert verify_manifest(tmp_path, _signing_key()) is False
+
+    (tmp_path / "manifest.json.epoch").write_bytes(b"\xff\xfe")
+    assert read_key_epoch(tmp_path) is None
+
+    (tmp_path / "manifest.json").write_bytes(
+        b'{"files": {"index.html": "\xff"}}'
+    )
+    assert files_match_manifest(tmp_path) is False
+
+
+def test_verify_fails_closed_on_signed_non_dict_manifest(
+    tmp_path: Path,
+) -> None:
+    """A validly signed non-dict manifest is VERIFY_ERROR, never a crash.
+
+    ``manifest.get`` on a list/str/int document used to raise
+    ``AttributeError`` past the ``OSError``/``JSONDecodeError`` handler,
+    even though ``files_match_manifest`` already guards non-dicts.
+    """
+    _write(tmp_path / "index.html", b"<html></html>")
+    write_manifest(tmp_path, {"index.html": "0" * 64}, _signing_key())
+    for payload in (b"[]", b'"x"', b"123"):
+        (tmp_path / "manifest.json").write_bytes(payload)
+        (tmp_path / "manifest.json.hmac").write_text(
+            hmac.new(_signing_key(), payload, hashlib.sha256).hexdigest() + "\n",
+            encoding="utf-8",
+        )
+        assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_ERROR

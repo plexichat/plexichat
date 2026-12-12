@@ -85,9 +85,12 @@ def fetch_snapshot(
     raw = client.get(SNAPSHOT_KEY)
     if raw is None:
         return None
-    if isinstance(raw, (bytes, bytearray)):
-        raw = raw.decode("utf-8")
     try:
+        if isinstance(raw, (bytes, bytearray)):
+            # SECURITY: undecodable bytes from the shared store are a
+            # tampered payload, not a crash -- decode inside the fail-closed
+            # handler below (UnicodeDecodeError is a ValueError).
+            raw = raw.decode("utf-8")
         payload = json.loads(raw)
         version = int(payload["version"])
         sha = str(payload["sha"])

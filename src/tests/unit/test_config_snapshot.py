@@ -88,3 +88,16 @@ def test_fetch_fails_closed_on_non_ascii_or_non_string_signature():
         good = _FakeClient()
         publish_snapshot(good, {"a": 1}, sign_key="topsecret")
         assert fetch_snapshot(good, sign_key="topsecret") is not None
+
+
+def test_fetch_fails_closed_on_undecodable_stored_bytes():
+    """Undecodable stored payload bytes return None, never raise.
+
+    The UTF-8 decode used to sit outside the fail-closed try, so a
+    tampered payload of invalid bytes escaped ``fetch_snapshot`` as
+    ``UnicodeDecodeError`` instead of returning ``None``.
+    """
+    client = _FakeClient()
+    client.store["plexichat:config:snapshot"] = b"\xff\xfe\x80"
+    assert fetch_snapshot(client, sign_key="topsecret") is None
+    assert fetch_snapshot(client) is None

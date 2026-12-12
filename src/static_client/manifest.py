@@ -78,7 +78,9 @@ def read_key_epoch(install_dir: Path) -> Optional[str]:
     epoch_path = install_dir / _EPOCH_FILE
     try:
         value = epoch_path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # A tampered epoch sidecar with undecodable bytes is simply a
+        # missing marker, never a crash escaping the migration check.
         return None
     return value or None
 
@@ -185,6 +187,8 @@ def verify_manifest_detailed(
             return VERIFY_HMAC_MISMATCH
 
         manifest = json.loads(manifest_bytes)
+        if not isinstance(manifest, dict):
+            return VERIFY_ERROR
         files = manifest.get("files", {})
         if not isinstance(files, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in files.items()
@@ -230,7 +234,11 @@ def verify_manifest_detailed(
         logger.info("static_client: manifest OK (%d files verified)", len(files))
         return VERIFY_OK
 
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # SECURITY: an undecodable .hmac sidecar (or signed manifest) is a
+        # tampered install, not a crash: ``read_text(encoding="utf-8")``
+        # raises ``UnicodeDecodeError`` on invalid bytes, which must fail
+        # closed as VERIFY_ERROR instead of escaping past the caller.
         logger.warning("static_client: manifest read/parse error: %s", exc)
         return VERIFY_ERROR
 
@@ -249,7 +257,7 @@ def files_match_manifest(
     manifest_path = install_dir / _MANIFEST_FILE
     try:
         manifest = json.loads(manifest_path.read_bytes())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(manifest, dict):
         return False
