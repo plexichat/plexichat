@@ -12,7 +12,9 @@ three tiers, all of which stay correct under ``--scale backend=N``:
    touches the same row, so the limit is still enforced GLOBALLY (a local
    dict here would let N workers each spend the full budget, i.e. Nx spam).
 3. A bounded process-local dict only when the shared database is also
-   unreachable. Degradation is logged once (see ``_warn_valkey_down``).
+   unreachable. A FAILED script (surface present, EVAL error) never reaches
+   tiers 2-3: it denies fail-closed, so one window is never counted across
+   tiers (see ``AtomicWindowCounter.record_and_count``).
 """
 
 import fnmatch
@@ -49,7 +51,6 @@ return current
 _LOCAL_WINDOWS: Dict[str, List[float]] = {}
 _LOCAL_WINDOWS_LOCK = threading.Lock()
 _LOCAL_WINDOW_MAX_KEYS = 50_000
-_VALKEY_DOWN_WARNED = False
 
 # Tier 2: shared SQL counters. ``dm_spam_counters`` is created by the dmspam
 # schema; the lazy-create guard below also covers installs whose initial
@@ -371,18 +372,6 @@ def _deployment_requires_fail_closed() -> bool:
     return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
 
 
-def _warn_valkey_down(detail: Any, tier: str) -> None:
-    """Log the counter-store degradation exactly once until process restart."""
-    global _VALKEY_DOWN_WARNED
-    if _VALKEY_DOWN_WARNED:
-        return
-    _VALKEY_DOWN_WARNED = True
-    logger.warning(
-        f"DM spam counters: Valkey unavailable ({detail}); falling back to "
-        f"{tier} - rate/duplicate limits stay enforced until Valkey recovers"
-    )
-
-
 class AtomicWindowCounter:
     """Atomic record-and-count fixed-window limiter.
 
@@ -405,38 +394,55 @@ class AtomicWindowCounter:
         """Record one occurrence and report whether it stays within ``limit``.
 
         The occurrence is ALWAYS recorded - including when it trips the limit -
-        so blocked attempts keep applying pressure inside the window.
+        so blocked attempts keep applying pressure inside the window. The one
+        exception is a failed atomic script (below): it records nothing and
+        denies, because recording that occurrence in a fallback tier instead
+        would split one window's count across tiers and dilute the limit.
         """
-        degraded_detail: Optional[BaseException] = None
         client = get_client()
         if client is not None and is_available():
-            try:
-                current = int(
-                    client.eval_lua(_INCR_EXPIRE_SCRIPT, [key], [int(window_s)])
-                )
+            eval_lua = getattr(client, "eval_lua", None)
+            if callable(eval_lua):
+                # A script surface exists, so the atomic INCR+EXPIRE is THE
+                # recording operation for this window. Its failure must not
+                # fall through to the SQL/local fallback writes below: the
+                # script is atomic, so a failure recorded nothing in Valkey,
+                # and counting this occurrence in another tier while earlier
+                # ones counted in Valkey splits the window across stores --
+                # each tier then undercounts toward the same limit and the
+                # sender gets more than ``limit`` occurrences per window
+                # (the same failure conflation closed for the user-session
+                # index add: script-failed is not script-absent). Deny
+                # fail-closed and leave every tier untouched; a later call
+                # retries the script. An unreadable script result
+                # (TypeError/ValueError from int()) is the same failure.
+                try:
+                    current = int(
+                        eval_lua(_INCR_EXPIRE_SCRIPT, [key], [int(window_s)])
+                    )
+                except (ValkeyOperationError, TypeError, ValueError) as e:
+                    logger.warning(
+                        "DM spam counter script failed for %s: %s; "
+                        "denying without fallback recording",
+                        key,
+                        e,
+                    )
+                    return False
                 return current <= limit
-            except ValkeyOperationError as e:
-                degraded_detail = e
+            # No script surface (lightweight/minimal client): fall through
+            # to the degraded tiers, exactly as when Valkey is unavailable.
 
         # Valkey is down: never silently drop to a per-worker counter while a
         # shared store is still reachable. The SQL tier is bounded and swept,
         # so it cannot become an unbounded registry keyed by user/conversation.
-        tier = "bounded process-local counters"
         if self._db is not None:
             try:
-                result = self._record_shared(key, now_s, window_s, limit, self._db)
-                tier = "shared SQL counters"
-                if degraded_detail is not None:
-                    _warn_valkey_down(degraded_detail, tier)
-                return result
-            except Exception as e:
-                if degraded_detail is not None:
-                    _warn_valkey_down(
-                        f"{degraded_detail}; shared SQL counters failed: {e}", tier
-                    )
+                return self._record_shared(key, now_s, window_s, limit, self._db)
+            except Exception:
                 # A DB failure must not crash the DM send path; the fallback
                 # tier below keeps pre-existing behaviour, except that the
                 # hard switch makes it deny (see there).
+                pass
         # Last resort is a bounded PROCESS-LOCAL dict. That tier gives every
         # worker its own full budget, so under --scale backend=N the effective
         # rate/duplicate limit is multiplied by the worker count -- precisely
@@ -445,8 +451,6 @@ class AtomicWindowCounter:
         # deployment that has not armed it keeps the legacy single-instance
         # fallback. (The shared Valkey and SQL tiers above are unaffected:
         # they stay correct across workers and are still preferred.)
-        if degraded_detail is not None:
-            _warn_valkey_down(degraded_detail, tier)
         if _deployment_requires_fail_closed():
             logger.critical(
                 "DM spam counter shared stores unavailable with "
