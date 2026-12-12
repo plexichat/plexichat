@@ -234,7 +234,11 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
     literal tail ends in a ``:<segment>`` (``*:TokenInfo:42``) likewise
     match-test only that last segment's bucket in
     ``_shared_backed_suffix_index``; all other non-identity-normcase
-    platforms keep the full scan.
+    platforms keep the full scan. When both buckets are derivable
+    (``user_api:*:TokenInfo:42``), the smaller one is match-tested: the
+    namespace bucket can hold thousands of keys while the trailing
+    segment's bucket holds only that user's handful (or none), and either
+    bucket is a superset of the matches, so the matched set is unchanged.
     """
     global _shared_backed_index_total
 
@@ -274,7 +278,25 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
             if literal:
                 if ":" in literal:
                     bucket = _shared_backed_prefix_index.get(literal.partition(":")[0])
-                    candidates = list(bucket) if bucket else []
+                    # The suffix bucket is an equally sound superset when
+                    # the literal tail ends in a ``:<segment>``; prefer it
+                    # when smaller (a missing bucket counts as empty), so a
+                    # per-user clear against a hot namespace match-tests
+                    # only that segment's handful of keys -- or none.
+                    # Compared by size before copying either bucket.
+                    last_segment = _literal_suffix_last_segment(pattern)
+                    suffix_bucket = (
+                        _shared_backed_suffix_index.get(last_segment)
+                        if last_segment is not None
+                        else None
+                    )
+                    if last_segment is not None and (
+                        suffix_bucket is None
+                        or len(suffix_bucket) < (len(bucket) if bucket else 0)
+                    ):
+                        candidates = list(suffix_bucket) if suffix_bucket else []
+                    else:
+                        candidates = list(bucket) if bucket else []
                 else:
                     first_segment = literal
                     candidates = [

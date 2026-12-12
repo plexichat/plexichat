@@ -397,6 +397,58 @@ def test_clear_shared_backed_pattern_suffix_bucket_index(_shared_backed_saved, p
     _assert_shared_backed_index_consistent()
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "presence:*:user:42",
+        "presence:*:user:99",
+        "presence:*:42",
+        "presence:user:*",
+        "user_api:*:TokenInfo:42",
+        "user_api:bot:*:42",
+        "user_api:*:TokenInfo:99",
+        "missing:*:42",
+        "presence:*:user:4?",
+        "presence:*:user:[0-9]",
+    ],
+)
+def test_clear_shared_backed_pattern_picks_smaller_bucket(
+    _shared_backed_saved, pattern
+):
+    """Both-derivable clears match-test the smaller bucket.
+
+    Patterns such as ``presence:*:user:42`` have both a literal namespace
+    bucket and a literal last-segment bucket; either superset decides the
+    matched set (via ``_matching_keys``), so choosing the smaller leaves
+    the survivors equal to the ``fnmatch`` result -- including the
+    suffix-empty no-match case -- and both indexes consistent.
+    """
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
+    operations._shared_backed_index_total = 0
+    keys = [
+        "presence:user:1",
+        "presence:user:2",
+        "presence:user:3",
+        "presence:user:12",
+        "presence:user:42",
+        "presence:other:42",
+        "presence:other:7",
+        "session:1",
+        "msg:obj:42",
+        "user_api:current_user:TokenInfo:42",
+        "user_api:bot:7:42",
+        "user_api:bot:8:43",
+    ]
+    for key in keys:
+        operations._mark_shared_backed(key)
+    operations._clear_shared_backed_pattern(pattern)
+    expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+    assert list(operations._shared_backed_keys) == expected
+    _assert_shared_backed_index_consistent()
+
+
 def test_clear_shared_backed_pattern_rebuilds_after_direct_mutation(
     _shared_backed_saved,
 ):
