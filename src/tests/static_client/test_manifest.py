@@ -8,12 +8,18 @@ forward slashes with backslashes, making every nested file (``assets/*``,
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 from src.static_client.manifest import (
+    VERIFY_HASH_MISMATCH,
+    VERIFY_HMAC_MISMATCH,
+    VERIFY_OK,
+    files_match_manifest,
     generate_manifest,
     write_manifest,
     verify_manifest,
+    verify_manifest_detailed,
 )
 
 
@@ -70,3 +76,48 @@ def test_verify_detects_hmac_mismatch(tmp_path: Path) -> None:
     files = generate_manifest(tmp_path)
     write_manifest(tmp_path, files, _signing_key())
     assert verify_manifest(tmp_path, hashlib.sha256(b"other").digest()) is False
+
+
+def test_verify_fails_closed_on_non_ascii_stored_hmac(tmp_path: Path) -> None:
+    """A tampered non-ASCII ``.hmac`` sidecar is a mismatch, never a crash.
+
+    ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII str operands,
+    so a stored HMAC of ``é``*64 used to escape ``verify_manifest_detailed``
+    instead of returning ``VERIFY_HMAC_MISMATCH`` (mirrors the
+    ``fetch_snapshot`` fix for the config snapshot signature).
+    """
+    _write(tmp_path / "index.html", b"<html></html>")
+    files = generate_manifest(tmp_path)
+    write_manifest(tmp_path, files, _signing_key())
+    assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_OK
+
+    (tmp_path / "manifest.json.hmac").write_text("é" * 64 + "\n", encoding="utf-8")
+    assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_HMAC_MISMATCH
+    assert verify_manifest(tmp_path, _signing_key()) is False
+
+
+def test_verify_fails_closed_on_non_ascii_expected_hash(tmp_path: Path) -> None:
+    """A signed manifest carrying a non-ASCII hash fails closed, no crash."""
+    _write(tmp_path / "index.html", b"<html></html>")
+    write_manifest(tmp_path, {"index.html": "é" * 64}, _signing_key())
+    assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_HASH_MISMATCH
+
+
+def test_files_match_manifest_fails_closed_on_bad_hash_values(
+    tmp_path: Path,
+) -> None:
+    """Non-string/non-ASCII manifest hashes return ``False``, never raise.
+
+    ``files_match_manifest`` deliberately does not verify the manifest HMAC,
+    so its ``files`` values come straight from a tamperable ``manifest.json``:
+    an int/list/None hash or a non-ASCII str hash used to escape as
+    ``TypeError`` from ``compare_digest`` instead of returning ``False``.
+    """
+    _write(tmp_path / "index.html", b"<html></html>")
+    for bad_hash in (123, ["x"], {"h": "x"}, None, "é" * 64):
+        payload = json.dumps({"files": {"index.html": bad_hash}})
+        (tmp_path / "manifest.json").write_text(payload, encoding="utf-8")
+        assert files_match_manifest(tmp_path) is False
+    # A non-dict manifest document is likewise just a failed match.
+    (tmp_path / "manifest.json").write_text("[]", encoding="utf-8")
+    assert files_match_manifest(tmp_path) is False
