@@ -17,6 +17,37 @@ def _escape_like_literal(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _normalise_subject_id(value: Any) -> Any:
+    """Return the canonical identity for a subject/participant id value.
+
+    Int-like values (``int``, integral ``float``, digit ``str``) normalise
+    to ``int`` so the SQL LIKE needle and the Python post-filter agree
+    whatever type a driver/caller handed back. ``bool`` is never an id
+    (``True == 1`` must not alias user 1) and non-numeric strings stay
+    literal strings, preserving the escaped-needle semantics.
+    """
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if isinstance(value, str):
+        text = value.strip()
+        digits = text[1:] if text[:1] in "+-" else text
+        if digits and digits.isascii() and digits.isdigit():
+            return int(text)
+        return value
+    return value
+
+
+def _same_subject(left: Any, right: Any) -> bool:
+    """True when both values normalise to the same typed identity."""
+    left_id = _normalise_subject_id(left)
+    right_id = _normalise_subject_id(right)
+    return type(left_id) is type(right_id) and left_id == right_id
+
+
 class VoiceCollector(BaseCollector):
     """Collects voice state, call, and artifact data."""
 
@@ -44,6 +75,11 @@ class VoiceCollector(BaseCollector):
 
     def _collect_voice_calls(self, user_id: int) -> List[Dict[str, Any]]:
         """Collect voice_calls where user is initiator or consented participant."""
+        subject_id = _normalise_subject_id(user_id)
+        # An empty needle would make the LIKE pre-filter '%%' and scan
+        # every voice call across the DB boundary; no id is empty.
+        if isinstance(subject_id, str) and not subject_id:
+            return []
         try:
             rows = self._db.fetch_all(
                 """
@@ -52,13 +88,13 @@ class VoiceCollector(BaseCollector):
                    OR (consented_participants IS NOT NULL
                        AND consented_participants LIKE '%' || ? || '%' ESCAPE '\\')
                 """,
-                (user_id, _escape_like_literal(str(user_id))),
+                (subject_id, _escape_like_literal(str(subject_id))),
             )
             if not rows:
                 return []
             filtered = []
             for row in rows:
-                if int(row.get("initiator_id") or 0) == user_id:
+                if _same_subject(row.get("initiator_id"), subject_id):
                     filtered.append(dict(row))
                     continue
                 consented = row.get("consented_participants")
@@ -70,7 +106,9 @@ class VoiceCollector(BaseCollector):
                     )
                 except (ValueError, TypeError):
                     parsed = None
-                if isinstance(parsed, list) and user_id in parsed:
+                if isinstance(parsed, list) and any(
+                    _same_subject(participant, subject_id) for participant in parsed
+                ):
                     filtered.append(dict(row))
             return filtered
         except Exception as e:

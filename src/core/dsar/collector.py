@@ -46,9 +46,13 @@ from .collectors import (
 )
 
 
-def _escape_like_literal(text: str) -> str:
-    """Escape LIKE metacharacters so ``text`` is matched literally."""
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+# Single source for the LIKE-needle helpers: the voice collector owns the
+# participant filter, and count_records must agree with it exactly.
+from .collectors.voice import (  # noqa: E402
+    _escape_like_literal,
+    _normalise_subject_id,
+    _same_subject,
+)
 
 
 class DataCollector:
@@ -329,6 +333,12 @@ class DataCollector:
 
             logger.debug(f"Could not count transcripts: {e}")
 
+        subject_id = _normalise_subject_id(user_id)
+        # An empty needle would make the LIKE pre-filter '%%' and scan
+        # every voice call across the DB boundary; no id is empty.
+        if isinstance(subject_id, str) and not subject_id:
+            counts["voice_voice_calls"] = 0
+            return counts
         try:
             rows = self._db.fetch_all(
                 """
@@ -338,11 +348,11 @@ class DataCollector:
                    OR (consented_participants IS NOT NULL
                        AND consented_participants LIKE '%' || ? || '%' ESCAPE '\\')
                 """,
-                (user_id, _escape_like_literal(str(user_id))),
+                (subject_id, _escape_like_literal(str(subject_id))),
             )
             count = 0
             for row in rows or []:
-                if int(row.get("initiator_id") or 0) == user_id:
+                if _same_subject(row.get("initiator_id"), subject_id):
                     count += 1
                     continue
                 consented = row.get("consented_participants")
@@ -354,7 +364,10 @@ class DataCollector:
                     )
                 except (ValueError, TypeError):
                     parsed = None
-                if isinstance(parsed, list) and user_id in parsed:
+                if isinstance(parsed, list) and any(
+                    _same_subject(participant, subject_id)
+                    for participant in parsed
+                ):
                     count += 1
             counts["voice_voice_calls"] = count
         except Exception as e:
