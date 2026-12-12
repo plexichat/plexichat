@@ -213,6 +213,93 @@ class TestH1JoinLeaveRace:
         assert signaling.validate_media_token(second.token, user_id) is False
 
 
+class TestStaleSweepRechecksSnapshot:
+    """sweep_stale_connections must only tear down the snapshot connection.
+
+    The scan is a hint: activity or a rejoin landing between the scan and a
+    user's turn (spliced here into the first user's in-flight SFU leave)
+    must spare that user's live connection, its media token, and its place
+    in the returned swept list -- callers run voice-state cleanup for every
+    returned user.
+    """
+
+    def _stale_pair(self, w5a):
+        manager = w5a["manager"]
+        channel_id = w5a["voice_channel"].id
+        first_id, second_id = w5a["member1"].id, w5a["member2"].id
+        signaling.create_voice_connection(first_id, channel_id)
+        second_info = signaling.create_voice_connection(second_id, channel_id)
+        conns = {}
+        for uid in (first_id, second_id):
+            conn = manager._connections[uid]
+            conn.sfu_room_id = f"room_sweep_{uid}"
+            conn.sfu_peer_id = f"user_{uid}"
+            conn.last_activity = manager._get_timestamp() - 60_000
+            conns[uid] = conn
+        return manager, channel_id, first_id, second_id, second_info, conns
+
+    def test_sweep_spares_connection_refreshed_after_scan(self, w5a):
+        manager, _channel, first_id, second_id, second_info, conns = (
+            self._stale_pair(w5a)
+        )
+        spliced = []
+
+        class StubSFU:
+            async def leave_room(self, room_id, peer_id):
+                if not spliced:
+                    spliced.append(True)
+                    # Keepalive/stats traffic refreshes the second user
+                    # while the first user's teardown is in flight.
+                    assert manager.record_activity(second_id) is True
+
+        manager._sfu = StubSFU()
+        try:
+            swept = asyncio.run(manager.sweep_stale_connections(max_idle_ms=1000))
+        finally:
+            manager._sfu = None
+
+        assert spliced == [True]
+        # Only the genuinely swept first user is reported (and torn down).
+        assert swept == [first_id]
+        assert first_id not in manager._connections
+        # The refreshed connection survives with its token intact.
+        assert manager._connections.get(second_id) is conns[second_id]
+        assert signaling.validate_media_token(second_info.token, second_id) is True
+
+    def test_sweep_spares_session_rejoined_after_scan(self, w5a):
+        manager, channel_id, first_id, second_id, _info, conns = self._stale_pair(
+            w5a
+        )
+        spliced = []
+        rejoined = {}
+
+        class StubSFU:
+            async def leave_room(self, room_id, peer_id):
+                if not spliced:
+                    spliced.append(True)
+                    # The second user rejoins (new session) while the first
+                    # user's teardown is in flight.
+                    del manager._connections[second_id]
+                    rejoined["info"] = signaling.create_voice_connection(
+                        second_id, channel_id
+                    )
+
+        manager._sfu = StubSFU()
+        try:
+            swept = asyncio.run(manager.sweep_stale_connections(max_idle_ms=1000))
+        finally:
+            manager._sfu = None
+
+        assert spliced == [True]
+        assert swept == [first_id]
+        new_conn = manager._connections.get(second_id)
+        assert new_conn is not None
+        assert new_conn is not conns[second_id]
+        assert signaling.validate_media_token(
+            rejoined["info"].token, second_id
+        ) is True
+
+
 class TestH4ChannelBinding:
     def test_ice_candidate_channel_mismatch_rejected(self, w5a):
         other_channel = w5a["servers"].create_channel(

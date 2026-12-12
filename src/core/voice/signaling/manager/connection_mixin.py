@@ -521,21 +521,44 @@ class ConnectionManagementMixin:
         Callers (e.g. the gateway heartbeat or a periodic maintenance task)
         should invoke this periodically.
         """
+        # Snapshot the session identity with each stale user: the scan is a
+        # hint, not a claim. Disconnecting by user_id alone (the old loop)
+        # tore down whatever connection lived under that key when its turn
+        # came -- including a FRESH session the user rejoined on while an
+        # earlier user's SFU leave was in flight, and a connection whose
+        # ``last_activity`` a stats/keepalive frame refreshed after the
+        # scan -- revoking its media token and leaving its SFU room, and
+        # the gateway sweeper then ran its voice-state cleanup for a user
+        # who was never actually swept. Re-validate each entry at its turn
+        # (same connection object, same session, still idle) and bind the
+        # teardown to the snapshot session via ``expected_session_id``;
+        # only users this sweep provably disconnected are returned.
         now = self._get_timestamp()
-        stale_users = [
-            user_id
+        stale_snapshot = [
+            (user_id, conn.session_id, conn)
             for user_id, conn in list(self._connections.items())
             if now - conn.last_activity >= max_idle_ms
         ]
-        for user_id in stale_users:
+        swept_users: List[int] = []
+        for user_id, session_id, snapshot_conn in stale_snapshot:
+            current = self._connections.get(user_id)
+            if current is not snapshot_conn:
+                continue
+            if self._get_timestamp() - current.last_activity < max_idle_ms:
+                continue
             try:
-                await self.disconnect_voice_async(user_id)
-                logger.info(f"Swept stale voice connection for user {user_id}")
+                disconnected = await self.disconnect_voice_async(
+                    user_id, expected_session_id=session_id
+                )
             except Exception as e:
                 logger.warning(
                     f"Failed to sweep stale voice connection for user {user_id}: {e}"
                 )
-        return stale_users
+                continue
+            if disconnected:
+                logger.info(f"Swept stale voice connection for user {user_id}")
+                swept_users.append(user_id)
+        return swept_users
 
     def get_active_connections(self, channel_id: int) -> List[Dict[str, Any]]:
         """
