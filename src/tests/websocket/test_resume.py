@@ -713,3 +713,102 @@ class TestResumeAuthSessionBinding:
         assert response_op == GatewayOpcode.INVALID_SESSION
         assert conn.auth_session_id is None
         assert conn.is_authenticated is False
+
+    @pytest.mark.asyncio
+    async def test_failed_resume_does_not_clobber_concurrent_auth_binding(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+    ):
+        """A concurrent bind during can_resume keeps its auth-session id.
+
+        The RESUME failure path clears the just-verified
+        ``auth_session_id`` so a failed attempt leaves no binding on the
+        still-open socket. That clear must be scoped to this attempt: if
+        the socket was bound concurrently while ``can_resume_session``
+        ran, nulling the binding would strip the winner's auth session
+        and a later single-session revoke for the winner's login would
+        fail to match its socket.
+        """
+        conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn)
+
+        def _bind_and_refuse(session_id, user_id, auth_session_id=None):
+            conn.set_identified(999, "f" * 32, 513)
+            conn.auth_session_id = "concurrent-auth-session"
+            return False
+
+        session_manager.can_resume_session = _bind_and_refuse
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": "a" * 32, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data["d"] is False
+        assert close_code is None
+        assert conn.user_id == 999
+        assert conn.session_id == "f" * 32
+        assert conn.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_failed_resume_session_does_not_clobber_concurrent_binding(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """A concurrent bind during resume_session keeps its auth binding.
+
+        Mirrors the can_resume failure path: when ``resume_session``
+        returns ``None`` the handler clears its own just-verified
+        binding, but must not strip a binding recorded by a concurrent
+        attempt that identified this socket in the meantime.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+
+        def _bind_and_fail(connection, _session_id, _seq):
+            connection.set_identified(999, "f" * 32, 513)
+            connection.auth_session_id = "concurrent-auth-session"
+            return None
+
+        session_manager.resume_session = _bind_and_fail
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data["d"] is False
+        assert close_code is None
+        assert conn2.user_id == 999
+        assert conn2.session_id == "f" * 32
+        assert conn2.auth_session_id == "concurrent-auth-session"

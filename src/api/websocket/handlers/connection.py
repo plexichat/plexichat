@@ -363,12 +363,27 @@ class ConnectionHandler:
             # the just-verified binding recorded on this still-
             # unauthenticated connection: a later single-session revoke
             # must only ever match sockets that actually authenticated.
-            connection.auth_session_id = None
+            # Clear only while this attempt is still the connection's
+            # identity (mirrors the post-verify re-check above): if the
+            # socket was bound concurrently during the checks, nulling
+            # ``auth_session_id`` unconditionally would strip the winning
+            # attempt's binding and break revoke matching for it.
+            if (
+                getattr(connection, "user_id", None) is None
+                and getattr(connection, "session_id", None) is None
+            ):
+                connection.auth_session_id = None
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         session = self._session_manager.resume_session(connection, session_id, seq)
         if not session:
-            connection.auth_session_id = None
+            # Same guard as the can_resume failure above: only clear this
+            # attempt's own binding, never a concurrent winner's.
+            if (
+                getattr(connection, "user_id", None) is None
+                and getattr(connection, "session_id", None) is None
+            ):
+                connection.auth_session_id = None
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
         logger.info(f"User {user_id} resumed session {session_id}")
