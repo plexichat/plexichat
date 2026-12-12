@@ -1273,12 +1273,37 @@ class SessionManager:
         (or a later lookup here) cannot immediately rehydrate the same state
         and defeat the cap. Valkey I/O is done outside the lock.
         """
+        timeout = self._session_timeout_ms / 1000
+
+        def _still_evictable(sid: str, sess: Session, stale_target: bool) -> bool:
+            # Caller must hold ``self._lock``. Mirrors the revalidation
+            # ``cleanup_stale_sessions`` applies to its snapshot: selection
+            # above is a hint, not a claim. A stale target refreshed by
+            # record_event/resume traffic or given a live connection
+            # between selection and its turn -- including while its shared
+            # Valkey delete was in flight outside the lock -- must be
+            # spared, and a replacement object registered under the same
+            # id must never have its shared record deleted or its local
+            # entry popped on the strength of the old snapshot. Cold
+            # (LRU) targets are shed regardless of resumability by design,
+            # so for them only identity is revalidated.
+            if self._sessions.get(sid) is not sess:
+                return False
+            if not stale_target:
+                return True
+            return sess.connection_id not in self._connections and (
+                time.monotonic() - sess.last_activity > timeout
+                or (
+                    bool(sess.last_activity_epoch)
+                    and time.time() - sess.last_activity_epoch > timeout
+                )
+            )
+
         with self._lock:
             if len(self._sessions) <= self._max_local_sessions:
                 return
             now_mono = time.monotonic()
             now_epoch = time.time()
-            timeout = self._session_timeout_ms / 1000
             stale = [
                 sid
                 for sid, sess in self._sessions.items()
@@ -1299,31 +1324,36 @@ class SessionManager:
                     break
                 sess = self._sessions.get(sid)
                 if sess is not None:
-                    targets.append((sid, sess))
+                    targets.append((sid, sess, True))
             # Still over the cap: shed the coldest sessions regardless of
             # resumability. Bounded memory wins over an unlikely late RESUME.
-            chosen = {sid for sid, _ in targets}
+            chosen = {sid for sid, _, _ in targets}
             while len(self._sessions) - len(targets) > self._max_local_sessions:
                 cold = [sid for sid in self._sessions if sid not in chosen]
                 if not cold:
                     break
                 victim = min(cold, key=lambda sid: self._sessions[sid].last_activity)
-                targets.append((victim, self._sessions[victim]))
+                targets.append((victim, self._sessions[victim], False))
                 chosen.add(victim)
-        # One lock acquisition guards the whole batch of local drops. The
-        # authoritative shared delete stays outside the lock (fail closed);
-        # the identity check still blocks a concurrent re-registration from
-        # being dropped.
+        # Re-validate each target at its turn, before the shared delete
+        # AND again before the local pop (a refresh/resume can also land
+        # while the delete itself is in flight): a stale target that is
+        # no longer idle/connectionless, or whose id now maps to a
+        # different session object, is spared entirely. The authoritative
+        # shared delete stays outside the lock (fail closed).
         dropped = []
-        for sid, sess in targets:
+        for sid, sess, stale_target in targets:
+            with self._lock:
+                if not _still_evictable(sid, sess, stale_target):
+                    continue
             if not self._delete_shared_session(sid):
                 continue
-            dropped.append((sid, sess))
+            dropped.append((sid, sess, stale_target))
         evicted = 0
         if dropped:
             with self._lock:
-                for sid, sess in dropped:
-                    if self._sessions.get(sid) is not sess:
+                for sid, sess, stale_target in dropped:
+                    if not _still_evictable(sid, sess, stale_target):
                         continue
                     self._sessions.pop(sid, None)
                     evicted += 1
