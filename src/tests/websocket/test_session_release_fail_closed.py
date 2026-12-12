@@ -68,6 +68,97 @@ def test_cleanup_stale_sessions_broker_error_keeps_local_ownership(monkeypatch):
     assert stub.delete_calls == 2
 
 
+class _SplicingValkey(_StubValkey):
+    """Stub whose delete splices a concurrent refresh/resume for another
+    session into the first shared delete (broker I/O latency window)."""
+
+    def __init__(self, splice):
+        super().__init__()
+        self.fail_delete = False
+        self._splice = splice
+        self._spliced = False
+
+    def delete(self, key):
+        if not self._spliced:
+            self._spliced = True
+            self._splice()
+        return super().delete(key)
+
+
+def _stale_pair(monkeypatch, splice):
+    stub = _SplicingValkey(splice)
+    mgr = _manager(monkeypatch, stub, session_timeout_ms=1000)
+    sess_a = Session(session_id="sid-a", user_id=1, intents=0)
+    sess_a.last_activity = -1000.0
+    sess_b = Session(session_id="sid-b", user_id=2, intents=0)
+    sess_b.last_activity = -1000.0
+    mgr._sessions["sid-a"] = sess_a
+    mgr._sessions["sid-b"] = sess_b
+    return mgr, stub, sess_a, sess_b
+
+
+def test_cleanup_stale_sessions_spares_session_refreshed_after_scan(monkeypatch):
+    holder = {}
+
+    def splice():
+        holder["mgr"]._sessions["sid-b"].update_activity()
+
+    mgr, stub, sess_a, sess_b = _stale_pair(monkeypatch, splice)
+    holder["mgr"] = mgr
+
+    assert mgr.cleanup_stale_sessions() == 1
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+    # The refreshed session never reached its own shared delete.
+    assert stub.delete_calls == 1
+
+
+def test_cleanup_stale_sessions_spares_session_resumed_after_scan(monkeypatch):
+    holder = {}
+
+    def splice():
+        mgr = holder["mgr"]
+        mgr._sessions["sid-b"].connection_id = "conn-b"
+        mgr._connections["conn-b"] = object()
+
+    mgr, stub, sess_a, sess_b = _stale_pair(monkeypatch, splice)
+    holder["mgr"] = mgr
+
+    assert mgr.cleanup_stale_sessions() == 1
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+    assert stub.delete_calls == 1
+
+
+def test_cleanup_stale_sessions_spares_session_refreshed_during_own_delete(
+    monkeypatch,
+):
+    # Splice inside sid-b's OWN shared delete: the delete succeeds, but the
+    # local pop must re-check idleness instead of dropping a live session.
+    stub = _StubValkey()
+    stub.fail_delete = False
+    mgr = _manager(monkeypatch, stub, session_timeout_ms=1000)
+    sess_a = Session(session_id="sid-a", user_id=1, intents=0)
+    sess_a.last_activity = -1000.0
+    sess_b = Session(session_id="sid-b", user_id=2, intents=0)
+    sess_b.last_activity = -1000.0
+    mgr._sessions["sid-a"] = sess_a
+    mgr._sessions["sid-b"] = sess_b
+
+    real_delete = stub.delete
+
+    def splicing_delete(key):
+        if "sid-b" in key:
+            sess_b.update_activity()
+        return real_delete(key)
+
+    stub.delete = splicing_delete
+
+    assert mgr.cleanup_stale_sessions() == 1
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+
+
 def test_cap_eviction_broker_error_keeps_local_ownership(monkeypatch):
     stub = _StubValkey()
     mgr = _manager(monkeypatch, stub, max_local_sessions=1)

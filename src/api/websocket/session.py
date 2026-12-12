@@ -2529,22 +2529,46 @@ class SessionManager:
         """
         now = time.monotonic()
         timeout_seconds = self._session_timeout_ms / 1000
-        stale_ids = []
+        # Snapshot the session objects, not just their ids: the scan is a
+        # hint, not a claim. Disconnect/resume traffic between the scan and
+        # a session's turn refreshes ``last_activity`` (record_event /
+        # resume_session) or attaches a live connection, and the shared
+        # delete below is Valkey I/O outside the lock -- a resume landing
+        # in that window must spare the session. Re-validate identity,
+        # idleness and connectionlessness at each turn, before the shared
+        # delete AND again before the local pop (a refresh/resume can
+        # also land while the delete itself is in flight), and count only
+        # sessions this sweep actually removed. Mirrors the voice
+        # stale-connection sweep's snapshot revalidation.
+        stale_snapshot = []
 
         with self._lock:
             for session_id, session in self._sessions.items():
                 if now - session.last_activity > timeout_seconds:
                     if session.connection_id not in self._connections:
-                        stale_ids.append(session_id)
+                        stale_snapshot.append((session_id, session))
+
+        def _still_stale(session_id: str, session: Session, at: float) -> bool:
+            # Caller must hold ``self._lock``.
+            return (
+                self._sessions.get(session_id) is session
+                and at - session.last_activity > timeout_seconds
+                and session.connection_id not in self._connections
+            )
 
         # Delete the shared copy first, then drop local ownership only on
         # success. A failed broker delete must not tell callers the session
         # is gone while Valkey still lets a sibling rehydrate it.
         removed = 0
-        for session_id in stale_ids:
+        for session_id, session in stale_snapshot:
+            with self._lock:
+                if not _still_stale(session_id, session, time.monotonic()):
+                    continue
             if not self._delete_shared_session(session_id):
                 continue
             with self._lock:
+                if not _still_stale(session_id, session, time.monotonic()):
+                    continue
                 self._sessions.pop(session_id, None)
             removed += 1
 
