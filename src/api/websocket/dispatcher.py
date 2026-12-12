@@ -520,6 +520,8 @@ def _live_fanout_channel_view_set(
     bulk_resolver: Any,
     get_channel: Any,
     channel_exists_verdict: Any,
+    is_server_channel_verdict: Any = None,
+    reverse_channel_lookup: Any = None,
 ) -> Any:
     """Resolve ``channels.view`` for a whole server-channel fan-out in one read.
 
@@ -537,7 +539,13 @@ def _live_fanout_channel_view_set(
     * the scope names a concrete server channel and the fan-out's
       channel-existence verdict for THIS servers authority is conclusively
       ``True`` (a missing/false verdict keeps every existing fallback,
-      including fail-open when the channel is gone);
+      including fail-open when the channel is gone). A scope that omits
+      ``server_id`` (a producer that left ``Event.server_id`` unset) is
+      admitted only when the bundle's conclusive ``is_server_channel``
+      verdict is ``True`` AND the membership-agnostic reverse channel
+      lookup returns the row whose ``id`` is exactly this channel id --
+      a conversation-linked row for a different channel (an id collision
+      ordered first by the reverse resolver) discards the verdict;
     * the resolver returns a collection of genuine ``int`` ids (anything
       else -- a mock's auto-created value, a bool laundered in as ``1`` --
       discards the verdict);
@@ -555,16 +563,44 @@ def _live_fanout_channel_view_set(
         return _CHANNEL_VIEW_UNSET
     server_id = _replay_scope_id(scope[0])
     channel_id = _replay_scope_id(scope[1])
-    if type(server_id) is not int or type(channel_id) is not int:
+    if type(channel_id) is not int:
         return _CHANNEL_VIEW_UNSET
     if servers is None or servers is _AUTHZ_UNRESOLVED:
         return _CHANNEL_VIEW_UNSET
-    if not (
-        isinstance(channel_exists_verdict, tuple)
-        and len(channel_exists_verdict) == 2
-        and channel_exists_verdict[0] is servers
-        and channel_exists_verdict[1] is True
-    ):
+    if type(server_id) is int:
+        if not (
+            isinstance(channel_exists_verdict, tuple)
+            and len(channel_exists_verdict) == 2
+            and channel_exists_verdict[0] is servers
+            and channel_exists_verdict[1] is True
+        ):
+            return _CHANNEL_VIEW_UNSET
+    elif server_id is None:
+        # The producer omitted the server id: the gate's twin arm reaches
+        # its verdict via the conclusive is-server-channel probe, so only
+        # that verdict plus an exact-id reverse lookup may substitute for
+        # the explicit scope server. Anything else keeps pairwise calls.
+        if is_server_channel_verdict is not True:
+            return _CHANNEL_VIEW_UNSET
+        if not callable(reverse_channel_lookup):
+            return _CHANNEL_VIEW_UNSET
+        try:
+            row = reverse_channel_lookup(channel_id)
+        except Exception as e:
+            logger.debug(f"Live fan-out reverse channel lookup failed: {e}")
+            return _CHANNEL_VIEW_UNSET
+        if isinstance(row, Mapping):
+            row_id = row.get("id")
+            discovered_server_id = row.get("server_id")
+        else:
+            row_id = getattr(row, "id", None)
+            discovered_server_id = getattr(row, "server_id", None)
+        if type(row_id) is not int or row_id != channel_id:
+            return _CHANNEL_VIEW_UNSET
+        if type(discovered_server_id) is not int:
+            return _CHANNEL_VIEW_UNSET
+        server_id = discovered_server_id
+    else:
         return _CHANNEL_VIEW_UNSET
     if not callable(bulk_resolver) or not callable(get_channel):
         return _CHANNEL_VIEW_UNSET
@@ -666,6 +702,7 @@ class _LiveAuthzBundle:
         "has_permission",
         "channel_exists",
         "get_channel_view_user_ids",
+        "get_channel_by_conversation",
         "relationships",
     )
 
@@ -683,6 +720,7 @@ class _LiveAuthzBundle:
         self.has_permission: Any = None
         self.channel_exists: Any = None
         self.get_channel_view_user_ids: Any = None
+        self.get_channel_by_conversation: Any = None
         # Raw relationships authority (or ``None`` on a resolution miss),
         # retained so the fan-out's pre-gate bulk-block / presence probes
         # consume this one resolution instead of resolving it again.
@@ -721,6 +759,9 @@ def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
         bundle.channel_exists = getattr(servers, "channel_exists", None)
         bundle.get_channel_view_user_ids = getattr(
             servers, "get_channel_view_user_ids", None
+        )
+        bundle.get_channel_by_conversation = getattr(
+            servers, "get_channel_by_conversation", None
         )
     if messaging is not _AUTHZ_UNRESOLVED and messaging:
         bundle.is_participant = getattr(messaging, "is_participant", None)
@@ -1338,6 +1379,8 @@ class GatewayDispatcher:
                 bulk_resolver=authz_bundle.get_channel_view_user_ids,
                 get_channel=authz_bundle.get_channel,
                 channel_exists_verdict=fanout_channel_exists,
+                is_server_channel_verdict=authz_bundle.is_server_channel,
+                reverse_channel_lookup=authz_bundle.get_channel_by_conversation,
             )
         fanout_invite_channel: Any = _INVITE_CHANNEL_UNSET
         if frame_type in _INVITE_PERMISSION_FRAMES and isinstance(event.data, dict):
@@ -1710,6 +1753,8 @@ class GatewayDispatcher:
                 bulk_resolver=authz_bundle.get_channel_view_user_ids,
                 get_channel=authz_bundle.get_channel,
                 channel_exists_verdict=fanout_channel_exists,
+                is_server_channel_verdict=authz_bundle.is_server_channel,
+                reverse_channel_lookup=authz_bundle.get_channel_by_conversation,
             )
 
         tasks = []
@@ -2290,6 +2335,23 @@ class GatewayDispatcher:
         if server_id is None and _scope_is_server_channel is True:
             if not callable(get_channel):
                 return True
+            # Fan-out bulk verdict for this arm too: the verdict's server
+            # id is the one the fan-out discovered via the exact-id reverse
+            # lookup (the scope itself carries none), so match on authority
+            # identity and channel only. A mismatched/absent verdict keeps
+            # the pairwise call below.
+            view_verdict = channel_view_verdict
+            if (
+                isinstance(view_verdict, tuple)
+                and len(view_verdict) == 4
+                and view_verdict[0] is servers
+                and type(view_verdict[1]) is int
+                and view_verdict[2] == channel_id
+                and isinstance(view_verdict[3], frozenset)
+            ):
+                if user_id not in view_verdict[3]:
+                    return False
+                return _thread_ok()
             try:
                 allowed = bool(get_channel(channel_id, user_id))
             except Exception as e:

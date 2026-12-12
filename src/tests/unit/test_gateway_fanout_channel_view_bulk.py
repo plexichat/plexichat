@@ -186,3 +186,116 @@ async def test_fanout_falls_back_to_pairwise_when_probe_fails(monkeypatch):
     assert bulk_calls == [(ALL_RECIPIENTS, 700, 99)]
     assert get_channel_calls[0] == (99, 1000)
     assert sorted(set(get_channel_calls)) == [(99, uid) for uid in ALL_RECIPIENTS]
+
+
+def _event_without_server_id():
+    # A producer that omitted ``Event.server_id``: the fan-out scope is
+    # ``(None, 99)`` and the gate reaches its server-channel verdict via
+    # the membership-agnostic existence probe (the ``is_server_channel``
+    # arm), which previously paid one pairwise ``get_channel`` per socket.
+    return Event(
+        event_type=EventType.MESSAGE_CREATE,
+        data={"author_id": 555, "content": "hello"},
+        server_id=None,
+        channel_id=99,
+    )
+
+
+@pytest.mark.asyncio
+async def test_no_server_id_fanout_resolves_channel_view_in_bulk_once(monkeypatch):
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_channel_calls = []
+    exists_calls = []
+    reverse_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def channel_exists(self, channel_id):
+            exists_calls.append(channel_id)
+            return True
+
+        def get_channel_by_conversation(self, channel_id):
+            reverse_calls.append(channel_id)
+            return {"id": 99, "server_id": 700}
+
+        def get_channel_view_user_ids(self, user_ids, server_id, channel_id):
+            bulk_calls.append((list(user_ids), server_id, channel_id))
+            return set(ALLOWED)
+
+        def get_channel(self, channel_id, user_id):
+            get_channel_calls.append((channel_id, user_id))
+            if user_id in ALLOWED:
+                return SimpleNamespace(id=channel_id, server_id=700)
+            return None
+
+    counts = _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+
+    sent = await dispatcher.dispatch_event(
+        _event_without_server_id(), list(ALL_RECIPIENTS)
+    )
+
+    assert sent == len(ALLOWED)
+    # One exact-id reverse lookup discovers the scope server, one bulk
+    # resolution answers the whole audience, one existence probe.
+    assert reverse_calls == [99]
+    assert bulk_calls == [(ALL_RECIPIENTS, 700, 99)]
+    assert exists_calls == [99]
+    assert checker_calls == []
+    assert counts == {"servers": 1, "messaging": 1, "relationships": 1}
+    # The only pairwise get_channel left is the single live-channel probe.
+    assert get_channel_calls == [(99, 1000)]
+
+
+@pytest.mark.asyncio
+async def test_no_server_id_fanout_falls_back_when_reverse_row_is_other_channel(
+    monkeypatch,
+):
+    """A reverse row for a DIFFERENT channel discards the bulk verdict.
+
+    The reverse resolver orders a conversation-linked channel first, so a
+    scope id that is both a channel id and another channel's conversation
+    link resolves to that other channel. Trusting its server id would
+    bulk-resolve the wrong server's viewers, so the fan-out keeps the
+    per-socket pairwise path with exactly the previous semantics.
+    """
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_channel_calls = []
+    reverse_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def channel_exists(self, channel_id):
+            return True
+
+        def get_channel_by_conversation(self, channel_id):
+            reverse_calls.append(channel_id)
+            return {"id": 12345, "server_id": 700}
+
+        def get_channel_view_user_ids(self, user_ids, server_id, channel_id):
+            bulk_calls.append((list(user_ids), server_id, channel_id))
+            return set(ALLOWED)
+
+        def get_channel(self, channel_id, user_id):
+            get_channel_calls.append((channel_id, user_id))
+            if user_id in ALLOWED:
+                return SimpleNamespace(id=channel_id, server_id=700)
+            return None
+
+    _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+
+    sent = await dispatcher.dispatch_event(
+        _event_without_server_id(), list(ALL_RECIPIENTS)
+    )
+
+    assert sent == len(ALLOWED)
+    assert reverse_calls == [99]
+    assert bulk_calls == []
+    assert get_channel_calls == [(99, uid) for uid in ALL_RECIPIENTS]
