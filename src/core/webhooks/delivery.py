@@ -53,6 +53,12 @@ DEFAULT_INTERVAL_SECONDS = 30
 # than followed further.
 MAX_REDIRECTS = 3
 
+# Bound on owned per-hostname pooled clients (see WebhookDeliverer._session).
+# Endpoint hostnames are operator-configured, but an unbounded cache would
+# retain a connection pool (and SSL context) per distinct hostname forever;
+# least-recently-used entries beyond this cap are closed and evicted.
+_MAX_POOLED_CLIENTS_PER_HOST_CACHE = 128
+
 # Signing headers captured at enqueue time carry a timestamp; receivers
 # enforcing the documented replay window reject deliveries signed more
 # than ~5 minutes ago. Retries (especially manual dead-letter retries)
@@ -403,6 +409,11 @@ class WebhookDeliverer:
         follow_redirects: bool = True,
     ):
         self._client = client
+        # Owned (non-injected) clients are pooled per endpoint hostname --
+        # see ``_session``. ``_client`` stays as the compat handle naming
+        # the most recently used owned client (or the injected seam).
+        self._injected_client = client is not None
+        self._clients: "OrderedDict[str, Any]" = OrderedDict()
         self._session_lock = threading.Lock()
         self._timeout = timeout
         self._signer = signer
@@ -456,28 +467,85 @@ class WebhookDeliverer:
                     "Could not install stateless cookie jar on injected webhook client"
                 )
 
-    def _session(self) -> Any:
-        """Return the HTTP client used for delivery."""
-        if self._client is not None:
+    @staticmethod
+    def _peer_pool_key(hostname: Any) -> str:
+        """Pool key for one endpoint host: case/trailing-dot insensitive."""
+        return str(hostname or "").lower().rstrip(".")
+
+    def _session(self, hostname: Any = "") -> Any:
+        """Return the pooled HTTP client for ``hostname``'s deliveries.
+
+        One owned client (one connection pool) per endpoint hostname, never
+        shared across hosts. Deliveries are IP-pinned, so the URL httpx
+        pools by is ``https://<pinned-ip>:443`` and the real endpoint
+        survives only in the ``Host`` header and the ``sni_hostname``
+        extension. httpcore pools connections by that URL origin alone
+        (scheme/host/port) and applies SNI only when a connection is first
+        opened, so a single shared client could hand a signed POST minted
+        for host B a warm TLS connection opened (and certificate-checked)
+        for host A whenever both names resolve to the same address --
+        leaking the replayable signature to A and skipping B's certificate
+        verification. This mirrors the federation transports' per-peer
+        pools. The no-argument form returns the most recently used owned
+        client (building the default-host client when none exists yet) for
+        callers/tests that do not name a host. An injected client (the
+        testing seam) is returned unchanged for every host: its pooling is
+        the caller's responsibility. ``_clients`` is created lazily via
+        ``getattr`` so bare ``__new__`` stubs that only set
+        ``_client``/``_session_lock`` keep working.
+        """
+        injected = getattr(self, "_injected_client", None)
+        if injected is None:
+            # A stub that set only ``_client`` is an injected seam.
+            injected = self._client is not None
+        if injected:
             return self._client
+        key = self._peer_pool_key(hostname)
+        clients = getattr(self, "_clients", None)
+        if clients is None:
+            clients = OrderedDict()
+            self._clients = clients
+        if not key and self._client is not None:
+            return self._client
+        client = clients.get(key)
+        if client is not None and not getattr(client, "is_closed", False):
+            clients.move_to_end(key)
+            self._client = client
+            return client
         if httpx is None:  # pragma: no cover
             raise WebhookDeliveryError("httpx is not installed")
+        evicted: List[Any] = []
         with self._session_lock:
-            if self._client is None:
+            client = clients.get(key)
+            if client is None or getattr(client, "is_closed", False):
                 # Explicit rather than implicit: redirects are ours alone, and
                 # the environment is never allowed to route the pinned
                 # connection through a proxy (see the trust_env note above).
                 # The discarding cookie jar (passed as the instance itself,
                 # never wrapped in httpx.Cookies -- see _DiscardingCookieJar)
                 # keeps a Set-Cookie from one endpoint from being replayed
-                # on later deliveries or redirect hops by this shared client.
-                self._client = httpx.Client(
+                # on later deliveries or redirect hops by a pooled client.
+                client = httpx.Client(
                     timeout=self._timeout,
                     follow_redirects=False,
                     trust_env=False,
                     cookies=_DiscardingCookieJar(),
                 )
-            return self._client
+                clients[key] = client
+                # Bound retained pools: evict least-recently-used hosts.
+                while len(clients) > _MAX_POOLED_CLIENTS_PER_HOST_CACHE:
+                    _old_key, old_client = clients.popitem(last=False)
+                    if old_client is not client:
+                        evicted.append(old_client)
+            else:
+                clients.move_to_end(key)
+            self._client = client
+        for old_client in evicted:
+            try:
+                old_client.close()
+            except Exception:  # best effort: eviction must not fail delivery
+                logger.debug("Could not close evicted webhook client")
+        return client
 
     def _effective_signing_headers(
         self,
@@ -690,13 +758,18 @@ class WebhookDeliverer:
             # metadata cannot strip the key (via a Connection token) or spoof
             # it with a different value.
             headers[IDEMPOTENCY_HEADER] = str(event_id)
-        session = self._session()
+        # Pooled per hostname (see _session): each hop, including a
+        # cross-host redirect hop, must POST through the client/pool opened
+        # for that hop's own hostname, never a warm connection from another
+        # host that happens to share the pinned IP.
+        current_hostname = hostname
 
         # The loop always executes at least once (MAX_REDIRECTS >= 0) and the
         # final hop returns internally, so this is only a defensive default
         # for the post-loop return below.
         status = 0
         for hop in range(MAX_REDIRECTS + 1):
+            session = self._session(current_hostname)
             try:
                 response = self._post(
                     session, request_url, payload, headers, extensions, payload_bytes
@@ -768,6 +841,7 @@ class WebhookDeliverer:
                     "signing headers from the new host"
                 )
             logical_url = redirect_url
+            current_hostname = next_hostname
             request_url, headers, extensions = self._build_target(
                 redirect_url,
                 next_hostname,
