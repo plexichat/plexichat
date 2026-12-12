@@ -8,12 +8,16 @@ coalescer lock, so one stop's cost -- and its lock hold against every
 concurrent start claim -- scaled with the number of tracked pairs.
 
 A lone ``key`` matches at most one entry, so it now pops that key
-directly (O(1), no iteration). ``user_id``/combined/no-arg invalidation
-keep the existing scan semantics. Assertions are call counts and
+directly (O(1), no iteration). A per-user key index likewise keeps
+``user_id``/combined invalidation proportional to that user's channels
+instead of scanning all pairs under the lock on every
+``clear_all_typing`` disconnect. Assertions are iteration counts and
 scalars only.
 
 Measured over a full 4096-entry tracker: 2000 absent-key invalidates
 1.037s -> 0.0011s; present-key invalidate+reclaim 0.780s -> 0.0133s.
+2000 absent-user invalidates 1.0152s -> 0.0007s; 2000
+claim+invalidate(user_id=3, 2 channels) 1.5616s -> 0.0187s.
 """
 
 import sys
@@ -78,12 +82,12 @@ def test_user_and_clear_invalidate_still_work():
     tracker.claim((3, 2))
     tracker.record((3, 2), 1, 2)
 
-    # user_id scan path unchanged: drops every channel for that user.
+    # user_id path: drops every channel for that user.
     assert tracker.invalidate(user_id=3) == 2
     assert tracker.claim((3, 1)).write is True
     assert tracker.claim((3, 2)).write is True
 
-    # Combined key+user_id keeps the union (scan) semantics.
+    # Combined key+user_id keeps the union semantics.
     assert tracker.invalidate(key=(63, 1), user_id=4) == 2
 
     # No-arg clears the whole tracker.
@@ -91,3 +95,42 @@ def test_user_and_clear_invalidate_still_work():
     before = tracker.stats()["size"]
     assert tracker.invalidate() == before
     assert tracker.stats()["size"] == 0
+
+
+def test_user_invalidate_does_not_scan_the_lru():
+    tracker, _clock = _warm_tracker()
+    tracker.claim((3, 2))
+    tracker.record((3, 2), 1, 2)
+    counting = _CountingOrderedDict(tracker._entries)
+    tracker._entries = counting
+
+    assert tracker.invalidate(user_id=999999) == 0
+    assert tracker.invalidate(user_id=3) == 2
+    assert tracker.invalidate(user_id=3) == 0
+    # Combined key+user_id is the same union, still without scanning.
+    assert tracker.invalidate(key=(63, 1), user_id=4) == 2
+    assert counting.iterated == 0
+
+
+def test_user_index_tracks_eviction_and_expiry():
+    clock = [0.0]
+    tracker = TypingWriteCoalescer(
+        window_seconds=10.0, max_entries=4, clock=lambda: clock[0]
+    )
+    for key in [(1, 1), (1, 2), (2, 1), (3, 1)]:
+        tracker.claim(key)
+    # Fifth claim evicts the LRU entry (1, 1) from entries and index.
+    tracker.claim((4, 1))
+    assert tracker.stats()["size"] == 4
+    assert sum(len(v) for v in tracker._keys_by_user.values()) == 4
+    assert tracker.invalidate(user_id=1) == 1
+
+    # After every claim expires, the next claim prunes all of them and
+    # the index retains only the fresh key.
+    clock[0] += 100.0
+    tracker.claim((9, 1))
+    assert tracker.stats()["size"] == 1
+    assert sum(len(v) for v in tracker._keys_by_user.values()) == 1
+    assert tracker.invalidate(user_id=1) == 0
+    assert tracker.invalidate(user_id=9) == 1
+    assert tracker._keys_by_user == {}

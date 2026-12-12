@@ -22,6 +22,8 @@ This tracker coalesces those redundant writes into one per short window, per
   frame must still refresh it (see ``TypingMixin.start_typing``).
 * **Explicitly invalidated** — ``stop_typing`` / ``clear_all_typing`` drop the
   affected claims so a stop→start in the same window still writes the row.
+  A per-user key index keeps the ``clear_all_typing`` (``user_id``) path
+  proportional to that user's channels, not to every tracked pair.
 
 Why expiry is a heap, not a full LRU scan
 ----------------------------------------
@@ -103,6 +105,12 @@ class TypingWriteCoalescer:
         # key -> (claimed_at_monotonic, started_at, expires_at, generation)
         # ``generation`` discards stale heap items after a re-claim/invalidate.
         self._entries: "OrderedDict[Key, Tuple[float, int, int, int]]" = OrderedDict()
+        # user_id -> keys currently in ``_entries`` for that user. Lets
+        # ``invalidate(user_id=...)`` (every ``clear_all_typing`` on
+        # disconnect) visit only that user's channels instead of scanning
+        # the whole bounded LRU under the lock. Kept in step with
+        # ``_entries`` on every insert, eviction, prune and removal below.
+        self._keys_by_user: "Dict[int, set[Key]]" = {}
         # Min-heap of (deadline_monotonic, generation, key). Only the head is
         # inspected on claim, so an unexpired tracker pays O(1), not O(N).
         self._expiries: "list[Tuple[float, int, Key]]" = []
@@ -133,10 +141,12 @@ class TypingWriteCoalescer:
             stored_started = entry[1] if entry is not None else 0
             stored_expires = entry[2] if entry is not None else 0
             self._entries[key] = (now, stored_started, stored_expires, generation)
+            self._keys_by_user.setdefault(key[0], set()).add(key)
             heapq.heappush(self._expiries, (now + self._window, generation, key))
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                evicted, _entry = self._entries.popitem(last=False)
+                self._discard_from_user_index_locked(evicted)
             self._compact_expiries_locked()
             return TypingWriteClaim(True)
 
@@ -169,30 +179,34 @@ class TypingWriteCoalescer:
             if key is not None and user_id is None:
                 # Single-pair invalidation is the hot stop path (every
                 # ``stop_typing``): pop that key directly instead of
-                # scanning the whole bounded LRU under the lock. Semantics
-                # are identical to the scan below for a lone ``key`` --
-                # at most the one matching entry is removed.
+                # scanning the whole bounded LRU under the lock. At most
+                # the one matching entry is removed.
                 single = (int(key[0]), int(key[1]))
-                return 1 if self._entries.pop(single, None) is not None else 0
+                return 1 if self._pop_entry_locked(single) else 0
             if key is None and user_id is None:
-                doomed = list(self._entries)
-            else:
-                key = (int(key[0]), int(key[1])) if key is not None else None
-                uid = int(user_id) if user_id is not None else None
-                doomed = [
-                    k
-                    for k in self._entries
-                    if (key is not None and k == key)
-                    or (uid is not None and k[0] == uid)
-                ]
-            for k in doomed:
-                self._entries.pop(k, None)
-            return len(doomed)
+                removed = len(self._entries)
+                self._entries.clear()
+                self._keys_by_user.clear()
+                return removed
+            # ``user_id`` (alone or combined with ``key``): the candidates
+            # are that user's indexed keys plus the single key -- the same
+            # union the old whole-LRU scan selected, at O(channels for
+            # this user) instead of O(tracked pairs). Only entries
+            # actually present are counted.
+            doomed = set(self._keys_by_user.get(int(user_id), ()))
+            if key is not None:
+                doomed.add((int(key[0]), int(key[1])))
+            removed = 0
+            for candidate in doomed:
+                if self._pop_entry_locked(candidate):
+                    removed += 1
+            return removed
 
     def clear(self) -> None:
         """Drop every claim and reset counters (e.g. in tests)."""
         with self._lock:
             self._entries.clear()
+            self._keys_by_user.clear()
             self._expiries.clear()
             self._generation = 0
             self._coalesced = 0
@@ -223,6 +237,20 @@ class TypingWriteCoalescer:
             if entry is None or entry[3] != generation:
                 continue
             del entries[key]
+            self._discard_from_user_index_locked(key)
+
+    def _discard_from_user_index_locked(self, key: Key) -> None:
+        keys = self._keys_by_user.get(key[0])
+        if keys is not None:
+            keys.discard(key)
+            if not keys:
+                del self._keys_by_user[key[0]]
+
+    def _pop_entry_locked(self, key: Key) -> bool:
+        if self._entries.pop(key, None) is None:
+            return False
+        self._discard_from_user_index_locked(key)
+        return True
 
     def _compact_expiries_locked(self) -> None:
         """Rebuild the heap from live entries when stale items accumulate."""
