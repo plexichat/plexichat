@@ -51,7 +51,7 @@ Notes grounded in `CreateApplicationRequest` / the create handler (`src/api/rout
 - Request fields: `name`, optional `description`, `icon_emoji`, `redirect_uris`, `allowed_scopes`, `bot_public`, `bot_require_code_grant`. `redirect_uris` is validated as an OAuth callback allow-list but is never echoed in the response.
 - `bot_id` is `null` and `bot` is `false` until you create the bot account below.
 - Errors: `400` `{"error":{"code":400,"message":"Application limit reached"}}` or `"Invalid application name"`; `401` invalid token; `500` internal error.
-- Rotate the client secret with `POST /applications/{application_id}/regenerate-secret`, which returns `{"secret":"..."}`.
+- Rotate the client secret with `POST /applications/{application_id}/regenerate-secret`, which returns `{"secret":"..."}`. Because this rotation mints and returns a fresh bearer secret, it requires a fresh current-password step-up: send `confirm_password` in the JSON body. A missing or wrong confirmation is refused with `401 Step-up authentication required` before any rotation happens.
 
 ### 2. Create the bot account and obtain its token
 

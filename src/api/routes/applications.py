@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Depends, Query, status
 
 from pydantic import BaseModel, Field, field_validator
 
+import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.request_guards import MISSING_REQUEST, read_body_capped
 from src.api.routes.users.helpers import require_user_token
@@ -65,6 +66,50 @@ def _parse_application_id(raw: str) -> int:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": {"code": 400, "message": "Invalid application ID"}},
         ) from exc
+
+
+# Minting a replacement client secret hands a fresh bearer secret to the
+# caller and invalidates the old one (revoking every OAuth grant minted on
+# it) -- exactly the secret-minting rotation the admin access-token
+# create/rotate routes gate with a fresh-password step-up
+# (``_require_admin_reauth`` in admin/security.py), webhook token
+# regeneration now gates the same way (``_require_user_reauth`` in
+# webhooks.py), and the same current-password challenge the self-service
+# username/email/password changes require. A valid session alone is not
+# enough: anyone holding a stolen user session could rotate an
+# application's client secret, exfiltrate the new secret, and kill every
+# legitimate integration holding the old one without knowing the account
+# password. Missing, wrong, and error-path confirmations collapse to one
+# public 401; the submitted secret and underlying exception text are never
+# logged or returned. Fail closed if the auth module is unavailable.
+_USER_REAUTH_REQUIRED_ERROR = "Step-up authentication required"
+
+
+def _require_user_reauth(user_id, confirm_password) -> None:
+    """Fail closed unless ``confirm_password`` re-authenticates this user."""
+
+    def _deny() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error": {"code": 401, "message": _USER_REAUTH_REQUIRED_ERROR}
+            },
+        )
+
+    if not isinstance(confirm_password, str) or not confirm_password:
+        raise _deny()
+    try:
+        auth = api.get_auth()
+        if not auth:
+            raise _deny()
+        verified = bool(auth.verify_user_password(user_id, confirm_password))
+    except HTTPException:
+        raise
+    except Exception:
+        # Never surface or log the secret (or an exception that may echo it).
+        verified = False
+    if not verified:
+        raise _deny()
 
 
 # === Schemas ===
@@ -188,6 +233,23 @@ class BotTokenResponse(BaseModel):
 
     token: str
     bot_id: Optional[str] = None
+
+
+class RegenerateSecretRequest(BaseModel):
+    """Step-up body for rotating an application's client secret."""
+
+    # Regenerating mints a fresh client secret, hands it to the caller, and
+    # invalidates the old one (revoking every OAuth grant minted on it) --
+    # the same secret-minting rotation the admin access-token routes and
+    # webhook token regeneration gate with a fresh-password step-up. A
+    # stolen user session alone must not be enough to rotate a client
+    # secret and exfiltrate the replacement. Optional at the schema level
+    # so older clients that post no body still parse and receive the
+    # uniform 401 step-up error instead of a 422; the route enforces it
+    # server-side. Same 200-char ceiling as the other password-confirmation
+    # fields so it cannot push an unbounded value into the KDF. The value
+    # is never logged.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class InteractionCallbackRequest(BaseModel):
@@ -659,7 +721,10 @@ async def create_bot(
     response_model=dict,
     summary="Regenerate client secret",
     responses={
-        401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        401: {
+            "model": ErrorResponse,
+            "description": "Invalid or expired token, or step-up authentication required",
+        },
         403: {"model": ErrorResponse, "description": "Access denied"},
         404: {"model": ErrorResponse, "description": "Application not found"},
     },
@@ -667,10 +732,24 @@ async def create_bot(
 async def regenerate_secret(
     application_id: str,
     current_user: TokenInfo = Depends(get_current_user),
+    body: RegenerateSecretRequest | None = None,
 ):
-    """Regenerate the client secret for an application."""
+    """Regenerate the client secret for an application.
+
+    Requires a fresh current-password step-up (``confirm_password``): this
+    rotation mints and returns a fresh bearer secret, so a stolen session
+    alone must not be able to rotate it and exfiltrate the replacement.
+    """
     require_user_token(current_user)
     app_id = _parse_application_id(application_id)
+    # Step-up before any write: rotating hands the caller a working new
+    # client secret and kills the old one (and every OAuth grant minted on
+    # it). The optional body means older clients that post nothing receive
+    # the uniform 401 step-up error rather than a 422. The value is never
+    # logged.
+    _require_user_reauth(
+        current_user.user_id, getattr(body, "confirm_password", None)
+    )
     try:
         result = applications.regenerate_client_secret(
             application_id=app_id,
