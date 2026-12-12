@@ -99,15 +99,22 @@ _LIVE_INVITE_CAP_BREACHES = (
 # concurrent creators can both read a count below the cap and both insert,
 # pushing the server/user over the limit. The guard subqueries see the table
 # state *before* the new row exists, so exactly the callers that still fit get
-# a row. The ``? <= 0`` branches keep a disabled (non-positive) cap a no-op.
-# The guard subqueries use the same UNION ALL, cap-bounded counts as
-# ``_COUNT_LIVE_INVITES_*`` above (params per scope: scope, scope, now,
-# clamped cap, cap): a count capped at the cap is ``< cap`` exactly when
-# the true live count is, so the insert verdict is unchanged while an
-# over-cap scope stops after ``cap`` live index entries in total instead
-# of counting every live invite. The LIMIT params are clamped at 0 in
-# the caller so a disabled cap can never bind a negative LIMIT
-# (rejected by PostgreSQL).
+# a row. A non-positive cap disables its scope (the ``? > 0 AND EXISTS``
+# arms are false), so the row lands iff no enabled scope is at its cap.
+# Each guard arm uses the same EXISTS form as ``_LIVE_INVITE_CAP_BREACHES``
+# above (params per scope: cap, scope, scope, now, clamped offset cap-1):
+# ``EXISTS(... LIMIT 1 OFFSET cap-1)`` is true iff the true live count
+# reaches ``cap`` -- exactly when the previous ``COUNT(*) ... LIMIT cap``
+# form was ``>= cap`` -- so the insert verdict is unchanged on both
+# engines while an over-cap scope stops at the cap-th live index entry
+# without aggregating capped counts. The CASE arms are ordered
+# user-first (the same precedence the error paths report) and CASE does
+# not evaluate later WHEN arms once one matches, so a user-breaching
+# insert no longer also pays the server probe; on PostgreSQL that
+# skip is guaranteed, unlike the conjunct form it replaces. The OFFSET
+# params are clamped at 0 in the caller, so a disabled cap can never
+# bind a negative OFFSET (rejected by PostgreSQL) even if an engine
+# evaluates the EXISTS arm of a disabled scope.
 #
 # SQLite serialises this single statement with its write lock, so the guard is
 # authoritative there. PostgreSQL's READ COMMITTED snapshot would let two
@@ -118,22 +125,21 @@ INSERT INTO srv_invites
     (id, code, server_id, channel_id, inviter_id, max_age, max_uses,
      temporary, created_at, expires_at)
 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-WHERE ( ? <= 0 OR
-        (SELECT COUNT(*) FROM (
+WHERE CASE WHEN ? > 0 AND EXISTS(SELECT 1 FROM (
           SELECT 1 FROM srv_invites
           WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL
           UNION ALL
           SELECT 1 FROM srv_invites
           WHERE inviter_id = ? AND revoked = 0 AND expires_at > ?
-          LIMIT ?) seg) < ? )
-  AND ( ? <= 0 OR
-        (SELECT COUNT(*) FROM (
+          LIMIT 1 OFFSET ?) seg) THEN 0
+       WHEN ? > 0 AND EXISTS(SELECT 1 FROM (
           SELECT 1 FROM srv_invites
           WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL
           UNION ALL
           SELECT 1 FROM srv_invites
           WHERE server_id = ? AND revoked = 0 AND expires_at > ?
-          LIMIT ?) seg) < ? )
+          LIMIT 1 OFFSET ?) seg) THEN 0
+       ELSE 1 END = 1
 """
 
 _invite_creation_lock = threading.Lock()
@@ -627,14 +633,12 @@ class MemberInviteMixin:
                     user_id,
                     user_id,
                     now,
-                    max(max_per_user, 0),
-                    max_per_user,
+                    max(max_per_user - 1, 0),
                     max_per_server,
                     channel.server_id,
                     channel.server_id,
                     now,
-                    max(max_per_server, 0),
-                    max_per_server,
+                    max(max_per_server - 1, 0),
                 ),
             )
             inserted = getattr(cursor, "rowcount", 0) == 1

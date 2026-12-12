@@ -294,7 +294,7 @@ class TestSrvInvitesLiveCountIndexes:
 
     def _atomic_insert_params(self, cap_u, cap_s, user=7, server=7):
         # Bindings mirror create_invite: row values, then per scope
-        # (cap, scope, scope, now, max(cap, 0) limit, cap).
+        # (cap, scope, scope, now, max(cap - 1, 0) offset).
         return (
             99999,
             "atomic-probe",
@@ -310,21 +310,20 @@ class TestSrvInvitesLiveCountIndexes:
             user,
             user,
             NOW,
-            max(cap_u, 0),
-            cap_u,
+            max(cap_u - 1, 0),
             cap_s,
             server,
             server,
             NOW,
-            max(cap_s, 0),
-            cap_s,
+            max(cap_s - 1, 0),
         )
 
     def test_atomic_insert_guard_matches_uncapped_oracle(self, indexed_db):
-        # The authoritative INSERT guard counts each scope's live entries
-        # capped at that scope's cap (COUNT(*) ... LIMIT cap) < cap: the row
-        # lands iff each scope's true live count is below its cap, with a
-        # non-positive cap disabling that scope.
+        # The authoritative INSERT guard probes each scope with EXISTS
+        # (... LIMIT 1 OFFSET cap-1), true iff that scope's true live
+        # count reaches its cap: the row lands iff each scope's true live
+        # count is below its cap, with a non-positive cap disabling that
+        # scope.
         _seed(indexed_db)
         exact_u = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
         exact_s = indexed_db.execute(_UNCAPPED_COUNT_BY_SERVER, (7, NOW)).fetchone()[0]
