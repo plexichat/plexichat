@@ -521,6 +521,31 @@ class TestSteadyStateSkipsInsert:
         assert state is not None
         assert state["tokens"] == 2.0 and state["last_update"] is not None
 
+    def test_token_bucket_fresh_key_skips_reread(self) -> None:
+        # Bucket creation must not re-SELECT the fresh row only to loop
+        # back to the probe: probe (miss) + SELECT (miss) + INSERT +
+        # probe (spend) = 4 statements, and the spend lands exactly once.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 10, 0.0, 1)
+        assert allowed is True and remaining == 9
+        assert adapter.statements == 4
+        state = storage.get_bucket("u:fresh")
+        assert state is not None and state["tokens"] == 9.0
+
+        # Fresh key with cost > capacity: the second probe misses and
+        # the diagnosis SELECT computes the denial (5 statements), the
+        # created full bucket untouched.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 5, 0.0, 10)
+        assert allowed is False and remaining == 5
+        assert adapter.statements == 5
+        state = storage.get_bucket("u:fresh")
+        assert state is not None and state["tokens"] == 5.0
+
     def test_fused_denied_writes_nothing(self) -> None:
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)

@@ -680,18 +680,14 @@ class DatabaseStorage(RateLimitStorage):
                     ["key", "tokens", "last_update", "expires_at"],
                     (key, float(capacity), float(now), float(expires_at)),
                 )
-                row = self._db.fetch_one(
-                    "SELECT tokens, last_update FROM ratelimit_buckets WHERE key = ?",
-                    (key,),
-                )
-                if not row:
-                    # Row vanished between insert and select (cleanup
-                    # race): treat as a fresh full bucket without
-                    # spending tokens.
-                    return True, capacity, 0.0
-                # Fresh row: loop so the probe spends it through the
-                # same folded UPDATE (capacity < cost denies below via
-                # the SELECT on the next pass if the probe misses).
+                # No re-read of the fresh row: whether we created it or
+                # a concurrent creator did, the next probe spends it
+                # through the same folded UPDATE (a probe miss there
+                # re-enters this SELECT to deny, e.g. capacity < cost,
+                # or to retry if the row vanished in between). Re-reading
+                # here only to ``continue`` cost one statement on every
+                # bucket creation, and its vanished-row branch granted
+                # the check without spending any token.
                 continue
 
             try:
