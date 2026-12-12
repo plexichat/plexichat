@@ -16,7 +16,7 @@ from ..exceptions import (
     RelationshipValidationError,
     UserNotFoundError,
 )
-from .helpers import RelationshipHelpersMixin
+from .helpers import RelationshipHelpersMixin, _strict_cached_id_list
 from .protocol import RelationshipMixinProtocol
 
 
@@ -268,15 +268,14 @@ class BlockingMixin(RelationshipHelpersMixin, RelationshipMixinProtocol):
 
         misses: List[int] = []
         for key, uid in keys.items():
-            value = cached_values.get(key)
-            if value is None:
+            cached_ids = _strict_cached_id_list(cached_values.get(key))
+            if cached_ids is None:
+                # Miss or malformed/coerced cache entry: re-resolve from
+                # the authoritative DB rather than laundering it via int()
+                # (a bare string would otherwise iterate char-by-char).
                 misses.append(uid)
                 continue
-            try:
-                result[uid] = [int(item) for item in value]
-            except (TypeError, ValueError):
-                # Malformed cache entry: re-resolve from the authoritative DB.
-                misses.append(uid)
+            result[uid] = cached_ids
 
         if not misses:
             return result

@@ -3,7 +3,7 @@ Shared helpers mixin for the RelationshipManager.
 Provides validation, database helpers, and row converters.
 """
 
-from typing import Any, Callable, Dict, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 import utils.logger as logger
 from src.core.base import BaseManager, SnowflakeID
@@ -43,6 +43,27 @@ _FRIEND_CHECK_TTL_SECONDS = 30.0
 # plugins can pass a limit directly, so cap it at the shared choke point too
 # instead of relying on each HTTP route to remember to bound its query param.
 MAX_RELATIONSHIP_LIST_LIMIT = 500
+
+
+def _strict_cached_id_list(value: Any) -> Optional[List[int]]:
+    """Hydrate a cached id list only when every element is a plain ``int``.
+
+    The ``user_friends:int:*`` / ``user_blocked_all:int:*`` entries are
+    peer-writable shared-cache values; the sole legitimate writers store a
+    list/tuple of plain ints built from authoritative rows. Hydrating with
+    ``[int(item) for item in value]`` laundered coerced elements into a
+    friendship/block verdict -- ``True`` became user 1, ``42.9`` became 42,
+    ``"042"`` became 42 -- and, for a bare string value in the blocked
+    lookup, iterated its characters (``"42"`` became ``[4, 2]``).
+    ``type(x) is int`` rejects bool (whose type is ``bool``) along with
+    float/str/dict elements. ``None`` means miss: the caller recomputes
+    from the authoritative rows.
+    """
+    if not isinstance(value, (list, tuple)):
+        return None
+    if any(type(item) is not int for item in value):
+        return None
+    return list(value)
 
 
 class RelationshipHelpersMixin(BaseManager):
