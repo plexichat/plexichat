@@ -241,14 +241,20 @@ def _shared_user_session_teardown(client: Any, keys: list) -> bool:
 
     Eviction is per landed delete chunk (mirroring
     ``operations._invalidate_pattern_unchecked``): chunks that already
-    landed deleted their shared copies for good, so on a later failure
-    their local provenance/L1 copies are dropped then and there -- a
-    local-only L1 copy would otherwise keep serving a revoked session
-    through the legacy ``cache_get`` fall-through (it has no
-    shared-backed mark to trigger the definitive-miss eviction). Keys in
-    the failed/later chunks keep local state so the teardown can be
-    retried. Provenance is likewise cleared per landed chunk on success:
-    the shared copy it described no longer exists.
+    landed deleted their shared copies for good, so their local
+    provenance/L1 copies are dropped then and there, on success and on a
+    later failure alike -- a local-only L1 copy would otherwise keep
+    serving a revoked session through the legacy ``cache_get``
+    fall-through (it has no shared-backed mark to trigger the
+    definitive-miss eviction). Keys in the failed/later chunks keep
+    local state so the teardown can be retried. Eviction is by landed
+    key, not left to the caller's payload-shaped memory sweep: that
+    sweep re-derives ownership from the stored payload (dict +
+    matching ``user_id``), so a landed copy whose payload does not
+    pass the sniff (string-form ``user_id``, non-dict legacy value)
+    survived a successful teardown with its provenance already
+    cleared. The caller sweep still runs for local-only sessions that
+    were never in the deleted key set.
     """
     landed_keys: list = []
     try:
@@ -258,6 +264,7 @@ def _shared_user_session_teardown(client: Any, keys: list) -> bool:
             landed_keys.extend(chunk)
             for key in chunk:
                 _clear_shared_backed(key)
+                mem_cache_delete(key)
     except Exception as e:
         for key in landed_keys:
             _clear_shared_backed(key)
@@ -448,13 +455,17 @@ def _invalidate_mem_user_sessions(user_id: int, count: bool = True) -> int:
         entry = mem_cache_get(key)
         if not isinstance(entry, dict) or entry.get("user_id") != user_id:
             continue
-        if mem_cache_delete(key):
-            # The shared-backed mark described the now-deleted copy;
-            # leaving it would evict a later local-only rewrite of this
-            # session id on the next definitive shared miss.
-            _clear_shared_backed(key)
-            if count:
-                counted += 1
+        deleted = mem_cache_delete(key)
+        # The shared-backed mark described the copy this sweep matched;
+        # leaving it would evict a later local-only rewrite of this
+        # session id on the next definitive shared miss. Clear it even
+        # when the delete reports the entry already gone (expired or
+        # concurrently evicted between the get above and this delete):
+        # either way the marked copy no longer exists. Only an actual
+        # removal counts toward the returned total.
+        _clear_shared_backed(key)
+        if deleted and count:
+            counted += 1
     return counted
 
 

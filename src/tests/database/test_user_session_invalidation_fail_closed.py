@@ -147,6 +147,38 @@ def test_partially_landed_teardown_drops_only_landed_local_state(monkeypatch):
     assert not operations._is_shared_backed("session:s-9201-3")
 
 
+def test_successful_teardown_drops_landed_l1_by_key_not_payload_shape(monkeypatch):
+    # The shared payloads for exactly these keys were deleted by the bulk
+    # teardown, so their local copies must go by key. The post-teardown
+    # memory sweep instead re-derives ownership from the payload
+    # (dict + matching user_id): an L1 copy whose payload does not pass
+    # that sniff (user_id stored in string form, or a non-dict legacy
+    # value) survived a *successful* teardown with its provenance
+    # already cleared -- a local-only copy of a revoked session, served
+    # indefinitely through the legacy cache_get fall-through.
+    client = _StubClient(
+        {
+            "user_sessions:9301": {"s-9301-1", "s-9301-2"},
+            "session:s-9301-1": {"user_id": 9301},
+            "session:s-9301-2": {"user_id": 9301},
+        }
+    )
+    _wire(monkeypatch, client)
+    _mem_cache.clear()
+    mem_cache_set("session:s-9301-1", {"user_id": "9301", "v": "live"}, 60)
+    mem_cache_set("session:s-9301-2", "live", 60)
+    operations._mark_shared_backed("session:s-9301-1")
+    operations._mark_shared_backed("session:s-9301-2")
+
+    assert session_cache.invalidate_user_sessions(9301) == 2
+
+    assert client.data == {}
+    assert mem_cache_get("session:s-9301-1") is None
+    assert mem_cache_get("session:s-9301-2") is None
+    assert not operations._is_shared_backed("session:s-9301-1")
+    assert not operations._is_shared_backed("session:s-9301-2")
+
+
 def test_no_shared_tier_still_evicts_local(monkeypatch):
     client = _StubClient({})
     _wire(monkeypatch, client, available=False)
