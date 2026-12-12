@@ -271,10 +271,12 @@ class TestSrvInvitesLiveCountIndexes:
                 assert capped == exact, f"cap={cap}"
 
     def test_fused_cap_breach_probe_matches_counts(self, indexed_db):
-        # The fused advisory probe (_LIVE_INVITE_CAP_BREACHES) replaces the
-        # two sequential capped counts in _enforce_invite_quota: each arm
-        # must be true iff that scope's true live count reaches its cap,
-        # for NULL-heavy and mixed scopes alike.
+        # The fused probe (_LIVE_INVITE_CAP_BREACHES) replaces the two
+        # sequential capped counts in _enforce_invite_quota and
+        # _raise_active_invite_limit: it returns breach=1 iff the user
+        # scope's true live count reaches its cap, else breach=2 iff the
+        # server scope's does, else 0 (user-first precedence, matching the
+        # sequential form's error order), for NULL-heavy and mixed scopes.
         _seed(indexed_db)
         exact_u = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
         exact_s = indexed_db.execute(_UNCAPPED_COUNT_BY_SERVER, (7, NOW)).fetchone()[0]
@@ -285,8 +287,10 @@ class TestSrvInvitesLiveCountIndexes:
                     _LIVE_INVITE_CAP_BREACHES,
                     (7, 7, NOW, cap_u - 1, 7, 7, NOW, cap_s - 1),
                 ).fetchone()
-                assert bool(row[0]) == (exact_u >= cap_u), (cap_u, cap_s)
-                assert bool(row[1]) == (exact_s >= cap_s), (cap_u, cap_s)
+                expected = (
+                    1 if exact_u >= cap_u else (2 if exact_s >= cap_s else 0)
+                )
+                assert row[0] == expected, (cap_u, cap_s)
 
     def _atomic_insert_params(self, cap_u, cap_s, user=7, server=7):
         # Bindings mirror create_invite: row values, then per scope

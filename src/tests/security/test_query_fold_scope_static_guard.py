@@ -174,14 +174,14 @@ FOLDS: tuple[FoldSpec, ...] = (
                 bind_marker="invite_id, code_hash, channel.server_id, channel_id, user_id,",
             ),
             QuerySpec(
-                # The fused advisory probe is a UNION ALL of its two expiry
+                # The fused cap-breach probe is a UNION ALL of its two expiry
                 # segments per scope, stopping at the cap-th live row (see
                 # _LIVE_INVITE_CAP_BREACHES); this fingerprint spans its
-                # EXISTS/compound join, which only that constant has (the
+                # CASE/EXISTS join, which only that constant has (the
                 # counted _COUNT_LIVE_INVITES_* forms start ``COUNT(*)``).
                 fingerprint=(
-                    "SELECT EXISTS(SELECT 1 FROM (SELECT 1 FROM srv_invites "
-                    "WHERE inviter_id"
+                    "SELECT CASE WHEN EXISTS(SELECT 1 FROM (SELECT 1 FROM "
+                    "srv_invites WHERE inviter_id"
                 ),
                 required=(
                     "WHERE inviter_id = ?",
