@@ -358,8 +358,24 @@ class ArtifactManager(BaseManager):
             if expected_rev is not None and artifact.rev != expected_rev:
                 return False
         sum_purged = False
+        sum_workbook_pending = False
         if artifact is not None and artifact.artifact_type == ArtifactType.SUM:
-            sum_purged = self._purge_sum_workbook(artifact)
+            if expected_expires_at is not None or expected_rev is not None:
+                # Guarded (retention) path: only VALIDATE the Sum link
+                # here (read-only), never purge yet. The destructive
+                # workbook purge is deferred until below, after the
+                # guarded row delete provably won the row. Purging first
+                # deleted the workbook blobs -- and, via Sum's own
+                # unguarded internal artifact delete, the artifact row --
+                # even when a sibling refresh landing after the guard
+                # check above had already invalidated this snapshot, so
+                # the guarded delete then correctly affected zero rows
+                # while the refreshed artifact's workbook was already gone.
+                sum_workbook_pending = (
+                    self._resolve_sum_workbook_id(artifact) is not None
+                )
+            else:
+                sum_purged = self._purge_sum_workbook(artifact)
         # L3: the metadata row must be gone before reporting success.
         # The repository DELETE checks cursor.rowcount (>0 means exactly the
         # one targeted row was removed); a concurrent second delete matches
@@ -387,6 +403,21 @@ class ArtifactManager(BaseManager):
                 expected_expires_at=expected_expires_at,
                 expected_rev=expected_rev,
             )
+        if deleted and sum_workbook_pending:
+            # The guarded delete removed the artifact row, so this caller
+            # owns the linked workbook now: purge its blobs/metadata with
+            # ``purge_artifact=False`` (the row is already gone). A purge
+            # failure here cannot resurrect the row -- Sum restores its
+            # blobs on failure and the orphaned workbook is logged for a
+            # later sweep -- so it must not turn the won delete into a
+            # failure. A losing guarded delete never reaches this point.
+            try:
+                self._purge_sum_workbook(artifact, purge_artifact=False)
+            except Exception as exc:
+                logger.error(
+                    "Sum workbook purge after artifact delete failed for "
+                    f"artifact {artifact.id}: {exc}"
+                )
         if deleted and artifact is not None:
             if purge_media:
                 # L3: media cleanup is best-effort and runs only after the
@@ -575,44 +606,93 @@ class ArtifactManager(BaseManager):
 
     # === Media cleanup ===
 
-    def _purge_sum_workbook(self, artifact: Artifact) -> bool:
-        """Erase the linked Sum workbook through its owning domain manager."""
+    def _resolve_sum_workbook_id(self, artifact: Artifact) -> Optional[int]:
+        """Validate the linked Sum workbook id/link without deleting anything.
+
+        Returns the strict workbook id, or ``None`` when there is no linked
+        workbook row (already purged, or Sum is unavailable on an install
+        without Sum tables) and the artifact row can be removed without
+        storage work. Raises ``ValueError`` for a missing/malformed
+        ``workbook_id`` and ``RuntimeError`` for a mismatched/unowned link
+        or an unavailable Sum manager on an install that has Sum tables:
+        fail closed before any destructive step, exactly as the purge
+        itself used to.
+        """
         payload = artifact.payload or {}
         if not isinstance(payload, dict) or not payload.get("workbook_id"):
             # A SUM artifact without a valid link cannot be safely deleted:
             # the workbook metadata/blob may still exist but is no longer
             # discoverable for cleanup.
             raise ValueError("SUM artifact is missing its linked workbook_id")
-        try:
-            # ``workbook_id`` is user-editable artifact metadata and drives a
-            # purge of a *different* workbook (plus its linked artifact). A
-            # bare ``int()`` launders coercible tokens (PEP-515 underscores,
-            # Unicode digits, bools, fractions, negatives, oversized values)
-            # into a genuine id reaching the DB lookup and destructive purge.
-            # Route it through the strict snowflake gate so malformed ids
-            # raise and this cross-workbook cleanup fails closed.
-            workbook_id = parse_id(payload["workbook_id"], "workbook_id")
-            from src.core.suite import sum as sum_domain
+        # ``workbook_id`` is user-editable artifact metadata and drives a
+        # purge of a *different* workbook (plus its linked artifact). A
+        # bare ``int()`` launders coercible tokens (PEP-515 underscores,
+        # Unicode digits, bools, fractions, negatives, oversized values)
+        # into a genuine id reaching the DB lookup and destructive purge.
+        # Route it through the strict snowflake gate so malformed ids
+        # raise and this cross-workbook cleanup fails closed.
+        workbook_id = parse_id(payload["workbook_id"], "workbook_id")
+        from src.core.suite import sum as sum_domain
 
+        try:
             manager = sum_domain.get_manager()
             linked = manager._db.fetch_one(
                 "SELECT artifact_id FROM sum_workbooks WHERE id = ?",
                 (workbook_id,),
             )
-            if not linked:
-                # The workbook was already purged; the artifact row can still
-                # be removed by this manager without attempting storage work.
-                return False
-            linked_artifact_id = linked.get("artifact_id")
-            if linked_artifact_id is not None and int(linked_artifact_id) != int(
-                artifact.id
-            ):
-                raise RuntimeError("SUM artifact/workbook link mismatch")
-            if linked_artifact_id is None:
-                # Do not delete an artifact while leaving an unowned workbook
-                # behind. The link must be repaired before destructive cleanup.
-                raise RuntimeError("SUM workbook has no owning artifact link")
-            return bool(manager.purge_workbook_by_id(workbook_id, purge_artifact=True))
+        except RuntimeError:
+            # Sum is optional on legacy installations. If Sum metadata exists,
+            # fail closed rather than deleting the artifact identity while
+            # leaving its external workbook blob behind. If table capability
+            # cannot be checked, fail closed as well.
+            try:
+                has_sum_tables = self._db.table_exists("sum_workbooks")
+            except AttributeError as exc:
+                raise RuntimeError(
+                    "Cannot verify Sum metadata tables for artifact cleanup"
+                ) from exc
+            if has_sum_tables:
+                raise RuntimeError(
+                    "Sum manager unavailable for linked workbook cleanup"
+                )
+            logger.debug("Sum manager unavailable during artifact cleanup")
+            return None
+        if not linked:
+            # The workbook was already purged; the artifact row can still
+            # be removed by this manager without attempting storage work.
+            return None
+        linked_artifact_id = linked.get("artifact_id")
+        if linked_artifact_id is not None and int(linked_artifact_id) != int(
+            artifact.id
+        ):
+            raise RuntimeError("SUM artifact/workbook link mismatch")
+        if linked_artifact_id is None:
+            # Do not delete an artifact while leaving an unowned workbook
+            # behind. The link must be repaired before destructive cleanup.
+            raise RuntimeError("SUM workbook has no owning artifact link")
+        return workbook_id
+
+    def _purge_sum_workbook(
+        self, artifact: Artifact, purge_artifact: bool = True
+    ) -> bool:
+        """Erase the linked Sum workbook through its owning domain manager.
+
+        ``purge_artifact=False`` is for callers that already removed the
+        artifact row (the guarded retention delete): only the workbook
+        blobs/metadata are purged, never a second artifact delete.
+        """
+        workbook_id = self._resolve_sum_workbook_id(artifact)
+        if workbook_id is None:
+            return False
+        from src.core.suite import sum as sum_domain
+
+        try:
+            manager = sum_domain.get_manager()
+            return bool(
+                manager.purge_workbook_by_id(
+                    workbook_id, purge_artifact=purge_artifact
+                )
+            )
         except RuntimeError:
             # Sum is optional on legacy installations. If Sum metadata exists,
             # fail closed rather than deleting the artifact identity while
