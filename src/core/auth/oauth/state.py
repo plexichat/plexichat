@@ -135,6 +135,33 @@ def _is_well_formed_oauth_pkce_challenge(value: object) -> bool:
     return _PKCE_CHALLENGE_PATTERN.fullmatch(value) is not None
 
 
+# A stored nonce is the SHA-256 hexdigest of the raw nonce (see
+# ``_hash_token``): exactly 64 lowercase hex characters.
+_NONCE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_well_formed_oauth_nonce_hash(value: object) -> bool:
+    """True only for ``None`` (no nonce bound) or a well-formed nonce hash.
+
+    SECURITY: ``verify_state`` returns the stored ``nonce_hash`` on the
+    verified record for the callback to bind the ID token against, exactly
+    as it returns the PKCE challenge. Before this check an empty stored
+    hash was treated by the callback (``if stored_nonce_hash or ...``) and
+    by ``verify_nonce`` (``if not stored_nonce_hash: return True``) as
+    "no nonce bound", silently downgrading a nonce-bound OIDC flow to one
+    with no nonce check at all; a non-string collapsed via TEXT affinity
+    onto its string form, and a whitespace/short/oversized/non-hex value
+    could never match the re-hashed presented nonce. ``create_state``
+    only ever mints ``_hash_token`` output, so this boundary accepts only
+    ``None`` or a 64-char lowercase hex digest.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    return _NONCE_HASH_PATTERN.fullmatch(value) is not None
+
+
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
 # code did a plain ``SELECT COUNT(*) ... >= max`` (_check_ip_rate_limit) and a
 # separate INSERT later in create_state(). Under concurrency two creators could
@@ -407,6 +434,9 @@ class OAuthStateManager:
         Fail-closed semantics:
           - No nonce bound to this state (stored hash is None) -> True
             (caller skips the check; non-OIDC provider).
+          - Stored hash present but malformed (empty/non-string/non-hex
+            digest) -> False; only ``None`` means "no nonce bound" --
+            see ``_is_well_formed_oauth_nonce_hash``.
           - Nonce bound but presented value missing/empty -> False.
           - Mismatch -> False.
 
@@ -417,8 +447,10 @@ class OAuthStateManager:
         Returns:
             True only on match (or when no nonce was bound).
         """
-        if not stored_nonce_hash:
+        if stored_nonce_hash is None:
             return True
+        if not _is_well_formed_oauth_nonce_hash(stored_nonce_hash):
+            return False
         if not presented_nonce or not isinstance(presented_nonce, str):
             return False
         candidate_hash = self._hash_token(presented_nonce)
@@ -767,6 +799,18 @@ class OAuthStateManager:
             logger.warning(f"OAuth state PKCE challenge mismatch for state {row['id']}")
             return False, None, "State token PKCE challenge mismatch"
 
+        # SECURITY: a stored non-None nonce hash that is not well-formed (a
+        # row minted before this gate, or written by a corrupt writer) must
+        # never reach the callback -- an empty stored hash would be returned
+        # on the record and make the callback skip the nonce check entirely
+        # (``if stored_nonce_hash or legacy_nonce_raw:``), and
+        # ``verify_nonce`` treated every falsy stored value as "no nonce
+        # bound". Fail closed before consumption, exactly as for a malformed
+        # PKCE challenge -- see _is_well_formed_oauth_nonce_hash.
+        if not _is_well_formed_oauth_nonce_hash(row["nonce_hash"]):
+            logger.warning(f"OAuth state nonce hash mismatch for state {row['id']}")
+            return False, None, "State token nonce mismatch"
+
         # Mark as used (atomic update)
         result = self._db.execute(
             "UPDATE auth_oauth_states SET used = 1 WHERE id = ? AND used = 0",
@@ -943,8 +987,10 @@ def verify_oauth_nonce(
     Falls back to a direct constant-time string comparison when no
     manager is initialised (same fail-closed contract).
     """
-    if not stored_nonce_hash:
+    if stored_nonce_hash is None:
         return True
+    if not _is_well_formed_oauth_nonce_hash(stored_nonce_hash):
+        return False
     if not presented_nonce or not isinstance(presented_nonce, str):
         return False
     if _state_manager is not None:
