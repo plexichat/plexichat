@@ -526,3 +526,109 @@ def test_create_thumbnail_single_size_probe_avoids_listing_copy():
     assert manager._db.fetch_one_calls == 0, "cached size needs no existence query"
     assert manager._get_cached_thumbnail_url(4242, 424242) is None
     assert counting.iterated == 0, "single-size probe must not copy the listing"
+
+
+class _CountingPatchDict(dict):
+    """Patch dict recording ``items()`` calls.
+
+    The former recorder rebuilt the patch batch as
+    ``{int(size): url for size, url in urls.items()}`` on every call;
+    merging an all-int patch directly never calls ``items()``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.items_calls = 0
+
+    def items(self):
+        self.items_calls += 1
+        return super().items()
+
+
+@pytest.mark.media
+def test_record_thumbnail_urls_int_patch_is_merged_without_rebuild_copy():
+    """An all-int patch batch is merged in place, not rebuilt first.
+
+    Every internal caller passes int sizes, so the converting rebuild
+    copied the whole patch batch per patch for no effect. ``update``
+    copies the entries into the cached listing under the lock and does
+    not retain the patch dict, so the caller's dict can be merged
+    directly -- and later mutation of it cannot reach the listing.
+    """
+    manager, _cache, _counting = _manager_with_counting_listing()
+    patch = _CountingPatchDict({9999: "/media/new.jpg", 10000: "/media/new2.jpg"})
+
+    assert manager._record_thumbnail_urls(4242, patch) is True
+
+    assert patch.items_calls == 0, "all-int patch must not be rebuilt via items()"
+    listing = manager._get_cached_thumbnail_urls(4242)
+    assert listing[9999] == "/media/new.jpg"
+    assert listing[10000] == "/media/new2.jpg"
+    patch[9999] = "poisoned"
+    assert (
+        manager._get_cached_thumbnail_urls(4242)[9999] == "/media/new.jpg"
+    ), "patch dict must not be retained by the cache"
+
+
+@pytest.mark.media
+def test_record_thumbnail_urls_non_int_keys_still_convert_before_touching_cache():
+    """Non-int sizes keep the converting path, failing before any patch.
+
+    A string/int-like size is converted exactly as before, and a batch
+    containing an unconvertible size raises while leaving the warmed
+    listing completely untouched (no half-patch), including the good
+    entries that preceded the bad one.
+    """
+    manager, _cache, _counting = _manager_with_counting_listing()
+
+    assert manager._record_thumbnail_urls(4242, {"9999": "/media/new.jpg"}) is True
+    assert manager._get_cached_thumbnail_urls(4242)[9999] == "/media/new.jpg"
+    # bool is not an exact int: int(True) == 1, matching the old rebuild.
+    assert manager._record_thumbnail_urls(4242, {True: "/media/bool.jpg"}) is True
+    assert manager._get_cached_thumbnail_urls(4242)[1] == "/media/bool.jpg"
+
+    with pytest.raises(TypeError):
+        manager._record_thumbnail_urls(
+            4242, {8888: "/media/good.jpg", None: "/media/bad.jpg"}
+        )
+    listing = manager._get_cached_thumbnail_urls(4242)
+    assert 8888 not in listing, "failed conversion must not half-patch the listing"
+
+
+@pytest.mark.media
+def test_insert_with_urls_returns_per_file_patch_dicts_without_tuple_copy():
+    """The fan-out returns each file's patch dict, not a tuple-keyed copy.
+
+    The resolved URLs were copied entry-by-entry into a second
+    ``{(file_id, size): url}`` dict solely so the sync caller could
+    look them up; returning the per-file dicts the merge already used
+    removes that copy. Cold files (nothing resolved) stay absent, and
+    mutating a returned dict cannot poison the cached listing because
+    the merge copied its entries under the lock.
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _make_manager(db)
+    manager.get_thumbnails(4242)  # warm {64, 128}
+    url_before = manager._storage.url_calls
+
+    _inserted, patch_urls_by_file = manager._insert_thumbnail_rows_with_urls(
+        [
+            (1, 4242, 256, 8, 8, "thumbnails/4242/256.jpg", 1700000000000),
+            (2, 4242, 512, 8, 8, "thumbnails/4242/512.jpg", 1700000000000),
+            (3, 7777, 128, 8, 8, "thumbnails/7777/128.jpg", 1700000000000),
+        ]
+    )
+
+    assert patch_urls_by_file == {
+        4242: {
+            256: "/media/thumbnails/4242/256.jpg",
+            512: "/media/thumbnails/4242/512.jpg",
+        }
+    }, "only the warmed file's resolved patch dict is returned, keyed by file"
+    assert manager._storage.url_calls == url_before + 2
+    assert set(manager.get_thumbnails(4242)) == {64, 128, 256, 512}
+    patch_urls_by_file[4242][256] = "poisoned"
+    assert (
+        manager.get_thumbnails(4242)[256] == "/media/thumbnails/4242/256.jpg"
+    ), "returned patch dict must not alias the cached listing"
