@@ -21,10 +21,17 @@ either during the adoption read or during the queued wait itself, plus the
 remaining interleavings: an empty-token queued invalidation fencing the
 fallback compute, a fenced adoption whose release raises, a post-
 invalidation republication surviving a fenced adoption, and invalidation
-via the pattern API while queued.
+via the pattern API while queued. A last section adds the interleavings
+still open after that: a cold-miss granted queued adoption fenced
+mid-read (the caller still receives the adopted value, but nothing is
+cached), a claim acquire that *raises* after a queued invalidation
+(fallback compute fenced, no release attempted), a wildcard pattern
+invalidation while queued, and a post-invalidation republication
+landing during the fenced fallback compute (which must not clobber it).
 """
 
 import asyncio
+import fnmatch
 import threading
 import time
 
@@ -99,6 +106,9 @@ class _TokenGuardBackend:
         for k in keys:
             self.store.pop(k, None)
         return len(keys)
+
+    def keys(self, pattern):
+        return [k for k in self.store if fnmatch.fnmatchcase(k, pattern)]
 
     # claim tier ------------------------------------------------------------
     def _issue(self, key):
@@ -2277,3 +2287,583 @@ def test_sync_pattern_invalidation_while_queued_fences_adoption_and_compute(
     assert load("user:56") == {"v": 3, "key": "user:56"}
     assert calls == ["user:56", "user:56", "user:56"]
     assert backend.store[key] == {"v": 3, "key": "user:56"}
+
+
+# ---------------------------------------------------------------------------
+# queued-publication adoption vs invalidation: last open interleavings
+# ---------------------------------------------------------------------------
+# Still uncovered after the sections above:
+#   * the cold-miss (non-SWR) granted queued adoption fenced mid-read --
+#     unlike the SWR refresh, the caller itself receives the adopted
+#     value, yet nothing may be cached and the claim must be released;
+#   * a claim acquire that *raises* after publish+invalidate while queued
+#     -- the ``token = None`` fallback must miss the adoption and fence
+#     the fallback compute, without attempting any release;
+#   * a *wildcard* pattern invalidation while queued (the pattern above
+#     was an exact key, which takes the direct-DEL path in operations);
+#   * a post-invalidation republication landing *during* the fenced
+#     fallback compute -- the compute's fenced store must not clobber
+#     the republished shared copy the next reader should adopt.
+
+
+@pytest.mark.asyncio
+async def test_async_cold_granted_queued_adoption_racing_invalidation_is_fenced(
+    monkeypatch,
+):
+    """Cold-miss granted queued adoption fenced by a mid-read invalidation.
+
+    The sibling publishes while this worker queues on the claim and a
+    mutation deletes the key during the adoption read. The cold caller
+    still receives the adopted sibling value (the read already returned
+    it), but the fenced ``_store`` must leave no L1/shared copy behind,
+    no compute may run, and the granted claim must be released with its
+    own token -- so the next call computes and caches afresh.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60, prefix="cwfence_cold_granted_adopt_race", cross_worker_flight=True
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:57")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:57"}
+
+    async def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            # Arm the invalidation for the adoption read that follows.
+            backend.on_get = lambda: invalidated.append(operations.cache_delete(key))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_grant_acquire)
+
+    assert await load("user:57") == sibling
+    assert invalidated == [True]
+    assert calls == [], "fenced cold adoption recomputed"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts == [(claim_key, refresh_token)]
+    assert backend.holders == {}, "fenced cold adoption leaked its claim"
+    assert key not in _mem_cache, "fenced cold adoption resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced cold adoption resurrected shared"
+    assert backend.set_calls == [], "adoption re-wrote the shared tier"
+
+    phase["queued"] = False
+    assert await load("user:57") == {"v": 1, "key": "user:57"}
+    assert calls == ["user:57"]
+    assert backend.store[key] == {"v": 1, "key": "user:57"}
+    assert backend.holders == {}
+
+
+def test_sync_cold_granted_queued_adoption_racing_invalidation_is_fenced(monkeypatch):
+    """Sync twin: cold granted queued adoption fenced mid-read."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60, prefix="cwfence_sync_cold_granted_adopt_race", cross_worker_flight=True
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:58")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:58"}
+
+    def queued_grant_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            backend.on_get = lambda: invalidated.append(operations.cache_delete(key))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", queued_grant_acquire)
+
+    assert load("user:58") == sibling
+    assert invalidated == [True]
+    assert calls == [], "fenced sync cold adoption recomputed"
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts == [(claim_key, refresh_token)]
+    assert backend.holders == {}, "fenced sync cold adoption leaked its claim"
+    assert key not in _mem_cache, "fenced sync cold adoption resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store
+    assert backend.set_calls == []
+
+    phase["queued"] = False
+    assert load("user:58") == {"v": 1, "key": "user:58"}
+    assert calls == ["user:58"]
+    assert backend.store[key] == {"v": 1, "key": "user:58"}
+    assert backend.holders == {}
+
+
+@pytest.mark.asyncio
+async def test_async_acquire_raise_after_queued_invalidation_fences_fallback_compute(
+    monkeypatch,
+):
+    """A raising claim acquire after a queued invalidation fences compute.
+
+    The sibling publishes while this worker queues, a mutation deletes
+    the key, and the claim backend then raises instead of answering.
+    The falsy-token fallback must miss its adoption read and compute
+    locally -- but under the pre-invalidation generation, so that
+    compute's store is fenced. No token was ever held, so no release
+    may be attempted and the sibling holder entry stays untouched.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_acq_raise_queued_inval",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:59")
+    key = generate_cache_key(load.cache_key_prefix, "user:59")
+    claim_key = decorators._cross_worker_claim_key(key)
+    warm_release = list(backend.release_attempts)
+    sibling = {"v": 99, "key": "user:59"}
+
+    async def raising_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.cache_delete(key))
+            backend.holders[claim_key] = "tok-sibling"
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "aacquire_lock", raising_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert await load("user:59") == first
+    await _drain_background_tasks()
+
+    assert invalidated == [True]
+    # Adoption missed (the publication was deleted), so the refresh did
+    # compute -- but its store was fenced by the generation bump.
+    assert calls == ["user:59", "user:59"]
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, "fenced fallback compute resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced fallback compute rewrote shared"
+    assert backend.set_calls == [(key, 60)]
+
+    phase["queued"] = False
+    assert await load("user:59") == {"v": 3, "key": "user:59"}
+    assert calls == ["user:59", "user:59", "user:59"]
+    assert backend.store[key] == {"v": 3, "key": "user:59"}
+    assert backend.release_attempts == warm_release
+
+
+def test_sync_acquire_raise_after_queued_invalidation_fences_fallback_compute(
+    monkeypatch,
+):
+    """Sync twin: raising acquire + queued invalidation fences the fallback."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+    compute_done = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_acq_raise_queued_inval",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        if len(calls) > 1:
+            compute_done.set()
+        return {"v": len(calls), "key": key}
+
+    first = load("user:60")
+    key = generate_cache_key(load.cache_key_prefix, "user:60")
+    claim_key = decorators._cross_worker_claim_key(key)
+    warm_release = list(backend.release_attempts)
+    sibling = {"v": 99, "key": "user:60"}
+
+    def raising_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.cache_delete(key))
+            backend.holders[claim_key] = "tok-sibling"
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "acquire_lock", raising_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:60") == first
+    # The invalidation already dropped the flight entry, so wait for the
+    # fallback compute itself rather than for the flight drain.
+    wait_until(
+        lambda: compute_done.is_set(),
+        timeout=3,
+        message="sync fallback compute never ran",
+    )
+    _wait_for_sync_refresh()
+
+    assert invalidated == [True]
+    assert calls == ["user:60", "user:60"]
+    assert backend.release_attempts == warm_release, "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, "fenced fallback compute resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced fallback compute rewrote shared"
+    assert backend.set_calls == [(key, 60)]
+
+    phase["queued"] = False
+    assert load("user:60") == {"v": 3, "key": "user:60"}
+    assert calls == ["user:60", "user:60", "user:60"]
+    assert backend.store[key] == {"v": 3, "key": "user:60"}
+    assert backend.release_attempts == warm_release
+
+
+@pytest.mark.asyncio
+async def test_async_wildcard_pattern_invalidation_while_queued_fences_adoption_and_compute(
+    monkeypatch,
+):
+    """Wildcard pattern invalidation while queued fences adoption *and* compute.
+
+    Same interleaving as the exact-key pattern test, but the mutation
+    invalidates through a wildcard (``<prefix>:*``) pattern, which
+    resolves the shared keys via ``KEYS`` instead of the exact-key
+    direct-DEL path. The adoption read must still miss and the fallback
+    compute must still be fenced, with the granted claim released.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_wildcard_queued_inval",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:61")
+    key = generate_cache_key(load.cache_key_prefix, "user:61")
+    claim_key = decorators._cross_worker_claim_key(key)
+    pattern = f"{load.cache_key_prefix}:*"
+    sibling = {"v": 99, "key": "user:61"}
+
+    async def queued_wildcard_invalidate_acquire(
+        key_arg, timeout=None, lock_timeout=None
+    ):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.invalidate_pattern(pattern))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_wildcard_invalidate_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert await load("user:61") == first
+    await _drain_background_tasks()
+
+    # One shared delete (the sibling publication) + one local eviction
+    # (the forced-stale L1 copy).
+    assert invalidated == [2]
+    assert calls == ["user:61", "user:61"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "claim leaked after wildcard invalidation"
+    assert key not in _mem_cache, "fenced fallback compute resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced fallback compute rewrote shared"
+
+    phase["queued"] = False
+    assert await load("user:61") == {"v": 3, "key": "user:61"}
+    assert calls == ["user:61", "user:61", "user:61"]
+    assert backend.store[key] == {"v": 3, "key": "user:61"}
+
+
+def test_sync_wildcard_pattern_invalidation_while_queued_fences_adoption_and_compute(
+    monkeypatch,
+):
+    """Sync twin: wildcard pattern invalidation while queued fences both."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_wildcard_queued_inval",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:62")
+    key = generate_cache_key(load.cache_key_prefix, "user:62")
+    claim_key = decorators._cross_worker_claim_key(key)
+    pattern = f"{load.cache_key_prefix}:*"
+    sibling = {"v": 99, "key": "user:62"}
+
+    def queued_wildcard_invalidate_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.invalidate_pattern(pattern))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", queued_wildcard_invalidate_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:62") == first
+    # The invalidation already dropped the flight entry, so poll for the
+    # release itself: it runs in the finally after the fenced store attempt.
+    wait_until(
+        lambda: len(backend.release_attempts) > 1,
+        timeout=3,
+        message="fenced sync wildcard refresh never released its claim",
+    )
+    _wait_for_sync_refresh()
+
+    assert invalidated == [2]
+    assert calls == ["user:62", "user:62"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "claim leaked after sync wildcard invalidation"
+    assert key not in _mem_cache, "fenced fallback compute resurrected L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced fallback compute rewrote shared"
+
+    phase["queued"] = False
+    assert load("user:62") == {"v": 3, "key": "user:62"}
+    assert calls == ["user:62", "user:62", "user:62"]
+    assert backend.store[key] == {"v": 3, "key": "user:62"}
+
+
+@pytest.mark.asyncio
+async def test_async_fallback_compute_does_not_clobber_post_invalidation_republication(
+    monkeypatch,
+):
+    """A republication during the fenced fallback compute survives it.
+
+    While queued, the sibling publishes and a mutation deletes that
+    publication, so the granted refresh misses adoption and falls back
+    to computing under the pre-invalidation generation. While that
+    compute is blocked, a sibling republishes a *new* value from the
+    post-mutation state. When the compute finishes, its fenced store
+    must not overwrite the republished shared copy or install L1: the
+    next reader adopts the republication without computing.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_fallback_republish",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        if len(calls) > 1:
+            started.set()
+            await gate.wait()
+        return {"v": len(calls), "key": key}
+
+    first = await load("user:63")
+    key = generate_cache_key(load.cache_key_prefix, "user:63")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:63"}
+    republished = {"v": 100, "key": "user:63"}
+
+    async def queued_invalidate_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.cache_delete(key))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", queued_invalidate_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert await load("user:63") == first
+    await wait_until_async(lambda: started.is_set(), message="fallback compute never started")
+
+    # Post-mutation republication lands while the fenced compute runs.
+    backend.store[key] = republished
+    gate.set()
+    await _drain_background_tasks()
+
+    assert invalidated == [True]
+    assert calls == ["user:63", "user:63"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "fenced fallback compute leaked its claim"
+    assert key not in _mem_cache, "fenced fallback compute installed L1"
+    assert key not in decorators._swr_meta
+    assert backend.store[key] == republished, (
+        "fenced fallback compute clobbered the republished shared copy"
+    )
+    assert backend.set_calls == [(key, 60)], "fenced compute re-wrote the shared tier"
+
+    # The next reader (fresh generation) adopts the republication from
+    # the shared tier without computing.
+    assert await load("user:63") == republished
+    assert calls == ["user:63", "user:63"]
+    assert _mem_cache[key][1] == republished
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_fallback_compute_does_not_clobber_post_invalidation_republication(
+    monkeypatch,
+):
+    """Sync twin: republication during the fenced fallback compute survives it."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    phase = {"queued": True}
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        l1_ttl=2,
+        stale_ttl=3,
+        prefix="cwfence_sync_fallback_republish",
+        single_flight=True,
+        stale_while_revalidate=True,
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        if len(calls) > 1:
+            started.set()
+            gate.wait(timeout=3)
+        return {"v": len(calls), "key": key}
+
+    first = load("user:64")
+    key = generate_cache_key(load.cache_key_prefix, "user:64")
+    claim_key = decorators._cross_worker_claim_key(key)
+    sibling = {"v": 99, "key": "user:64"}
+    republished = {"v": 100, "key": "user:64"}
+
+    def queued_invalidate_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        if phase["queued"]:
+            backend.store[key] = sibling
+            invalidated.append(operations.cache_delete(key))
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", queued_invalidate_acquire)
+    backend.store.pop(key, None)
+    _force_stale(key, first)
+
+    assert load("user:64") == first
+    assert started.wait(timeout=3)
+
+    backend.store[key] = republished
+    gate.set()
+    # The invalidation already dropped the flight entry, so poll for the
+    # release itself: it runs in the finally after the fenced store attempt.
+    wait_until(
+        lambda: len(backend.release_attempts) > 1,
+        timeout=3,
+        message="fenced sync fallback compute never released its claim",
+    )
+    _wait_for_sync_refresh()
+
+    assert invalidated == [True]
+    assert calls == ["user:64", "user:64"]
+    refresh_token = backend.issued_tokens[-1]
+    assert backend.release_attempts[-1] == (claim_key, refresh_token)
+    assert backend.holders == {}, "fenced sync fallback compute leaked its claim"
+    assert key not in _mem_cache, "fenced sync fallback compute installed L1"
+    assert key not in decorators._swr_meta
+    assert backend.store[key] == republished, (
+        "fenced sync fallback compute clobbered the republished shared copy"
+    )
+    assert backend.set_calls == [(key, 60)]
+
+    assert load("user:64") == republished
+    assert calls == ["user:64", "user:64"]
+    assert _mem_cache[key][1] == republished
+    assert backend.set_calls == [(key, 60)]
+
