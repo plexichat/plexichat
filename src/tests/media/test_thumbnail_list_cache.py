@@ -565,9 +565,9 @@ def test_record_thumbnail_urls_int_patch_is_merged_without_rebuild_copy():
     assert listing[9999] == "/media/new.jpg"
     assert listing[10000] == "/media/new2.jpg"
     patch[9999] = "poisoned"
-    assert (
-        manager._get_cached_thumbnail_urls(4242)[9999] == "/media/new.jpg"
-    ), "patch dict must not be retained by the cache"
+    assert manager._get_cached_thumbnail_urls(4242)[9999] == "/media/new.jpg", (
+        "patch dict must not be retained by the cache"
+    )
 
 
 @pytest.mark.media
@@ -629,6 +629,6 @@ def test_insert_with_urls_returns_per_file_patch_dicts_without_tuple_copy():
     assert manager._storage.url_calls == url_before + 2
     assert set(manager.get_thumbnails(4242)) == {64, 128, 256, 512}
     patch_urls_by_file[4242][256] = "poisoned"
-    assert (
-        manager.get_thumbnails(4242)[256] == "/media/thumbnails/4242/256.jpg"
-    ), "returned patch dict must not alias the cached listing"
+    assert manager.get_thumbnails(4242)[256] == "/media/thumbnails/4242/256.jpg", (
+        "returned patch dict must not alias the cached listing"
+    )
