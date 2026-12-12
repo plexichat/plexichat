@@ -507,6 +507,44 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                 suppress_embeds=False,
             )
 
+            # The broadcast audience resolver would otherwise re-probe
+            # get_channel(addressed_id) (plus channel_exists on a miss) to
+            # re-derive the verdict this request already resolved: the
+            # direct channel row, the alias gate's primed backing-channel
+            # mapping, or its primed genuine-DM/group negative. Hand that
+            # verdict over so both probes are skipped; an unprimed ctx
+            # (e.g. an unwired store) keeps the resolver's old probes.
+            # Scalars only: the broadcast runs as a background task.
+            _preresolved_server_id = None
+            _preresolved_channel_id = None
+            _preresolved_non_server = False
+            try:
+                _alias_primed = "alias_channel_info" in _channel_ctx and str(
+                    _channel_ctx.get("alias_id")
+                ) == str(cid)
+                _alias_info = (
+                    _channel_ctx.get("alias_channel_info") if _alias_primed else None
+                )
+                if (
+                    isinstance(_alias_info, dict)
+                    and _alias_info.get("server_id")
+                    and _alias_info.get("id")
+                ):
+                    _preresolved_server_id = int(_alias_info["server_id"])
+                    _preresolved_channel_id = int(_alias_info["id"])
+                elif _alias_primed and _alias_info is None:
+                    _preresolved_non_server = True
+                elif server_id:
+                    _preresolved_server_id = int(server_id)
+                    _ctx_channel = _channel_ctx.get("channel")
+                    _preresolved_channel_id = int(
+                        getattr(_ctx_channel, "id", None) or cid
+                    )
+            except (TypeError, ValueError):
+                _preresolved_server_id = None
+                _preresolved_channel_id = None
+                _preresolved_non_server = False
+
             await self._broadcast_message_create(
                 response,
                 server_id,
@@ -515,6 +553,9 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                 messaging,
                 current_user,
                 conversation_id=int(getattr(msg, "conversation_id", cid) or cid),
+                preresolved_server_id=_preresolved_server_id,
+                preresolved_channel_id=_preresolved_channel_id,
+                preresolved_non_server=_preresolved_non_server,
             )
 
             # Phase 2 (asynchronous): AI moderation runs in the background

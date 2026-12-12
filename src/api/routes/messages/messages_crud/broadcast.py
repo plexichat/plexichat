@@ -91,6 +91,9 @@ def _resolve_recipients(
     conversation_id: Optional[int],
     actor_id,
     server_id_hint: Optional[int] = None,
+    preresolved_server_id: Optional[int] = None,
+    preresolved_channel_id: Optional[int] = None,
+    preresolved_non_server: bool = False,
 ) -> Tuple[list, Optional[int]]:
     """Resolve the user ids a message event must reach.
 
@@ -105,6 +108,17 @@ def _resolve_recipients(
     member) still drive the per-member ``channels.view`` filtering: the
     hint only supplies the channel's server scope, every recipient is
     still individually permission-checked below.
+
+    ``preresolved_server_id`` / ``preresolved_channel_id`` /
+    ``preresolved_non_server`` carry a verdict the caller already
+    resolved in the same request (the REST send route resolves the
+    channel, its conversation alias, or the genuine-DM negative before
+    broadcasting). When supplied, the ``get_channel`` +
+    ``channel_exists`` probes below are skipped entirely: they would
+    only re-derive that verdict. Every recipient is still individually
+    permission-checked below, and a conversation-id alias checks the
+    BACKING channel id, matching the direct channel-id spelling. With
+    no verdict supplied the probes run exactly as before.
 
     Returns ``(user_ids, server_id)``; ``server_id`` is resolved once per
     broadcast here so callers never need a second channel lookup.
@@ -124,11 +138,28 @@ def _resolve_recipients(
         messaging = None
 
     if servers_mod:
-        try:
-            channel = servers_mod.get_channel(channel_id, actor_id)
-        except Exception:
+        if preresolved_server_id:
+            # The caller resolved this server channel (directly or via its
+            # conversation alias) moments ago in the same request; trust
+            # that verdict for scoping and check members against the real
+            # backing channel id below. No get_channel/channel_exists probe.
+            is_server_channel = True
+            server_id = int(preresolved_server_id)
+            if preresolved_channel_id:
+                channel_id = int(preresolved_channel_id)
+        elif preresolved_non_server:
+            # The caller reverse-resolved this id and found no backing
+            # channel (genuine DM/group). Skip both probes; the
+            # participant fallback below is the DM/group audience.
             channel = None
-        if channel is not None:
+        else:
+            try:
+                channel = servers_mod.get_channel(channel_id, actor_id)
+            except Exception:
+                channel = None
+        if preresolved_server_id or preresolved_non_server:
+            pass
+        elif channel is not None:
             is_server_channel = True
             server_id = getattr(channel, "server_id", None)
         elif server_id_hint:
@@ -266,6 +297,9 @@ class BroadcastMixin:
         messaging: Any,
         current_user,
         conversation_id: Optional[int] = None,
+        preresolved_server_id: Optional[int] = None,
+        preresolved_channel_id: Optional[int] = None,
+        preresolved_non_server: bool = False,
     ) -> None:
         """Broadcast MESSAGE_CREATE event via WebSocket (fire and forget)."""
         try:
@@ -283,6 +317,9 @@ class BroadcastMixin:
                             cid,
                             conversation_id,
                             current_user.user_id,
+                            preresolved_server_id=preresolved_server_id,
+                            preresolved_channel_id=preresolved_channel_id,
+                            preresolved_non_server=preresolved_non_server,
                         )
 
                         if user_ids:
