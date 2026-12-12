@@ -108,6 +108,12 @@ class RoomsMixin:
 
         @pc.on("track")
         async def on_track(track):
+            if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                # Captured callback firing after leave/close_room/adapter
+                # close removed this peer: appending to the detached peer
+                # (or auto-recording its tracks) would resurrect state the
+                # teardown just dropped.
+                return
             processed_track = track
             if track.kind == "audio":
                 if self._acoustic_defense.enabled:
@@ -155,6 +161,10 @@ class RoomsMixin:
 
         @pc.on("negotiationneeded")
         async def on_negotiation_needed():
+            if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                # See ``on_track``: never build an offer on a peer
+                # connection whose peer has already been torn down.
+                return
             try:
                 offer = await pc.createOffer()
                 await pc.setLocalDescription(offer)

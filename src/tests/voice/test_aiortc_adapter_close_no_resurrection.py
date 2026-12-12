@@ -31,6 +31,15 @@ stayed live for captured peers). The peer-scoped operations
 by contrast, already fail closed once ``close()`` empties ``_rooms``, and
 the teardown operations (``stop_recording``/``close_room``/...) must stay
 callable for ``close()`` itself, so they need no latch.
+
+Follow-up audit of the captured-peer paths found the latch still did not
+reach two of them: ``_request_renegotiation`` took the peer directly, so
+after ``close()`` it built an offer on the (closed) peer connection before
+discovering the sink was gone, and the ``track``/``negotiationneeded``
+callbacks ``join_room`` registered on each peer connection kept mutating
+the captured peer (incoming-track lists, auto-recording, offer creation)
+after ``leave_room``/``close_room``/adapter ``close()`` had torn it down.
+Both now consult the latch / room membership before touching the peer.
 """
 
 import asyncio
@@ -147,8 +156,10 @@ class _FakePeerConnection:
     def __init__(self):
         self.remoteDescription = object()
         self.localDescription = SimpleNamespace(sdp="v=0 offer", type="offer")
+        self.create_offer_calls = 0
 
     async def createOffer(self):
+        self.create_offer_calls += 1
         return SimpleNamespace(sdp="v=0 offer", type="offer")
 
     async def setLocalDescription(self, description):
@@ -192,3 +203,83 @@ async def test_fresh_adapter_still_wires_renegotiation_sink():
 
     await fresh.close()
     assert fresh._renegotiation_sink is None
+
+
+@pytest.mark.asyncio
+async def test_request_renegotiation_after_close_does_not_touch_peer_pc():
+    adapter = AiortcAdapter()
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+    pc = _FakePeerConnection()
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+
+    assert await adapter._request_renegotiation("voice_1", "user_1", peer) is True
+    assert pc.create_offer_calls == 1
+    assert len(delivered) == 1
+
+    await adapter.close()
+
+    # Post-close the captured peer's PC is not even offered to: the dropped
+    # sink stopped delivery, and the latch now stops the offer build too.
+    assert await adapter._request_renegotiation("voice_1", "user_1", peer) is False
+    assert pc.create_offer_calls == 1
+    assert len(delivered) == 1
+
+
+class _CallbackFakePeerConnection:
+    """PC double capturing ``join_room`` callbacks instead of emitting them."""
+
+    def __init__(self):
+        self.handlers = {}
+        self.create_offer_calls = 0
+        self.remoteDescription = object()
+        self.localDescription = SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    def on(self, event):
+        def decorator(fn):
+            self.handlers[event] = fn
+            return fn
+
+        return decorator
+
+    def addTrack(self, track):
+        return None
+
+    async def createOffer(self):
+        self.create_offer_calls += 1
+        return SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+    async def close(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_join_room_callbacks_do_not_fire_after_close(monkeypatch):
+    fake_pc = _CallbackFakePeerConnection()
+    monkeypatch.setattr(
+        "src.core.voice.signaling.sfu.aiortc_adapter.rooms._make_rtc_peer_connection",
+        lambda: fake_pc,
+    )
+    adapter = AiortcAdapter()
+    await adapter.create_room("voice_1")
+    await adapter.join_room("voice_1", "user_1")
+    peer = adapter._rooms["voice_1"]["user_1"]
+
+    # Pre-close control: both captured callbacks act on the live peer.
+    live_track = SimpleNamespace(kind="video")
+    await fake_pc.handlers["track"](live_track)
+    assert peer.incoming_video_tracks == [live_track]
+    await fake_pc.handlers["negotiationneeded"]()
+    assert fake_pc.create_offer_calls == 1
+
+    await adapter.close()
+
+    # Post-close a late aiortc event must not resurrect incoming tracks or
+    # build an offer on the torn-down peer connection.
+    await fake_pc.handlers["track"](SimpleNamespace(kind="video"))
+    assert peer.incoming_video_tracks == [live_track]
+    await fake_pc.handlers["negotiationneeded"]()
+    assert fake_pc.create_offer_calls == 1
