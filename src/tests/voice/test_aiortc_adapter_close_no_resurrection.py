@@ -40,6 +40,13 @@ callbacks ``join_room`` registered on each peer connection kept mutating
 the captured peer (incoming-track lists, auto-recording, offer creation)
 after ``leave_room``/``close_room``/adapter ``close()`` had torn it down.
 Both now consult the latch / room membership before touching the peer.
+
+One captured callback remained: the ``icegatheringstatechange`` handler
+``create_transport`` registers while it waits for ICE gathering to finish.
+It only set a local event, but that woke the awaiting ``create_transport``
+to read the (now closed) peer connection's local description and store a
+fresh transport on the detached peer. ``create_transport`` now revalidates
+room membership after the gather wait, before it stores anything.
 """
 
 import asyncio
@@ -47,8 +54,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.core.voice.signaling.exceptions import SFUConnectionError
 from src.core.voice.signaling.sfu.aiortc_adapter import AiortcAdapter
 from src.core.voice.signaling.sfu.aiortc_adapter.models import AiortcPeer
+from src.core.voice.signaling.sfu.base import TransportDirection
 
 
 @pytest.mark.asyncio
@@ -283,3 +292,85 @@ async def test_join_room_callbacks_do_not_fire_after_close(monkeypatch):
     assert peer.incoming_video_tracks == [live_track]
     await fake_pc.handlers["negotiationneeded"]()
     assert fake_pc.create_offer_calls == 1
+
+
+class _IceWaitFakePeerConnection:
+    """PC double whose ICE gathering completes only when the test fires it."""
+
+    def __init__(self):
+        self.handlers = {}
+        self.localDescription = None
+        self.remoteDescription = None
+        self.signalingState = "stable"
+        self.iceGatheringState = "gathering"
+        self.closed = False
+
+    def on(self, event):
+        def decorator(fn):
+            self.handlers[event] = fn
+            return fn
+
+        return decorator
+
+    def createDataChannel(self, label):
+        return SimpleNamespace(label=label)
+
+    async def createOffer(self):
+        return SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+    async def close(self):
+        self.closed = True
+
+    def fire_ice_complete(self):
+        self.iceGatheringState = "complete"
+        self.handlers["icegatheringstatechange"]()
+
+
+async def _transport_waiting_on_ice(adapter, pc):
+    """Start ``create_transport`` and yield until it waits on ICE gathering."""
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
+    task = asyncio.create_task(
+        adapter.create_transport("voice_1", "user_1", TransportDirection.SEND)
+    )
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if "icegatheringstatechange" in pc.handlers:
+            break
+    assert "icegatheringstatechange" in pc.handlers
+    return peer, task
+
+
+@pytest.mark.asyncio
+async def test_create_transport_live_peer_still_stores_after_ice():
+    adapter = AiortcAdapter()
+    pc = _IceWaitFakePeerConnection()
+    peer, task = await _transport_waiting_on_ice(adapter, pc)
+
+    pc.fire_ice_complete()
+    transport = await asyncio.wait_for(task, timeout=2)
+
+    assert transport.id in peer.transports
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_create_transport_fails_closed_when_peer_leaves_during_ice():
+    adapter = AiortcAdapter()
+    pc = _IceWaitFakePeerConnection()
+    peer, task = await _transport_waiting_on_ice(adapter, pc)
+
+    # Teardown while ``create_transport`` is parked on the ICE event: the
+    # peer is removed from the room and its PC closed.
+    await adapter.leave_room("voice_1", "user_1")
+    assert pc.closed is True
+
+    # The late gathered-ICE callback wakes the waiter; it must fail closed
+    # instead of storing a transport on the detached peer.
+    pc.fire_ice_complete()
+    with pytest.raises(SFUConnectionError, match="not in room"):
+        await asyncio.wait_for(task, timeout=2)
+    assert peer.transports == {}

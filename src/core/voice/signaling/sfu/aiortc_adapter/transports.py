@@ -73,6 +73,16 @@ class TransportsMixin:
                 except asyncio.TimeoutError:
                     logger.debug(f"ICE gathering timed out for peer {peer_id}")
 
+        if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+            # ``leave_room``/``close_room``/adapter ``close()`` tore this
+            # peer down while the offer / ICE-gathering awaits above were
+            # in flight: the captured ``icegatheringstatechange`` callback
+            # only sets a local event, so it can wake this waiter after
+            # teardown. Fail closed (as at entry) instead of reading the
+            # closed PC's description into a transport stored on the
+            # detached peer.
+            raise SFUConnectionError("Peer not in room")
+
         if pc.localDescription is None:
             raise SFUConnectionError("Failed to get local description")
         sdp = pc.localDescription.sdp
