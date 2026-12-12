@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Depends
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 
 router = APIRouter(tags=["Messages"])
@@ -75,6 +76,9 @@ async def trigger_typing(
     Broadcasts a typing event to other users in the channel.
     Works for both server channels and DM conversations.
     """
+    # A bot token's user_id is its human owner; typing state writes and the
+    # TYPING_START broadcast must not run under the owner's identity.
+    require_user_token(current_user)
     import asyncio
 
     presence = api.get_presence()
