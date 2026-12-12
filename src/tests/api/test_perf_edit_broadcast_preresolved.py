@@ -342,9 +342,7 @@ async def test_update_broadcast_with_verdict_skips_probes(recording_ws, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_update_broadcast_without_verdict_still_probes(
-    recording_ws, monkeypatch
-):
+async def test_update_broadcast_without_verdict_still_probes(recording_ws, monkeypatch):
     monkeypatch.setattr(api, "get_relationships", lambda: _UnblockedRelationships())
     servers = _Servers()
     messaging = _Messaging(conversation_id=777)

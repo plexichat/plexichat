@@ -81,6 +81,19 @@ def test_subject_without_canonical_id_fails_closed(subject):
         verify_export_scope({"user_id": subject, "rows": [{"content": "x"}]}, subject)
 
 
+@pytest.mark.parametrize("subject", ["²", "٥", "５"])
+def test_non_ascii_digit_subject_has_no_canonical_id(subject):
+    ExportScopeViolation, verify_export_scope = _verify()
+
+    # ``str.isdigit`` accepts non-ASCII digits the voice collector (which
+    # requires ASCII) treats as literal strings: "²" made ``int()`` raise
+    # a raw ValueError here, and "٥"/"５" silently canonicalised to 5 -- a
+    # subject no collector query can match. Fail closed like every other
+    # non-canonical subject instead.
+    with pytest.raises(ExportScopeViolation):
+        verify_export_scope(_export(5), subject)
+
+
 @pytest.mark.parametrize("foreign_id", [6, 6.0, "6", " 6 "])
 def test_foreign_row_still_rejected_for_string_subject(foreign_id):
     ExportScopeViolation, verify_export_scope = _verify()

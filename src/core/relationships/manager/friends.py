@@ -13,7 +13,11 @@ from ..exceptions import (
     NotFriendsError,
     SelfRelationshipError,
 )
-from .helpers import RelationshipHelpersMixin, _strict_cached_id_list
+from .helpers import (
+    RelationshipHelpersMixin,
+    _strict_cached_id_list,
+    _strict_cached_id_reader,
+)
 from .protocol import RelationshipMixinProtocol
 
 
@@ -54,6 +58,7 @@ class FriendsMixin(RelationshipHelpersMixin, RelationshipMixinProtocol):
         )
         return [self._row_to_friend(row) for row in rows]
 
+    @_strict_cached_id_reader
     @cached(ttl=300, prefix="user_friends")
     def get_friend_ids(self, user_id: SnowflakeID) -> List[SnowflakeID]:
         """Get list of friend user IDs."""

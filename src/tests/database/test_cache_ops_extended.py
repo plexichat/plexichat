@@ -410,6 +410,16 @@ def test_clear_shared_backed_pattern_suffix_bucket_index(_shared_backed_saved, p
         "missing:*:42",
         "presence:*:user:4?",
         "presence:*:user:[0-9]",
+        "pres*:*:42",
+        "pres*:*:99",
+        "pres*:user:42",
+        "p*:user:42",
+        "pres*:*:user:42",
+        "pres*:user:4?",
+        "pres*:user:[0-9]",
+        "pres*42",
+        "missing*:*:42",
+        "session*:*:1",
     ],
 )
 def test_clear_shared_backed_pattern_picks_smaller_bucket(
@@ -421,7 +431,10 @@ def test_clear_shared_backed_pattern_picks_smaller_bucket(
     bucket and a literal last-segment bucket; either superset decides the
     matched set (via ``_matching_keys``), so choosing the smaller leaves
     the survivors equal to the ``fnmatch`` result -- including the
-    suffix-empty no-match case -- and both indexes consistent.
+    suffix-empty no-match case -- and both indexes consistent. The
+    colon-free literal-prefix shapes (``pres*:*:42``) are both-derivable
+    too: their prefix union spans every namespace the literal prefixes,
+    so they take the same smaller-bucket choice against the suffix bucket.
     """
     operations._shared_backed_keys.clear()
     operations._shared_backed_prefix_index.clear()

@@ -546,6 +546,44 @@ class TestSteadyStateSkipsInsert:
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 5.0
 
+    def test_fused_fresh_key_skips_reread(self) -> None:
+        # Bucket creation must not re-SELECT the fresh row only to CAS
+        # against it: SELECT (miss) + INSERT + CAS UPDATE = 3 statements
+        # for a fresh fused spend, landing exactly once.
+        cfg = _config(hourly_limit=100)
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _, applied = self._fused(storage, cfg)
+        assert allowed is True and applied is True and remaining == 9
+        assert adapter.statements == 3
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        assert state["tokens"] == 9.0 and state["hourly_count"] == 1
+
+        # Fresh key with cost > capacity: denial is computed from the
+        # synthesized full bucket (SELECT + INSERT = 2 statements); the
+        # created bucket stays untouched and no quota is consumed.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _, applied = storage.eval_token_bucket_with_secondary(
+            "u:1",
+            5,
+            0.0,
+            10,
+            cfg.hourly_limit,
+            cfg.daily_limit,
+            _UNIX_NOW,
+            5,
+            apply_secondary=lambda s: apply_secondary_limits(s, cfg, 10, _UNIX_NOW),
+        )
+        assert allowed is False and applied is True and remaining == 5
+        assert adapter.statements == 2
+        state = storage.get_bucket("u:1")
+        assert state is not None and state["tokens"] == 5.0
+        assert "hourly_count" not in state
+
     def test_fused_denied_writes_nothing(self) -> None:
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)

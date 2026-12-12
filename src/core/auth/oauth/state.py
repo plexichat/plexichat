@@ -331,13 +331,34 @@ class OAuthStateManager:
             config: Optional OAuth configuration dict.
         """
         self._db = db
-        self._config = config or {}
+        # A non-dict config (the raw ``oauth`` section threaded in by
+        # ``auth.setup`` can be a mistyped scalar/list) must resolve to the
+        # shipped defaults, not crash every ``_get_config`` lookup.
+        self._config = config if isinstance(config, dict) else {}
         self._ensure_table()
         logger.debug("OAuth state manager initialized")
 
     def _get_config(self, key: str, default: Any) -> Any:
         """Get configuration value with default."""
+        if not isinstance(self._config, dict):
+            return default
         return self._config.get(key, default)
+
+    @staticmethod
+    def _config_int(value: Any, default: int) -> int:
+        """Resolve a configured integer, failing closed to ``default``.
+
+        Bool/None/non-numeric/non-finite values resolve to ``default``
+        instead of reaching a comparison or multiplication that raises
+        (``int(float("inf"))`` raises ``OverflowError``, which the
+        ``(TypeError, ValueError)`` catches elsewhere missed).
+        """
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
 
     @staticmethod
     def _bounded_token_bytes(value: Any, floor: int, default: int) -> int:
@@ -347,13 +368,10 @@ class OAuthStateManager:
         the safe default rather than a short draw, and any integer below the
         floor is raised to it. Both defaults already exceed the floor.
         """
-        if isinstance(value, bool) or value is None:
-            return default
-        try:
-            num_bytes = int(value)
-        except (TypeError, ValueError):
-            return default
-        return max(floor, num_bytes)
+        return max(
+            floor,
+            OAuthStateManager._config_int(value, default),
+        )
 
     def _ensure_table(self) -> None:
         """Create the OAuth states table if it doesn't exist."""
@@ -465,7 +483,13 @@ class OAuthStateManager:
 
         Returns True if within limit, False if rate limited.
         """
-        max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
+        # Sanitise here too: this raw value used to reach ``<= 0`` below and
+        # raise TypeError on a mistyped config, even when create_state had
+        # already sanitised its own copy.
+        max_states = self._config_int(
+            self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP),
+            DEFAULT_MAX_STATES_PER_IP,
+        )
 
         # Canonicalize the count key exactly as create_state canonicalizes the
         # stored ip_address (DEV bucket normalizer), then fold it through the
@@ -545,11 +569,10 @@ class OAuthStateManager:
         # check-then-write TOCTOU (N racing creators could all observe
         # `count == max - 1` and all insert). Keep it as a cheap advisory
         # fast-fail only -- the guarded write is the one that counts.
-        max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
-        try:
-            max_states = int(max_states)
-        except (TypeError, ValueError):
-            max_states = DEFAULT_MAX_STATES_PER_IP
+        max_states = self._config_int(
+            self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP),
+            DEFAULT_MAX_STATES_PER_IP,
+        )
         # One canonical key for the advisory check, the advisory lock, the row
         # write and the guarded count. DEV normalizes through the ratelimit
         # bucket helper; FIX folds that through canonical_rate_limit_ip so
@@ -567,14 +590,16 @@ class OAuthStateManager:
         state_id = self._generate_id()
         now = self._current_time()
 
-        # Get TTL from config or use default (10 minutes)
+        # Get TTL from config or use default (10 minutes). A malformed
+        # configured or caller-supplied TTL resolves to the default instead
+        # of raising on ``int(...)`` / ``ttl_seconds * 1000`` below.
         if ttl_seconds is None:
-            ttl_config = self._get_config(
-                "state_ttl_seconds", DEFAULT_STATE_TTL_SECONDS
+            ttl_seconds = self._config_int(
+                self._get_config("state_ttl_seconds", DEFAULT_STATE_TTL_SECONDS),
+                DEFAULT_STATE_TTL_SECONDS,
             )
-            ttl_seconds = (
-                int(ttl_config) if ttl_config is not None else DEFAULT_STATE_TTL_SECONDS
-            )
+        else:
+            ttl_seconds = self._config_int(ttl_seconds, DEFAULT_STATE_TTL_SECONDS)
 
         expires_at = now + (ttl_seconds * 1000)
 

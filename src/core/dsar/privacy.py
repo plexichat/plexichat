@@ -219,7 +219,11 @@ def _candidate_subject_ids(value: Any) -> Iterable[int]:
     elif isinstance(value, str):
         stripped = value.strip()
         digits = stripped[1:] if stripped[:1] in "+-" else stripped
-        if digits and digits.isdigit():
+        # ASCII digits only (as in the voice collector): ``str.isdigit``
+        # also accepts non-ASCII digits such as "²" (which ``int`` rejects
+        # with a raw ValueError) or "٥" (which it silently canonicalises
+        # to 5, a subject no collector query can ever match).
+        if digits and digits.isascii() and digits.isdigit():
             yield int(stripped)
 
 

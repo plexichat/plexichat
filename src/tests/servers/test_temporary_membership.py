@@ -8,6 +8,7 @@ closes, unless the member earned a role in the meantime.
 
 from __future__ import annotations
 
+import time
 import uuid
 
 
@@ -76,3 +77,99 @@ def test_non_temporary_invite_join_stays_permanent(server_with_channels):
 
     assert servers.purge_temporary_members(outsider.id) == []
     assert servers.get_member(server.id, outsider.id) is not None
+
+
+class _SiblingGrantDB:
+    """Delegate to the real db, firing a one-shot sibling write mid-purge."""
+
+    def __init__(self, real, hook):
+        self._real = real
+        self._hook = hook
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def execute(self, sql, params=()):
+        if self._hook is not None and sql.lstrip().upper().startswith(
+            "DELETE FROM SRV_MEMBER_ROLES"
+        ):
+            hook, self._hook = self._hook, None
+            hook()
+        return self._real.execute(sql, params)
+
+
+def _row_value(row, key, index):
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return row[index]
+
+
+def test_sibling_role_grant_after_probe_keeps_temporary_member(
+    server_with_channels,
+):
+    """A role granted after the earned-probe must survive the purge.
+
+    ``purge_temporary_members`` probes "did this member earn a role?" and
+    then deletes the member's role rows and membership in batched DELETEs.
+    A sibling grant landing between that probe and the deletes used to lose
+    both: the child delete removed the just-granted role and the parent
+    delete revoked the now-permanent membership. Both deletes now restate
+    the temporary/no-earned-role guard in SQL, so the sibling grant wins
+    and the membership (and its new role) survive; the spared membership
+    is also not reported/audited as revoked.
+    """
+    server, owner, _, _, outsider, general, _, _, _, servers = server_with_channels
+
+    invite = _temp_invite(servers, owner, general)
+    servers.use_invite(outsider.id, invite.code)
+
+    role = servers.create_role(
+        user_id=owner.id,
+        server_id=server.id,
+        name=f"Temp {uuid.uuid4().hex[:6]}",
+        permissions={"channels.view": True},
+    )
+
+    handler = servers.member_handler
+    real_db = handler.db
+    member_row = real_db.fetch_one(
+        "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+        (server.id, outsider.id),
+    )
+    member_id = int(_row_value(member_row, "id", 0))
+
+    def sibling_grant():
+        # A sibling node grants the non-default role after this purge's
+        # earned-role probe has already classified the member as unearned,
+        # but before the batched role delete runs.
+        real_db.execute(
+            "INSERT INTO srv_member_roles "
+            "(id, member_id, role_id, assigned_at, assigned_by) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                handler.manager._generate_id(),
+                member_id,
+                role.id,
+                int(time.time() * 1000),
+                owner.id,
+            ),
+        )
+
+    handler.db = _SiblingGrantDB(real_db, sibling_grant)
+    try:
+        revoked = servers.purge_temporary_members(outsider.id)
+    finally:
+        handler.db = real_db
+
+    assert servers.get_member(server.id, outsider.id) is not None, (
+        "a membership that earned a role mid-purge must survive the purge"
+    )
+    grant = real_db.fetch_one(
+        "SELECT id FROM srv_member_roles WHERE member_id = ? AND role_id = ?",
+        (member_id, role.id),
+    )
+    assert grant is not None, "the sibling-granted role row must survive"
+    assert server.id not in revoked, (
+        "a membership spared by the guard must not be reported revoked"
+    )

@@ -12,7 +12,10 @@ unread), clear the owner's notifications, and forge the owner's read receipts
 
 The sibling ``GET /users/@me/unread`` handler already rejects bot credentials
 for exactly this reason; the four POST handlers below were the remaining
-unguarded mutators in the module (flagged by the sec-thread-bot audit).
+unguarded mutators in the module (flagged by the sec-thread-bot audit). The
+owner-scoped single-channel reads (``get_unread_count`` / ``get_last_read``)
+return the same owner read state the guarded sibling protects, so they carry
+the same gate.
 
 The runtime tests are non-vacuous: before the guards were added a bot token
 reached the backend lookup (the sentinel) and these tests failed; the control
@@ -84,6 +87,8 @@ def _call(handler, current_user):
         kwargs = {"channel_id": "123", "body": None, "current_user": current_user}
     elif handler is rr.mark_all_server_read:
         kwargs = {"server_id": "42", "current_user": current_user}
+    elif handler is rr.get_unread_count or handler is rr.get_last_read:
+        kwargs = {"channel_id": "123", "current_user": current_user}
     else:  # pragma: no cover
         raise AssertionError(handler)
     result = handler(**kwargs)

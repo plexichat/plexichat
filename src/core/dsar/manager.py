@@ -16,6 +16,7 @@ from src.core.security.hardening import (
 )
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import (
+    _canonical_subject_id,
     assert_export_ready,
     assert_export_subject_active,
 )
@@ -51,7 +52,13 @@ def _is_genuine_request_owner(owner_id: Any, user_id: Any) -> bool:
     """
     if type(owner_id) is not int:
         return False
-    return owner_id == int(user_id)
+    # Judge the caller by the same canonical rule as the row side:
+    # ``int(user_id)`` aliased ``True`` to user 1, truncated a
+    # non-integral float such as ``7.9`` to owner 7, and raised
+    # ``ValueError``/``TypeError`` on an empty/non-numeric subject
+    # instead of failing closed.
+    caller_id = _canonical_subject_id(user_id)
+    return caller_id is not None and owner_id == caller_id
 
 
 # DSAR export retention expiries are epoch *seconds* (see ``request_export``,

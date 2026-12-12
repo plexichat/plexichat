@@ -37,7 +37,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 #: 4096 small viewer sets is ample for bursts across many channels while
 #: keeping the retained memory tightly bounded. (Matches the previous bound.)
@@ -71,6 +71,13 @@ class TypingAudienceCache:
         self._entries: "OrderedDict[Tuple[int, int, int, int], Tuple[int, ...]]" = (
             OrderedDict()
         )
+        # Keys grouped by server / channel scope, kept in step with
+        # ``_entries`` on every insert, prune, eviction and removal. Lets
+        # scoped ``invalidate`` visit only matching-scope keys instead of
+        # scanning the whole bounded LRU under the lock (a warm 4096-entry
+        # cache paid ~0.7ms per absent-scope invalidation).
+        self._keys_by_server: Dict[int, Set[Tuple[int, int, int, int]]] = {}
+        self._keys_by_channel: Dict[int, Set[Tuple[int, int, int, int]]] = {}
         self._hits = 0
         self._misses = 0
         self._lock = threading.Lock()
@@ -135,8 +142,10 @@ class TypingAudienceCache:
             self._prune_stale_locked()
             self._entries[key] = stored
             self._entries.move_to_end(key)
+            self._index_add_locked(key)
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                evicted, _value = self._entries.popitem(last=False)
+                self._index_discard_locked(evicted)
 
     def invalidate(
         self, server_id: Optional[int] = None, channel_id: Optional[int] = None
@@ -147,22 +156,38 @@ class TypingAudienceCache:
         a server and/or channel id narrows the invalidation to matching scopes.
         """
         with self._lock:
-            doomed = []
-            for key in self._entries:
-                _, _, sid, cid = key
-                if server_id is not None and sid != int(server_id):
-                    continue
-                if channel_id is not None and cid != int(channel_id):
-                    continue
-                doomed.append(key)
-            for key in doomed:
-                self._entries.pop(key, None)
-            return len(doomed)
+            if server_id is None and channel_id is None:
+                removed = len(self._entries)
+                self._entries.clear()
+                self._keys_by_server.clear()
+                self._keys_by_channel.clear()
+                return removed
+            # Scoped invalidation visits only the indexed keys for the
+            # supplied scope -- the same matching set the old whole-LRU
+            # scan selected, at O(keys in scope) instead of O(all entries).
+            # With both ids supplied the server bucket is filtered by
+            # channel; with only a channel id the channel bucket is used.
+            if server_id is not None:
+                candidates = list(self._keys_by_server.get(int(server_id), ()))
+                if channel_id is not None:
+                    cid = int(channel_id)
+                    candidates = [k for k in candidates if k[3] == cid]
+            else:
+                candidates = list(
+                    self._keys_by_channel.get(int(channel_id), ())  # type: ignore[arg-type]
+                )
+            removed = 0
+            for key in candidates:
+                if self._remove_entry_locked(key):
+                    removed += 1
+            return removed
 
     def clear(self) -> None:
         """Drop every cached resolution and reset counters (e.g. in tests)."""
         with self._lock:
             self._entries.clear()
+            self._keys_by_server.clear()
+            self._keys_by_channel.clear()
             self._hits = 0
             self._misses = 0
 
@@ -175,6 +200,36 @@ class TypingAudienceCache:
                 "hits": self._hits,
                 "misses": self._misses,
             }
+
+    def _index_add_locked(self, key: Tuple[int, int, int, int]) -> None:
+        """Record ``key`` in both scope indexes. Caller holds ``_lock``."""
+        self._keys_by_server.setdefault(key[2], set()).add(key)
+        self._keys_by_channel.setdefault(key[3], set()).add(key)
+
+    def _index_discard_locked(self, key: Tuple[int, int, int, int]) -> None:
+        """Drop ``key`` from both scope indexes, pruning empty buckets.
+
+        Empty buckets are removed rather than kept as empty sets: an
+        invalidated/finished channel must not leave a permanent per-id entry
+        behind in an index that is otherwise bounded by live entries.
+        """
+        for index, scope in (
+            (self._keys_by_server, key[2]),
+            (self._keys_by_channel, key[3]),
+        ):
+            bucket = index.get(scope)
+            if bucket is None:
+                continue
+            bucket.discard(key)
+            if not bucket:
+                del index[scope]
+
+    def _remove_entry_locked(self, key: Tuple[int, int, int, int]) -> bool:
+        """Drop ``key`` from the LRU and its scope indexes; report existence."""
+        if self._entries.pop(key, _MISSING) is _MISSING:
+            return False
+        self._index_discard_locked(key)
+        return True
 
     def _prune_stale_locked(self) -> None:
         """Drop entries from earlier epochs so TTL expiry is exact, not lazy.
@@ -195,3 +250,4 @@ class TypingAudienceCache:
             if key[0] == current:
                 break
             del entries[key]
+            self._index_discard_locked(key)

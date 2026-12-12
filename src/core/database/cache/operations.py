@@ -235,10 +235,12 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
     match-test only that last segment's bucket in
     ``_shared_backed_suffix_index``; all other non-identity-normcase
     platforms keep the full scan. When both buckets are derivable
-    (``user_api:*:TokenInfo:42``), the smaller one is match-tested: the
-    namespace bucket can hold thousands of keys while the trailing
-    segment's bucket holds only that user's handful (or none), and either
-    bucket is a superset of the matches, so the matched set is unchanged.
+    (``user_api:*:TokenInfo:42``, or a colon-free literal prefix such as
+    ``pres*:*:42`` whose prefix union spans whole namespaces), the smaller
+    one is match-tested: the namespace bucket can hold thousands of keys
+    while the trailing segment's bucket holds only that user's handful
+    (or none), and either bucket is a superset of the matches, so the
+    matched set is unchanged.
     """
     global _shared_backed_index_total
 
@@ -299,12 +301,32 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                         candidates = list(bucket) if bucket else []
                 else:
                     first_segment = literal
-                    candidates = [
-                        key
+                    prefix_buckets = [
+                        bucket
                         for bucket_name, bucket in _shared_backed_prefix_index.items()
                         if bucket_name.startswith(first_segment)
-                        for key in bucket
                     ]
+                    # Same smaller-bucket choice as the colon branch above:
+                    # a colon-free literal prefix (``pres*:*:42``) unions
+                    # every namespace bucket it prefixes, which can dwarf
+                    # the literal-tail suffix bucket. Compare sizes (over
+                    # bucket names only) before copying either candidate
+                    # set, so the suffix-empty no-match stays O(1)-ish.
+                    last_segment = _literal_suffix_last_segment(pattern)
+                    suffix_bucket = (
+                        _shared_backed_suffix_index.get(last_segment)
+                        if last_segment is not None
+                        else None
+                    )
+                    prefix_total = sum(len(bucket) for bucket in prefix_buckets)
+                    if last_segment is not None and (
+                        suffix_bucket is None or len(suffix_bucket) < prefix_total
+                    ):
+                        candidates = list(suffix_bucket) if suffix_bucket else []
+                    else:
+                        candidates = [
+                            key for bucket in prefix_buckets for key in bucket
+                        ]
         if candidates is None and _IDENTITY_NORMCASE and isinstance(pattern, str):
             last_segment = _literal_suffix_last_segment(pattern)
             if last_segment is not None:

@@ -3,6 +3,7 @@ Shared helpers mixin for the RelationshipManager.
 Provides validation, database helpers, and row converters.
 """
 
+import functools
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 import utils.logger as logger
@@ -64,6 +65,41 @@ def _strict_cached_id_list(value: Any) -> Optional[List[int]]:
     if any(type(item) is not int for item in value):
         return None
     return list(value)
+
+
+def _strict_cached_id_reader(
+    cached_reader: Callable[..., Any],
+) -> Callable[..., List[int]]:
+    """Recompute a cached single-user id list instead of hydrating bad types.
+
+    ``@cached`` returns the stored value verbatim, so the *single-user* readers
+    of the peer-writable ``user_friends:int:*`` / ``user_blocked:*`` /
+    ``user_blocked_all:int:*`` keys served ``[True]`` / ``["042"]`` / ``[42.9]``
+    straight to downstream ``{int(fid) for fid in ...}`` membership checks -- a
+    friend/block verdict for user 1/42. Apply the same ``_strict_cached_id_list``
+    discipline the bulk readers use: anything that is not a list/tuple of plain
+    ``int`` elements counts as a miss, so drop the entry and re-run the reader
+    against the authoritative rows (which repopulates the cache).
+
+    ``functools.wraps`` carries the ``invalidate`` / ``cache_key_prefix``
+    attributes through, so every existing ``getattr(reader, "invalidate")``
+    call site keeps working unchanged.
+    """
+    invalidate = getattr(cached_reader, "invalidate", None)
+
+    @functools.wraps(cached_reader)
+    def reader(self, user_id: SnowflakeID) -> List[int]:
+        ids = _strict_cached_id_list(cached_reader(self, user_id))
+        if ids is not None:
+            return ids
+        if callable(invalidate):
+            invalidate(self, user_id)
+        recomputed = _strict_cached_id_list(cached_reader(self, user_id))
+        # The authoritative rows are written as plain ints; if that ever stopped
+        # holding, fail closed with an empty set rather than pass coerced ids on.
+        return recomputed if recomputed is not None else []
+
+    return reader
 
 
 class RelationshipHelpersMixin(BaseManager):
