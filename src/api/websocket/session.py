@@ -2320,7 +2320,23 @@ class SessionManager:
             # mid-resume, and a bool/float mark survived to seed the
             # socket counter/ceiling below verbatim.
             session._raise_sequence_to_buffered_max()
-            session.sequence = max(session.sequence, int(sequence))
+            # Fold the client mark in only when it is the plain
+            # non-negative int every other ``s`` consumer requires. The
+            # previous ``int(sequence)`` coerced a malformed client mark
+            # into the watermark: ``9.9`` truncated to ``9`` and ``"9"``
+            # parsed to ``9`` (a mark no frame ever carried), ``True``
+            # claimed ``s=1``, and ``None``/``NaN``/``inf`` raised
+            # mid-resume -- after the old socket was disconnected and
+            # ``connection_id`` overwritten above. A malformed mark is
+            # ignored; the healed session mark stands. (The RESUME
+            # handler already bounds the wire value via
+            # ``bounded_resume_sequence``; this guards direct callers.)
+            if (
+                isinstance(sequence, int)
+                and not isinstance(sequence, bool)
+                and sequence >= 0
+            ):
+                session.sequence = max(session.sequence, sequence)
             # Seed the counter/ceiling below from a mark reconciled with
             # the buffer it ships with (see _session_to_payload): a local
             # copy refreshed only from itself can carry buffered frames
