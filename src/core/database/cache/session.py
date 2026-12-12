@@ -14,7 +14,12 @@ from ..valkey_client import (
     is_available,
     ValkeyOperationError,
 )
-from .operations import cache_delete, cache_set, invalidate_pattern
+from .operations import (
+    _clear_shared_backed,
+    cache_delete,
+    cache_set,
+    invalidate_pattern,
+)
 from .base import default_ttl, mem_cache_delete, mem_cache_get, mem_cache_matching_keys
 from .request_local import coalesced_cache_get, invalidate_request_key
 from .decorators import clear_flight_for_key
@@ -233,11 +238,30 @@ def _shared_user_session_teardown(client: Any, keys: list) -> bool:
     the shared store never saw -- the same fail-closed ordering as
     connection/session/lease release, namespace-cache invalidation and
     rate-limit counter resets.
+
+    Eviction is per landed delete chunk (mirroring
+    ``operations._invalidate_pattern_unchecked``): chunks that already
+    landed deleted their shared copies for good, so on a later failure
+    their local provenance/L1 copies are dropped then and there -- a
+    local-only L1 copy would otherwise keep serving a revoked session
+    through the legacy ``cache_get`` fall-through (it has no
+    shared-backed mark to trigger the definitive-miss eviction). Keys in
+    the failed/later chunks keep local state so the teardown can be
+    retried. Provenance is likewise cleared per landed chunk on success:
+    the shared copy it described no longer exists.
     """
+    landed_keys: list = []
     try:
         for start in range(0, len(keys), _USER_SESSION_DELETE_BATCH):
-            client.delete(*keys[start : start + _USER_SESSION_DELETE_BATCH])
+            chunk = keys[start : start + _USER_SESSION_DELETE_BATCH]
+            client.delete(*chunk)
+            landed_keys.extend(chunk)
+            for key in chunk:
+                _clear_shared_backed(key)
     except Exception as e:
+        for key in landed_keys:
+            _clear_shared_backed(key)
+            mem_cache_delete(key)
         logger.warning(f"Shared user-session teardown failed: {e}")
         return False
     return True
@@ -424,8 +448,13 @@ def _invalidate_mem_user_sessions(user_id: int, count: bool = True) -> int:
         entry = mem_cache_get(key)
         if not isinstance(entry, dict) or entry.get("user_id") != user_id:
             continue
-        if mem_cache_delete(key) and count:
-            counted += 1
+        if mem_cache_delete(key):
+            # The shared-backed mark described the now-deleted copy;
+            # leaving it would evict a later local-only rewrite of this
+            # session id on the next definitive shared miss.
+            _clear_shared_backed(key)
+            if count:
+                counted += 1
     return counted
 
 

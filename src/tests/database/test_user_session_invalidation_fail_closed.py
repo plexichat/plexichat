@@ -13,7 +13,8 @@ from __future__ import annotations
 import pytest
 
 import src.core.database.cache.session as session_cache
-from src.core.database.cache.base import mem_cache_get, mem_cache_set
+from src.core.database.cache import operations
+from src.core.database.cache.base import _mem_cache, mem_cache_get, mem_cache_set
 
 pytestmark = pytest.mark.unit
 
@@ -24,6 +25,7 @@ class _StubClient:
     def __init__(self, data, fail_delete=False):
         self.data = {k: set(v) if isinstance(v, set) else v for k, v in data.items()}
         self.fail_delete = fail_delete
+        self.fail_on_call = None  # 1-based delete call index to fail, if set
         self.delete_calls = []
         self.srem_calls = []
 
@@ -41,7 +43,10 @@ class _StubClient:
         return len(values)
 
     def delete(self, *keys):
-        if self.fail_delete:
+        if self.fail_delete or (
+            self.fail_on_call is not None
+            and len(self.delete_calls) + 1 == self.fail_on_call
+        ):
             raise session_cache.ValkeyOperationError("broker unavailable")
         self.delete_calls.append(tuple(keys))
         removed = 0
@@ -92,6 +97,54 @@ def test_successful_broker_teardown_drops_local_and_reports_count(monkeypatch):
     assert mem_cache_get("session:s-9102") is None
     # No post-local-drop SREM: the whole index was deleted authoritatively.
     assert client.srem_calls == []
+
+
+def test_partially_landed_teardown_drops_only_landed_local_state(monkeypatch):
+    # Bounded chunks: the first DEL chunk lands, the second fails. The
+    # landed sessions' shared payloads are gone for good, so their local
+    # L1/provenance must be dropped even though the batch reports 0 --
+    # otherwise a local-only L1 copy (no shared-backed mark to trigger the
+    # definitive-miss eviction in cache_get) keeps serving a revoked
+    # session. The failed chunk keeps L1 so a retry can finish, and the
+    # successful retry must not leave stale provenance behind.
+    monkeypatch.setattr(session_cache, "_USER_SESSION_DELETE_BATCH", 2)
+    client = _StubClient(
+        {
+            "user_sessions:9201": {"s-9201-1", "s-9201-2", "s-9201-3"},
+            "session:s-9201-1": {"user_id": 9201},
+            "session:s-9201-2": {"user_id": 9201},
+            "session:s-9201-3": {"user_id": 9201},
+        }
+    )
+    client.fail_on_call = 2
+    _wire(monkeypatch, client)
+    _mem_cache.clear()
+    for sid in ("s-9201-1", "s-9201-2", "s-9201-3"):
+        mem_cache_set(f"session:{sid}", {"user_id": 9201, "v": "live"}, 60)
+    # s-1 carries an earlier shared-backed mark; s-2 is local-only in L1.
+    operations._mark_shared_backed("session:s-9201-1")
+    operations._mark_shared_backed("session:s-9201-3")
+
+    assert session_cache.invalidate_user_sessions(9201) == 0
+
+    assert "session:s-9201-1" not in client.data
+    assert "session:s-9201-2" not in client.data
+    assert "session:s-9201-3" in client.data
+    assert "user_sessions:9201" in client.data
+    # Landed chunk: provenance and L1 dropped locally too.
+    assert mem_cache_get("session:s-9201-1") is None
+    assert not operations._is_shared_backed("session:s-9201-1")
+    assert mem_cache_get("session:s-9201-2") is None
+    # Failed chunk: shared copy and local ownership both retained.
+    assert mem_cache_get("session:s-9201-3") is not None
+    assert operations._is_shared_backed("session:s-9201-3")
+
+    # A retry now completes the invalidation and clears provenance.
+    client.fail_on_call = None
+    assert session_cache.invalidate_user_sessions(9201) == 1
+    assert client.data == {}
+    assert mem_cache_get("session:s-9201-3") is None
+    assert not operations._is_shared_backed("session:s-9201-3")
 
 
 def test_no_shared_tier_still_evicts_local(monkeypatch):
