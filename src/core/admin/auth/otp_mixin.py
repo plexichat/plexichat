@@ -477,17 +477,31 @@ class OTPMixin(SessionMixin, PasswordMixin):
                     # Burn every copy of the matched digest: a duplicated
                     # stored digest would otherwise survive one consumption
                     # and let the same single-use code be redeemed again.
+                    # Bind the burn to BOTH secret columns of the verified
+                    # snapshot (mirroring the TOTP claim above and the
+                    # disable_otp backup burn): on a legacy plaintext-secret
+                    # row, a sibling rotating only ``totp_secret`` between
+                    # the snapshot read and this write left the backup
+                    # predicate satisfied, so this stale caller burned a
+                    # backup code of the rotated credential and minted a
+                    # session over the new second factor. The backup-blob
+                    # predicate stays last so existing fake-DB doubles
+                    # keyed on the final parameter keep working.
                     matched_hash = hashed_list[i]
                     hashed_list = [
                         entry for entry in hashed_list if entry != matched_hash
                     ]
                     cursor = db.execute(
                         "UPDATE admin_users SET backup_codes_hash = ?, last_login = ? "
-                        "WHERE id = ? AND backup_codes_hash = ?",
+                        "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                        "AND COALESCE(totp_secret_encrypted, '') = ? "
+                        "AND backup_codes_hash = ?",
                         (
                             json.dumps(hashed_list),
                             int(time.time() * 1000),
                             admin_id,
+                            plaintext_secret or "",
+                            encrypted_secret or "",
                             backup_codes_hashed,
                         ),
                     )
@@ -530,6 +544,9 @@ class OTPMixin(SessionMixin, PasswordMixin):
             if matched != -1:
                 # Burn every copy of the matched plaintext code (see the
                 # hashed branch above): duplicates must not stay redeemable.
+                # Same both-secret-columns CAS as the hashed branch: the
+                # plaintext backup blob stays the final parameter for the
+                # existing fake-DB doubles.
                 matched_code = codes[matched]
                 codes = [entry for entry in codes if entry != matched_code]
                 hashed_remaining = [
@@ -539,11 +556,15 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 ]
                 cursor = db.execute(
                     "UPDATE admin_users SET backup_codes = NULL, backup_codes_hash = ?, last_login = ? "
-                    "WHERE id = ? AND backup_codes = ?",
+                    "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                    "AND COALESCE(totp_secret_encrypted, '') = ? "
+                    "AND backup_codes = ?",
                     (
                         json.dumps(hashed_remaining),
                         int(time.time() * 1000),
                         admin_id,
+                        plaintext_secret or "",
+                        encrypted_secret or "",
                         backup_codes_plaintext,
                     ),
                 )
