@@ -218,8 +218,23 @@ def _candidate_subject_ids(value: Any) -> Iterable[int]:
         yield int(value)
     elif isinstance(value, str):
         stripped = value.strip()
-        if stripped.isdigit():
+        digits = stripped[1:] if stripped[:1] in "+-" else stripped
+        if digits and digits.isdigit():
             yield int(stripped)
+
+
+def _canonical_subject_id(value: Any) -> Optional[int]:
+    """Return the single canonical int id for ``value``, or ``None``.
+
+    Reuses :func:`_candidate_subject_ids` so the requesting subject, the
+    export envelope, and identity rows are all judged by the same rules as
+    row ownership fields: int-like encodings (``int``, integral ``float``,
+    digit ``str``) normalise to ``int``, while ``bool`` (``True == 1`` must
+    never alias user 1), an empty string, and non-integral/non-numeric
+    values have no canonical identity.
+    """
+    candidates = list(_candidate_subject_ids(value))
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _iter_mappings(value: Any) -> Iterator[Dict[str, Any]]:
@@ -246,16 +261,29 @@ def verify_export_scope(data: Dict[str, Any], user_id: int) -> None:
         ExportScopeViolation: if the envelope identity is wrong or a row is
             owned exclusively by other users.
     """
-    if data.get("user_id") != user_id:
+    # Canonicalise the subject here too, not just row ownership fields:
+    # the raw comparisons below alias ``True`` to user 1, let an empty
+    # subject pass vacuously over rows with no recognised owner field,
+    # and falsely reject a string-coded subject ("5") whose own rows the
+    # collectors legitimately matched. A subject with no canonical id
+    # fails closed before any row is judged.
+    subject_id = _canonical_subject_id(user_id)
+    if subject_id is None:
+        raise ExportScopeViolation(
+            f"export subject id={user_id!r} is not a valid subject identifier"
+        )
+
+    if _canonical_subject_id(data.get("user_id")) != subject_id:
         raise ExportScopeViolation(
             f"export envelope user_id={data.get('user_id')!r} != {user_id}"
         )
 
     identity = data.get("identity")
-    if isinstance(identity, dict) and identity.get("id") not in (None, user_id):
-        raise ExportScopeViolation(
-            f"export identity row id={identity.get('id')!r} != {user_id}"
-        )
+    if isinstance(identity, dict) and identity.get("id") is not None:
+        if _canonical_subject_id(identity.get("id")) != subject_id:
+            raise ExportScopeViolation(
+                f"export identity row id={identity.get('id')!r} != {user_id}"
+            )
 
     for record in _iter_mappings(data):
         owner_fields = {
@@ -268,7 +296,7 @@ def verify_export_scope(data: Dict[str, Any], user_id: int) -> None:
         ]
         if not owners:
             continue
-        if user_id not in owners:
+        if subject_id not in owners:
             evidence = json.dumps(owner_fields, sort_keys=True, default=str)
             raise ExportScopeViolation(
                 f"export contains a row owned by another data subject: {evidence}"
