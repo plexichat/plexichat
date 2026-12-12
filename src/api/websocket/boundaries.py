@@ -739,8 +739,18 @@ def validate_session_id(value: object) -> str:
 
 
 def bounded_resume_sequence(value: object) -> int:
-    """Bound a client-supplied resume sequence into a sane replay window."""
-    if isinstance(value, bool):
+    """Bound a client-supplied resume sequence into a sane replay window.
+
+    Only a plain non-negative int is a RESUME cursor -- the JSON integer
+    every other ``s`` consumer requires. Delegating straight to
+    ``bounded_int`` coerced an ASCII string (``"9"`` -> 9) and an integral
+    float (``9.0`` -> 9) into the watermark before ``resume_session``'s
+    plain-int guard could ignore them, raising the session mark (and
+    shifting the replay window) to a value no frame ever carried; ``None``
+    silently became the ``0`` default. Reject every non-plain-int type
+    here, exactly as a bool already was.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
         raise HardeningViolation("seq must be an integer")
     return bounded_int(
         value,

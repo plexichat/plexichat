@@ -777,6 +777,21 @@ class Session:
         cache; any external change to the buffer invalidates it and forces a
         full re-measure, so the guard is never weaker than ``payload_size``.
         """
+        # The replay offset is the client's watermark, compared against
+        # every buffered ``s`` below. Only a plain non-negative int may
+        # offset the window: a string/``None`` mark raised ``TypeError``
+        # mid-replay, ``True`` was silently read as ``1``, ``NaN`` replayed
+        # the whole buffer by accident and ``inf`` replayed nothing
+        # (silent loss). A malformed mark replays from the start of the
+        # bounded buffer instead -- the same ``0`` fallback the gateway
+        # applies when its own bound rejects the wire value -- so the
+        # window can only widen to frames the buffer already holds.
+        if (
+            isinstance(after_sequence, bool)
+            or not isinstance(after_sequence, int)
+            or after_sequence < 0
+        ):
+            after_sequence = 0
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
         seen_sequences: set = set()
