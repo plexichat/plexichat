@@ -314,6 +314,15 @@ class MessageSearchMixin(SearchManagerBase):
         # per page per stage. The map is bounded by the scan cap below.
         phrase_lowers = tuple(phrase.lower() for phrase in parsed.exact_phrases)
         content_lowers: dict = {}
+        # One structured-filter plan cache for the whole paged scan: building
+        # a predicate re-folds its value (pinned:/has:), re-folds the alias
+        # and re-resolves from:/mentions:/in:, and re-parses before:/after:
+        # dates — all invariant across pages of this scan. Threading one
+        # dict builds each distinct predicate once; it is local to this
+        # call (and keyed by user_id inside the processor), so it cannot
+        # outlive a rename or leak across users, and within one scan it
+        # also keeps every page on the same resolution.
+        filter_plan_cache: dict = {}
         while len(collected) < limit:
             if scanned >= _MAX_SCANNED_ROWS:
                 # Scan budget exhausted before filling this page: stop
@@ -359,6 +368,7 @@ class MessageSearchMixin(SearchManagerBase):
                 user_id,
                 phrase_lowers=phrase_lowers,
                 content_lowers=content_lowers,
+                filter_plan_cache=filter_plan_cache,
             )
             # Per-result visibility re-check (see search_messages), memoized
             # across pages of this one request to avoid repeating the same

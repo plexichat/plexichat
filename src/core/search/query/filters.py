@@ -31,6 +31,8 @@ NAME_CACHE_TTL_SECONDS = 30.0
 
 _NAME_CACHE_MISS = object()
 
+_FILTER_PLAN_MISS = object()
+
 
 class FilterProcessor:
     """Process and apply search filters to results."""
@@ -103,6 +105,7 @@ class FilterProcessor:
         user_id: int,
         phrase_lowers=None,
         content_lowers=None,
+        filter_plan_cache=None,
     ) -> List[MessageSearchResult]:
         """
         Apply all filters from parsed query to results.
@@ -111,6 +114,16 @@ class FilterProcessor:
             results: List of search results to filter
             parsed_query: Parsed query with filters
             user_id: ID of user performing search
+            filter_plan_cache: Optional per-scan dict caching the built
+                predicate per (filter type, value, user_id). The paged
+                search path calls this once per backend page with the same
+                parsed query, and building a predicate redoes its folds
+                and resolutions every page (``value.lower()`` for
+                pinned:/has:, the alias fold and name resolution for
+                from:/mentions:, the ``strptime`` for before:/after:).
+                Threading one dict through the scan builds each distinct
+                predicate once instead. Callers that pass no dict keep
+                the previous per-call building.
             phrase_lowers: Optional pre-folded exact phrases, parallel to
                 ``parsed_query.exact_phrases``. Callers that also rank the
                 survivors (the search manager) fold each phrase once and
@@ -135,7 +148,9 @@ class FilterProcessor:
         filtered = results
 
         for query_filter in parsed_query.filters:
-            filtered = self._apply_single_filter(filtered, query_filter, user_id)
+            filtered = self._apply_single_filter(
+                filtered, query_filter, user_id, filter_plan_cache
+            )
 
         # Case-folding a phrase is invariant across every result, and
         # case-folding a result's content is invariant across phrases.
@@ -167,9 +182,12 @@ class FilterProcessor:
         results: List[MessageSearchResult],
         query_filter: QueryFilter,
         user_id: int,
+        filter_plan_cache=None,
     ) -> List[MessageSearchResult]:
         """Apply a single filter to results."""
-        filter_func = self._get_filter_function(query_filter, user_id)
+        filter_func = self._get_filter_function(
+            query_filter, user_id, filter_plan_cache
+        )
         if not filter_func:
             return results
 
@@ -181,8 +199,34 @@ class FilterProcessor:
         self,
         query_filter: QueryFilter,
         user_id: int,
+        filter_plan_cache=None,
     ) -> Optional[Callable[[MessageSearchResult], bool]]:
-        """Get the filter function for a filter type."""
+        """Get the filter function for a filter type.
+
+        With a per-scan ``filter_plan_cache`` the predicate built for a
+        (filter type, value, user_id) triple is reused for the rest of
+        the scan instead of being rebuilt — folds, resolutions and date
+        parses included — on every backend page. ``user_id`` is part of
+        the key because from:/mentions: predicates capture the resolved
+        caller-relative id (``from:me``), so two callers must never
+        share a plan. A cached ``None`` (unbuildable filter) is a hit
+        too, via the sentinel.
+        """
+        if filter_plan_cache is None:
+            return self._build_filter_function(query_filter, user_id)
+        key = (query_filter.filter_type, query_filter.value, user_id)
+        plan = filter_plan_cache.get(key, _FILTER_PLAN_MISS)
+        if plan is _FILTER_PLAN_MISS:
+            plan = self._build_filter_function(query_filter, user_id)
+            filter_plan_cache[key] = plan
+        return plan
+
+    def _build_filter_function(
+        self,
+        query_filter: QueryFilter,
+        user_id: int,
+    ) -> Optional[Callable[[MessageSearchResult], bool]]:
+        """Build the filter function for a filter type (uncached)."""
         filter_type = query_filter.filter_type
         value = query_filter.value
 
@@ -417,13 +461,14 @@ def apply_filters(
     servers_module=None,
     phrase_lowers=None,
     content_lowers=None,
+    filter_plan_cache=None,
 ) -> List[MessageSearchResult]:
     """
     Apply filters to search results.
 
     Convenience function using FilterProcessor. ``phrase_lowers`` /
-    ``content_lowers`` are forwarded verbatim (see
-    ``FilterProcessor.apply_filters``).
+    ``content_lowers`` / ``filter_plan_cache`` are forwarded verbatim
+    (see ``FilterProcessor.apply_filters``).
     """
     processor = FilterProcessor(db, auth_module, servers_module)
     return processor.apply_filters(
@@ -432,4 +477,5 @@ def apply_filters(
         user_id,
         phrase_lowers=phrase_lowers,
         content_lowers=content_lowers,
+        filter_plan_cache=filter_plan_cache,
     )
