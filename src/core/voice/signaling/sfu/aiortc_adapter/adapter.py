@@ -124,6 +124,14 @@ class AiortcAdapter(
             self._quality_reporter = QualityReporter(self)
         self._quality_reporter.start()
 
+    def set_renegotiation_sink(self, sink: Any) -> None:
+        """Wire the deliverer of SFU-initiated offers (see ``_request_renegotiation``)."""
+        if getattr(self, "_closed", False):
+            # close() dropped the sink; rewiring here would resurrect the
+            # offer-delivery path on a closed adapter.
+            raise RuntimeError("Aiortc adapter is closed")
+        super().set_renegotiation_sink(sink)
+
     async def health_check(self) -> bool:
         """Check if the SFU server is healthy."""
         return _aiortc_available() and not getattr(self, "_closed", False)
@@ -145,11 +153,16 @@ class AiortcAdapter(
             await relay.aclose()
         self._fanouts.clear()
 
+        # Drop the renegotiation sink with the reporter: leaving it wired
+        # let a stale holder deliver SFU-initiated offers for captured
+        # peers on an adapter operators believe is shut down.
+        self._renegotiation_sink = None
+
         # Latch closed only now: the recording/room teardown above still
         # needs the live rooms. From here on ``set_quality_mixin``,
-        # ``create_room`` and ``join_room`` must not resurrect a reporter,
-        # a room, or a peer connection on this adapter. Reopening builds
-        # a new adapter.
+        # ``set_renegotiation_sink``, ``create_room`` and ``join_room``
+        # must not resurrect a reporter, a sink, a room, or a peer
+        # connection on this adapter. Reopening builds a new adapter.
         self._closed = True
 
         logger.info("aiortc SFU adapter closed")
