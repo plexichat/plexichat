@@ -201,6 +201,46 @@ def test_create_thumbnail_existing_size_served_from_cache():
     assert manager._db.fetch_one_calls == 0, "cached size needs no existence query"
 
 
+@pytest.mark.media
+def test_create_thumbnail_cache_hit_skips_file_probe_but_miss_keeps_it():
+    """A cache hit must not pay the ``get_file`` SELECT; a miss still must.
+
+    ``create_thumbnail`` probed the file row (a SELECT *) before the
+    listing-cache probe, so every cached hit repeated that query just to
+    re-verify a file whose listing was already resolved. The warmed
+    listing is the same entry ``get_thumbnails`` serves without a file
+    probe (peer-node deletes are bounded by the same 30s TTL, and
+    same-node deletes invalidate the entry), so a hit can return after
+    the rate-limit check alone. A miss keeps the fresh probe: it gates
+    both the existing-row and generate paths on a live IMAGE file.
+    """
+    db = _StubDB()
+    db.rows[4242] = db.rows[4242][:2]
+    manager = _make_manager(db)
+    manager.get_thumbnails(4242)  # warm {64, 128}
+    get_file_calls = []
+
+    def counting_get_file(file_id):
+        get_file_calls.append(file_id)
+        return _FakeFile()
+
+    manager.get_file = counting_get_file
+
+    assert manager.create_thumbnail(4242, 128) == "/media/thumbnails/4242/128.jpg"
+    assert manager.create_thumbnail(4242, 64) == "/media/thumbnails/4242/64.jpg"
+    assert get_file_calls == [], "cache hits must not re-probe the file row"
+    assert db.fetch_one_calls == 0
+
+    # Miss (peer-inserted row not yet in the warmed listing): the fresh
+    # file probe still gates the lookup, exactly once.
+    db.rows[4242].append(
+        {"size": 256, "storage_path": "thumbnails/4242/256.jpg"}
+    )  # peer-node insert
+    assert manager.create_thumbnail(4242, 256) == "/media/thumbnails/4242/256.jpg"
+    assert get_file_calls == [4242]
+    assert db.fetch_one_calls == 1
+
+
 class _GeneratingStorage(_StubStorage):
     def retrieve(self, path):
         return b"img"
