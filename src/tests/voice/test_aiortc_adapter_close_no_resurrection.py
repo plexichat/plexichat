@@ -54,6 +54,14 @@ sink delivery) *before* storing the new consumer on the peer. A peer that
 left during that await got the consumer stored on its detached peer object
 anyway. ``consume`` now revalidates room membership (captured peer
 identity) after the renegotiation await, before storing anything.
+
+``produce`` had the companion shape through its forwarding loop: it stores
+the producer, then awaits renegotiation for every other peer while
+iterating the live room dict. A producing peer torn down during one of
+those awaits mutated the dict mid-iteration (``RuntimeError``) and could
+still be handed back a phantom producer for the departed peer. ``produce``
+now iterates a snapshot and revalidates the captured producing peer after
+the forwarding awaits, failing closed as at entry.
 """
 
 import asyncio
@@ -476,6 +484,67 @@ async def test_consume_fails_closed_when_peer_leaves_during_renegotiation():
         with pytest.raises(SFUConnectionError, match="not in room"):
             await asyncio.wait_for(task, timeout=2)
         assert peer.consumers == {}
+    finally:
+        await adapter.close()
+
+
+def _produce_room(adapter, target_pc):
+    """Install a publishing peer (user_1) and a forwarding target (user_2)."""
+    producer_peer = AiortcPeer(
+        peer_id="user_1",
+        pc=_ConsumeWaitFakePeerConnection(gated=False),
+        room_id="voice_1",
+    )
+    producer_peer.incoming_video_tracks.append(_FakeConsumeTrack())
+    target_peer = AiortcPeer(peer_id="user_2", pc=target_pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": producer_peer, "user_2": target_peer}
+    return producer_peer
+
+
+@pytest.mark.asyncio
+async def test_produce_live_peer_still_forwards_and_returns():
+    adapter = AiortcAdapter()
+    target_pc = _ConsumeWaitFakePeerConnection(gated=False)
+    producer_peer = _produce_room(adapter, target_pc)
+    try:
+        producer = await adapter.produce(
+            "voice_1", "user_1", "t-1", MediaKind.VIDEO, {}
+        )
+        assert producer.id in producer_peer.producers
+        assert producer.id in producer_peer.producer_tracks
+        assert target_pc.added_tracks
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_produce_fails_closed_when_publisher_leaves_during_forwarding():
+    adapter = AiortcAdapter()
+    target_pc = _ConsumeWaitFakePeerConnection(gated=True)
+    producer_peer = _produce_room(adapter, target_pc)
+    try:
+        task = asyncio.create_task(
+            adapter.produce("voice_1", "user_1", "t-1", MediaKind.VIDEO, {})
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if target_pc.create_offer_calls:
+                break
+        assert target_pc.create_offer_calls == 1
+
+        # Teardown while ``produce`` is parked forwarding to user_2: the
+        # publisher is removed from the room and its tracks cleared.
+        await adapter.leave_room("voice_1", "user_1")
+        assert "user_1" not in adapter._rooms.get("voice_1", {})
+
+        # The late renegotiation wake must fail closed (not ``RuntimeError``
+        # from the mutated room dict, and not a phantom producer returned
+        # for the departed peer).
+        target_pc.release_offer()
+        with pytest.raises(SFUConnectionError, match="not in room"):
+            await asyncio.wait_for(task, timeout=2)
+        assert producer_peer.producers == {}
+        assert producer_peer.producer_tracks == {}
     finally:
         await adapter.close()
 
