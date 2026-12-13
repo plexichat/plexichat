@@ -119,6 +119,8 @@ def fetch_snapshot(
                 _sign(version, sha, sign_key).encode("utf-8"),
             ):
                 return None
-    except (ValueError, KeyError, TypeError, RecursionError):
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        # ``OverflowError``: ``int()`` on a JSON number that overflowed to
+        # float infinity (``1e999`` / ``Infinity``) raises it, not ValueError.
         return None
     return Snapshot(version=version, sha=sha, doc=doc, signature=signature)

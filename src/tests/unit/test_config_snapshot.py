@@ -133,3 +133,22 @@ def test_fetch_fails_closed_on_surrogate_signature_and_non_dict_doc():
         {"version": 1, "sha": config_sha256(doc), "doc": doc, "signature": None}
     )
     assert fetch_snapshot(bad) is None
+
+
+def test_fetch_fails_closed_on_overflow_version():
+    """A float-overflow version (``1e999``) returns None, never raises.
+
+    JSON parses ``1e999``/``Infinity`` to float infinity, and ``int(inf)``
+    raises ``OverflowError`` -- not ``ValueError`` -- so it escaped the
+    fail-closed handler even with a doc whose sha matches.
+    """
+    sha = config_sha256({"a": 1})
+    for overflow in ("1e999", "-1e999", "Infinity", "1e400"):
+        raw = (
+            '{"version": %s, "sha": "%s", "doc": {"a": 1}, "signature": null}'
+            % (overflow, sha)
+        )
+        client = _FakeClient()
+        client.store["plexichat:config:snapshot"] = raw
+        assert fetch_snapshot(client) is None
+        assert fetch_snapshot(client, sign_key="topsecret") is None
