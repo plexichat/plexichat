@@ -2,7 +2,7 @@ from typing import List, Optional
 
 from src.core.security.hardening import HardeningViolation, reject_control_characters
 
-from .base import SearchManagerBase
+from .base import SearchManagerBase, _fail_safe_result_limit
 from .result_cache import CACHE_MISS, clear_result_caches, get_result_cache, make_key
 from ..exceptions import InvalidQuerySyntaxError, SearchLimitError
 from ..models import MessageSearchResult, MessageSearchResultPage
@@ -98,7 +98,7 @@ class MessageSearchMixin(SearchManagerBase):
         limit: int = 25,
         offset: int = 0,
     ) -> List[MessageSearchResult]:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",
@@ -235,7 +235,7 @@ class MessageSearchMixin(SearchManagerBase):
         limit: int = 25,
         cursor: Optional[str] = None,
     ) -> MessageSearchResultPage:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",

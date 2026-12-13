@@ -30,6 +30,28 @@ from ..models import (
 from ..query import FilterProcessor, QueryParser, RankingEngine
 from ..discovery import DiscoveryManager
 
+_DEFAULT_RESULT_LIMIT = 100
+
+
+def _fail_safe_result_limit(raw: Any) -> int:
+    """Resolve ``search.result_limit`` without crashing or disabling it.
+
+    Mirrors the discovery / per-user fail-safe: an absent / null / empty /
+    garbage / bool value charges the sane default (``100``) instead of
+    reaching ``limit > max_limit`` raw -- ``None``/str/list raised
+    ``TypeError`` on every search entry point. An explicit int is honoured
+    as written -- including ``<= 0``, which denies every request (the
+    fail-closed operator opt-out) -- while a non-int that parses to
+    ``<= 0`` clamps to the default. Bools are garbage here.
+    """
+    if type(raw) is int:
+        return raw
+    try:
+        parsed = int(str(raw))
+    except (TypeError, ValueError, OverflowError):
+        return _DEFAULT_RESULT_LIMIT
+    return parsed if parsed > 0 else _DEFAULT_RESULT_LIMIT
+
 
 class SearchManagerBase(BaseManager):
     models = search_models
@@ -102,7 +124,7 @@ class SearchManagerBase(BaseManager):
             "backend": "sqlite_fts5",
             "batch_size": 100,
             "write_time_indexing": True,
-            "result_limit": 100,
+            "result_limit": _DEFAULT_RESULT_LIMIT,
             "elasticsearch": {
                 "hosts": ["http://localhost:9200"],
                 "index_prefix": "plexichat",
@@ -120,7 +142,13 @@ class SearchManagerBase(BaseManager):
             "rate_limit_per_minute": 60,
         }
 
+        # A null/garbage ``search`` section must not crash startup or
+        # shadow the defaults (mirrors DiscoveryManager._load_config).
+        # Null *values* inside the section are resolved fail-safe at each
+        # enforcement site by ``_fail_safe_result_limit``.
         search_config = config.get("search", {})
+        if not isinstance(search_config, dict):
+            search_config = {}
         return {**defaults, **search_config}
 
     def _create_indexer(self):
@@ -129,7 +157,7 @@ class SearchManagerBase(BaseManager):
         indexer_config = IndexerConfig(
             batch_size=self._config.get("batch_size", 100),
             write_time_indexing=self._config.get("write_time_indexing", True),
-            result_limit=self._config.get("result_limit", 100),
+            result_limit=_fail_safe_result_limit(self._config.get("result_limit")),
         )
 
         db_type = getattr(self._db, "type", "sqlite")
@@ -179,7 +207,7 @@ class SearchManagerBase(BaseManager):
         indexer_config = IndexerConfig(
             batch_size=self._config.get("batch_size", 100),
             write_time_indexing=self._config.get("write_time_indexing", True),
-            result_limit=self._config.get("result_limit", 100),
+            result_limit=_fail_safe_result_limit(self._config.get("result_limit")),
         )
         if db_type == "postgres":
             logger.info("Fallback: using PostgresIndexer (low-resource)")

@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from .base import SearchManagerBase
+from .base import SearchManagerBase, _fail_safe_result_limit
 from .message_search import validate_search_query
 from .result_cache import CACHE_MISS, clear_result_caches, get_result_cache, make_key
 from ..exceptions import SearchLimitError
@@ -20,7 +20,7 @@ class ServerSearchMixin(SearchManagerBase):
         limit: int = 25,
         offset: int = 0,
     ) -> List[ServerSearchResult]:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",
@@ -77,7 +77,7 @@ class ServerSearchMixin(SearchManagerBase):
         limit: int = 25,
         cursor: Optional[str] = None,
     ) -> ServerSearchResultPage:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",
