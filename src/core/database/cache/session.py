@@ -450,10 +450,27 @@ def _invalidate_mem_user_sessions(user_id: int, count: bool = True) -> int:
     SREM *after* the local pop reintroduced exactly the local/broker divergence
     this path is meant to prevent.
     """
+    # Ownership is re-derived from the stored payload, so compare the
+    # canonical decimal form of both sides (via ``_glob_safe_id``): a
+    # strict ``!=`` missed a payload whose ``user_id`` was stored in
+    # string form (``"9401"`` vs ``9401``). For landed/indexed keys the
+    # by-key teardown already dropped the L1 copy regardless of shape;
+    # this sweep is the only mechanism for local-only, stale-index and
+    # no-shared-tier sessions, where that miss left a revoked session
+    # serving locally (and kept its shared-backed mark). A non-numeric
+    # target matches nothing -- refuse rather than guess an owner.
+    # Non-dict payloads carry no owner at all and are likewise left:
+    # evicting them for one user would evict every user's legacy entry.
+    target = _glob_safe_id(user_id)
+    if target is None:
+        return 0
     counted = 0
     for key in mem_cache_matching_keys("session:*"):
         entry = mem_cache_get(key)
-        if not isinstance(entry, dict) or entry.get("user_id") != user_id:
+        if (
+            not isinstance(entry, dict)
+            or _glob_safe_id(entry.get("user_id")) != target
+        ):
             continue
         deleted = mem_cache_delete(key)
         # The shared-backed mark described the copy this sweep matched;
