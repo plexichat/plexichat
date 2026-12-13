@@ -635,9 +635,19 @@ class TwoFactorMixin(AuthManagerProtocol):
 
         # Atomic single-use consumption: the conditional update prevents two
         # concurrent requests from both completing with the same code.
+        # Bind the claim to the verified ``totp_secret_encrypted`` snapshot
+        # too (mirroring the backup burn above and the admin OTP claims): on
+        # the TOTP branch there is no ``auth_users`` write to carry the CAS,
+        # so a sibling rotating the TOTP secret between the user-row read
+        # above and this claim used to leave it satisfied and let a stale
+        # caller mint a session over the new second factor. The EXISTS
+        # predicate makes the claim lose fail-closed in that case.
         cursor = self._db.execute(
-            "UPDATE auth_2fa_challenges SET used = 1, attempts = 0 WHERE id = ? AND used = 0",
-            (row["id"],),
+            "UPDATE auth_2fa_challenges SET used = 1, attempts = 0 "
+            "WHERE id = ? AND used = 0 "
+            "AND EXISTS (SELECT 1 FROM auth_users WHERE id = ? "
+            "AND totp_secret_encrypted = ?)",
+            (row["id"], user_id, user_row["totp_secret_encrypted"]),
         )
         if not _conditional_update_consumed(cursor):
             # Another request won the single-use claim with the same verified
