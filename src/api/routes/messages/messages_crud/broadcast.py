@@ -111,9 +111,10 @@ def _resolve_recipients(
 
     ``preresolved_server_id`` / ``preresolved_channel_id`` /
     ``preresolved_non_server`` carry a verdict the caller already
-    resolved in the same request (the REST send route and the edit
-    channel-view gate resolve the channel, its conversation alias, or
-    the genuine-DM negative before broadcasting). When supplied, the
+    resolved in the same request (the REST send route, the edit
+    channel-view gate, and the delete channel-view gate resolve the
+    channel, its conversation alias, or the genuine-DM negative before
+    broadcasting). When supplied, the
     ``get_channel`` +
     ``channel_exists`` probes below are skipped entirely: they would
     only re-derive that verdict. Every recipient is still individually
@@ -405,12 +406,19 @@ class BroadcastMixin:
         servers_mod: Any,
         messaging: Any,
         current_user,
+        preresolved_server_id: Optional[int] = None,
+        preresolved_channel_id: Optional[int] = None,
+        preresolved_non_server: bool = False,
     ) -> None:
         """Broadcast MESSAGE_DELETE event via WebSocket (fire and forget).
 
         ``channel_id`` labels the event with the URL channel the client
         addressed; ``conversation_id`` MUST be the deleted message's actual
         conversation and drives participant resolution.
+
+        ``preresolved_*`` carry a gate verdict the caller already resolved
+        in the same request (see ``_resolve_recipients``); with no verdict
+        supplied the resolver's fail-closed probes run exactly as before.
         """
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
@@ -427,6 +435,9 @@ class BroadcastMixin:
                             int(channel_id),
                             int(conversation_id),
                             current_user.user_id,
+                            preresolved_server_id=preresolved_server_id,
+                            preresolved_channel_id=preresolved_channel_id,
+                            preresolved_non_server=preresolved_non_server,
                         )
 
                         if user_ids:

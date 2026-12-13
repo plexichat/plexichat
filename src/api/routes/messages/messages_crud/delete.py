@@ -97,7 +97,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
             # Participation only proves server membership, not the right to
             # view this channel. Enforce the live per-channel view gate before
             # any mutation, exactly as the GET-by-id route does.
-            _require_channel_view(url_cid, current_user.user_id, api.get_servers())
+            _delete_verdict = _require_channel_view(
+                url_cid, current_user.user_id, api.get_servers()
+            )
+            if not isinstance(_delete_verdict, dict):
+                _delete_verdict = None
 
             cid = int(getattr(msg, "conversation_id"))
 
@@ -131,6 +135,26 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                         )
 
             servers_mod = api.get_servers()
+
+            # Hand the gate's already-resolved verdict to both broadcasts
+            # (mirroring the edit route) so their resolvers skip duplicate
+            # get_channel/channel_exists probes. Scalars only: the
+            # broadcasts run as background tasks. An unproven verdict (None)
+            # keeps the resolvers' fail-closed probes.
+            _bcast_server_id = None
+            _bcast_channel_id = None
+            _bcast_non_server = False
+            if _delete_verdict is not None:
+                try:
+                    if _delete_verdict.get("server_id"):
+                        _bcast_server_id = int(_delete_verdict["server_id"])
+                    if _delete_verdict.get("channel_id"):
+                        _bcast_channel_id = int(_delete_verdict["channel_id"])
+                    _bcast_non_server = bool(_delete_verdict.get("non_server"))
+                except (TypeError, ValueError):
+                    _bcast_server_id = None
+                    _bcast_channel_id = None
+                    _bcast_non_server = False
 
             # Contract alignment (parity #3): the repository soft-delete
             # keeps a tombstone row that REFETCHES will render, while
@@ -195,6 +219,9 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                     messaging,
                     current_user,
                     conversation_id=cid,
+                    preresolved_server_id=_bcast_server_id,
+                    preresolved_channel_id=_bcast_channel_id,
+                    preresolved_non_server=_bcast_non_server,
                 )
             except Exception as e:
                 logger.debug(
@@ -208,6 +235,9 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                 servers_mod,
                 messaging,
                 current_user,
+                preresolved_server_id=_bcast_server_id,
+                preresolved_channel_id=_bcast_channel_id,
+                preresolved_non_server=_bcast_non_server,
             )
 
             return SuccessResponse(success=True, message=None)
