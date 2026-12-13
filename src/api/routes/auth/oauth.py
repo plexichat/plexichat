@@ -31,6 +31,7 @@ from .cookies import (
 )
 from .oauth_config import OAUTH_PROVIDERS
 from src.core.auth.oauth import (
+    OAuthStateManager,
     create_oauth_state,
     verify_oauth_state,
     verify_oauth_nonce,
@@ -839,6 +840,27 @@ def _assert_id_token_subject_binding(external_id: Any, id_token_sub: Any) -> Non
         )
 
 
+def _oauth_state_cookie_max_age(oauth_config: Any) -> int:
+    """Bounded Max-Age for the OAuth state-binding cookie.
+
+    Mirrors the state TTL the manager actually mints with: the same
+    ``state_ttl_seconds`` config is range-checked there to 1..3600s
+    (fail-closed to the 600s default for malformed, negative, non-finite
+    or huge values), so the cookie lifetime must resolve identically.
+    Re-reading it with a bare ``int(...)`` here let ``float("inf")``
+    escape as an unhandled ``OverflowError`` (not caught below) and a
+    huge finite TTL mint an effectively-permanent state cookie long
+    after the state itself expired. The pre-existing 60s floor is kept.
+    """
+    raw = (
+        oauth_config.get("state_ttl_seconds", 600)
+        if isinstance(oauth_config, dict)
+        else 600
+    )
+    ttl = OAuthStateManager._config_int_in_range(raw, 600, 1, 3600)
+    return max(60, ttl)
+
+
 def _oauth_cookie_params(max_age: int) -> dict:
     from src.api.config import get_api_config
 
@@ -1081,12 +1103,9 @@ async def oauth_login_init(
     # Bind the state token to this browser via a short-lived HttpOnly cookie
     # scoped to the OAuth endpoints; the callback requires it to match.
     if issue_state_cookie and oauth_state.state_token:
-        ttl = 600
-        try:
-            ttl = int(oauth_config.get("state_ttl_seconds", 600))
-        except (AttributeError, TypeError, ValueError) as ttl_error:
-            logger.debug(f"oauth state ttl unusable, keeping default: {ttl_error}")
-        params_cookie = _oauth_cookie_params(max_age=max(60, ttl))
+        params_cookie = _oauth_cookie_params(
+            max_age=_oauth_state_cookie_max_age(oauth_config)
+        )
         response.set_cookie(
             OAUTH_STATE_COOKIE, oauth_state.state_token, **params_cookie
         )
