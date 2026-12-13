@@ -154,3 +154,43 @@ async def test_dm_participant_memo_is_per_actor(monkeypatch):
     assert messaging.lookups == 2, messaging.lookups
     # One dispatch per distinct actor; each actor's repeat is coalesced.
     assert len(dispatched) == 2
+
+
+def test_dm_participant_cache_prune_is_exact_across_expiry_horizons():
+    """Skipping the prune below the earliest expiry stays exact.
+
+    ``put`` used to walk every entry on every call to drop expired ones.
+    It now only walks once the earliest retained expiry has passed --
+    front-popping (as in the epoch caches) would be wrong here, because a
+    ``get`` moves an entry behind fresher ones without extending its
+    per-entry window. Pin the equivalence: same-window puts retain every
+    entry, and the first put past an entry's window drops exactly that
+    entry even when a ``get`` refreshed its LRU position behind a fresh
+    front entry.
+    """
+    now = [0.0]
+    cache = hp._TypingDmParticipantsCache(
+        max_entries=4096, ttl_seconds=10.0, clock=lambda: now[0]
+    )
+
+    cache.put(("a",), [1])
+    now[0] = 9.0
+    cache.put(("b",), [2])
+    # Refresh "a" inside its window: it moves behind "b" in the LRU but
+    # still expires at t=10, ahead of "b" (t=19).
+    now[0] = 9.5
+    assert cache.get(("a",)) == [1]
+    # A same-window put must not drop any unexpired entry.
+    cache.put(("c",), [3])
+    assert cache.stats()["size"] == 3
+
+    # First put at/after "a"'s expiry drops exactly "a".
+    now[0] = 10.0
+    cache.put(("d",), [4])
+    assert cache.stats()["size"] == 3
+    assert cache.get(("a",)) is None
+    assert cache.get(("b",)) == [2]
+    assert cache.get(("c",)) == [3]
+    assert cache.get(("d",)) == [4]
+    # The horizon tracks the next retained expiry ("b" at t=19).
+    assert cache._earliest_expiry == 19.0
