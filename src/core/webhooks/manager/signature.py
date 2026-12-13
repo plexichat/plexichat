@@ -286,7 +286,7 @@ class SignatureMixin(WebhookManagerTrait):
     def rotate_signing_key(
         self,
         webhook_id: SnowflakeID,
-        user_id: Optional[SnowflakeID] = None,
+        user_id: SnowflakeID,
     ) -> bytes:
         """Replace a webhook's Ed25519 signing keypair atomically.
 
@@ -306,7 +306,13 @@ class SignatureMixin(WebhookManagerTrait):
         if not row:
             raise WebhookNotFoundError("Webhook not found")
 
-        if user_id is not None and not self._check_manage_webhooks_permission(
+        # SECURITY: the acting user is mandatory and fail-closed. This
+        # helper used to default ``user_id=None`` and skip the permission
+        # check entirely for an omitted actor, so any core caller could
+        # rotate any webhook's signing key with no ``webhooks.manage``
+        # grant at all. An explicit ``None`` is denied the same way (a
+        # caller ignoring the type annotation must not re-open the bypass).
+        if user_id is None or not self._check_manage_webhooks_permission(
             user_id, row["server_id"], row["channel_id"]
         ):
             raise PermissionDeniedError(
@@ -335,7 +341,7 @@ class SignatureMixin(WebhookManagerTrait):
             # Re-derive the verdict from authoritative permission state
             # under the held lock, at the same server scope as the early
             # gate, and fail closed.
-            if user_id is not None and not self._check_manage_webhooks_permission(
+            if user_id is None or not self._check_manage_webhooks_permission(
                 user_id, row["server_id"], row["channel_id"]
             ):
                 raise PermissionDeniedError(
