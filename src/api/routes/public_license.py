@@ -182,7 +182,22 @@ class NonceStore:
                 result = valkey_client.eval_lua(
                     _CONSUME_LUA, keys=[self._valkey_key(nonce)], args=[]
                 )
-                return bool(int(result))
+                # ``_CONSUME_LUA`` returns only integer 1 (consumed) / 0
+                # (unknown or already used). Only an exact 1 proves the
+                # consume landed: ``bool(int(result))`` read any nonzero
+                # garbage (2, -1, "2") as a successful consume, validating
+                # a nonce the script never consumed. A malformed verdict
+                # is a backend fault like a failed EVAL -- fail closed
+                # with 503 below, never True. Mirrors the lock/lease
+                # exact ``int == 1`` verdicts.
+                if isinstance(result, float) and not result.is_integer():
+                    raise ValueError(f"unexpected consume verdict {result!r}")
+                verdict = int(result)
+                if verdict == 1:
+                    return True
+                if verdict == 0:
+                    return False
+                raise ValueError(f"unexpected consume verdict {result!r}")
             except Exception as e:
                 logger.error(f"Valkey EVAL failed for license nonce: {e}")
                 raise HTTPException(
