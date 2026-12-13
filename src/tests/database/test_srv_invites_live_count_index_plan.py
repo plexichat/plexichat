@@ -1,39 +1,41 @@
 """Query-plan and result-parity guards for the live-invite count indexes (037).
 
-Migration 036 indexed the invite list. The two live-count queries that gate
-every invite mint (advisory quota checks and the atomic INSERT's guard
-subqueries share these predicates)::
+Migration 036 indexed the invite list. The two single-scope live-count
+probes that gate every invite mint when only one cap is enabled (the
+advisory quota checks and the losing-insert re-probe; the fused probe
+and the atomic INSERT's guard subqueries share these predicates)::
 
-    SELECT COUNT(*) AS c FROM (
+    SELECT EXISTS(SELECT 1 FROM (
       SELECT 1 FROM srv_invites
       WHERE inviter_id = ? AND revoked = 0 AND expires_at IS NULL
       UNION ALL
       SELECT 1 FROM srv_invites
       WHERE inviter_id = ? AND revoked = 0 AND expires_at > ?
-      LIMIT ?) seg
-    SELECT COUNT(*) AS c FROM (
+      LIMIT 1 OFFSET ?) seg) AS breach
+    SELECT EXISTS(SELECT 1 FROM (
       SELECT 1 FROM srv_invites
       WHERE server_id = ? AND revoked = 0 AND expires_at IS NULL
       UNION ALL
       SELECT 1 FROM srv_invites
       WHERE server_id = ? AND revoked = 0 AND expires_at > ?
-      LIMIT ?) seg
+      LIMIT 1 OFFSET ?) seg) AS breach
 
 The derived tables carry an alias because PostgreSQL rejects a subquery in
 FROM without one (SQLite accepts it), and these statements run on both.
 
-The counts are the UNION ALL of the two expiry segments the 037 indexes seek
-(the NULL run and the ``> now`` tail), with ``LIMIT ?`` on the compound at
-the quota being checked: callers only compare against that cap, so the
-result saturates at ``cap`` instead of counting every live invite. The
-derived tables carry the ``seg`` alias PostgreSQL requires.
+The probes are the UNION ALL of the two expiry segments the 037 indexes seek
+(the NULL run and the ``> now`` tail), stopping at the cap-th live row
+(``LIMIT 1 OFFSET cap-1`` on the compound at the quota being checked):
+callers only compare against that cap, so ``EXISTS`` is true iff the true
+live count reaches ``cap`` -- exactly the verdict the former capped
+``COUNT(*)`` form produced, without aggregating up to ``cap`` rows.
 
 The inviter count had no index (full scan per mint, over a table that grows
 without bound because expired-but-unrevoked rows are never reaped); the
 server count used only the (server_id, revoked) prefix of the 036 index and
 fetched the table row for every candidate to test expires_at. These tests
-apply the real migration 037 to in-memory SQLite, assert both counts run as
-covering-index searches, and check count parity with the pre-037 baseline.
+apply the real migration 037 to in-memory SQLite, assert both probes run as
+covering-index searches, and check probe parity with the pre-037 baseline.
 """
 
 import importlib.util
@@ -45,9 +47,9 @@ import pytest
 import src.core.migrations.migrations as pkg
 from src.core.servers.handlers.members.invites import (
     _ATOMIC_INVITE_INSERT_SQL,
-    _COUNT_LIVE_INVITES_BY_INVITER,
-    _COUNT_LIVE_INVITES_BY_SERVER,
     _LIVE_INVITE_CAP_BREACHES,
+    _LIVE_INVITE_CAP_BREACH_BY_INVITER,
+    _LIVE_INVITE_CAP_BREACH_BY_SERVER,
 )
 from src.core.security.hardening import require_identifier
 
@@ -74,14 +76,16 @@ BASELINE_INDEX_DDL = (
     "ON srv_invites(server_id, revoked, created_at)",
 )
 
-# A cap far above any seeded count keeps the parity assertions exact-count
-# checks; the saturation behaviour at a real (small) cap is covered by
-# test_capped_count_threshold_matches_uncapped below.
+# A cap far above any seeded count keeps the parity assertions meaningful
+# breach checks; the threshold behaviour at a real (small) cap is covered
+# by test_single_scope_probe_threshold_matches_uncapped below.
 _UNCAPPED = 1_000_000_000
 
-COUNT_CASES = [
-    (_COUNT_LIVE_INVITES_BY_INVITER, (7, 7, NOW, _UNCAPPED), INVITER_INDEX),
-    (_COUNT_LIVE_INVITES_BY_SERVER, (7, 7, NOW, _UNCAPPED), SERVER_INDEX),
+# Offset 0 (cap 1): both scopes have live seeded rows, so each probe
+# returns breach=1 in the parity checks below.
+PROBE_CASES = [
+    (_LIVE_INVITE_CAP_BREACH_BY_INVITER, (7, 7, NOW, 0), INVITER_INDEX),
+    (_LIVE_INVITE_CAP_BREACH_BY_SERVER, (7, 7, NOW, 0), SERVER_INDEX),
 ]
 
 # The pre-segmentation predicate, kept as the reference oracle for the
@@ -218,7 +222,7 @@ class TestSrvInvitesLiveCountIndexes:
         assert "idx_srv_invites_server_revoked_created" in remaining
         assert "idx_srv_invites_server" in remaining
 
-    @pytest.mark.parametrize("query,params,index", COUNT_CASES)
+    @pytest.mark.parametrize("query,params,index", PROBE_CASES)
     def test_plan_uses_covering_index(self, indexed_db, query, params, index):
         _seed(indexed_db)
         plan = _plan(indexed_db, query, params)
@@ -227,7 +231,7 @@ class TestSrvInvitesLiveCountIndexes:
             f"count regressed to a full scan:\n{plan}"
         )
 
-    @pytest.mark.parametrize("query,params,index", COUNT_CASES)
+    @pytest.mark.parametrize("query,params,index", PROBE_CASES)
     def test_baseline_plan_lacks_covering_index(self, query, params, index):
         # Must-fail-before state: inviter count full-scans; server count seeks
         # the 036 index but is not covering (table row needed for expires_at).
@@ -239,8 +243,8 @@ class TestSrvInvitesLiveCountIndexes:
         finally:
             conn.close()
 
-    @pytest.mark.parametrize("query,params,index", COUNT_CASES)
-    def test_count_parity(self, query, params, index):
+    @pytest.mark.parametrize("query,params,index", PROBE_CASES)
+    def test_probe_parity(self, query, params, index):
         baseline = _make_db(with_indexes=False)
         indexed = _make_db(with_indexes=True)
         try:
@@ -254,21 +258,26 @@ class TestSrvInvitesLiveCountIndexes:
             baseline.close()
             indexed.close()
 
-    def test_capped_count_threshold_matches_uncapped(self, indexed_db):
-        # The UNION ALL count saturates at the cap in total, so at any
-        # real cap its ``>= cap`` verdict must match the uncapped oracle's,
-        # and below the cap it must still return the exact count.
+    def test_single_scope_probe_threshold_matches_uncapped(self, indexed_db):
+        # Each single-scope EXISTS probe stops at the cap-th live row, so
+        # at any real cap its verdict must match the uncapped oracle's
+        # ``exact >= cap`` -- exactly the verdict the former capped-count
+        # form produced.
         _seed(indexed_db)
-        exact = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
-        assert exact > 10, "threshold check needs live rows to be meaningful"
-        for cap in (1, 3, 10, exact, exact + 1, _UNCAPPED):
-            capped = indexed_db.execute(
-                _COUNT_LIVE_INVITES_BY_INVITER, (7, 7, NOW, cap)
-            ).fetchone()[0]
-            assert capped <= cap
-            assert (capped >= cap) == (exact >= cap), f"cap={cap}"
-            if exact < cap:
-                assert capped == exact, f"cap={cap}"
+        exact_u = indexed_db.execute(_UNCAPPED_COUNT_BY_INVITER, (7, NOW)).fetchone()[0]
+        exact_s = indexed_db.execute(_UNCAPPED_COUNT_BY_SERVER, (7, NOW)).fetchone()[0]
+        assert exact_u > 10 and exact_s > 10, (
+            "threshold check needs live rows to be meaningful"
+        )
+        for probe, exact in (
+            (_LIVE_INVITE_CAP_BREACH_BY_INVITER, exact_u),
+            (_LIVE_INVITE_CAP_BREACH_BY_SERVER, exact_s),
+        ):
+            for cap in (1, 3, 10, exact, exact + 1, _UNCAPPED):
+                breach = indexed_db.execute(
+                    probe, (7, 7, NOW, cap - 1)
+                ).fetchone()[0]
+                assert bool(breach) == (exact >= cap), f"cap={cap}"
 
     def test_fused_cap_breach_probe_matches_counts(self, indexed_db):
         # The fused probe (_LIVE_INVITE_CAP_BREACHES) replaces the two
@@ -367,8 +376,8 @@ class TestSrvInvitesLiveCountIndexes:
         assert f"USING COVERING INDEX {SERVER_INDEX}" in plan, f"plan:\n{plan}"
         assert "SCAN srv_invites" not in plan, f"plan:\n{plan}"
 
-    @pytest.mark.parametrize("query,params,index", COUNT_CASES)
-    def test_real_schema_counts_are_covering(self, query, params, index):
+    @pytest.mark.parametrize("query,params,index", PROBE_CASES)
+    def test_real_schema_probes_are_covering(self, query, params, index):
         from src.core.database.core.schema_splitter import split_sql_statements
         from src.core.servers.schema import SCHEMA
 

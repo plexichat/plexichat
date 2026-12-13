@@ -178,7 +178,7 @@ FOLDS: tuple[FoldSpec, ...] = (
                 # segments per scope, stopping at the cap-th live row (see
                 # _LIVE_INVITE_CAP_BREACHES); this fingerprint spans its
                 # CASE/EXISTS join, which only that constant has (the
-                # counted _COUNT_LIVE_INVITES_* forms start ``COUNT(*)``).
+                # single-scope probes start ``SELECT EXISTS``).
                 fingerprint=(
                     "SELECT CASE WHEN EXISTS(SELECT 1 FROM (SELECT 1 FROM "
                     "srv_invites WHERE inviter_id"
