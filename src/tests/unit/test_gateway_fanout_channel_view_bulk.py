@@ -299,3 +299,235 @@ async def test_no_server_id_fanout_falls_back_when_reverse_row_is_other_channel(
     assert reverse_calls == [99]
     assert bulk_calls == []
     assert get_channel_calls == [(99, uid) for uid in ALL_RECIPIENTS]
+
+
+# --- Channel-less guild arm: bulk membership replaces pairwise get_server ---
+#
+# A channel-less guild frame (GUILD_UPDATE, INVITE_CREATE, ...) scopes to
+# ``(server_id, None)``: the live gate used to re-check every recipient with
+# a pairwise ``get_server(server_id, user_id)`` (membership probe plus a
+# server-row read with its counts per socket). The fan-out now resolves
+# membership for the whole audience in one fresh-rows bulk read, guarded by
+# ONE live ``get_server`` probe, exactly like the channels.view verdict
+# above. Any doubt discards the verdict and the gate keeps pairwise calls.
+
+
+def _event_channel_less(event_type=EventType.GUILD_UPDATE, data=None):
+    return Event(
+        event_type=event_type,
+        data=data if data is not None else {"author_id": 555, "content": "x"},
+        server_id=700,
+        channel_id=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_channel_less_fanout_resolves_membership_in_bulk_once(monkeypatch):
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_server_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def get_server_member_user_ids(self, user_ids, server_id):
+            bulk_calls.append((list(user_ids), server_id))
+            return set(ALLOWED)
+
+        def get_server(self, server_id, user_id):
+            get_server_calls.append((server_id, user_id))
+            if user_id in ALLOWED:
+                return SimpleNamespace(id=server_id)
+            return None
+
+    counts = _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+
+    sent = await dispatcher.dispatch_event(
+        _event_channel_less(), list(ALL_RECIPIENTS)
+    )
+
+    # Only bulk members receive the frame; 1002/1005 left the guild.
+    assert sent == len(ALLOWED)
+    assert bulk_calls == [(ALL_RECIPIENTS, 700)]
+    assert checker_calls == []
+    assert counts == {"servers": 1, "messaging": 1, "relationships": 1}
+    # Measured: pairwise get_server drops 6 -> 1 (the live probe for the
+    # smallest bulk-allowed recipient, 1000).
+    assert get_server_calls == [(700, 1000)]
+
+
+@pytest.mark.asyncio
+async def test_channel_less_fanout_falls_back_to_pairwise_when_probe_fails(
+    monkeypatch,
+):
+    """A falsy live probe (deleted guild) discards the bulk membership set.
+
+    Member rows alone cannot vouch for a live ``deleted = 0`` server row,
+    so a bulk answer granting members of a dead guild must never reach the
+    gate: the fan-out keeps the per-socket pairwise path, which denies
+    every recipient exactly as before.
+    """
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_server_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def get_server_member_user_ids(self, user_ids, server_id):
+            bulk_calls.append((list(user_ids), server_id))
+            return set(ALL_RECIPIENTS)
+
+        def get_server(self, server_id, user_id):
+            get_server_calls.append((server_id, user_id))
+            return None
+
+    _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+
+    sent = await dispatcher.dispatch_event(
+        _event_channel_less(), list(ALL_RECIPIENTS)
+    )
+
+    assert sent == 0
+    assert bulk_calls == [(ALL_RECIPIENTS, 700)]
+    assert get_server_calls[0] == (700, 1000)
+    assert sorted(set(get_server_calls)) == [(700, uid) for uid in ALL_RECIPIENTS]
+
+
+@pytest.mark.asyncio
+async def test_channel_less_invite_fanout_still_checks_permission_per_member(
+    monkeypatch,
+):
+    """Bulk membership is only the first half of the invite arm.
+
+    An INVITE_CREATE frame carries a live bearer code, so a bulk member
+    whose invites grant was revoked after the audience snapshot must still
+    be withheld by the per-recipient ``has_permission`` re-check.
+    """
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_server_calls = []
+    perm_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def get_server_member_user_ids(self, user_ids, server_id):
+            bulk_calls.append((list(user_ids), server_id))
+            return set(ALLOWED)
+
+        def get_server(self, server_id, user_id):
+            get_server_calls.append((server_id, user_id))
+            if user_id in ALLOWED:
+                return SimpleNamespace(id=server_id)
+            return None
+
+        def has_permission(self, user_id, server_id, permission, channel_id=None):
+            perm_calls.append((user_id, permission, channel_id))
+            return permission == "invites.manage" and user_id == 1001
+
+    _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+
+    sent = await dispatcher.dispatch_event(
+        _event_channel_less(
+            EventType.INVITE_CREATE,
+            data={
+                "author_id": 555,
+                "invite": {"code": "abc", "channel_id": 99},
+            },
+        ),
+        list(ALL_RECIPIENTS),
+    )
+
+    # Only 1001 is both a bulk member and still holds invites.manage.
+    assert sent == 1
+    assert bulk_calls == [(ALL_RECIPIENTS, 700)]
+    assert get_server_calls == [(700, 1000)]
+    # Invite permission ran per bulk-allowed member, never for non-members.
+    assert {uid for uid, _perm, _chan in perm_calls} == ALLOWED
+    assert (1001, "invites.manage", None) in perm_calls
+    assert (1000, "invites.create", 99) in perm_calls
+
+
+# --- Manager bulk resolver: fresh IN rows, deleted-server and type parity ---
+
+
+class _MemberDB:
+    """Fake DB for MemberOpsMixin.get_server_member_user_ids."""
+
+    def __init__(self, server_exists=True, member_ids=(), crafted_rows=None):
+        self.server_exists = server_exists
+        self.member_ids = set(member_ids)
+        self.crafted_rows = crafted_rows
+        self.fetch_one_calls = []
+        self.fetch_all_calls = []
+
+    def fetch_one(self, query, params=None):
+        self.fetch_one_calls.append((query, params))
+        if "srv_servers" in query:
+            return {"1": 1} if self.server_exists else None
+        return None
+
+    def fetch_all(self, query, params=None):
+        self.fetch_all_calls.append((query, params))
+        if self.crafted_rows is not None:
+            return list(self.crafted_rows)
+        return [
+            {"user_id": uid}
+            for uid in (params or ())[1:]
+            if uid in self.member_ids
+        ]
+
+
+def _member_mgr(db):
+    from src.core.servers.manager.member_ops import MemberOpsMixin
+
+    class _Mgr(MemberOpsMixin):
+        def __init__(self, db):
+            self._db = db
+
+    return _Mgr(db)
+
+
+def test_bulk_member_ids_returns_only_genuine_member_rows():
+    db = _MemberDB(
+        crafted_rows=[
+            {"user_id": 1000},
+            {"user_id": 1003},
+            {"user_id": "1004"},  # malformed stored id: never a grant
+            {"user_id": True},
+            {"user_id": 5.9},
+        ]
+    )
+    result = _member_mgr(db).get_server_member_user_ids(
+        [1000, 1002, 1003, 1004, True, "1004"], 700
+    )
+    assert result == {1000, 1003}
+
+
+def test_bulk_member_ids_deleted_server_yields_empty_without_member_query():
+    db = _MemberDB(server_exists=False, member_ids={1000})
+    assert _member_mgr(db).get_server_member_user_ids([1000], 700) == set()
+    assert db.fetch_all_calls == []
+
+
+def test_bulk_member_ids_no_genuine_int_candidates_skips_queries():
+    db = _MemberDB(member_ids={1000})
+    assert _member_mgr(db).get_server_member_user_ids([True, "1000", None], 700) == set()
+    assert db.fetch_one_calls == []
+    assert db.fetch_all_calls == []
+
+
+def test_bulk_member_ids_chunks_beyond_one_statement():
+    candidates = list(range(2000, 2601))  # 601 ids -> two bounded chunks
+    members = {2000, 2500, 2600}
+    db = _MemberDB(member_ids=members)
+    assert _member_mgr(db).get_server_member_user_ids(candidates, 700) == members
+    assert len(db.fetch_all_calls) == 2
+    assert all(len(params) <= 501 for _q, params in db.fetch_all_calls)

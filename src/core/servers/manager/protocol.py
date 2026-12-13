@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, List, Optional, Set, cast
 
 from src.core.base import SnowflakeID
 from ..models import AuditLogAction
@@ -79,6 +79,13 @@ class ServerProtocol:
 
     def get_server(self, server_id: SnowflakeID, user_id: SnowflakeID) -> Optional[Any]:
         return cast(ServerProtocol, super()).get_server(server_id, user_id)
+
+    def get_server_member_user_ids(
+        self, user_ids: List[SnowflakeID], server_id: SnowflakeID
+    ) -> Set[int]:
+        return cast(ServerProtocol, super()).get_server_member_user_ids(
+            user_ids, server_id
+        )
 
     def get_channel(
         self, channel_id: SnowflakeID, user_id: SnowflakeID

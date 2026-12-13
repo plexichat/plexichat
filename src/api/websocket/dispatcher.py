@@ -85,6 +85,12 @@ _BLOCKED_MAP_UNSET = object()
 #: it the gate runs one pairwise ``get_channel`` verdict per recipient.
 _CHANNEL_VIEW_UNSET = object()
 
+#: Fan-out-supplied bulk guild-membership verdict for the channel-less arm
+#: of ``_live_dispatch_authorized``: a ``(servers, server_id,
+#: frozenset_of_member_user_ids)`` tuple resolved once per fan-out. Without
+#: it the gate runs one pairwise ``get_server`` verdict per recipient.
+_SERVER_MEMBER_UNSET = object()
+
 #: Sentinel for ``_live_dispatch_authorized``'s fan-out-supplied frame type:
 #: distinguishes "not supplied, derive from the event" from a supplied
 #: ``None`` (a raw frame with no event type).
@@ -637,6 +643,79 @@ def _live_fanout_channel_view_set(
     return (servers, server_id, channel_id, allowed)
 
 
+def _live_fanout_server_member_set(
+    connections: List[Any],
+    scope: Any,
+    *,
+    servers: Any,
+    bulk_resolver: Any,
+    get_server: Any,
+) -> Any:
+    """Resolve guild membership for a whole channel-less fan-out in one read.
+
+    The live gate re-checks every recipient of a channel-less guild frame
+    (INVITE_CREATE, GUILD_ROLE_UPDATE, GUILD_BAN_ADD, ...) with a pairwise
+    ``get_server(server_id, user_id)`` verdict -- a membership probe plus a
+    server-row read (with its member/channel/role counts) per socket. The
+    servers manager's fresh-rows bulk resolver
+    (``get_server_member_user_ids``) answers the identical membership
+    verdict for the whole audience with one bounded ``IN`` query per chunk
+    plus one server-liveness read. It is deliberately NOT the memoized
+    roster list: that TTL could let a just-removed member keep receiving
+    the frame inside the staleness window the live gate exists to close.
+
+    Trusted only when the fan-out can prove parity with the pairwise gate:
+    the scope is exactly ``(int server_id, None channel)``, the resolver
+    returns a collection of genuine ``int`` ids, and ONE live
+    ``get_server`` probe for a bulk-allowed recipient returns truthy --
+    proving the server row is live (``deleted = 0``, which the membership
+    rows alone cannot vouch for) and hydrates cleanly for this authority.
+    Any doubt returns ``_SERVER_MEMBER_UNSET`` and the gate keeps its
+    per-recipient pairwise path unchanged (including fail-open on a
+    raising ``get_server``). Invite frames still run their per-recipient
+    ``has_permission`` re-check after this verdict; membership is only
+    the first half of that arm.
+    """
+    if not isinstance(scope, (list, tuple)) or len(scope) != 2:
+        return _SERVER_MEMBER_UNSET
+    server_id = _replay_scope_id(scope[0])
+    channel_id = _replay_scope_id(scope[1])
+    if type(server_id) is not int or channel_id is not None:
+        return _SERVER_MEMBER_UNSET
+    if servers is None or servers is _AUTHZ_UNRESOLVED:
+        return _SERVER_MEMBER_UNSET
+    if not callable(bulk_resolver) or not callable(get_server):
+        return _SERVER_MEMBER_UNSET
+    recipient_ids = {
+        uid
+        for conn in connections
+        if isinstance((uid := getattr(conn, "user_id", None)), int)
+        and not isinstance(uid, bool)
+    }
+    if not recipient_ids:
+        return _SERVER_MEMBER_UNSET
+    try:
+        resolved = bulk_resolver(sorted(recipient_ids), server_id)
+    except Exception as e:
+        logger.debug(f"Live fan-out bulk server-member re-check failed: {e}")
+        return _SERVER_MEMBER_UNSET
+    if not isinstance(resolved, (set, frozenset, list, tuple)):
+        return _SERVER_MEMBER_UNSET
+    if any(type(uid) is not int for uid in resolved):
+        return _SERVER_MEMBER_UNSET
+    allowed = frozenset(resolved) & recipient_ids
+    if not allowed:
+        return _SERVER_MEMBER_UNSET
+    try:
+        probe = get_server(server_id, min(allowed))
+    except Exception as e:
+        logger.debug(f"Live fan-out server-member probe failed: {e}")
+        return _SERVER_MEMBER_UNSET
+    if not probe:
+        return _SERVER_MEMBER_UNSET
+    return (servers, server_id, allowed)
+
+
 def _checker_blocked(
     checker: Any, recipient_id: Optional[int], actor_id: Optional[int]
 ) -> bool:
@@ -703,6 +782,7 @@ class _LiveAuthzBundle:
         "channel_exists",
         "get_channel_view_user_ids",
         "get_channel_by_conversation",
+        "get_server_member_user_ids",
         "relationships",
     )
 
@@ -721,6 +801,7 @@ class _LiveAuthzBundle:
         self.channel_exists: Any = None
         self.get_channel_view_user_ids: Any = None
         self.get_channel_by_conversation: Any = None
+        self.get_server_member_user_ids: Any = None
         # Raw relationships authority (or ``None`` on a resolution miss),
         # retained so the fan-out's pre-gate bulk-block / presence probes
         # consume this one resolution instead of resolving it again.
@@ -762,6 +843,9 @@ def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
         )
         bundle.get_channel_by_conversation = getattr(
             servers, "get_channel_by_conversation", None
+        )
+        bundle.get_server_member_user_ids = getattr(
+            servers, "get_server_member_user_ids", None
         )
     if messaging is not _AUTHZ_UNRESOLVED and messaging:
         bundle.is_participant = getattr(messaging, "is_participant", None)
@@ -1382,6 +1466,15 @@ class GatewayDispatcher:
                 is_server_channel_verdict=authz_bundle.is_server_channel,
                 reverse_channel_lookup=authz_bundle.get_channel_by_conversation,
             )
+        fanout_server_members = _SERVER_MEMBER_UNSET
+        if authz_bundle is not None:
+            fanout_server_members = _live_fanout_server_member_set(
+                connections,
+                live_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_server_member_user_ids,
+                get_server=authz_bundle.get_server,
+            )
         fanout_invite_channel: Any = _INVITE_CHANNEL_UNSET
         if frame_type in _INVITE_PERMISSION_FRAMES and isinstance(event.data, dict):
             _invite = event.data.get("invite")
@@ -1408,6 +1501,7 @@ class GatewayDispatcher:
                 presence_blocked=presence_blocked,
                 blocked_map=fanout_blocked,
                 channel_view_verdict=fanout_channel_view,
+                server_member_verdict=fanout_server_members,
                 authz_bundle=authz_bundle,
                 frame_type=frame_type,
                 invite_channel=fanout_invite_channel,
@@ -1756,6 +1850,15 @@ class GatewayDispatcher:
                 is_server_channel_verdict=authz_bundle.is_server_channel,
                 reverse_channel_lookup=authz_bundle.get_channel_by_conversation,
             )
+        fanout_server_members = _SERVER_MEMBER_UNSET
+        if authz_bundle is not None:
+            fanout_server_members = _live_fanout_server_member_set(
+                connections,
+                live_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_server_member_user_ids,
+                get_server=authz_bundle.get_server,
+            )
 
         tasks = []
         # One structural freeze for the whole fan-out (see dispatch_event).
@@ -1786,6 +1889,7 @@ class GatewayDispatcher:
                 channel_exists_verdict=fanout_channel_exists,
                 blocked_map=fanout_blocked,
                 channel_view_verdict=fanout_channel_view,
+                server_member_verdict=fanout_server_members,
                 authz_bundle=authz_bundle,
                 frame_type=None,
             ):
@@ -2113,6 +2217,7 @@ class GatewayDispatcher:
         presence_blocked: Any = _PRESENCE_BLOCK_UNSET,
         blocked_map: Any = _BLOCKED_MAP_UNSET,
         channel_view_verdict: Any = _CHANNEL_VIEW_UNSET,
+        server_member_verdict: Any = _SERVER_MEMBER_UNSET,
         authz_bundle: Any = None,
         frame_type: Any = _FRAME_TYPE_UNSET,
         invite_channel: Any = _INVITE_CHANNEL_UNSET,
@@ -2261,16 +2366,38 @@ class GatewayDispatcher:
                 except Exception:
                     return True
                 get_server = getattr(servers, "get_server", None) if servers else None
-            if not callable(get_server):
-                return True
-            try:
-                if not bool(get_server(server_id, user_id)):
+            # Fan-out bulk membership verdict for this arm: one fresh-rows
+            # resolution plus one live get_server probe (see
+            # ``_live_fanout_server_member_set``). Only a verdict resolved
+            # from THIS bundle's authority for THIS server may decide it;
+            # anything else keeps the pairwise call below. A bulk member
+            # still runs the invite permission re-check further down.
+            _bulk_members = None
+            if authz_bundle is not None:
+                _member_verdict = server_member_verdict
+                if (
+                    isinstance(_member_verdict, tuple)
+                    and len(_member_verdict) == 3
+                    and _member_verdict[0] is authz_bundle.servers
+                    and type(_member_verdict[1]) is int
+                    and _member_verdict[1] == server_id
+                    and isinstance(_member_verdict[2], frozenset)
+                ):
+                    _bulk_members = _member_verdict[2]
+            if _bulk_members is not None:
+                if user_id not in _bulk_members:
                     return False
-            except Exception as e:
-                logger.debug(
-                    f"Live dispatch server re-auth failed for user {user_id}: {e}"
-                )
+            elif not callable(get_server):
                 return True
+            else:
+                try:
+                    if not bool(get_server(server_id, user_id)):
+                        return False
+                except Exception as e:
+                    logger.debug(
+                        f"Live dispatch server re-auth failed for user {user_id}: {e}"
+                    )
+                    return True
             # Invite frames carry a live bearer code. Membership alone is not
             # enough: the emit-side audience was permission-filtered, so a
             # member whose invites.create / invites.manage grant was revoked
