@@ -170,6 +170,93 @@ def test_local_download_ignores_cwd_only_file(export_env, tmp_path, monkeypatch)
     assert _download(_row(rid, rel, backend="local")) is None
 
 
+def test_relative_local_path_anchors_to_data_base_not_cwd(
+    tmp_path, monkeypatch
+):
+    """A relative ``dsar.local_path`` must anchor where the backend writes.
+
+    ``LocalStorage`` anchors a relative base path to the platform data
+    base (``resolve_config_path(..., base=data_base_dir())``), never the
+    CWD. The download confinement check and the local existence probe
+    derived the export root with ``Path(value).resolve()``, which anchors
+    a relative value to the CWD instead: a live in-store export was
+    reported missing and a CWD namesake could satisfy the probe.
+    """
+    import os
+
+    data_base = tmp_path / "data"
+    root = data_base / "exports" / "dsar"
+    rid = 9400000012
+    rel = f"dsar/2026/11/dsar_{rid}.json"
+    artifact = root / rel
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("{}")
+    cfg = {
+        "media": {"storage_backend": "local"},
+        "dsar": {"local_path": "exports/dsar"},
+    }
+    monkeypatch.setattr(config, "get", lambda key, default=None: cfg.get(key, default))
+    monkeypatch.setenv("PLEXICHAT_DATA_DIR", str(data_base))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = _download(_row(rid, rel, backend="local"))
+    assert result is not None
+    assert result["storage_path"] == rel
+
+    # With the in-store export gone, a CWD-relative namesake at the same
+    # relative location must not satisfy the probe.
+    artifact.unlink()
+    decoy = cwd / "exports" / "dsar" / rel
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("{}")
+    assert _download(_row(rid, rel, backend="local")) is None
+    assert os.path.exists(decoy)
+
+
+def test_orphan_sweep_uses_data_base_anchored_root_not_cwd(tmp_path, monkeypatch):
+    """The orphan sweep must scan the backend's tree, not a CWD namesake.
+
+    ``_sweep_orphaned_files`` built its base as a bare ``Path(value)``
+    (no ``~`` expansion, no resolution), so a relative ``dsar.local_path``
+    made it rglob -- and unlink aged files in -- a CWD-relative tree
+    while the real in-store orphans were never swept.
+    """
+    import os
+    import time as _time
+
+    from src.core.dsar.harvester import DSARHarvester
+
+    data_base = tmp_path / "data"
+    root = data_base / "exports" / "dsar"
+    root.mkdir(parents=True)
+    orphan = root / "dsar_9400000013.json"
+    orphan.write_text("{}")
+    old = _time.time() - 30 * 86400
+    os.utime(orphan, (old, old))
+
+    cwd = tmp_path / "cwd"
+    decoy_root = cwd / "exports" / "dsar"
+    decoy_root.mkdir(parents=True)
+    decoy = decoy_root / "dsar_9400000014.json"
+    decoy.write_text("{}")
+    os.utime(decoy, (old, old))
+
+    cfg = {
+        "media": {"storage_backend": "local"},
+        "dsar": {"local_path": "exports/dsar"},
+    }
+    monkeypatch.setattr(config, "get", lambda key, default=None: cfg.get(key, default))
+    monkeypatch.setenv("PLEXICHAT_DATA_DIR", str(data_base))
+    monkeypatch.chdir(cwd)
+
+    DSARHarvester(_FakeDB(None))._sweep_orphaned_files()
+
+    assert not orphan.exists()
+    assert decoy.exists()
+
+
 def test_expired_download_does_not_delete_path_outside_export_root(
     export_env, tmp_path, monkeypatch
 ):

@@ -14,7 +14,12 @@ from src.core.security.hardening import (
     bounded_int,
     safe_join,
 )
-from .config import auto_approve_after_hours, export_quotas, get_dsar_config
+from .config import (
+    auto_approve_after_hours,
+    export_quotas,
+    get_dsar_config,
+    resolved_local_export_path,
+)
 from .privacy import (
     _canonical_subject_id,
     assert_export_ready,
@@ -415,13 +420,8 @@ class DSARManager:
         if not storage_path:
             return False
         storage_path = str(storage_path)
-        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
         try:
-            export_root = (
-                Path(config.get("dsar", {}).get("local_path", default_local))
-                .expanduser()
-                .resolve()
-            )
+            export_root = resolved_local_export_path()
             # realpath/resolve comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
             resolved = safe_join(str(export_root), storage_path)
@@ -528,17 +528,8 @@ class DSARManager:
         # a bare exists resolves against the process CWD, reporting live
         # in-store exports missing and crediting stray CWD namesakes.
         if backend == "local":
-            default_local = str(
-                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-            )
             try:
-                export_root = (
-                    Path(
-                        (config.get("dsar", {}) or {}).get("local_path", default_local)
-                    )
-                    .expanduser()
-                    .resolve()
-                )
+                export_root = resolved_local_export_path()
                 resolved_path = safe_join(
                     str(export_root), str(request["storage_path"])
                 )
@@ -972,14 +963,7 @@ class DSARManager:
         try:
             path = str(storage_path)
             if os.path.isabs(path) and os.path.exists(path):
-                default_local = str(
-                    Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-                )
-                export_root = (
-                    Path(config.get("dsar", {}).get("local_path", default_local))
-                    .expanduser()
-                    .resolve()
-                )
+                export_root = resolved_local_export_path()
                 try:
                     confined_path = safe_join(str(export_root), path)
                 except (HardeningViolation, OSError, ValueError):

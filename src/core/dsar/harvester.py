@@ -17,7 +17,7 @@ from .export_formats import (
     build_zip_export_parts,
     zip_serialized_size,
 )
-from .config import export_quotas, get_dsar_config
+from .config import export_quotas, get_dsar_config, resolved_local_export_path
 from .privacy import (
     assert_export_ready,
     assert_export_subject_active,
@@ -312,13 +312,8 @@ class DSARHarvester:
         if not storage_path:
             return True
         storage_path = str(storage_path)
-        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
         try:
-            export_root = (
-                Path(config.get("dsar", {}).get("local_path", default_local))
-                .expanduser()
-                .resolve()
-            )
+            export_root = resolved_local_export_path()
             # resolve() + realpath comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
             resolved = safe_join(str(export_root), storage_path)
@@ -564,12 +559,11 @@ class DSARHarvester:
             if backend != "local":
                 return
 
-            from pathlib import Path
-
-            default_local = str(
-                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-            )
-            base = Path(config.get("dsar", {}).get("local_path", default_local))
+            # Anchor exactly as the local backend writes the exports: a
+            # relative ``dsar.local_path`` belongs under the data base, so
+            # sweeping a bare ``Path(value)`` would scan (and unlink aged
+            # files in) a CWD-relative namesake tree instead.
+            base = resolved_local_export_path()
             if not base.is_dir():
                 return
 

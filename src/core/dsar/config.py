@@ -114,6 +114,32 @@ def local_export_path() -> str:
     return str(path) if path else default_local
 
 
+def resolved_local_export_path() -> Path:
+    """Canonical absolute export root for local existence/confinement probes.
+
+    Reads the same top-level ``dsar.local_path`` the probe call sites have
+    always read. Absolute values (after ``~`` expansion) are preserved and
+    resolved; a RELATIVE value is anchored to the platform data base
+    directory -- never the process CWD -- exactly as ``LocalStorage`` (the
+    backend that writes and reads DSAR exports) anchors the same config
+    value via ``resolve_config_path(..., base=data_base_dir())``. A probe
+    that ``Path(value).resolve()``\\ s a relative value anchors it to the
+    CWD instead, so it misses live in-store exports -- and can credit or
+    sweep CWD namesakes -- whenever the configured path is relative.
+    """
+    default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
+    raw = (config.get("dsar", {}) or {}).get("local_path", default_local)
+    value = str(raw) if raw else default_local
+    expanded = Path(value).expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve()
+    from src.runtime_paths import data_base_dir, resolve_config_path
+
+    return resolve_config_path(
+        "media.local_path", str(expanded), base=data_base_dir()
+    ).resolve()
+
+
 def s3_path_prefix() -> str:
     prefix = get_dsar_config().get("s3_path_prefix", "dsar-exports")
     return str(prefix) if prefix else "dsar-exports"

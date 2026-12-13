@@ -2,7 +2,6 @@ import os
 import re
 import time
 import threading
-from pathlib import Path
 
 import utils.config as config
 import utils.logger as logger
@@ -75,14 +74,9 @@ def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
             os.path.basename(os.path.realpath(path)),
         ]
         if not os.path.isabs(path):
-            default_local = str(
-                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-            )
-            export_root = (
-                Path(config.get("dsar", {}).get("local_path", default_local))
-                .expanduser()
-                .resolve()
-            )
+            from src.core.dsar.config import resolved_local_export_path
+
+            export_root = resolved_local_export_path()
             candidate_names.append(
                 os.path.basename(os.path.realpath(os.path.join(str(export_root), path)))
             )
