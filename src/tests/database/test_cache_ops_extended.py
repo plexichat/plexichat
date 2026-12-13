@@ -470,6 +470,7 @@ def test_clear_shared_backed_pattern_picks_smaller_bucket(
         "pres*:user:42",
         "prea*:*:42",
         "pres*:*42",
+        "prea*",
     ],
 )
 def test_clear_shared_backed_pattern_colon_free_prefix_union(

@@ -326,27 +326,41 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                         # regardless of the remaining namespaces, so a
                         # per-user clear (tiny suffix bucket) stops after
                         # the first matching buckets instead of scanning
-                        # every namespace name.
-                        suffix_len = len(suffix_bucket) if suffix_bucket else 0
-                        prefix_total = 0
-                        if last_segment is not None:
-                            for (
-                                bucket_name,
-                                bucket,
-                            ) in _shared_backed_prefix_index.items():
-                                if bucket_name.startswith(first_segment):
-                                    prefix_total += len(bucket)
-                                    if prefix_total > suffix_len:
-                                        break
-                        if last_segment is not None and prefix_total > suffix_len:
-                            candidates = list(suffix_bucket)
-                        else:
+                        # every namespace name. Retain the matched bucket
+                        # objects (not their keys) during the count so a
+                        # prefix win flattens them without rescanning every
+                        # namespace name, and a suffix win discards only
+                        # bucket references, never copied keys.
+                        if last_segment is None:
                             candidates = [
                                 key
                                 for bucket_name, bucket in _shared_backed_prefix_index.items()
                                 if bucket_name.startswith(first_segment)
                                 for key in bucket
                             ]
+                        else:
+                            suffix_len = len(suffix_bucket) if suffix_bucket else 0
+                            prefix_total = 0
+                            prefix_buckets = []
+                            for (
+                                bucket_name,
+                                bucket,
+                            ) in _shared_backed_prefix_index.items():
+                                if bucket_name.startswith(first_segment):
+                                    prefix_buckets.append(bucket)
+                                    prefix_total += len(bucket)
+                                    if prefix_total > suffix_len:
+                                        break
+                            if prefix_total > suffix_len:
+                                candidates = (
+                                    list(suffix_bucket) if suffix_bucket else []
+                                )
+                            else:
+                                candidates = [
+                                    key
+                                    for bucket in prefix_buckets
+                                    for key in bucket
+                                ]
         if candidates is None and _IDENTITY_NORMCASE and isinstance(pattern, str):
             last_segment = _literal_suffix_last_segment(pattern)
             if last_segment is not None:
