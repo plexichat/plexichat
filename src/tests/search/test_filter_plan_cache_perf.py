@@ -130,3 +130,29 @@ class TestFilterPlanCache:
             # An unparseable date filters nothing out, on every page.
             assert len(kept) == 20
         assert proc.date_calls == 1
+
+    def test_mentions_predicate_prebuilds_needles_not_per_row(self):
+        # The mentions: predicate used to re-enter ``_check_mentions`` per
+        # row, formatting both ``<@id>`` needles on every invocation even
+        # though the plan cache already reused the predicate across pages.
+        # The needles are now built once at predicate-build time.
+        class CountingMentions(FilterProcessor):
+            def __init__(self):
+                super().__init__()
+                self.check_calls = 0
+
+            def _check_mentions(self, result, user_id):
+                self.check_calls += 1
+                return super()._check_mentions(result, user_id)
+
+        proc = CountingMentions()
+        parsed = _parsed([QueryFilter(FilterType.MENTIONS_USER, "42")])
+        rows = [
+            MessageSearchResult(id=1, message_id=1, content="hi <@42>"),
+            MessageSearchResult(id=2, message_id=2, content="hi <@!42>"),
+            MessageSearchResult(id=3, message_id=3, content="hi <@43>"),
+            MessageSearchResult(id=4, message_id=4, content=None),
+        ]
+        kept = proc.apply_filters(rows, parsed, user_id=7)
+        assert [r.id for r in kept] == [1, 2]
+        assert proc.check_calls == 0

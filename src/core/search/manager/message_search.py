@@ -174,11 +174,14 @@ class MessageSearchMixin(SearchManagerBase):
             results = [r for r in results if r.has_attachments == has_attachments]
 
         if mentions_user is not None:
+            # Mention needles are invariant across rows: format them once
+            # instead of per row in the comprehension below.
+            mention_needles = (f"<@{mentions_user}>", f"<@!{mentions_user}>")
             results = [
                 r
                 for r in results
-                if f"<@{mentions_user}>" in (r.content or "")
-                or f"<@!{mentions_user}>" in (r.content or "")
+                if mention_needles[0] in (r.content or "")
+                or mention_needles[1] in (r.content or "")
             ]
 
         # Fold each quoted phrase once for the whole request and thread the
@@ -323,6 +326,14 @@ class MessageSearchMixin(SearchManagerBase):
         # outlive a rename or leak across users, and within one scan it
         # also keeps every page on the same resolution.
         filter_plan_cache: dict = {}
+        # Mention needles for the mentions_user parameter are likewise
+        # invariant across every row of every page: format them once for
+        # the scan instead of per row per page.
+        mention_needles = (
+            (f"<@{mentions_user}>", f"<@!{mentions_user}>")
+            if mentions_user is not None
+            else ()
+        )
         while len(collected) < limit:
             if scanned >= _MAX_SCANNED_ROWS:
                 # Scan budget exhausted before filling this page: stop
@@ -358,8 +369,8 @@ class MessageSearchMixin(SearchManagerBase):
                 filtered = [
                     r
                     for r in filtered
-                    if f"<@{mentions_user}>" in (r.content or "")
-                    or f"<@!{mentions_user}>" in (r.content or "")
+                    if mention_needles[0] in (r.content or "")
+                    or mention_needles[1] in (r.content or "")
                 ]
 
             filtered = self._filter_processor.apply_filters(

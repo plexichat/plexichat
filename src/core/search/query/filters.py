@@ -261,7 +261,17 @@ class FilterProcessor:
             target_user_id = self._resolve_user(value, user_id)
             if target_user_id is None:
                 return lambda r: False
-            return lambda r, uid=target_user_id: self._check_mentions(r, uid)
+            # The mention needles are invariant per predicate: build them
+            # once here (the plan cache then reuses this predicate across
+            # pages) instead of formatting both f-strings and re-entering
+            # ``_check_mentions`` on every row.
+            needles = (f"<@{target_user_id}>", f"<@!{target_user_id}>")
+
+            def _mentions(r, needles=needles):
+                content = r.content or ""
+                return needles[0] in content or needles[1] in content
+
+            return _mentions
 
         if filter_type == FilterType.PINNED:
             is_pinned = value.lower() == "true"
