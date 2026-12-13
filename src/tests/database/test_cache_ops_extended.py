@@ -462,6 +462,50 @@ def test_clear_shared_backed_pattern_picks_smaller_bucket(
     _assert_shared_backed_index_consistent()
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "pres*:*:999999",
+        "pres*:*:42",
+        "pres*:user:42",
+        "prea*:*:42",
+        "pres*:*42",
+    ],
+)
+def test_clear_shared_backed_pattern_colon_free_prefix_union(
+    _shared_backed_saved, pattern
+):
+    """Colon-free prefix unions across several namespaces stay equivalent.
+
+    ``pres*`` prefixes multiple namespace buckets, so the smaller-bucket
+    choice must weigh the whole union: the suffix-empty shape matches
+    nothing, ``pres*:*:42`` takes the suffix bucket once the counted
+    union exceeds it, and ``prea*:*:42`` keeps the (smaller) prefix
+    union. Survivors equal the ``fnmatch`` result in every shape and
+    both indexes stay consistent.
+    """
+    operations._shared_backed_keys.clear()
+    operations._shared_backed_prefix_index.clear()
+    operations._shared_backed_suffix_index.clear()
+    operations._shared_backed_index_total = 0
+    keys = [
+        "prea:user:1",
+        "prea:user:42",
+        "prea:other:7",
+        "presb:user:2",
+        "presb:user:42",
+        "presc:x:42",
+        "presence:user:42",
+        "other:user:42",
+    ]
+    for key in keys:
+        operations._mark_shared_backed(key)
+    operations._clear_shared_backed_pattern(pattern)
+    expected = [k for k in keys if not fnmatch.fnmatch(k, pattern) and k != pattern]
+    assert list(operations._shared_backed_keys) == expected
+    _assert_shared_backed_index_consistent()
+
+
 def test_clear_shared_backed_pattern_rebuilds_after_direct_mutation(
     _shared_backed_saved,
 ):

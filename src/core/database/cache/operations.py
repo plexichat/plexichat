@@ -301,32 +301,52 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                         candidates = list(bucket) if bucket else []
                 else:
                     first_segment = literal
-                    prefix_buckets = [
-                        bucket
-                        for bucket_name, bucket in _shared_backed_prefix_index.items()
-                        if bucket_name.startswith(first_segment)
-                    ]
                     # Same smaller-bucket choice as the colon branch above:
                     # a colon-free literal prefix (``pres*:*:42``) unions
                     # every namespace bucket it prefixes, which can dwarf
-                    # the literal-tail suffix bucket. Compare sizes (over
-                    # bucket names only) before copying either candidate
-                    # set, so the suffix-empty no-match stays O(1)-ish.
+                    # the literal-tail suffix bucket. Probe the suffix
+                    # bucket first: when it is derivable but missing, no
+                    # key can match, so the prefix union (a scan over every
+                    # namespace name) is skipped entirely -- the
+                    # suffix-empty no-match stays O(1) like the colon
+                    # branch. Otherwise compare sizes (over bucket names
+                    # only, without materialising the union) before copying
+                    # either candidate set.
                     last_segment = _literal_suffix_last_segment(pattern)
                     suffix_bucket = (
                         _shared_backed_suffix_index.get(last_segment)
                         if last_segment is not None
                         else None
                     )
-                    prefix_total = sum(len(bucket) for bucket in prefix_buckets)
-                    if last_segment is not None and (
-                        suffix_bucket is None or len(suffix_bucket) < prefix_total
-                    ):
-                        candidates = list(suffix_bucket) if suffix_bucket else []
+                    if last_segment is not None and not suffix_bucket:
+                        candidates = []
                     else:
-                        candidates = [
-                            key for bucket in prefix_buckets for key in bucket
-                        ]
+                        # Count the prefix union only up to the suffix
+                        # size: once it exceeds it the suffix bucket wins
+                        # regardless of the remaining namespaces, so a
+                        # per-user clear (tiny suffix bucket) stops after
+                        # the first matching buckets instead of scanning
+                        # every namespace name.
+                        suffix_len = len(suffix_bucket) if suffix_bucket else 0
+                        prefix_total = 0
+                        if last_segment is not None:
+                            for (
+                                bucket_name,
+                                bucket,
+                            ) in _shared_backed_prefix_index.items():
+                                if bucket_name.startswith(first_segment):
+                                    prefix_total += len(bucket)
+                                    if prefix_total > suffix_len:
+                                        break
+                        if last_segment is not None and prefix_total > suffix_len:
+                            candidates = list(suffix_bucket)
+                        else:
+                            candidates = [
+                                key
+                                for bucket_name, bucket in _shared_backed_prefix_index.items()
+                                if bucket_name.startswith(first_segment)
+                                for key in bucket
+                            ]
         if candidates is None and _IDENTITY_NORMCASE and isinstance(pattern, str):
             last_segment = _literal_suffix_last_segment(pattern)
             if last_segment is not None:
