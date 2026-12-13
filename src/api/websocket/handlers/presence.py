@@ -227,9 +227,21 @@ class _TypingUsernameCache:
     def put(self, user_id: int, username: str) -> None:
         key = self._key(user_id)
         with self._lock:
-            # Exact expiry: drop every entry from an earlier epoch on write.
-            for stale in [k for k in self._entries if k[0] != key[0]]:
-                self._entries.pop(stale, None)
+            # Exact expiry without a whole-LRU scan: stale entries always
+            # form a prefix of the LRU. ``put`` is the only inserter and it
+            # prunes before inserting, so after every put all retained
+            # entries share that put's epoch, and ``get`` only moves
+            # current-epoch keys (its key carries the current epoch).
+            # Popping from the front until the current epoch therefore
+            # removes exactly the stale set the old scan removed, at O(1)
+            # when nothing is stale -- the common same-epoch put -- instead
+            # of walking every entry under the lock on every put.
+            entries = self._entries
+            while entries:
+                front = next(iter(entries))
+                if front[0] == key[0]:
+                    break
+                del entries[front]
             self._entries[key] = username
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
