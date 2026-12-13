@@ -628,3 +628,23 @@ class TestSteadyStateSkipsInsert:
         state = storage.get_bucket("u:1")
         assert state is not None
         assert state["hourly_count"] == 21
+
+    def test_update_bucket_fresh_key_skips_reread(self) -> None:
+        # Bucket creation must not re-SELECT the fresh row only to CAS
+        # against it (mirrors the fused path): SELECT (miss) + INSERT +
+        # CAS UPDATE = 3 statements for a fresh key, mutation lands once.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        adapter.inserts = 0
+
+        def bump(state: Dict[str, Any]) -> None:
+            state["hourly_count"] = int(state.get("hourly_count", 0)) + 1
+
+        storage.update_bucket("u:fresh", bump)
+        assert adapter.inserts == 1
+        assert adapter.statements == 3
+        state = storage.get_bucket("u:fresh")
+        assert state is not None
+        assert state["hourly_count"] == 1
+        assert state["tokens"] == 0.0 and state["last_update"] is not None

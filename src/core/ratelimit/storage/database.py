@@ -292,6 +292,7 @@ class DatabaseStorage(RateLimitStorage):
             # check. Read first and only insert on a miss (idempotent; two
             # racers then both CAS against the same row and only one wins
             # each round, exactly as before).
+            synthetic = False
             row = self._db.fetch_one(
                 "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
                 (key,),
@@ -302,13 +303,18 @@ class DatabaseStorage(RateLimitStorage):
                     ["key", "tokens", "last_update", "expires_at"],
                     (key, 0.0, now, expires_at),
                 )
-                row = self._db.fetch_one(
-                    "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
-                    (key,),
-                )
-                if not row:
-                    # Vanished between insert and select (cleanup race): retry.
-                    continue
+                # No re-read of the fresh row (mirrors the fused path):
+                # synthesize the empty row just ensured. Whether we
+                # created it or a concurrent creator did, the CAS UPDATE
+                # below guards the exact tokens/last_update/data, so a
+                # differing concurrent row misses there and retries
+                # through the SELECT above; a vanished row does the same.
+                row = {
+                    "tokens": 0.0,
+                    "last_update": float(now),
+                    "data": None,
+                }
+                synthetic = True
 
             old_tokens = row["tokens"]
             old_last_update = row["last_update"]
@@ -343,7 +349,19 @@ class DatabaseStorage(RateLimitStorage):
             bucket_type = state.get("bucket_type", "route")
             new_data = json.dumps(state)
 
-            where = "key = ? AND tokens = ? AND last_update = ?"
+            if synthetic:
+                # Compare CAST to the REAL column type: on PostgreSQL a
+                # REAL (float4) column stores the float32 rounding of
+                # the inserted doubles, so an uncast equality against
+                # the synthetic Python floats would always miss; CAST
+                # rounds the parameters the same way (identity on
+                # SQLite, whose REAL is 8-byte).
+                where = (
+                    "key = ? AND tokens = CAST(? AS REAL) "
+                    "AND last_update = CAST(? AS REAL)"
+                )
+            else:
+                where = "key = ? AND tokens = ? AND last_update = ?"
             where_params: List[Any] = [key, old_tokens, old_last_update]
             if old_data is None:
                 where += " AND data IS NULL"
