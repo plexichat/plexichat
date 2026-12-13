@@ -245,6 +245,29 @@ def _coerce_envelope_scope_id(value: Any) -> Optional[int]:
         return None
 
 
+def _canonical_decimal_id(value: Any) -> Optional[int]:
+    """Canonical int form of a genuine int / decimal-string id, else ``None``.
+
+    Accepts the string twin (``"9401"``) because peer-written shared
+    gateway snapshots may carry the auth-session binding in string form
+    (see ``SessionManager._decode_shared_session``) and the RESUME
+    binding matcher already equates the twins. Rejects bools and floats
+    instead of coercing them: ``int(True)`` is 1 and ``int(9401.9)`` is
+    9401, so coercion on either side of an owner comparison can match a
+    *different* owner's identity.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str) and value.isdigit():
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
 def _cross_worker_revocation_target(
     event_type: str, event_data: Any
 ) -> Optional[tuple]:
@@ -3152,23 +3175,28 @@ class GatewayDispatcher:
         at IDENTIFY/RESUME; ``session_id`` on the connection is the unrelated
         gateway replay id. Matching is strict (both ids must agree and neither
         may be ``None``) so revoking session X can never close a still-valid
-        session Y's socket, and unbound/bot sockets are never matched.
+        session Y's socket, and unbound/bot sockets are never matched. Both
+        sides are compared in canonical decimal form: a socket whose binding
+        arrived in string form (the string twin the shared-snapshot decoder
+        and the RESUME binding matcher accept) must still be closed by the
+        int-typed revoke, while a bool/float identity -- which ``int()``
+        would silently coerce onto a real owner (1, or a truncated id) --
+        never matches.
 
         Uses a non-resumable close code by default and is non-raising, matching
         :meth:`close_user_connections`. Returns the number closed.
         """
-        try:
-            uid = int(user_id)
-            sid = int(auth_session_id)
-        except (TypeError, ValueError, OverflowError):
+        uid = _canonical_decimal_id(user_id)
+        sid = _canonical_decimal_id(auth_session_id)
+        if uid is None or sid is None:
             return 0
         with self._lock:
             connections = self._session_manager.get_all_connections()
         targets = [
             conn
             for conn in connections
-            if getattr(conn, "auth_session_id", None) == sid
-            and getattr(conn, "user_id", None) == uid
+            if _canonical_decimal_id(getattr(conn, "auth_session_id", None)) == sid
+            and _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
         ]
         if not targets:
             return 0
