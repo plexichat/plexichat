@@ -234,11 +234,20 @@ def verify_manifest_detailed(
         logger.info("static_client: manifest OK (%d files verified)", len(files))
         return VERIFY_OK
 
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        UnicodeEncodeError,
+        json.JSONDecodeError,
+        RecursionError,
+    ) as exc:
         # SECURITY: an undecodable .hmac sidecar (or signed manifest) is a
         # tampered install, not a crash: ``read_text(encoding="utf-8")``
         # raises ``UnicodeDecodeError`` on invalid bytes, which must fail
-        # closed as VERIFY_ERROR instead of escaping past the caller.
+        # closed as VERIFY_ERROR instead of escaping past the caller. A
+        # lone-surrogate hash from a JSON ``\ud800`` escape likewise raises
+        # ``UnicodeEncodeError`` when compared above, and a pathologically
+        # nested document raises ``RecursionError`` in the parser.
         logger.warning("static_client: manifest read/parse error: %s", exc)
         return VERIFY_ERROR
 
@@ -257,7 +266,7 @@ def files_match_manifest(
     manifest_path = install_dir / _MANIFEST_FILE
     try:
         manifest = json.loads(manifest_path.read_bytes())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return False
     if not isinstance(manifest, dict):
         return False
@@ -274,10 +283,21 @@ def files_match_manifest(
         # SECURITY: this function does not verify the manifest HMAC, so
         # ``expected_hash`` is tamper-controlled: a non-string value raises
         # ``TypeError`` from ``compare_digest`` and a non-ASCII str raises
-        # too. Fail closed on non-strings and compare UTF-8 encodings.
-        if not isinstance(expected_hash, str) or not hmac.compare_digest(
-            _hash_file(file_path).encode("utf-8"), expected_hash.encode("utf-8")
-        ):
+        # too. Fail closed on non-strings and compare UTF-8 encodings. A
+        # lone-surrogate str (JSON ``\ud800`` escape) raises
+        # ``UnicodeEncodeError`` on encode, and the file may vanish or become
+        # unreadable between the check above and hashing -- both are simply
+        # a failed match, never an escape past this fail-closed handler.
+        if not isinstance(expected_hash, str):
+            return False
+        try:
+            actual_hash = _hash_file(file_path)
+            matches = hmac.compare_digest(
+                actual_hash.encode("utf-8"), expected_hash.encode("utf-8")
+            )
+        except (OSError, UnicodeEncodeError):
+            return False
+        if not matches:
             return False
     return True
 

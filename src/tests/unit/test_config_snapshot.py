@@ -101,3 +101,35 @@ def test_fetch_fails_closed_on_undecodable_stored_bytes():
     client.store["plexichat:config:snapshot"] = b"\xff\xfe\x80"
     assert fetch_snapshot(client, sign_key="topsecret") is None
     assert fetch_snapshot(client) is None
+
+
+def test_fetch_fails_closed_on_surrogate_signature_and_non_dict_doc():
+    """Lone-surrogate signatures and non-dict docs return None, never raise.
+
+    A JSON ``\\ud800`` escape in the stored signature decodes to a
+    lone-surrogate str whose ``.encode("utf-8")`` raises
+    ``UnicodeEncodeError``; that verification sat outside the fail-closed
+    handler, so it escaped ``fetch_snapshot`` as a crash. A non-dict payload
+    or doc (even with a matching sha) likewise does not satisfy the
+    ``Snapshot(doc: dict)`` contract and must be rejected.
+    """
+    import json
+
+    client = _FakeClient()
+    publish_snapshot(client, {"a": 1}, sign_key="topsecret")
+    payload = json.loads(client.store["plexichat:config:snapshot"])
+    payload["signature"] = "\ud800" * 64
+    client.store["plexichat:config:snapshot"] = json.dumps(payload)
+    assert fetch_snapshot(client, sign_key="topsecret") is None
+
+    for raw in ("[]", '"x"', "123", "null"):
+        bad = _FakeClient()
+        bad.store["plexichat:config:snapshot"] = raw
+        assert fetch_snapshot(bad, sign_key="topsecret") is None
+
+    bad = _FakeClient()
+    doc = [1, 2]
+    bad.store["plexichat:config:snapshot"] = json.dumps(
+        {"version": 1, "sha": config_sha256(doc), "doc": doc, "signature": None}
+    )
+    assert fetch_snapshot(bad) is None

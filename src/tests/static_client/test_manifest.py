@@ -171,3 +171,22 @@ def test_verify_fails_closed_on_signed_non_dict_manifest(
             encoding="utf-8",
         )
         assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_ERROR
+
+
+def test_verify_fails_closed_on_surrogate_hash(tmp_path: Path) -> None:
+    """A lone-surrogate hash is a failed match, never a crash.
+
+    JSON ``\\ud800`` escapes decode to a lone-surrogate str whose
+    ``.encode("utf-8")`` raises ``UnicodeEncodeError``. ``files_match_manifest``
+    takes its hashes from a tamperable, unsigned manifest, and the signed
+    path encodes the same way, so both used to escape as crashes instead of
+    failing closed (``False`` / VERIFY_ERROR).
+    """
+    _write(tmp_path / "index.html", b"<html></html>")
+    payload = json.dumps({"files": {"index.html": "\ud800"}})
+    (tmp_path / "manifest.json").write_text(payload, encoding="utf-8")
+    assert files_match_manifest(tmp_path) is False
+
+    write_manifest(tmp_path, {"index.html": "\ud800"}, _signing_key())
+    assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_ERROR
+    assert verify_manifest(tmp_path, _signing_key()) is False

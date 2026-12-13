@@ -92,25 +92,33 @@ def fetch_snapshot(
             # handler below (UnicodeDecodeError is a ValueError).
             raw = raw.decode("utf-8")
         payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return None
         version = int(payload["version"])
         sha = str(payload["sha"])
         doc = payload["doc"]
+        if not isinstance(doc, dict):
+            return None
         signature = payload.get("signature")
-    except (ValueError, KeyError, TypeError):
-        return None
-    if config_sha256(doc) != sha:
-        return None
-    if sign_key:
-        # SECURITY: fail closed on a malformed signature instead of raising.
-        # The signature comes from the stored (potentially tampered) payload:
-        # ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII str
-        # operands and on non-str operands, so a non-ASCII or non-string
-        # signature must be rejected here rather than escape past the
-        # fail-closed contract above. Compare UTF-8 encodings.
-        if not isinstance(signature, str) or not signature:
+        if config_sha256(doc) != sha:
             return None
-        if not hmac.compare_digest(
-            signature.encode("utf-8"), _sign(version, sha, sign_key).encode("utf-8")
-        ):
-            return None
+        if sign_key:
+            # SECURITY: fail closed on a malformed signature instead of
+            # raising. The signature comes from the stored (potentially
+            # tampered) payload: ``hmac.compare_digest`` raises ``TypeError``
+            # on non-ASCII str operands and on non-str operands, so a
+            # non-ASCII or non-string signature must be rejected here rather
+            # than escape past the fail-closed contract above. Compare UTF-8
+            # encodings -- inside this try, because a JSON ``\ud800`` escape
+            # yields a lone-surrogate str whose ``.encode("utf-8")`` raises
+            # ``UnicodeEncodeError`` (a ValueError) instead of comparing.
+            if not isinstance(signature, str) or not signature:
+                return None
+            if not hmac.compare_digest(
+                signature.encode("utf-8"),
+                _sign(version, sha, sign_key).encode("utf-8"),
+            ):
+                return None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
     return Snapshot(version=version, sha=sha, doc=doc, signature=signature)
