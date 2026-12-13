@@ -90,11 +90,13 @@ class _SqliteDbAdapter:
     def insert_or_ignore(self, table, columns, values):
         cols = ", ".join(columns)
         placeholders = ", ".join("?" for _ in columns)
-        self._conn.execute(
+        cursor = self._conn.execute(
             f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})",
             tuple(values),
         )
         self._conn.commit()
+        # Mirror the Database protocol: True only when the row landed.
+        return cursor.rowcount > 0
 
     def rollback(self):
         self._conn.rollback()
@@ -291,11 +293,12 @@ class _FileDbAdapter(_SqliteDbAdapter):
     def insert_or_ignore(self, table, columns, values):
         cols = ", ".join(columns)
         placeholders = ", ".join("?" for _ in columns)
-        self._conn().execute(
+        cursor = self._conn().execute(
             f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})",
             tuple(values),
         )
         self._conn().commit()
+        return cursor.rowcount > 0
 
     def rollback(self):
         self._conn().rollback()
@@ -524,7 +527,8 @@ class TestSteadyStateSkipsInsert:
     def test_token_bucket_fresh_key_skips_reread(self) -> None:
         # Bucket creation must not re-SELECT the fresh row only to loop
         # back to the probe: probe (miss) + SELECT (miss) + INSERT +
-        # probe (spend) = 4 statements, and the spend lands exactly once.
+        # probe (spend -- the spend write itself) = 4 statements, and
+        # the spend lands exactly once.
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
@@ -534,15 +538,16 @@ class TestSteadyStateSkipsInsert:
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 9.0
 
-        # Fresh key with cost > capacity: the second probe misses and
-        # the diagnosis SELECT computes the denial (5 statements), the
-        # created full bucket untouched.
+        # Fresh key with cost > capacity: insert_or_ignore proved this
+        # call created the full bucket, so the denial is reported from
+        # it without a second probe + diagnosis SELECT (3 statements:
+        # probe + SELECT + INSERT), the created bucket untouched.
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 5, 0.0, 10)
         assert allowed is False and remaining == 5
-        assert adapter.statements == 5
+        assert adapter.statements == 3
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 5.0
 

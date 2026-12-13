@@ -693,19 +693,32 @@ class DatabaseStorage(RateLimitStorage):
                 (key,),
             )
             if not row:
-                self._db.insert_or_ignore(
+                created = self._db.insert_or_ignore(
                     "ratelimit_buckets",
                     ["key", "tokens", "last_update", "expires_at"],
                     (key, float(capacity), float(now), float(expires_at)),
                 )
-                # No re-read of the fresh row: whether we created it or
-                # a concurrent creator did, the next probe spends it
-                # through the same folded UPDATE (a probe miss there
-                # re-enters this SELECT to deny, e.g. capacity < cost,
-                # or to retry if the row vanished in between). Re-reading
-                # here only to ``continue`` cost one statement on every
-                # bucket creation, and its vanished-row branch granted
-                # the check without spending any token.
+                # No re-probe / re-read for a fresh denial this call
+                # created: ``insert_or_ignore`` returns True only when
+                # its row landed (the Database protocol's bool), and
+                # that row is a full bucket at ``now``, so when
+                # capacity cannot pay cost the denial is exact (mirrors
+                # the fused path's synthetic denial) and the created
+                # bucket stays untouched -- no second probe plus its
+                # diagnosis SELECT. On an allowed spend the next probe
+                # is the spend write itself, not a redundancy. When the
+                # insert was ignored (a concurrent creator won) or a
+                # double does not surface the bool, fall through to the
+                # probe loop unchanged.
+                cap = float(capacity)
+                spend = float(cost)
+                if created is True and cap < spend:
+                    remaining = int(cap)
+                    if refill_rate > 0:
+                        reset_after = max(0.0, (spend - cap) / refill_rate)
+                    else:
+                        reset_after = float(ttl)
+                    return False, remaining, reset_after
                 continue
 
             try:
