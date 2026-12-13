@@ -94,3 +94,26 @@ def test_current_owner_deletes_its_snapshot(monkeypatch):
     assert client.delete_calls == 0
     assert len(client.scripts) == 1
     assert mgr._sessions.get("sid") is None
+
+
+def test_expected_snapshot_binding_spares_replacement_owner(monkeypatch):
+    # The caller validated a stale v3 snapshot as dead, but the local map
+    # now holds the v4 replacement that owns the shared record. The delete
+    # is bound to the validated snapshot, so it must fail closed before the
+    # broker is touched -- taking the CAS version from the replacement (the
+    # old behaviour) would have deleted the v4 record and popped it.
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    key = mgr._session_key("sid")
+
+    stale = Session(session_id="sid", user_id=7, shared_version=3)
+    replacement = Session(session_id="sid", user_id=7, shared_version=4)
+    mgr._sessions["sid"] = replacement
+    client.store[key] = json.dumps({"session_id": "sid", "user_id": 7, "v": 4})
+
+    assert mgr.remove_session("sid", _expected_session=stale) is None
+
+    assert json.loads(client.store[key])["v"] == 4
+    assert client.delete_calls == 0
+    assert client.scripts == []
+    assert mgr._sessions.get("sid") is replacement

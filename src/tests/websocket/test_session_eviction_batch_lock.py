@@ -51,7 +51,7 @@ def _prepare(monkeypatch, cap, delete):
 
 
 def test_eviction_uses_one_batch_lock(monkeypatch):
-    mgr, counting = _prepare(monkeypatch, 1, lambda sid: True)
+    mgr, counting = _prepare(monkeypatch, 1, lambda sid, **_kw: True)
     mgr._evict_sessions_if_needed()
     # One acquisition to select targets, one per selected target to revalidate
     # it before its shared delete (4 of the 5 are shed for a cap of 1), and one
@@ -61,7 +61,7 @@ def test_eviction_uses_one_batch_lock(monkeypatch):
 
 
 def test_eviction_failed_shared_delete_keeps_local(monkeypatch):
-    mgr, counting = _prepare(monkeypatch, 1, lambda sid: sid != "s1")
+    mgr, counting = _prepare(monkeypatch, 1, lambda sid, **_kw: sid != "s1")
     mgr._evict_sessions_if_needed()
     # Same shape as above; the failed shared delete for s1 only skips its pop.
     assert counting.enters == 1 + 4 + 1
@@ -72,7 +72,7 @@ def test_eviction_failed_shared_delete_keeps_local(monkeypatch):
 def test_eviction_identity_guard_skips_replaced_session(monkeypatch):
     state = {}
 
-    def delete(sid):
+    def delete(sid, **_kw):
         if sid == "s1":
             state["replacement"] = _stale("s1")
             mgr._sessions["s1"] = state["replacement"]

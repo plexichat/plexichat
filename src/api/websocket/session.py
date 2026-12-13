@@ -1207,7 +1207,9 @@ class SessionManager:
                     return False
         return bool(client.set_json(key, payload, ttl=ttl))
 
-    def _delete_shared_session(self, session_id: str) -> bool:
+    def _delete_shared_session(
+        self, session_id: str, *, _expected_session: Optional[Session] = None
+    ) -> bool:
         """Drop a session's shared record only while it is still ours.
 
         Returns ``True`` only when the shared record is gone (or there was
@@ -1225,6 +1227,13 @@ class SessionManager:
         write between them. A mismatch (or an unreadable peer value) fails
         closed. Clients without a script surface keep the legacy unconditional
         delete for single-node/test doubles.
+
+        When ``_expected_session`` is given (the exact snapshot object the
+        caller revalidated before deciding to delete), the delete is bound
+        to that object: if the local map now holds a different object under
+        the id, fail closed without touching the broker, and take the CAS
+        version from the expected snapshot rather than re-reading whichever
+        object happens to be registered when this runs.
         """
         if not valkey_available():
             return True
@@ -1236,7 +1245,17 @@ class SessionManager:
         # the lock: dict.get is atomic and callers drop local ownership only
         # after this method returns True. A locally absent session has no
         # snapshot to own (-1), so it cannot delete a versioned peer record.
-        expected = getattr(self._sessions.get(session_id), "shared_version", -1)
+        # With an expected snapshot, identity is checked against the map
+        # first, so a replacement registered between the caller's
+        # revalidation and this delete is never deleted on its say-so.
+        current = self._sessions.get(session_id)
+        if _expected_session is not None and current is not _expected_session:
+            return False
+        expected = getattr(
+            _expected_session if _expected_session is not None else current,
+            "shared_version",
+            -1,
+        )
         try:
             expected = int(expected)
         except (TypeError, ValueError):
@@ -1346,7 +1365,7 @@ class SessionManager:
             with self._lock:
                 if not _still_evictable(sid, sess, stale_target):
                     continue
-            if not self._delete_shared_session(sid):
+            if not self._delete_shared_session(sid, _expected_session=sess):
                 continue
             dropped.append((sid, sess, stale_target))
         evicted = 0
@@ -2170,17 +2189,39 @@ class SessionManager:
             self._evict_sessions_if_needed()
         return shared
 
-    def remove_session(self, session_id: str) -> Optional[Session]:
+    def remove_session(
+        self, session_id: str, *, _expected_session: Optional[Session] = None
+    ) -> Optional[Session]:
         """Remove a local and shared session.
 
         The authoritative cross-worker record is deleted BEFORE local
         ownership is dropped. A failed delete leaves the local entry intact,
         so a still-live Valkey record cannot resurrect a session that this
         worker just reported as removed.
+
+        When ``_expected_session`` is given (the exact snapshot object the
+        caller validated as dead), identity is revalidated before the
+        shared delete and again before the local pop: a replacement or
+        rehydrated object registered under the same id between validation
+        and either step is spared, instead of being deleted/popped on the
+        old snapshot's say-so. Legacy callers passing only an id keep the
+        unconditional behaviour.
         """
-        if not self._delete_shared_session(session_id):
+        if (
+            _expected_session is not None
+            and self._sessions.get(session_id) is not _expected_session
+        ):
+            return None
+        if not self._delete_shared_session(
+            session_id, _expected_session=_expected_session
+        ):
             return None
         with self._lock:
+            if (
+                _expected_session is not None
+                and self._sessions.get(session_id) is not _expected_session
+            ):
+                return None
             session = self._sessions.pop(session_id, None)
         return session
 
@@ -2223,12 +2264,25 @@ class SessionManager:
         # before a privilege/ban/membership change) would otherwise stay
         # resumable forever. Revalidate the persisted creation time too.
         if not self._session_creation_valid(session.created_at_epoch):
-            self.remove_session(session_id)
+            # Bind the removal to the exact snapshot validated above: a
+            # replacement registered under the same id in between must not
+            # be deleted/popped on this snapshot's say-so.
+            self.remove_session(session_id, _expected_session=session)
             return False
 
         timeout_seconds = self._session_timeout_ms / 1000
         if time.time() - session.last_activity_epoch > timeout_seconds:
-            self.remove_session(session_id)
+            # Revalidate identity and idleness under the lock right before
+            # the shared delete: a record_event/resume refresh landing
+            # between the fetch above and here spares the session, exactly
+            # as the stale sweeps revalidate their snapshots.
+            with self._lock:
+                still_expired = (
+                    self._sessions.get(session_id) is session
+                    and time.time() - session.last_activity_epoch > timeout_seconds
+                )
+            if still_expired:
+                self.remove_session(session_id, _expected_session=session)
             return False
 
         return True
@@ -2303,7 +2357,7 @@ class SessionManager:
         # Never resume a session whose persisted creation time is past the
         # absolute lifetime, even if its activity timestamp is still fresh.
         if not self._session_creation_valid(session.created_at_epoch):
-            self.remove_session(session_id)
+            self.remove_session(session_id, _expected_session=session)
             return None
 
         # Same defense in depth for the auth-session binding: a connection
@@ -2609,7 +2663,7 @@ class SessionManager:
             with self._lock:
                 if not _still_stale(session_id, session, time.monotonic()):
                     continue
-            if not self._delete_shared_session(session_id):
+            if not self._delete_shared_session(session_id, _expected_session=session):
                 continue
             with self._lock:
                 if not _still_stale(session_id, session, time.monotonic()):

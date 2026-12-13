@@ -260,3 +260,68 @@ def test_cap_eviction_spares_session_refreshed_during_own_delete(monkeypatch):
     mgr._evict_sessions_if_needed()
     assert mgr._sessions.get("sid-a") is sess
     assert "warm" in mgr._sessions
+
+
+def test_remove_session_spares_replacement_swapped_in_before_delete(monkeypatch):
+    # The snapshot the caller validated as dead was replaced under the same
+    # id (cross-worker hydration) before remove_session ran. The removal is
+    # bound to the validated object, so the replacement must neither reach
+    # its shared delete nor be popped.
+    stub = _StubValkey()
+    stub.fail_delete = False
+    mgr = _manager(monkeypatch, stub)
+    stale = Session(session_id="sid-1", user_id=1, intents=0)
+    replacement = Session(session_id="sid-1", user_id=1, intents=0)
+    mgr._sessions["sid-1"] = replacement
+
+    assert mgr.remove_session("sid-1", _expected_session=stale) is None
+    assert mgr._sessions.get("sid-1") is replacement
+    assert stub.delete_calls == 0
+
+
+def test_remove_session_spares_replacement_swapped_in_during_delete(monkeypatch):
+    # Splice inside the shared delete itself: on a legacy (non-CAS) client
+    # the delete has already landed, but the local pop must still be bound
+    # to the validated snapshot and spare its replacement.
+    stub = _StubValkey()
+    stub.fail_delete = False
+    mgr = _manager(monkeypatch, stub)
+    sess = Session(session_id="sid-1", user_id=1, intents=0)
+    replacement = Session(session_id="sid-1", user_id=1, intents=0)
+    mgr._sessions["sid-1"] = sess
+
+    real_delete = stub.delete
+
+    def splicing_delete(key):
+        mgr._sessions["sid-1"] = replacement
+        return real_delete(key)
+
+    stub.delete = splicing_delete
+
+    assert mgr.remove_session("sid-1", _expected_session=sess) is None
+    assert mgr._sessions.get("sid-1") is replacement
+
+
+def test_can_resume_spares_replacement_registered_during_creation_check(
+    monkeypatch,
+):
+    # can_resume_session fetched the stale snapshot and ruled its creation
+    # time invalid; a replacement was registered under the same id during
+    # that check. The dead-snapshot removal must not delete or pop the
+    # replacement.
+    stub = _StubValkey()
+    stub.fail_delete = False
+    mgr = _manager(monkeypatch, stub)
+    stale = Session(session_id="sid-1", user_id=1, intents=0)
+    replacement = Session(session_id="sid-1", user_id=1, intents=0)
+    mgr._sessions["sid-1"] = stale
+
+    def creation_check(_created_at_epoch):
+        mgr._sessions["sid-1"] = replacement
+        return False
+
+    monkeypatch.setattr(mgr, "_session_creation_valid", creation_check)
+
+    assert mgr.can_resume_session("sid-1", 1) is False
+    assert mgr._sessions.get("sid-1") is replacement
+    assert stub.delete_calls == 0
