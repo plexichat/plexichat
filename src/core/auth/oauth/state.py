@@ -48,6 +48,23 @@ DEFAULT_MAX_STATES_PER_IP = 10
 _MIN_STATE_TOKEN_BYTES = 16
 _MIN_NONCE_TOKEN_BYTES = 16
 
+# Hard ceilings mirroring the floors above. The malformed-config fix made
+# junk values fall back to the defaults, but a *validly typed* absurd value
+# still sailed through unbounded: ``secrets.token_urlsafe(10**30)`` raises
+# ``OverflowError`` (and a merely huge count such as 10**9 makes every login
+# attempt allocate/hash gigabytes), ``now + ttl_seconds * 1000`` with a huge
+# TTL overflows PostgreSQL's bigint ``expires_at`` (and lands past the
+# year-2100 expiry gate in ``is_expired`` on SQLite), and a huge
+# ``max_states_per_ip`` is bound straight into the guarded INSERT. Negative
+# TTL/cap values were likewise accepted (a negative cap silently reads as
+# "unlimited" via the ``<= 0`` check). Ceilings sit far above the shipped
+# defaults (32 bytes / 600s / 10) while keeping every derived value inside
+# the types that consume it.
+_MAX_STATE_TOKEN_BYTES = 64
+_MAX_NONCE_TOKEN_BYTES = 64
+_MAX_STATE_TTL_SECONDS = 3600  # 1 hour: generous for an interactive login
+_MAX_STATES_PER_IP_CEILING = 10_000
+
 # Mirrors _MAX_OAUTH_IDENTITY_LENGTH in core/auth/managers/oauth.py: the
 # provider bound enforced at the oauth_login identity lookup. The provider
 # name is stored in a TEXT column and later compared for exact equality, so
@@ -361,16 +378,40 @@ class OAuthStateManager:
             return default
 
     @staticmethod
-    def _bounded_token_bytes(value: Any, floor: int, default: int) -> int:
-        """Clamp a configured CSPRNG byte count up to a hard entropy floor.
+    def _config_int_in_range(
+        value: Any, default: int, minimum: int, maximum: int
+    ) -> int:
+        """Resolve a configured integer only inside ``[minimum, maximum]``.
+
+        Fail closed to ``default`` (which callers keep inside the range)
+        for malformed values (via :meth:`_config_int`) and for validly
+        typed but out-of-range values alike -- a negative or absurd TTL or
+        per-IP cap is a typo, not an instruction to mint never-expiring
+        states or to disable the cap. Mirrors
+        ``ratelimit.config_validation.coerce_config_int``.
+        """
+        resolved = OAuthStateManager._config_int(value, default)
+        return resolved if minimum <= resolved <= maximum else default
+
+    @staticmethod
+    def _bounded_token_bytes(
+        value: Any, floor: int, default: int, ceiling: int
+    ) -> int:
+        """Clamp a configured CSPRNG byte count into ``[floor, ceiling]``.
 
         Fail closed: a malformed value (bool, string junk, None) resolves to
-        the safe default rather than a short draw, and any integer below the
-        floor is raised to it. Both defaults already exceed the floor.
+        the safe default rather than a short draw, any integer below the
+        floor is raised to it, and any integer above the ceiling is lowered
+        to it so ``secrets.token_urlsafe`` can never be asked to draw (or
+        fail to draw) an absurd number of bytes. Both defaults lie inside
+        the range.
         """
-        return max(
-            floor,
-            OAuthStateManager._config_int(value, default),
+        return min(
+            ceiling,
+            max(
+                floor,
+                OAuthStateManager._config_int(value, default),
+            ),
         )
 
     def _ensure_table(self) -> None:
@@ -486,9 +527,13 @@ class OAuthStateManager:
         # Sanitise here too: this raw value used to reach ``<= 0`` below and
         # raise TypeError on a mistyped config, even when create_state had
         # already sanitised its own copy.
-        max_states = self._config_int(
+        # Range-bounded: a negative cap must not read as "unlimited" and a
+        # huge cap must not reach the guarded INSERT's bound parameter.
+        max_states = self._config_int_in_range(
             self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP),
             DEFAULT_MAX_STATES_PER_IP,
+            0,
+            _MAX_STATES_PER_IP_CEILING,
         )
 
         # Canonicalize the count key exactly as create_state canonicalizes the
@@ -569,9 +614,13 @@ class OAuthStateManager:
         # check-then-write TOCTOU (N racing creators could all observe
         # `count == max - 1` and all insert). Keep it as a cheap advisory
         # fast-fail only -- the guarded write is the one that counts.
-        max_states = self._config_int(
+        # Range-bounded: a negative cap must not read as "unlimited" and a
+        # huge cap must not reach the guarded INSERT's bound parameter.
+        max_states = self._config_int_in_range(
             self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP),
             DEFAULT_MAX_STATES_PER_IP,
+            0,
+            _MAX_STATES_PER_IP_CEILING,
         )
         # One canonical key for the advisory check, the advisory lock, the row
         # write and the guarded count. DEV normalizes through the ratelimit
@@ -592,29 +641,42 @@ class OAuthStateManager:
 
         # Get TTL from config or use default (10 minutes). A malformed
         # configured or caller-supplied TTL resolves to the default instead
-        # of raising on ``int(...)`` / ``ttl_seconds * 1000`` below.
-        if ttl_seconds is None:
-            ttl_seconds = self._config_int(
-                self._get_config("state_ttl_seconds", DEFAULT_STATE_TTL_SECONDS),
-                DEFAULT_STATE_TTL_SECONDS,
-            )
-        else:
-            ttl_seconds = self._config_int(ttl_seconds, DEFAULT_STATE_TTL_SECONDS)
+        # of raising on ``int(...)`` / ``ttl_seconds * 1000`` below, and a
+        # validly typed but out-of-range TTL does the same: zero/negative
+        # would mint an instantly-expired state, and a huge one overflows
+        # the bigint ``expires_at`` column (and the year-2100 expiry gate
+        # in ``is_expired``) while stretching the login-CSRF window for
+        # as long as it survives.
+        raw_ttl = (
+            self._get_config("state_ttl_seconds", DEFAULT_STATE_TTL_SECONDS)
+            if ttl_seconds is None
+            else ttl_seconds
+        )
+        ttl_seconds = self._config_int_in_range(
+            raw_ttl,
+            DEFAULT_STATE_TTL_SECONDS,
+            1,
+            _MAX_STATE_TTL_SECONDS,
+        )
 
         expires_at = now + (ttl_seconds * 1000)
 
-        # Get token entropy from config, clamped to a >=128-bit floor. An
-        # undersized or malformed configured byte count can never shorten a
-        # login-CSRF state or an OIDC nonce below the entropy the flow assumes.
+        # Get token entropy from config, clamped to a >=128-bit floor and a
+        # sane ceiling. An undersized or malformed configured byte count can
+        # never shorten a login-CSRF state or an OIDC nonce below the entropy
+        # the flow assumes, and an oversized one can never make
+        # ``token_urlsafe`` allocate (or overflow on) an absurd draw.
         state_token_bytes = self._bounded_token_bytes(
             self._get_config("state_token_bytes", DEFAULT_STATE_TOKEN_BYTES),
             _MIN_STATE_TOKEN_BYTES,
             DEFAULT_STATE_TOKEN_BYTES,
+            _MAX_STATE_TOKEN_BYTES,
         )
         nonce_token_bytes = self._bounded_token_bytes(
             self._get_config("nonce_token_bytes", DEFAULT_NONCE_TOKEN_BYTES),
             _MIN_NONCE_TOKEN_BYTES,
             DEFAULT_NONCE_TOKEN_BYTES,
+            _MAX_NONCE_TOKEN_BYTES,
         )
 
         # Generate state token
