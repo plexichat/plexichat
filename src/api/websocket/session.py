@@ -777,6 +777,21 @@ class Session:
         cache; any external change to the buffer invalidates it and forces a
         full re-measure, so the guard is never weaker than ``payload_size``.
         """
+        # The replay offset is the client's watermark, compared against
+        # every buffered ``s`` below. Only a plain non-negative int may
+        # offset the window: a string/``None`` mark raised ``TypeError``
+        # mid-replay, ``True`` was silently read as ``1``, ``NaN`` replayed
+        # the whole buffer by accident and ``inf`` replayed nothing
+        # (silent loss). A malformed mark replays from the start of the
+        # bounded buffer instead -- the same ``0`` fallback the gateway
+        # applies when its own bound rejects the wire value -- so the
+        # window can only widen to frames the buffer already holds.
+        if (
+            isinstance(after_sequence, bool)
+            or not isinstance(after_sequence, int)
+            or after_sequence < 0
+        ):
+            after_sequence = 0
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
         seen_sequences: set = set()
@@ -1258,12 +1273,37 @@ class SessionManager:
         (or a later lookup here) cannot immediately rehydrate the same state
         and defeat the cap. Valkey I/O is done outside the lock.
         """
+        timeout = self._session_timeout_ms / 1000
+
+        def _still_evictable(sid: str, sess: Session, stale_target: bool) -> bool:
+            # Caller must hold ``self._lock``. Mirrors the revalidation
+            # ``cleanup_stale_sessions`` applies to its snapshot: selection
+            # above is a hint, not a claim. A stale target refreshed by
+            # record_event/resume traffic or given a live connection
+            # between selection and its turn -- including while its shared
+            # Valkey delete was in flight outside the lock -- must be
+            # spared, and a replacement object registered under the same
+            # id must never have its shared record deleted or its local
+            # entry popped on the strength of the old snapshot. Cold
+            # (LRU) targets are shed regardless of resumability by design,
+            # so for them only identity is revalidated.
+            if self._sessions.get(sid) is not sess:
+                return False
+            if not stale_target:
+                return True
+            return sess.connection_id not in self._connections and (
+                time.monotonic() - sess.last_activity > timeout
+                or (
+                    bool(sess.last_activity_epoch)
+                    and time.time() - sess.last_activity_epoch > timeout
+                )
+            )
+
         with self._lock:
             if len(self._sessions) <= self._max_local_sessions:
                 return
             now_mono = time.monotonic()
             now_epoch = time.time()
-            timeout = self._session_timeout_ms / 1000
             stale = [
                 sid
                 for sid, sess in self._sessions.items()
@@ -1284,31 +1324,36 @@ class SessionManager:
                     break
                 sess = self._sessions.get(sid)
                 if sess is not None:
-                    targets.append((sid, sess))
+                    targets.append((sid, sess, True))
             # Still over the cap: shed the coldest sessions regardless of
             # resumability. Bounded memory wins over an unlikely late RESUME.
-            chosen = {sid for sid, _ in targets}
+            chosen = {sid for sid, _, _ in targets}
             while len(self._sessions) - len(targets) > self._max_local_sessions:
                 cold = [sid for sid in self._sessions if sid not in chosen]
                 if not cold:
                     break
                 victim = min(cold, key=lambda sid: self._sessions[sid].last_activity)
-                targets.append((victim, self._sessions[victim]))
+                targets.append((victim, self._sessions[victim], False))
                 chosen.add(victim)
-        # One lock acquisition guards the whole batch of local drops. The
-        # authoritative shared delete stays outside the lock (fail closed);
-        # the identity check still blocks a concurrent re-registration from
-        # being dropped.
+        # Re-validate each target at its turn, before the shared delete
+        # AND again before the local pop (a refresh/resume can also land
+        # while the delete itself is in flight): a stale target that is
+        # no longer idle/connectionless, or whose id now maps to a
+        # different session object, is spared entirely. The authoritative
+        # shared delete stays outside the lock (fail closed).
         dropped = []
-        for sid, sess in targets:
+        for sid, sess, stale_target in targets:
+            with self._lock:
+                if not _still_evictable(sid, sess, stale_target):
+                    continue
             if not self._delete_shared_session(sid):
                 continue
-            dropped.append((sid, sess))
+            dropped.append((sid, sess, stale_target))
         evicted = 0
         if dropped:
             with self._lock:
-                for sid, sess in dropped:
-                    if self._sessions.get(sid) is not sess:
+                for sid, sess, stale_target in dropped:
+                    if not _still_evictable(sid, sess, stale_target):
                         continue
                     self._sessions.pop(sid, None)
                     evicted += 1
@@ -2320,7 +2365,23 @@ class SessionManager:
             # mid-resume, and a bool/float mark survived to seed the
             # socket counter/ceiling below verbatim.
             session._raise_sequence_to_buffered_max()
-            session.sequence = max(session.sequence, int(sequence))
+            # Fold the client mark in only when it is the plain
+            # non-negative int every other ``s`` consumer requires. The
+            # previous ``int(sequence)`` coerced a malformed client mark
+            # into the watermark: ``9.9`` truncated to ``9`` and ``"9"``
+            # parsed to ``9`` (a mark no frame ever carried), ``True``
+            # claimed ``s=1``, and ``None``/``NaN``/``inf`` raised
+            # mid-resume -- after the old socket was disconnected and
+            # ``connection_id`` overwritten above. A malformed mark is
+            # ignored; the healed session mark stands. (The RESUME
+            # handler already bounds the wire value via
+            # ``bounded_resume_sequence``; this guards direct callers.)
+            if (
+                isinstance(sequence, int)
+                and not isinstance(sequence, bool)
+                and sequence >= 0
+            ):
+                session.sequence = max(session.sequence, sequence)
             # Seed the counter/ceiling below from a mark reconciled with
             # the buffer it ships with (see _session_to_payload): a local
             # copy refreshed only from itself can carry buffered frames
@@ -2513,22 +2574,46 @@ class SessionManager:
         """
         now = time.monotonic()
         timeout_seconds = self._session_timeout_ms / 1000
-        stale_ids = []
+        # Snapshot the session objects, not just their ids: the scan is a
+        # hint, not a claim. Disconnect/resume traffic between the scan and
+        # a session's turn refreshes ``last_activity`` (record_event /
+        # resume_session) or attaches a live connection, and the shared
+        # delete below is Valkey I/O outside the lock -- a resume landing
+        # in that window must spare the session. Re-validate identity,
+        # idleness and connectionlessness at each turn, before the shared
+        # delete AND again before the local pop (a refresh/resume can
+        # also land while the delete itself is in flight), and count only
+        # sessions this sweep actually removed. Mirrors the voice
+        # stale-connection sweep's snapshot revalidation.
+        stale_snapshot = []
 
         with self._lock:
             for session_id, session in self._sessions.items():
                 if now - session.last_activity > timeout_seconds:
                     if session.connection_id not in self._connections:
-                        stale_ids.append(session_id)
+                        stale_snapshot.append((session_id, session))
+
+        def _still_stale(session_id: str, session: Session, at: float) -> bool:
+            # Caller must hold ``self._lock``.
+            return (
+                self._sessions.get(session_id) is session
+                and at - session.last_activity > timeout_seconds
+                and session.connection_id not in self._connections
+            )
 
         # Delete the shared copy first, then drop local ownership only on
         # success. A failed broker delete must not tell callers the session
         # is gone while Valkey still lets a sibling rehydrate it.
         removed = 0
-        for session_id in stale_ids:
+        for session_id, session in stale_snapshot:
+            with self._lock:
+                if not _still_stale(session_id, session, time.monotonic()):
+                    continue
             if not self._delete_shared_session(session_id):
                 continue
             with self._lock:
+                if not _still_stale(session_id, session, time.monotonic()):
+                    continue
                 self._sessions.pop(session_id, None)
             removed += 1
 

@@ -114,9 +114,20 @@ def test_plexijoin_owned_client_uses_discarding_jar():
 #   (oauth2.googleapis.com -> www.googleapis.com) a parent-domain cookie
 #   from the token response replays to the userinfo request.
 #
-# The SFU adapters (per-instance single configured api_url, no cross-host
-# reuse) and the Azure transcription fetch (fresh client per single
-# request, discarded immediately) cannot cross hosts and keep the default.
+# The SFU adapters were also left on the default jar on a single-host
+# assumption. That dismissal does not hold up either: each adapter keeps
+# ONE long-lived pooled AsyncClient for its whole lifetime (every room,
+# every peer), its api_url is plain mutable operator configuration
+# pointing at an SFU endpoint that may be a hosted/third-party service,
+# and no adapter code reads or sets cookies -- Janus auth is the
+# ``apisecret`` in the JSON body, mediasoup is plain JSON. A Set-Cookie
+# planted in any one response therefore persists in the jar and replays
+# on every later credentialed request below the header/body gates, for
+# the life of the adapter. These are machine calls, never a browser
+# session, so they take the discarding jar too. The Azure
+# transcription fetch (fresh client per single request, discarded
+# immediately) genuinely cannot replay across requests and keeps the
+# default.
 
 
 def _cross_host_pair(first_url, second_url, cookie_header):
@@ -234,3 +245,34 @@ def test_oauth_callback_client_uses_discarding_jar():
             asyncio.run(oauth_mod.oauth_callback(request, MagicMock(), "google", body))
 
     assert isinstance(captured.get("cookies"), DiscardingCookieJar)
+
+
+# --- SFU adapters: last pooled clients on the default jar -------------------
+
+
+def test_janus_owned_session_uses_discarding_jar():
+    from src.core.voice.signaling.sfu.janus import JanusAdapter
+
+    async def scenario():
+        adapter = JanusAdapter(api_url="http://localhost:8088/janus")
+        client = await adapter._get_session()
+        try:
+            return isinstance(client.cookies.jar, DiscardingCookieJar)
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(scenario()) is True
+
+
+def test_mediasoup_owned_session_uses_discarding_jar():
+    from src.core.voice.signaling.sfu.mediasoup import MediasoupAdapter
+
+    async def scenario():
+        adapter = MediasoupAdapter(api_url="http://localhost:3000")
+        client = await adapter._get_session()
+        try:
+            return isinstance(client.cookies.jar, DiscardingCookieJar)
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(scenario()) is True

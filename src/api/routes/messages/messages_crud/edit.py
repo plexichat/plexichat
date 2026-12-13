@@ -45,7 +45,7 @@ def _edit_not_found() -> HTTPException:
 
 def _require_edit_channel_view(
     url_cid: int, conversation_id: int, user_id: int, servers_mod
-) -> None:
+):
     """Fail closed when the message's backing server channel is not viewable.
 
     ``get_message`` plus the channel-scope check only prove *participation*,
@@ -56,6 +56,18 @@ def _require_edit_channel_view(
     mapping and require a live ``get_channel`` grant on the real channel before
     the edit is applied, so a member denied view cannot edit in a private
     channel through either spelling of the id.
+
+    Returns the verdict resolved here as a dict (``channel`` / ``server_id`` /
+    ``channel_id`` / ``non_server`` / ``direct``) ONLY when this gate proved
+    it conclusively: a live grant on the addressed channel (``direct``), a
+    live grant on the backing channel behind a conversation-id alias, or a
+    genuine DM/group (reverse lookup missed both spellings AND
+    ``channel_exists`` refuted the URL id). Callers hand the scalars to the
+    broadcast resolver so it does not re-probe ``get_channel`` /
+    ``channel_exists`` for the same verdict, mirroring the send route. When
+    the proof is incomplete (no reverse/exists authority) returns ``None``
+    and callers keep the resolver's fail-closed probes. The gate raises the
+    same opaque 404 on every denial exactly as before.
     """
     if not servers_mod:
         # The backing-channel lookup cannot be evaluated without the servers
@@ -74,16 +86,26 @@ def _require_edit_channel_view(
     # 1) URL id used directly as a channel id.
     if callable(get_channel):
         try:
-            if get_channel(url_cid, user_id) is not None:
-                return  # live view grant on the addressed channel
+            channel = get_channel(url_cid, user_id)
         except HTTPException:
             raise
         except Exception:
             raise _edit_not_found()
+        if channel is not None:
+            # Live view grant on the addressed channel; hand the row back so
+            # the route/broadcast need not re-probe the same id.
+            return {
+                "channel": channel,
+                "server_id": getattr(channel, "server_id", None),
+                "channel_id": int(url_cid),
+                "non_server": False,
+                "direct": True,
+            }
 
     # 2) The URL id or the message's authoritative conversation may be a server
     #    channel's linked conversation id (the URL alias). Resolve it
     #    membership-agnostically and require a live grant on the backing channel.
+    reverse_proved_none = callable(reverse)
     for candidate in (conversation_id, url_cid):
         if not callable(reverse):
             break
@@ -93,6 +115,7 @@ def _require_edit_channel_view(
             raise _edit_not_found()
         if info is None:
             continue
+        reverse_proved_none = False
         real_channel_id = (
             info.get("id") if isinstance(info, dict) else getattr(info, "id", None)
         )
@@ -110,7 +133,20 @@ def _require_edit_channel_view(
             raise _edit_not_found()
         if channel is None:
             raise _edit_not_found()
-        return
+        info_server_id = (
+            info.get("server_id")
+            if isinstance(info, dict)
+            else getattr(info, "server_id", None)
+        )
+        return {
+            "channel": channel,
+            "server_id": info_server_id
+            if info_server_id is not None
+            else getattr(channel, "server_id", None),
+            "channel_id": real_channel_id,
+            "non_server": False,
+            "direct": False,
+        }
 
     # 3) No backing server channel found. If the URL id is nevertheless a known
     #    server channel, the caller cannot view it -> same 404 as a missing
@@ -123,6 +159,17 @@ def _require_edit_channel_view(
             exists = True  # unproven -> fail closed
         if exists:
             raise _edit_not_found()
+        if reverse_proved_none:
+            # Both spellings reverse-missed and the URL id is refuted as a
+            # channel: a conclusive genuine-DM/group negative.
+            return {
+                "channel": None,
+                "server_id": None,
+                "channel_id": None,
+                "non_server": True,
+                "direct": False,
+            }
+    return None
 
 
 class EditMixin(BroadcastMixin, MessagesCRUDBase):
@@ -192,15 +239,27 @@ class EditMixin(BroadcastMixin, MessagesCRUDBase):
             # probes do not recognise as a channel. Gate both spellings before
             # any mutation runs so a member denied channels.view cannot edit a
             # message in a private channel via the conversation-id alias.
-            _require_edit_channel_view(cid, real_cid, current_user.user_id, servers_mod)
+            _edit_verdict = _require_edit_channel_view(
+                cid, real_cid, current_user.user_id, servers_mod
+            )
+            if not isinstance(_edit_verdict, dict):
+                _edit_verdict = None
 
             server_id = None
             # Share the resolved channel with the automod-context helper so it
             # does not re-resolve the conversation with a second lookup.
+            # A direct gate verdict already resolved this exact channel row
+            # moments ago; reusing it drops the route's duplicate
+            # get_channel(cid) probe (alias/DM verdicts keep the probe below,
+            # preserving the server_id derivation exactly).
             _channel_ctx: dict = {}
             if servers_mod:
                 try:
-                    channel = servers_mod.get_channel(cid, current_user.user_id)
+                    channel = None
+                    if _edit_verdict is not None and _edit_verdict.get("direct"):
+                        channel = _edit_verdict.get("channel")
+                    if channel is None:
+                        channel = servers_mod.get_channel(cid, current_user.user_id)
                     if channel:
                         _channel_ctx["channel"] = channel
                         server_id = getattr(channel, "server_id", None)
@@ -321,6 +380,29 @@ class EditMixin(BroadcastMixin, MessagesCRUDBase):
                 viewer_user_id=current_user.user_id,
             )
 
+            # Hand the gate's already-resolved verdict to the broadcast
+            # resolver (mirroring the send route) so it skips its duplicate
+            # get_channel/channel_exists probes. Scalars only: the
+            # broadcast runs as a background task. An unproven verdict
+            # (None) keeps the resolver's fail-closed probes. The alias
+            # case also makes the member walk check the BACKING channel id,
+            # matching the direct spelling instead of the DM participant
+            # fallback for the conversation-id alias.
+            _bcast_server_id = None
+            _bcast_channel_id = None
+            _bcast_non_server = False
+            if _edit_verdict is not None:
+                try:
+                    if _edit_verdict.get("server_id"):
+                        _bcast_server_id = int(_edit_verdict["server_id"])
+                    if _edit_verdict.get("channel_id"):
+                        _bcast_channel_id = int(_edit_verdict["channel_id"])
+                    _bcast_non_server = bool(_edit_verdict.get("non_server"))
+                except (TypeError, ValueError):
+                    _bcast_server_id = None
+                    _bcast_channel_id = None
+                    _bcast_non_server = False
+
             await self._broadcast_message_update(
                 response,
                 cid,
@@ -328,6 +410,9 @@ class EditMixin(BroadcastMixin, MessagesCRUDBase):
                 messaging,
                 current_user,
                 conversation_id=real_cid,
+                preresolved_server_id=_bcast_server_id,
+                preresolved_channel_id=_bcast_channel_id,
+                preresolved_non_server=_bcast_non_server,
             )
 
             # Phase 2 (asynchronous): AI moderation on the edited content.

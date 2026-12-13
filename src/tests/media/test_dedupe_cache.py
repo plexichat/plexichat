@@ -11,6 +11,7 @@ import sqlite3
 
 from src.core.media.storage import database as dbmod
 from src.core.media.storage.database import (
+    CHECKSUM_INDEX_TTL_SECONDS,
     MAX_CHECKSUM_INDEX_ENTRIES,
     MAX_CHECKSUM_MEMO_BYTES,
     MAX_CHECKSUM_MEMO_ENTRIES,
@@ -210,3 +211,81 @@ def test_oversized_payload_is_not_memoized():
     checksum = storage._compute_checksum(big)
     assert checksum == hashlib.sha256(big).hexdigest()
     assert storage.dedupe_cache_stats()["memo_size"] == 0
+
+
+# ---------------------------------------------------------------------------
+# cross-worker TTL bound
+# ---------------------------------------------------------------------------
+#
+# Two DatabaseStorage instances over one shared DB simulate two workers: each
+# has its own process-local caches, but the ``media_blobs`` table is shared.
+# A peer's overwrite/delete invalidates only the peer's index, so without a
+# TTL this worker would keep resolving the old checksum to the
+# overwritten/deleted path indefinitely (until size eviction).
+
+
+def _make_worker_pair(now):
+    """Two storages sharing one DB, driven by one controllable clock."""
+    db = MemoryDB()
+    clock = lambda: now[0]  # noqa: E731 - tiny fake monotonic clock
+    worker_a = DatabaseStorage(db, max_size=10 * 1024 * 1024, clock=clock)
+    worker_b = DatabaseStorage(db, max_size=10 * 1024 * 1024, clock=clock)
+    return db, worker_a, worker_b
+
+
+def test_checksum_index_ttl_bounds_peer_overwrite_staleness():
+    now = [1000.0]
+    db, worker_a, worker_b = _make_worker_pair(now)
+    old, new = b"peer-old" * 20, b"peer-new" * 20
+    old_sum = worker_a._compute_checksum(old)
+    new_sum = worker_a._compute_checksum(new)
+    worker_a.store(old, "image/shared.png", "image/png")
+    assert worker_a.get_by_checksum(old_sum) == "image/shared.png"
+
+    # Peer worker overwrites the path; worker A's index is untouched.
+    worker_b.store(new, "image/shared.png", "image/png")
+
+    # Within one TTL window the warm copy is served with no DB read.
+    before = db.fetch_one_calls
+    assert worker_a.get_by_checksum(old_sum) == "image/shared.png"
+    assert db.fetch_one_calls == before
+
+    # Past the TTL the stale mapping is dropped and re-resolved: the old
+    # checksum no longer resolves, the new one does.
+    now[0] += CHECKSUM_INDEX_TTL_SECONDS + 1
+    assert worker_a.get_by_checksum(old_sum) is None
+    assert db.fetch_one_calls > before
+    assert worker_a.get_by_checksum(new_sum) == "image/shared.png"
+
+
+def test_checksum_index_ttl_bounds_peer_delete_staleness():
+    now = [1000.0]
+    db, worker_a, worker_b = _make_worker_pair(now)
+    payload = b"peer-delete" * 20
+    checksum = worker_a._compute_checksum(payload)
+    worker_a.store(payload, "image/doomed.png", "image/png")
+    assert worker_a.get_by_checksum(checksum) == "image/doomed.png"
+
+    # Peer worker deletes the blob; worker A's index still holds the path.
+    assert worker_b.delete("image/doomed.png") is True
+    before = db.fetch_one_calls
+    assert worker_a.get_by_checksum(checksum) == "image/doomed.png"
+    assert db.fetch_one_calls == before
+
+    # Past the TTL worker A re-resolves and observes the deletion.
+    now[0] += CHECKSUM_INDEX_TTL_SECONDS + 1
+    assert worker_a.get_by_checksum(checksum) is None
+    assert db.fetch_one_calls > before
+
+
+def test_checksum_memo_is_pure_and_not_ttl_bound():
+    """The payload->checksum memo is a pure function of the bytes: no TTL."""
+    now = [1000.0]
+    _, worker_a, _ = _make_worker_pair(now)
+    payload = b"pure memo" * 20
+    first = worker_a._compute_checksum(payload)
+    assert worker_a.dedupe_cache_stats()["memo_size"] == 1
+
+    now[0] += 10**9
+    assert worker_a._compute_checksum(payload) == first
+    assert worker_a.dedupe_cache_stats()["memo_size"] == 1

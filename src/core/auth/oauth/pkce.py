@@ -20,6 +20,7 @@ Configuration (in oauth section of config.yaml):
 """
 
 import os
+import re
 import base64
 import hashlib
 import secrets
@@ -33,6 +34,30 @@ import utils.logger as logger
 DEFAULT_VERIFIER_LENGTH = 64
 DEFAULT_MIN_VERIFIER_LENGTH = 43
 DEFAULT_MAX_VERIFIER_LENGTH = 128
+
+# RFC 7636 unreserved alphabet, mirroring the route's verifier grammar
+# (``_PKCE_VERIFIER_CHARS_RE`` in api/routes/auth/oauth.py) and the
+# applications-side ``PKCE_VERIFIER_PATTERN`` / ``PKCE_CHALLENGE_PATTERN``.
+_PKCE_VERIFIER_PATTERN = re.compile(r"^[A-Za-z0-9\-._~]+$")
+_PKCE_CHALLENGE_PATTERN = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+
+
+def _pkce_config_length(config: Any, key: str, default: int) -> int:
+    """Resolve a PKCE length bound from config, failing closed to ``default``.
+
+    A malformed configured bound (bool, None, non-numeric) must never reach
+    the ``len(...) < bound`` comparison -- that raised ``TypeError`` instead
+    of refusing the verifier. Mirrors ``OAuthStateManager._bounded_token_bytes``.
+    """
+    if not isinstance(config, dict):
+        return default
+    value = config.get(key, default)
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 @dataclass
@@ -146,14 +171,46 @@ def verify_pkce(
     Security:
         Uses constant-time comparison to prevent timing attacks.
     """
+    # SECURITY: fail closed on malformed types instead of raising. This is
+    # an exported verification boundary (callers legitimately pass a stored
+    # challenge read back from a TEXT column); before this check a
+    # non-string verifier crashed ``len()``/``.encode("ascii")``, a
+    # non-string or non-ASCII stored challenge crashed ``compare_digest``,
+    # and a non-ASCII verifier raised ``UnicodeEncodeError`` -- every one a
+    # 500 on attacker-influenced input instead of a refusal. Only a ``str``
+    # verifier/challenge pair can be bound at all, and only ``None``-style
+    # emptiness (already handled below) is legitimate. Mirrors the
+    # applications-side ``verify_pkce_challenge``, whose malformed inputs
+    # fail closed rather than raising.
+    if not isinstance(code_verifier, str) or not isinstance(stored_challenge, str):
+        logger.debug("PKCE verification failed: verifier or challenge is not a string")
+        return False
+
     if not code_verifier or not stored_challenge:
         logger.debug("PKCE verification failed: empty verifier or challenge")
         return False
 
-    # Get configuration values
-    cfg = config or {}
-    min_length = cfg.get("min_verifier_length", DEFAULT_MIN_VERIFIER_LENGTH)
-    max_length = cfg.get("max_verifier_length", DEFAULT_MAX_VERIFIER_LENGTH)
+    # RFC 7636 charset: unreserved ASCII only. This rejects the non-ASCII /
+    # control / whitespace verifiers that used to raise in the ASCII hash
+    # below, and verifiers outside the alphabet (e.g. ``!``) whose S256
+    # derivation previously compared equal to a stored challenge even
+    # though no conforming client could have minted that binding -- the
+    # route and the state manager already refuse such challenges.
+    if _PKCE_VERIFIER_PATTERN.fullmatch(code_verifier) is None:
+        logger.debug("PKCE verification failed: verifier charset")
+        return False
+    if _PKCE_CHALLENGE_PATTERN.fullmatch(stored_challenge) is None:
+        logger.debug("PKCE verification failed: stored challenge charset")
+        return False
+
+    # Get configuration values, failing closed to the RFC bounds on any
+    # malformed configured bound rather than raising on the comparison.
+    min_length = _pkce_config_length(
+        config, "min_verifier_length", DEFAULT_MIN_VERIFIER_LENGTH
+    )
+    max_length = _pkce_config_length(
+        config, "max_verifier_length", DEFAULT_MAX_VERIFIER_LENGTH
+    )
 
     # Validate verifier length per RFC 7636
     if len(code_verifier) < min_length or len(code_verifier) > max_length:
@@ -166,7 +223,10 @@ def verify_pkce(
     computed_challenge = _create_s256_challenge(code_verifier)
 
     # Constant-time comparison
-    result = secrets.compare_digest(computed_challenge, stored_challenge)
+    try:
+        result = secrets.compare_digest(computed_challenge, stored_challenge)
+    except Exception:
+        return False
 
     if not result:
         logger.debug("PKCE verification failed: challenge mismatch")

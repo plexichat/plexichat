@@ -219,11 +219,20 @@ def _cors_origins_key() -> tuple[str, ...]:
     CORS test in that worker fails -- which is exactly what shuffled order
     exposed. Keying the cache by the effective allowlist keeps each
     configuration's app separate.
+
+    Read the SAME normalised list ``create_app`` bakes in, not the raw
+    ``api.cors_origins`` value: the validator drops a wildcard without the
+    operator opt-in, non-strings and empty entries, and substitutes the
+    default origins when the setting is absent. Keying on the raw value let
+    two different effective allowlists (an absent setting versus an explicit
+    list that normalises to nothing, say) share one cached app, so a test
+    that picked its Origin from the effective list hit a middleware built
+    for another one and got a 400.
     """
     try:
-        import utils.config as config
+        from src.api.config import get_api_config
 
-        origins = config.get("api", {}).get("cors_origins", []) or []
+        origins = get_api_config().cors_origins
     except Exception:
         return ()
     if isinstance(origins, str):

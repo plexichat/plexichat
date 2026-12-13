@@ -53,7 +53,7 @@ def export_env(tmp_path, monkeypatch):
     return root
 
 
-def _row(request_id, path):
+def _row(request_id, path, backend="database"):
     # "database" backend skips the legacy local os.path.exists probe so the
     # confinement guard itself is what decides; the path layout is identical
     # for every backend (ExportFormatGenerator._build_storage_path).
@@ -64,7 +64,7 @@ def _row(request_id, path):
         "format": "json",
         "checksum": "abc",
         "file_size_bytes": 2,
-        "storage_backend": "database",
+        "storage_backend": backend,
         "storage_path": path,
         "expires_at": int(time.time()) + 3600,
     }
@@ -132,6 +132,42 @@ def test_download_still_serves_in_store_export(export_env):
     result = _download(_row(rid, rel))
     assert result is not None
     assert result["storage_path"] == rel
+
+
+def test_local_download_probes_export_root_not_cwd(export_env, tmp_path, monkeypatch):
+    """The local existence probe must resolve relative paths in the store.
+
+    The normal stored form is backend-relative (``dsar/2026/11/...``) and
+    the local backend writes it under the configured export root, so a
+    bare ``os.path.exists`` on the stored value resolves against the
+    process CWD and reports a live export missing.
+    """
+    rid = 9400000007
+    rel = f"dsar/2026/11/dsar_{rid}.json"
+    artifact = export_env / rel
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("{}")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = _download(_row(rid, rel, backend="local"))
+
+    assert result is not None
+    assert result["storage_path"] == rel
+
+
+def test_local_download_ignores_cwd_only_file(export_env, tmp_path, monkeypatch):
+    """A CWD-relative namesake must not satisfy the local existence probe."""
+    rid = 9400000008
+    rel = f"dsar/2026/11/dsar_{rid}.json"
+    cwd = tmp_path / "cwd"
+    decoy = cwd / rel
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("{}")
+    monkeypatch.chdir(cwd)
+
+    assert _download(_row(rid, rel, backend="local")) is None
 
 
 def test_expired_download_does_not_delete_path_outside_export_root(

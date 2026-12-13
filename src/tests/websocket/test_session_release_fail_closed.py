@@ -68,6 +68,97 @@ def test_cleanup_stale_sessions_broker_error_keeps_local_ownership(monkeypatch):
     assert stub.delete_calls == 2
 
 
+class _SplicingValkey(_StubValkey):
+    """Stub whose delete splices a concurrent refresh/resume for another
+    session into the first shared delete (broker I/O latency window)."""
+
+    def __init__(self, splice):
+        super().__init__()
+        self.fail_delete = False
+        self._splice = splice
+        self._spliced = False
+
+    def delete(self, key):
+        if not self._spliced:
+            self._spliced = True
+            self._splice()
+        return super().delete(key)
+
+
+def _stale_pair(monkeypatch, splice):
+    stub = _SplicingValkey(splice)
+    mgr = _manager(monkeypatch, stub, session_timeout_ms=1000)
+    sess_a = Session(session_id="sid-a", user_id=1, intents=0)
+    sess_a.last_activity = -1000.0
+    sess_b = Session(session_id="sid-b", user_id=2, intents=0)
+    sess_b.last_activity = -1000.0
+    mgr._sessions["sid-a"] = sess_a
+    mgr._sessions["sid-b"] = sess_b
+    return mgr, stub, sess_a, sess_b
+
+
+def test_cleanup_stale_sessions_spares_session_refreshed_after_scan(monkeypatch):
+    holder = {}
+
+    def splice():
+        holder["mgr"]._sessions["sid-b"].update_activity()
+
+    mgr, stub, sess_a, sess_b = _stale_pair(monkeypatch, splice)
+    holder["mgr"] = mgr
+
+    assert mgr.cleanup_stale_sessions() == 1
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+    # The refreshed session never reached its own shared delete.
+    assert stub.delete_calls == 1
+
+
+def test_cleanup_stale_sessions_spares_session_resumed_after_scan(monkeypatch):
+    holder = {}
+
+    def splice():
+        mgr = holder["mgr"]
+        mgr._sessions["sid-b"].connection_id = "conn-b"
+        mgr._connections["conn-b"] = object()
+
+    mgr, stub, sess_a, sess_b = _stale_pair(monkeypatch, splice)
+    holder["mgr"] = mgr
+
+    assert mgr.cleanup_stale_sessions() == 1
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+    assert stub.delete_calls == 1
+
+
+def test_cleanup_stale_sessions_spares_session_refreshed_during_own_delete(
+    monkeypatch,
+):
+    # Splice inside sid-b's OWN shared delete: the delete succeeds, but the
+    # local pop must re-check idleness instead of dropping a live session.
+    stub = _StubValkey()
+    stub.fail_delete = False
+    mgr = _manager(monkeypatch, stub, session_timeout_ms=1000)
+    sess_a = Session(session_id="sid-a", user_id=1, intents=0)
+    sess_a.last_activity = -1000.0
+    sess_b = Session(session_id="sid-b", user_id=2, intents=0)
+    sess_b.last_activity = -1000.0
+    mgr._sessions["sid-a"] = sess_a
+    mgr._sessions["sid-b"] = sess_b
+
+    real_delete = stub.delete
+
+    def splicing_delete(key):
+        if "sid-b" in key:
+            sess_b.update_activity()
+        return real_delete(key)
+
+    stub.delete = splicing_delete
+
+    assert mgr.cleanup_stale_sessions() == 1
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+
+
 def test_cap_eviction_broker_error_keeps_local_ownership(monkeypatch):
     stub = _StubValkey()
     mgr = _manager(monkeypatch, stub, max_local_sessions=1)
@@ -87,3 +178,85 @@ def test_cap_eviction_broker_error_keeps_local_ownership(monkeypatch):
     assert "cold" not in mgr._sessions
     assert "warm" in mgr._sessions
     assert stub.delete_calls == 2
+
+
+def _eviction_stale_pair(monkeypatch, splice):
+    stub = _SplicingValkey(splice)
+    mgr = _manager(monkeypatch, stub, session_timeout_ms=1000, max_local_sessions=1)
+    sess_a = Session(session_id="sid-a", user_id=1, intents=0)
+    sess_a.last_activity = -1000.0
+    sess_a.last_activity_epoch = 1.0
+    sess_b = Session(session_id="sid-b", user_id=2, intents=0)
+    sess_b.last_activity = -1000.0
+    sess_b.last_activity_epoch = 1.0
+    warm = Session(session_id="warm", user_id=3, intents=0)
+    mgr._sessions["sid-a"] = sess_a
+    mgr._sessions["sid-b"] = sess_b
+    mgr._sessions["warm"] = warm
+    return mgr, stub, sess_a, sess_b, warm
+
+
+def test_cap_eviction_spares_stale_session_refreshed_after_selection(monkeypatch):
+    # Mirrors the cleanup_stale_sessions race: selection snapshots the
+    # stale pair, then sid-a's shared delete (Valkey I/O outside the
+    # lock) splices a record_event refresh of sid-b. The refreshed
+    # session must never reach its own shared delete.
+    holder = {}
+
+    def splice():
+        holder["mgr"]._sessions["sid-b"].update_activity()
+
+    mgr, stub, sess_a, sess_b, warm = _eviction_stale_pair(monkeypatch, splice)
+    holder["mgr"] = mgr
+
+    mgr._evict_sessions_if_needed()
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+    assert "warm" in mgr._sessions
+    assert stub.delete_calls == 1
+
+
+def test_cap_eviction_spares_stale_session_resumed_after_selection(monkeypatch):
+    holder = {}
+
+    def splice():
+        mgr = holder["mgr"]
+        mgr._sessions["sid-b"].connection_id = "conn-b"
+        mgr._connections["conn-b"] = object()
+
+    mgr, stub, sess_a, sess_b, warm = _eviction_stale_pair(monkeypatch, splice)
+    holder["mgr"] = mgr
+
+    mgr._evict_sessions_if_needed()
+    assert "sid-a" not in mgr._sessions
+    assert mgr._sessions.get("sid-b") is sess_b
+    assert "warm" in mgr._sessions
+    assert stub.delete_calls == 1
+
+
+def test_cap_eviction_spares_session_refreshed_during_own_delete(monkeypatch):
+    # Splice inside the stale session's OWN shared delete: the delete
+    # succeeds, but the local pop must re-check idleness instead of
+    # dropping a live session.
+    stub = _StubValkey()
+    stub.fail_delete = False
+    mgr = _manager(monkeypatch, stub, session_timeout_ms=1000, max_local_sessions=1)
+    sess = Session(session_id="sid-a", user_id=1, intents=0)
+    sess.last_activity = -1000.0
+    sess.last_activity_epoch = 1.0
+    warm = Session(session_id="warm", user_id=3, intents=0)
+    mgr._sessions["sid-a"] = sess
+    mgr._sessions["warm"] = warm
+
+    real_delete = stub.delete
+
+    def splicing_delete(key):
+        if "sid-a" in key:
+            sess.update_activity()
+        return real_delete(key)
+
+    stub.delete = splicing_delete
+
+    mgr._evict_sessions_if_needed()
+    assert mgr._sessions.get("sid-a") is sess
+    assert "warm" in mgr._sessions

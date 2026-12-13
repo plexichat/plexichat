@@ -25,6 +25,7 @@ class NegotiationMixin:
 
     _rooms: Dict[str, Dict[str, AiortcPeer]]
     _renegotiation_sink: Any
+    _closed: bool
 
     async def apply_remote_offer(
         self,
@@ -138,6 +139,11 @@ class NegotiationMixin:
         without a sink there is no signaling path, so this reports ``False``
         rather than pretending the track was delivered.
         """
+        if getattr(self, "_closed", False):
+            # close() dropped the sink, so delivery already fails below --
+            # but building an offer first would still mutate a closed
+            # peer connection for a captured peer. Bail before touching it.
+            return False
         if peer.pc is None or peer.pc.remoteDescription is None:
             # Nothing to renegotiate with yet: the peer's first offer is still
             # to come, and the track will be bound when it arrives.

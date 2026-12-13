@@ -135,6 +135,33 @@ def _is_well_formed_oauth_pkce_challenge(value: object) -> bool:
     return _PKCE_CHALLENGE_PATTERN.fullmatch(value) is not None
 
 
+# A stored nonce is the SHA-256 hexdigest of the raw nonce (see
+# ``_hash_token``): exactly 64 lowercase hex characters.
+_NONCE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_well_formed_oauth_nonce_hash(value: object) -> bool:
+    """True only for ``None`` (no nonce bound) or a well-formed nonce hash.
+
+    SECURITY: ``verify_state`` returns the stored ``nonce_hash`` on the
+    verified record for the callback to bind the ID token against, exactly
+    as it returns the PKCE challenge. Before this check an empty stored
+    hash was treated by the callback (``if stored_nonce_hash or ...``) and
+    by ``verify_nonce`` (``if not stored_nonce_hash: return True``) as
+    "no nonce bound", silently downgrading a nonce-bound OIDC flow to one
+    with no nonce check at all; a non-string collapsed via TEXT affinity
+    onto its string form, and a whitespace/short/oversized/non-hex value
+    could never match the re-hashed presented nonce. ``create_state``
+    only ever mints ``_hash_token`` output, so this boundary accepts only
+    ``None`` or a 64-char lowercase hex digest.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    return _NONCE_HASH_PATTERN.fullmatch(value) is not None
+
+
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
 # code did a plain ``SELECT COUNT(*) ... >= max`` (_check_ip_rate_limit) and a
 # separate INSERT later in create_state(). Under concurrency two creators could
@@ -304,13 +331,34 @@ class OAuthStateManager:
             config: Optional OAuth configuration dict.
         """
         self._db = db
-        self._config = config or {}
+        # A non-dict config (the raw ``oauth`` section threaded in by
+        # ``auth.setup`` can be a mistyped scalar/list) must resolve to the
+        # shipped defaults, not crash every ``_get_config`` lookup.
+        self._config = config if isinstance(config, dict) else {}
         self._ensure_table()
         logger.debug("OAuth state manager initialized")
 
     def _get_config(self, key: str, default: Any) -> Any:
         """Get configuration value with default."""
+        if not isinstance(self._config, dict):
+            return default
         return self._config.get(key, default)
+
+    @staticmethod
+    def _config_int(value: Any, default: int) -> int:
+        """Resolve a configured integer, failing closed to ``default``.
+
+        Bool/None/non-numeric/non-finite values resolve to ``default``
+        instead of reaching a comparison or multiplication that raises
+        (``int(float("inf"))`` raises ``OverflowError``, which the
+        ``(TypeError, ValueError)`` catches elsewhere missed).
+        """
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
 
     @staticmethod
     def _bounded_token_bytes(value: Any, floor: int, default: int) -> int:
@@ -320,13 +368,10 @@ class OAuthStateManager:
         the safe default rather than a short draw, and any integer below the
         floor is raised to it. Both defaults already exceed the floor.
         """
-        if isinstance(value, bool) or value is None:
-            return default
-        try:
-            num_bytes = int(value)
-        except (TypeError, ValueError):
-            return default
-        return max(floor, num_bytes)
+        return max(
+            floor,
+            OAuthStateManager._config_int(value, default),
+        )
 
     def _ensure_table(self) -> None:
         """Create the OAuth states table if it doesn't exist."""
@@ -407,6 +452,9 @@ class OAuthStateManager:
         Fail-closed semantics:
           - No nonce bound to this state (stored hash is None) -> True
             (caller skips the check; non-OIDC provider).
+          - Stored hash present but malformed (empty/non-string/non-hex
+            digest) -> False; only ``None`` means "no nonce bound" --
+            see ``_is_well_formed_oauth_nonce_hash``.
           - Nonce bound but presented value missing/empty -> False.
           - Mismatch -> False.
 
@@ -417,8 +465,10 @@ class OAuthStateManager:
         Returns:
             True only on match (or when no nonce was bound).
         """
-        if not stored_nonce_hash:
+        if stored_nonce_hash is None:
             return True
+        if not _is_well_formed_oauth_nonce_hash(stored_nonce_hash):
+            return False
         if not presented_nonce or not isinstance(presented_nonce, str):
             return False
         candidate_hash = self._hash_token(presented_nonce)
@@ -433,7 +483,13 @@ class OAuthStateManager:
 
         Returns True if within limit, False if rate limited.
         """
-        max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
+        # Sanitise here too: this raw value used to reach ``<= 0`` below and
+        # raise TypeError on a mistyped config, even when create_state had
+        # already sanitised its own copy.
+        max_states = self._config_int(
+            self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP),
+            DEFAULT_MAX_STATES_PER_IP,
+        )
 
         # Canonicalize the count key exactly as create_state canonicalizes the
         # stored ip_address (DEV bucket normalizer), then fold it through the
@@ -513,11 +569,10 @@ class OAuthStateManager:
         # check-then-write TOCTOU (N racing creators could all observe
         # `count == max - 1` and all insert). Keep it as a cheap advisory
         # fast-fail only -- the guarded write is the one that counts.
-        max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
-        try:
-            max_states = int(max_states)
-        except (TypeError, ValueError):
-            max_states = DEFAULT_MAX_STATES_PER_IP
+        max_states = self._config_int(
+            self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP),
+            DEFAULT_MAX_STATES_PER_IP,
+        )
         # One canonical key for the advisory check, the advisory lock, the row
         # write and the guarded count. DEV normalizes through the ratelimit
         # bucket helper; FIX folds that through canonical_rate_limit_ip so
@@ -535,14 +590,16 @@ class OAuthStateManager:
         state_id = self._generate_id()
         now = self._current_time()
 
-        # Get TTL from config or use default (10 minutes)
+        # Get TTL from config or use default (10 minutes). A malformed
+        # configured or caller-supplied TTL resolves to the default instead
+        # of raising on ``int(...)`` / ``ttl_seconds * 1000`` below.
         if ttl_seconds is None:
-            ttl_config = self._get_config(
-                "state_ttl_seconds", DEFAULT_STATE_TTL_SECONDS
+            ttl_seconds = self._config_int(
+                self._get_config("state_ttl_seconds", DEFAULT_STATE_TTL_SECONDS),
+                DEFAULT_STATE_TTL_SECONDS,
             )
-            ttl_seconds = (
-                int(ttl_config) if ttl_config is not None else DEFAULT_STATE_TTL_SECONDS
-            )
+        else:
+            ttl_seconds = self._config_int(ttl_seconds, DEFAULT_STATE_TTL_SECONDS)
 
         expires_at = now + (ttl_seconds * 1000)
 
@@ -767,6 +824,18 @@ class OAuthStateManager:
             logger.warning(f"OAuth state PKCE challenge mismatch for state {row['id']}")
             return False, None, "State token PKCE challenge mismatch"
 
+        # SECURITY: a stored non-None nonce hash that is not well-formed (a
+        # row minted before this gate, or written by a corrupt writer) must
+        # never reach the callback -- an empty stored hash would be returned
+        # on the record and make the callback skip the nonce check entirely
+        # (``if stored_nonce_hash or legacy_nonce_raw:``), and
+        # ``verify_nonce`` treated every falsy stored value as "no nonce
+        # bound". Fail closed before consumption, exactly as for a malformed
+        # PKCE challenge -- see _is_well_formed_oauth_nonce_hash.
+        if not _is_well_formed_oauth_nonce_hash(row["nonce_hash"]):
+            logger.warning(f"OAuth state nonce hash mismatch for state {row['id']}")
+            return False, None, "State token nonce mismatch"
+
         # Mark as used (atomic update)
         result = self._db.execute(
             "UPDATE auth_oauth_states SET used = 1 WHERE id = ? AND used = 0",
@@ -943,8 +1012,10 @@ def verify_oauth_nonce(
     Falls back to a direct constant-time string comparison when no
     manager is initialised (same fail-closed contract).
     """
-    if not stored_nonce_hash:
+    if stored_nonce_hash is None:
         return True
+    if not _is_well_formed_oauth_nonce_hash(stored_nonce_hash):
+        return False
     if not presented_nonce or not isinstance(presented_nonce, str):
         return False
     if _state_manager is not None:

@@ -106,17 +106,19 @@ def test_write_count_constant_in_number_of_memberships():
     assert len(_member_deletes(db_large)) == 1
     assert len(small) == 2
     assert len(large) == 50
-    # One batch covers every revoked membership id, in row order.
-    assert _role_deletes(db_large) == [tuple(1000 + i for i in range(50))]
-    assert _member_deletes(db_large) == [tuple(1000 + i for i in range(50))]
+    # One batch covers every revoked membership id, in row order, plus the
+    # purging user's id bound by the sibling-grant guard restated in SQL.
+    assert _role_deletes(db_large) == [tuple(1000 + i for i in range(50)) + (42,)]
+    assert _member_deletes(db_large) == [tuple(1000 + i for i in range(50)) + (42,)]
 
 
 def test_write_batches_are_bounded():
     """More memberships than one batch -> a bounded number of DELETEs."""
     db, _, revoked = _purge(_BATCH + 3)
 
-    assert [len(p) for p in _role_deletes(db)] == [_BATCH, 3]
-    assert [len(p) for p in _member_deletes(db)] == [_BATCH, 3]
+    # Each batch binds its member ids plus the one user_id guard parameter.
+    assert [len(p) for p in _role_deletes(db)] == [_BATCH + 1, 4]
+    assert [len(p) for p in _member_deletes(db)] == [_BATCH + 1, 4]
     assert len(revoked) == _BATCH + 3
 
 

@@ -86,10 +86,13 @@ def test_create_session_under_cap_uses_count_only(db, auth_manager, monkeypatch)
     # Under the default cap (10) with no active sessions, the full/decrypting
     # fetch must be skipped entirely.
     assert calls["full_fetches"] == 0
-    # One COUNT(*) plus the session INSERT: no per-session fetch/decrypt.
-    assert db.get_request_metrics()["query_count"] == 2, (
-        "query-count regression: under-cap session creation should be a COUNT "
-        f"and an INSERT, got {db.get_request_metrics()['query_count']}"
+    # One live-owner SELECT (the mint-time owner-state gate in
+    # _create_session), one COUNT(*) plus the session INSERT: no
+    # per-session fetch/decrypt.
+    assert db.get_request_metrics()["query_count"] == 3, (
+        "query-count regression: under-cap session creation should be an "
+        "owner-state SELECT, a COUNT and an INSERT, got "
+        f"{db.get_request_metrics()['query_count']}"
     )
 
 

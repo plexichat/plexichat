@@ -15,6 +15,8 @@ import httpx
 import utils.config as config
 import utils.logger as logger
 
+from src.utils.security import DiscardingCookieJar
+
 from ..exceptions import SFUConnectionError, SFUTimeoutError
 from .paths import resolve_recording_dir, safe_filename_component, stable_numeric_id
 from .base import (
@@ -101,7 +103,15 @@ class JanusAdapter(SFUAdapter):
             # Reopening builds a new adapter.
             raise RuntimeError("Janus adapter is closed")
         if self._session is None:
-            self._session = httpx.AsyncClient(timeout=self._timeout)
+            # Discarding cookie jar: this pooled client serves every room
+            # for the adapter's lifetime, each request carrying the Janus
+            # ``apisecret`` in its JSON body. The Janus REST API is a
+            # machine API that never uses cookies, so a Set-Cookie planted
+            # in one response must not persist and replay on later
+            # requests below the body/header gates.
+            self._session = httpx.AsyncClient(
+                timeout=self._timeout, cookies=DiscardingCookieJar()
+            )
         return self._session
 
     def _generate_transaction(self) -> str:

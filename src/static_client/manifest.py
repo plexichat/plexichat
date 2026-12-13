@@ -78,7 +78,9 @@ def read_key_epoch(install_dir: Path) -> Optional[str]:
     epoch_path = install_dir / _EPOCH_FILE
     try:
         value = epoch_path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # A tampered epoch sidecar with undecodable bytes is simply a
+        # missing marker, never a crash escaping the migration check.
         return None
     return value or None
 
@@ -170,7 +172,14 @@ def verify_manifest_detailed(
             signing_key, manifest_bytes, hashlib.sha256
         ).hexdigest()
 
-        if not hmac.compare_digest(stored_hmac, expected_hmac):
+        # SECURITY: compare UTF-8 encodings -- the stored HMAC comes from the
+        # on-disk ``.hmac`` sidecar, and ``hmac.compare_digest`` raises
+        # ``TypeError`` on non-ASCII str operands, so a tampered sidecar
+        # must fail closed as a mismatch instead of crashing the caller
+        # (mirrors the ``fetch_snapshot`` signature fix).
+        if not hmac.compare_digest(
+            stored_hmac.encode("utf-8"), expected_hmac.encode("utf-8")
+        ):
             logger.warning(
                 "static_client: manifest HMAC mismatch "
                 "(possible key migration or tampering)"
@@ -178,6 +187,8 @@ def verify_manifest_detailed(
             return VERIFY_HMAC_MISMATCH
 
         manifest = json.loads(manifest_bytes)
+        if not isinstance(manifest, dict):
+            return VERIFY_ERROR
         files = manifest.get("files", {})
         if not isinstance(files, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in files.items()
@@ -211,14 +222,23 @@ def verify_manifest_detailed(
                 logger.warning("static_client: manifest file missing: %s", rel_path)
                 return VERIFY_MISSING
             actual = _hash_file(file_path)
-            if not hmac.compare_digest(actual, expected_hash):
+            # SECURITY: encode both sides -- a non-ASCII ``expected_hash``
+            # (already type-checked as ``str`` above) would otherwise raise
+            # ``TypeError`` from ``compare_digest`` instead of mismatching.
+            if not hmac.compare_digest(
+                actual.encode("utf-8"), expected_hash.encode("utf-8")
+            ):
                 logger.warning("static_client: manifest hash mismatch for %s", rel_path)
                 return VERIFY_HASH_MISMATCH
 
         logger.info("static_client: manifest OK (%d files verified)", len(files))
         return VERIFY_OK
 
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # SECURITY: an undecodable .hmac sidecar (or signed manifest) is a
+        # tampered install, not a crash: ``read_text(encoding="utf-8")``
+        # raises ``UnicodeDecodeError`` on invalid bytes, which must fail
+        # closed as VERIFY_ERROR instead of escaping past the caller.
         logger.warning("static_client: manifest read/parse error: %s", exc)
         return VERIFY_ERROR
 
@@ -237,7 +257,9 @@ def files_match_manifest(
     manifest_path = install_dir / _MANIFEST_FILE
     try:
         manifest = json.loads(manifest_path.read_bytes())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest, dict):
         return False
     files = manifest.get("files", {})
     if not isinstance(files, dict):
@@ -249,7 +271,13 @@ def files_match_manifest(
         file_path = install_dir / rel_path
         if not file_path.is_file():
             return False
-        if not hmac.compare_digest(_hash_file(file_path), expected_hash):
+        # SECURITY: this function does not verify the manifest HMAC, so
+        # ``expected_hash`` is tamper-controlled: a non-string value raises
+        # ``TypeError`` from ``compare_digest`` and a non-ASCII str raises
+        # too. Fail closed on non-strings and compare UTF-8 encodings.
+        if not isinstance(expected_hash, str) or not hmac.compare_digest(
+            _hash_file(file_path).encode("utf-8"), expected_hash.encode("utf-8")
+        ):
             return False
     return True
 

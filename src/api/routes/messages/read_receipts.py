@@ -433,6 +433,9 @@ async def get_unread_count(
     channel_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> UnreadCountResponse:
     """Get unread message count for a channel."""
+    # A bot token's user_id is its human owner; the unread count is
+    # owner-scoped read state, mirroring the guarded GET /users/@me/unread.
+    require_user_token(current_user)
     messaging = api.get_messaging()
     servers_mod = api.get_servers()
     if not messaging:
@@ -1125,6 +1128,9 @@ async def get_last_read(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> LastReadResponse:
     """Get the last read message position for the current user in a channel."""
+    # A bot token's user_id is its human owner; the last-read position is
+    # owner-scoped read state, mirroring the guarded GET /users/@me/unread.
+    require_user_token(current_user)
     msg_manager = api.get_messaging()
     servers_mod = api.get_servers()
 

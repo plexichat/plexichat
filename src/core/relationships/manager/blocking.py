@@ -16,7 +16,11 @@ from ..exceptions import (
     RelationshipValidationError,
     UserNotFoundError,
 )
-from .helpers import RelationshipHelpersMixin
+from .helpers import (
+    RelationshipHelpersMixin,
+    _strict_cached_id_list,
+    _strict_cached_id_reader,
+)
 from .protocol import RelationshipMixinProtocol
 
 
@@ -209,6 +213,7 @@ class BlockingMixin(RelationshipHelpersMixin, RelationshipMixinProtocol):
         )
         return [self._row_to_blocked_user(row) for row in rows]
 
+    @_strict_cached_id_reader
     @cached(ttl=300, prefix="user_blocked")
     def get_blocked_user_ids(self, user_id: SnowflakeID) -> List[SnowflakeID]:
         """Get list of blocked user IDs."""
@@ -217,6 +222,7 @@ class BlockingMixin(RelationshipHelpersMixin, RelationshipMixinProtocol):
         )
         return [row["blocked_id"] for row in rows]
 
+    @_strict_cached_id_reader
     @cached(ttl=300, prefix="user_blocked_all")
     def get_all_blocked_ids(self, user_id: SnowflakeID) -> List[SnowflakeID]:
         """Get all user IDs that are either blocked by or blocking this user.
@@ -268,15 +274,14 @@ class BlockingMixin(RelationshipHelpersMixin, RelationshipMixinProtocol):
 
         misses: List[int] = []
         for key, uid in keys.items():
-            value = cached_values.get(key)
-            if value is None:
+            cached_ids = _strict_cached_id_list(cached_values.get(key))
+            if cached_ids is None:
+                # Miss or malformed/coerced cache entry: re-resolve from
+                # the authoritative DB rather than laundering it via int()
+                # (a bare string would otherwise iterate char-by-char).
                 misses.append(uid)
                 continue
-            try:
-                result[uid] = [int(item) for item in value]
-            except (TypeError, ValueError):
-                # Malformed cache entry: re-resolve from the authoritative DB.
-                misses.append(uid)
+            result[uid] = cached_ids
 
         if not misses:
             return result

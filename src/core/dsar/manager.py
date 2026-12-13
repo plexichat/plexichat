@@ -16,6 +16,7 @@ from src.core.security.hardening import (
 )
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import (
+    _canonical_subject_id,
     assert_export_ready,
     assert_export_subject_active,
 )
@@ -51,7 +52,13 @@ def _is_genuine_request_owner(owner_id: Any, user_id: Any) -> bool:
     """
     if type(owner_id) is not int:
         return False
-    return owner_id == int(user_id)
+    # Judge the caller by the same canonical rule as the row side:
+    # ``int(user_id)`` aliased ``True`` to user 1, truncated a
+    # non-integral float such as ``7.9`` to owner 7, and raised
+    # ``ValueError``/``TypeError`` on an empty/non-numeric subject
+    # instead of failing closed.
+    caller_id = _canonical_subject_id(user_id)
+    return caller_id is not None and owner_id == caller_id
 
 
 # DSAR export retention expiries are epoch *seconds* (see ``request_export``,
@@ -514,11 +521,34 @@ class DSARManager:
         # backend; database/S3 backends store objects keyed by a
         # relative path that will never exist on this filesystem
         # (checking it broke downloads for DB-blob deployments).
-        if backend == "local" and not os.path.exists(request["storage_path"]):
-            # The file is gone (e.g. cleaned up) even though the row still
-            # says it is available; report unavailable so the client can
-            # request a fresh export. Never raise here.
-            return None
+        #
+        # The stored path is normally backend-relative
+        # (``dsar/2026/11/...``), so probe it under the configured export
+        # root exactly as ``_download_export_path_is_safe`` resolved it —
+        # a bare exists resolves against the process CWD, reporting live
+        # in-store exports missing and crediting stray CWD namesakes.
+        if backend == "local":
+            default_local = str(
+                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
+            )
+            try:
+                export_root = (
+                    Path(
+                        (config.get("dsar", {}) or {}).get("local_path", default_local)
+                    )
+                    .expanduser()
+                    .resolve()
+                )
+                resolved_path = safe_join(
+                    str(export_root), str(request["storage_path"])
+                )
+            except (OSError, ValueError, RuntimeError, HardeningViolation):
+                return None
+            if not os.path.exists(resolved_path):
+                # The file is gone (e.g. cleaned up) even though the row
+                # still says it is available; report unavailable so the
+                # client can request a fresh export. Never raise here.
+                return None
 
         self._invalidate_cache("dsar_request:*")
 

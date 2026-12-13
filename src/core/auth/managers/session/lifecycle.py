@@ -11,7 +11,7 @@ from ...gateway_revocation import (
     close_session_gateway_connections,
     close_user_gateway_connections,
 )
-from ...exceptions import TokenExpiredError, TokenInvalidError
+from ...exceptions import AccountLockedError, TokenExpiredError, TokenInvalidError
 from ...models import AuditEventType, Session
 from ...replay import refresh_replay_guard
 from ...tokens import (
@@ -107,8 +107,43 @@ class LifecycleMixin(AuthManagerProtocol):
         ip: Optional[str],
         ua: Optional[str],
     ) -> Session:
-        sid = self._generate_id()
         now = self._get_timestamp()
+        # SECURITY: this helper performs the actual INSERT INTO
+        # auth_sessions, so it is the last line of defence for live owner
+        # state. Every production caller (password login,
+        # create_session_for_user, OAuth, passkey, 2FA completion and
+        # session-id rotation) re-reads the owner's account state before
+        # calling it, but the helper itself minted a fresh, long-lived
+        # bearer session for a locked, being-deleted, or missing owner --
+        # a credential that revived the moment the lockout lapsed or a
+        # deletion was cancelled. Re-read the authoritative owner row here
+        # and fail closed, mirroring the WS-ticket, bot-token and OAuth
+        # mint gates. An elapsed failed-login lockout still mints, exactly
+        # as login()/create_session_for_user treat ``locked_until`` in the
+        # past (login clears the stale flag itself); a lock with no expiry
+        # or a future expiry, a non-active deletion status, and a missing
+        # owner row all deny. DB doubles without ``fetch_one`` keep their
+        # historical result, as the WS-ticket mint gate treats them.
+        fetch_one = getattr(self._db, "fetch_one", None)
+        if fetch_one is not None:
+            owner_row = fetch_one(
+                "SELECT account_locked, locked_until, deletion_status "
+                "FROM auth_users WHERE id = ?",
+                (user_id,),
+            )
+            if not owner_row:
+                raise AccountLockedError("Account is not active")
+            if bool(owner_row.get("account_locked")):
+                locked_until = owner_row.get("locked_until")
+                if not locked_until or locked_until > now:
+                    raise AccountLockedError("Account locked", locked_until)
+            if str(owner_row.get("deletion_status") or "active").lower() not in (
+                "active",
+                "none",
+                "",
+            ):
+                raise AccountLockedError("Account is scheduled for deletion")
+        sid = self._generate_id()
         sessions_config = self._config.get("sessions", {})
         expire_hours = self._session_expire_hours(user_id, device_id, sessions_config)
         expires = now + (expire_hours * 3600 * 1000)

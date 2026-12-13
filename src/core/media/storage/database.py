@@ -16,6 +16,7 @@ import io
 import base64
 import hashlib
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, BinaryIO, Hashable, Tuple, Optional
 
@@ -39,6 +40,18 @@ DEFAULT_MAX_SIZE = 512 * 1024
 # the index is an accelerator, not a second source of truth.
 MAX_CHECKSUM_INDEX_ENTRIES = 256
 MAX_CHECKSUM_INDEX_BYTES = 512 * 1024
+# The checksum->path index is a DB fact (which path currently holds a given
+# checksum in the shared ``media_blobs`` table), not a pure function of its
+# key: a peer worker can overwrite a path with new content or delete the blob
+# at any time, and its same-process invalidation only drops its own entries.
+# Without a TTL a warm mapping here would keep resolving the old checksum to
+# the overwritten/deleted path until size eviction -- for a hot entry, for the
+# life of the process. Bound it with the same 30s window as the media file-meta
+# cache (``DEFAULT_FILE_META_CACHE_TTL_SECONDS``): within one window the warm
+# copy is served, past it the checksum is re-resolved against the database, so
+# a peer overwrite/delete is observed within one window. The payload->checksum
+# memo needs no such bound: it is a pure function of the exact bytes.
+CHECKSUM_INDEX_TTL_SECONDS = 30.0
 MAX_CHECKSUM_MEMO_ENTRIES = 128
 MAX_CHECKSUM_MEMO_BYTES = 2 * 1024 * 1024
 # Payloads at or above this size are hashed directly. Caching them would copy
@@ -64,7 +77,11 @@ class _BoundedCache:
 
     Writes that mutate storage explicitly invalidate affected entries (see
     ``invalidate``), so the cache never serves a path for a blob that was
-    deleted or overwritten.
+    deleted or overwritten *by this process*. When ``ttl_seconds`` is set,
+    entries also expire on that monotonic deadline, which is what bounds the
+    same staleness for a peer worker's overwrite/delete (whose invalidation
+    cannot reach this process): an expired entry is dropped on access and
+    reported as a miss so the caller re-resolves against the database.
     """
 
     def __init__(
@@ -73,13 +90,22 @@ class _BoundedCache:
         max_bytes: int,
         key_sizer=None,
         value_sizer=None,
+        ttl_seconds=None,
+        clock=None,
     ) -> None:
         self._maxsize = max(1, int(maxsize))
         self._max_bytes = max(1, int(max_bytes))
         self._key_sizer = key_sizer or (lambda k: 1)
         self._value_sizer = value_sizer or (lambda v: 1)
+        # Optional monotonic TTL. ``None`` (the memo's pure-function entries)
+        # never expires; a positive value stamps every put with a deadline.
+        self._ttl = None if ttl_seconds is None else float(ttl_seconds)
+        if self._ttl is not None and self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive when set")
+        self._clock = clock or time.monotonic
         self._cache: "OrderedDict[Hashable, Any]" = OrderedDict()
         self._sizes: dict = {}
+        self._expires: dict = {}
         self._bytes = 0
         self._lock = threading.Lock()
         self._stats = {"hits": 0, "misses": 0, "puts": 0, "invalidations": 0}
@@ -96,16 +122,31 @@ class _BoundedCache:
         with self._lock:
             return self._bytes
 
+    def _drop_locked(self, key: Hashable) -> None:
+        """Remove ``key`` from every side table. Caller holds the lock."""
+        self._cache.pop(key, None)
+        self._bytes -= self._sizes.pop(key, 0)
+        self._expires.pop(key, None)
+
     def clear(self) -> None:
         """Drop every entry (used after bulk mutations such as orphan cleanup)."""
         with self._lock:
             self._cache.clear()
             self._sizes.clear()
+            self._expires.clear()
             self._bytes = 0
 
     def get(self, key: Hashable) -> Any:
         with self._lock:
             if key in self._cache:
+                deadline = self._expires.get(key)
+                if deadline is not None and self._clock() >= deadline:
+                    # Past the TTL a peer's overwrite/delete may have landed;
+                    # drop the entry so the caller re-resolves from the DB
+                    # instead of serving the stale mapping indefinitely.
+                    self._drop_locked(key)
+                    self._stats["misses"] += 1
+                    return _MISSING
                 self._cache.move_to_end(key)
                 self._stats["hits"] += 1
                 return self._cache[key]
@@ -122,6 +163,8 @@ class _BoundedCache:
                 self._bytes -= self._sizes.pop(key, 0)
             self._cache[key] = value
             self._sizes[key] = cost
+            if self._ttl is not None:
+                self._expires[key] = self._clock() + self._ttl
             self._bytes += cost
             self._cache.move_to_end(key)
             self._stats["puts"] += 1
@@ -130,6 +173,7 @@ class _BoundedCache:
             ):
                 oldest, _ = self._cache.popitem(last=False)
                 self._bytes -= self._sizes.pop(oldest, 0)
+                self._expires.pop(oldest, None)
 
     def invalidate(self, key: Hashable, only_if: Any = _MISSING) -> None:
         """Remove ``key``; if ``only_if`` is given, only when its value matches.
@@ -142,8 +186,7 @@ class _BoundedCache:
                 return
             if only_if is not _MISSING and self._cache[key] != only_if:
                 return
-            del self._cache[key]
-            self._bytes -= self._sizes.pop(key, 0)
+            self._drop_locked(key)
             self._stats["invalidations"] += 1
 
 
@@ -161,6 +204,7 @@ class DatabaseStorage(StorageBackendBase):
         db,
         base_url: str = "/api/v1/media/blob",
         max_size: int = DEFAULT_MAX_SIZE,
+        clock=None,
     ):
         """
         Initialize database storage.
@@ -169,6 +213,8 @@ class DatabaseStorage(StorageBackendBase):
             db: Database instance (must be connected)
             base_url: Base URL for serving files via API
             max_size: Maximum file size in bytes (default 512KB)
+            clock: Optional monotonic clock for the checksum-index TTL
+                (tests-driveable expiry; production uses ``time.monotonic``).
         """
         self._db = db
         # media.database_url is operator config that becomes the origin of
@@ -182,12 +228,18 @@ class DatabaseStorage(StorageBackendBase):
         # checksum to a blob path so repeated get_by_checksum() calls avoid a
         # DB round trip. ``_checksum_memo`` memoises SHA-256 by full payload
         # bytes so re-storing identical content does not re-hash it. Both are
-        # bounded and invalidated on every mutating path below.
+        # bounded and invalidated on every mutating path below. Only the index
+        # carries a TTL: it records which path holds a checksum in the shared
+        # table, so a peer's overwrite/delete must become visible here within
+        # ``CHECKSUM_INDEX_TTL_SECONDS``; the memo is a pure function of the
+        # exact bytes and never goes stale.
         self._checksum_index = _BoundedCache(
             MAX_CHECKSUM_INDEX_ENTRIES,
             MAX_CHECKSUM_INDEX_BYTES,
             key_sizer=len,
             value_sizer=len,
+            ttl_seconds=CHECKSUM_INDEX_TTL_SECONDS,
+            clock=clock,
         )
         self._checksum_memo = _BoundedCache(
             MAX_CHECKSUM_MEMO_ENTRIES,

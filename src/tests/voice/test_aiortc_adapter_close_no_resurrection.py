@@ -20,6 +20,33 @@ reporting healthy.
 anything. The latch is set after recording/room teardown, which itself
 still needs the live rooms. Re-opening builds a new adapter, so no
 legitimate flow needs a closed instance back.
+
+Audit of the remaining adapter methods found one more rewiring setter the
+latch did not reach: ``set_renegotiation_sink`` lives only on the shared
+base class, so nothing overrode it to consult ``_closed``. ``close()``
+also never dropped the sink it had wired, so a stale holder could rewire
+the SFU-initiated-offer delivery path after close (and the pre-close sink
+stayed live for captured peers). The peer-scoped operations
+(``produce``/``consume``/``create_transport``/``start_recording``/...),
+by contrast, already fail closed once ``close()`` empties ``_rooms``, and
+the teardown operations (``stop_recording``/``close_room``/...) must stay
+callable for ``close()`` itself, so they need no latch.
+
+Follow-up audit of the captured-peer paths found the latch still did not
+reach two of them: ``_request_renegotiation`` took the peer directly, so
+after ``close()`` it built an offer on the (closed) peer connection before
+discovering the sink was gone, and the ``track``/``negotiationneeded``
+callbacks ``join_room`` registered on each peer connection kept mutating
+the captured peer (incoming-track lists, auto-recording, offer creation)
+after ``leave_room``/``close_room``/adapter ``close()`` had torn it down.
+Both now consult the latch / room membership before touching the peer.
+
+One captured callback remained: the ``icegatheringstatechange`` handler
+``create_transport`` registers while it waits for ICE gathering to finish.
+It only set a local event, but that woke the awaiting ``create_transport``
+to read the (now closed) peer connection's local description and store a
+fresh transport on the detached peer. ``create_transport`` now revalidates
+room membership after the gather wait, before it stores anything.
 """
 
 import asyncio
@@ -27,7 +54,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.core.voice.signaling.exceptions import SFUConnectionError
 from src.core.voice.signaling.sfu.aiortc_adapter import AiortcAdapter
+from src.core.voice.signaling.sfu.aiortc_adapter.models import AiortcPeer
+from src.core.voice.signaling.sfu.base import TransportDirection
 
 
 @pytest.mark.asyncio
@@ -104,3 +134,243 @@ async def test_fresh_adapter_after_close_still_works():
 
     await fresh.close()
     assert fresh._quality_reporter is None
+
+
+def test_set_renegotiation_sink_after_close_raises_and_stays_dropped():
+    adapter = AiortcAdapter()
+
+    def sink(*args):
+        return None
+
+    adapter.set_renegotiation_sink(sink)
+    assert adapter._renegotiation_sink is sink
+
+    asyncio.run(adapter.close())
+    # close() dropped the pre-close sink rather than leaving it live.
+    assert adapter._renegotiation_sink is None
+
+    with pytest.raises(RuntimeError, match="closed"):
+        adapter.set_renegotiation_sink(object())
+
+    assert adapter._renegotiation_sink is None
+
+    # Double close stays idempotent and the sink stays dropped.
+    asyncio.run(adapter.close())
+    assert adapter._renegotiation_sink is None
+
+
+class _FakePeerConnection:
+    """Minimal live-looking PC for ``_request_renegotiation``."""
+
+    def __init__(self):
+        self.remoteDescription = object()
+        self.localDescription = SimpleNamespace(sdp="v=0 offer", type="offer")
+        self.create_offer_calls = 0
+
+    async def createOffer(self):
+        self.create_offer_calls += 1
+        return SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+
+@pytest.mark.asyncio
+async def test_renegotiation_offer_not_delivered_after_close():
+    adapter = AiortcAdapter()
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+    peer = AiortcPeer(peer_id="user_1", pc=_FakePeerConnection(), room_id="voice_1")
+
+    # Fresh adapter: the offer is built and delivered through the sink.
+    assert await adapter._request_renegotiation("voice_1", "user_1", peer) is True
+    assert len(delivered) == 1
+
+    await adapter.close()
+
+    # Closed adapter (even for a captured peer): sink dropped, no delivery,
+    # and rewiring a new sink is refused rather than resurrecting the path.
+    assert await adapter._request_renegotiation("voice_1", "user_1", peer) is False
+    assert len(delivered) == 1
+    with pytest.raises(RuntimeError, match="closed"):
+        adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+    assert adapter._renegotiation_sink is None
+
+
+@pytest.mark.asyncio
+async def test_fresh_adapter_still_wires_renegotiation_sink():
+    closed_adapter = AiortcAdapter()
+    await closed_adapter.close()
+
+    fresh = AiortcAdapter()
+
+    def sink(*args):
+        return None
+
+    fresh.set_renegotiation_sink(sink)
+    assert fresh._renegotiation_sink is sink
+
+    await fresh.close()
+    assert fresh._renegotiation_sink is None
+
+
+@pytest.mark.asyncio
+async def test_request_renegotiation_after_close_does_not_touch_peer_pc():
+    adapter = AiortcAdapter()
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+    pc = _FakePeerConnection()
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+
+    assert await adapter._request_renegotiation("voice_1", "user_1", peer) is True
+    assert pc.create_offer_calls == 1
+    assert len(delivered) == 1
+
+    await adapter.close()
+
+    # Post-close the captured peer's PC is not even offered to: the dropped
+    # sink stopped delivery, and the latch now stops the offer build too.
+    assert await adapter._request_renegotiation("voice_1", "user_1", peer) is False
+    assert pc.create_offer_calls == 1
+    assert len(delivered) == 1
+
+
+class _CallbackFakePeerConnection:
+    """PC double capturing ``join_room`` callbacks instead of emitting them."""
+
+    def __init__(self):
+        self.handlers = {}
+        self.create_offer_calls = 0
+        self.remoteDescription = object()
+        self.localDescription = SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    def on(self, event):
+        def decorator(fn):
+            self.handlers[event] = fn
+            return fn
+
+        return decorator
+
+    def addTrack(self, track):
+        return None
+
+    async def createOffer(self):
+        self.create_offer_calls += 1
+        return SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+    async def close(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_join_room_callbacks_do_not_fire_after_close(monkeypatch):
+    fake_pc = _CallbackFakePeerConnection()
+    monkeypatch.setattr(
+        "src.core.voice.signaling.sfu.aiortc_adapter.rooms._make_rtc_peer_connection",
+        lambda: fake_pc,
+    )
+    adapter = AiortcAdapter()
+    await adapter.create_room("voice_1")
+    await adapter.join_room("voice_1", "user_1")
+    peer = adapter._rooms["voice_1"]["user_1"]
+
+    # Pre-close control: both captured callbacks act on the live peer.
+    live_track = SimpleNamespace(kind="video")
+    await fake_pc.handlers["track"](live_track)
+    assert peer.incoming_video_tracks == [live_track]
+    await fake_pc.handlers["negotiationneeded"]()
+    assert fake_pc.create_offer_calls == 1
+
+    await adapter.close()
+
+    # Post-close a late aiortc event must not resurrect incoming tracks or
+    # build an offer on the torn-down peer connection.
+    await fake_pc.handlers["track"](SimpleNamespace(kind="video"))
+    assert peer.incoming_video_tracks == [live_track]
+    await fake_pc.handlers["negotiationneeded"]()
+    assert fake_pc.create_offer_calls == 1
+
+
+class _IceWaitFakePeerConnection:
+    """PC double whose ICE gathering completes only when the test fires it."""
+
+    def __init__(self):
+        self.handlers = {}
+        self.localDescription = None
+        self.remoteDescription = None
+        self.signalingState = "stable"
+        self.iceGatheringState = "gathering"
+        self.closed = False
+
+    def on(self, event):
+        def decorator(fn):
+            self.handlers[event] = fn
+            return fn
+
+        return decorator
+
+    def createDataChannel(self, label):
+        return SimpleNamespace(label=label)
+
+    async def createOffer(self):
+        return SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+    async def close(self):
+        self.closed = True
+
+    def fire_ice_complete(self):
+        self.iceGatheringState = "complete"
+        self.handlers["icegatheringstatechange"]()
+
+
+async def _transport_waiting_on_ice(adapter, pc):
+    """Start ``create_transport`` and yield until it waits on ICE gathering."""
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
+    task = asyncio.create_task(
+        adapter.create_transport("voice_1", "user_1", TransportDirection.SEND)
+    )
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if "icegatheringstatechange" in pc.handlers:
+            break
+    assert "icegatheringstatechange" in pc.handlers
+    return peer, task
+
+
+@pytest.mark.asyncio
+async def test_create_transport_live_peer_still_stores_after_ice():
+    adapter = AiortcAdapter()
+    pc = _IceWaitFakePeerConnection()
+    peer, task = await _transport_waiting_on_ice(adapter, pc)
+
+    pc.fire_ice_complete()
+    transport = await asyncio.wait_for(task, timeout=2)
+
+    assert transport.id in peer.transports
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_create_transport_fails_closed_when_peer_leaves_during_ice():
+    adapter = AiortcAdapter()
+    pc = _IceWaitFakePeerConnection()
+    peer, task = await _transport_waiting_on_ice(adapter, pc)
+
+    # Teardown while ``create_transport`` is parked on the ICE event: the
+    # peer is removed from the room and its PC closed.
+    await adapter.leave_room("voice_1", "user_1")
+    assert pc.closed is True
+
+    # The late gathered-ICE callback wakes the waiter; it must fail closed
+    # instead of storing a transport on the detached peer.
+    pc.fire_ice_complete()
+    with pytest.raises(SFUConnectionError, match="not in room"):
+        await asyncio.wait_for(task, timeout=2)
+    assert peer.transports == {}

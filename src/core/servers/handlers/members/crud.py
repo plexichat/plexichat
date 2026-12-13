@@ -802,7 +802,21 @@ class MemberCrudMixin:
         # Deletes are keyed on the authoritative member ids just read (no
         # cache), so a just-assigned role is visible and an earned membership
         # is never revoked.
+        #
+        # Sibling-grant guard: the earned-role probe above is only a hint.
+        # Another node (or a concurrent request on this one) can grant the
+        # temporary member a non-default role AFTER that probe but BEFORE
+        # the batched deletes below: without restating the guard, the child
+        # delete removed the member's role rows and the parent delete then
+        # revoked a membership that had just earned permanence. Both
+        # DELETEs therefore restate the snapshot predicates -- the row is
+        # still this user's temporary membership and still carries no
+        # non-default role -- at delete time, so a sibling grant landing
+        # after the probe spares the membership and its roles outright. The
+        # parent delete REPORTs the ids it actually removed (RETURNING);
+        # only those are audited/reported as revoked below.
         revoked_ids = [member_id for member_id, _server_id in revoked_entries]
+        deleted_member_ids: Optional[set] = None
         # A disconnect can revoke many temporary memberships at once.  Buffer
         # the per-revocation audit writes for the whole operation; the bounded
         # buffer flushes on exit (also on error) so no audit row is lost.
@@ -823,15 +837,63 @@ class MemberCrudMixin:
                     # statements are idempotent and scoped to this user's own
                     # temporary memberships, so a second worker sweeping the
                     # same rows simply affects zero rows -- multi-node safe.
+                    # Each delete restates the earned-role guard (see above):
+                    # a sibling grant landing after the probe makes the
+                    # NOT EXISTS false at delete time and spares the row.
                     self.db.execute(
                         "DELETE FROM srv_member_roles "
-                        f"WHERE member_id IN ({placeholders})",
-                        tuple(chunk),
+                        f"WHERE member_id IN ({placeholders}) "
+                        "AND member_id IN (SELECT id FROM srv_members "
+                        "WHERE user_id = ? AND is_temporary = 1) "
+                        "AND NOT EXISTS (SELECT 1 FROM srv_member_roles earned "
+                        "JOIN srv_roles er ON er.id = earned.role_id "
+                        "WHERE earned.member_id = srv_member_roles.member_id "
+                        "AND er.is_default = 0)",
+                        tuple(chunk) + (user_id,),
                     )
-                    self.db.execute(
-                        f"DELETE FROM srv_members WHERE id IN ({placeholders})",
-                        tuple(chunk),
+                    cursor = self.db.execute(
+                        f"DELETE FROM srv_members WHERE id IN ({placeholders}) "
+                        "AND user_id = ? AND is_temporary = 1 "
+                        "AND NOT EXISTS (SELECT 1 FROM srv_member_roles earned "
+                        "JOIN srv_roles er ON er.id = earned.role_id "
+                        "WHERE earned.member_id = srv_members.id "
+                        "AND er.is_default = 0) RETURNING id",
+                        tuple(chunk) + (user_id,),
                     )
+                    # Record exactly which rows this delete removed. When
+                    # the driver cannot surface RETURNING rows, fall back
+                    # to the probe-time classification (deleted_member_ids
+                    # stays None) rather than failing the purge.
+                    returned_rows = None
+                    try:
+                        returned_rows = cursor.fetchall()
+                    except Exception:
+                        returned_rows = None
+                    finally:
+                        close = getattr(cursor, "close", None)
+                        if callable(close):
+                            try:
+                                close()
+                            except Exception:
+                                pass
+                    if returned_rows is not None:
+                        if deleted_member_ids is None:
+                            deleted_member_ids = set()
+                        for returned_row in returned_rows or []:
+                            try:
+                                raw_id = (
+                                    returned_row["id"]
+                                    if hasattr(returned_row, "keys")
+                                    else returned_row[0]
+                                )
+                                deleted_member_ids.add(int(raw_id))
+                            except (KeyError, IndexError, TypeError, ValueError):
+                                continue
+                    else:
+                        # RETURNING unavailable on this chunk: discard any
+                        # partial accounting and fall back to reporting the
+                        # probe-time classification for the whole purge.
+                        deleted_member_ids = None
             finally:
                 # Fail closed: retire every revoked member's cached channel
                 # verdicts even if a batched write failed part-way, so a role
@@ -841,7 +903,20 @@ class MemberCrudMixin:
                 for _member_id, server_id in revoked_entries:
                     self.manager._invalidate_member_caches(server_id, user_id)
 
-            for _member_id, server_id in revoked_entries:
+            # Report (and audit) only memberships the guarded parent delete
+            # provably removed. A membership spared because a sibling grant
+            # landed after the probe is not a revocation: auditing
+            # MEMBER_LEAVE for a still-live member would fabricate a leave
+            # that never happened. When RETURNING was unavailable the
+            # probe-time classification stands (deleted_member_ids is None).
+            entries_to_report = revoked_entries
+            if deleted_member_ids is not None:
+                entries_to_report = [
+                    entry
+                    for entry in revoked_entries
+                    if int(entry[0]) in deleted_member_ids
+                ]
+            for _member_id, server_id in entries_to_report:
                 self.manager._log_audit(
                     server_id,
                     user_id,

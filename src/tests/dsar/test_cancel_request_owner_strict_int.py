@@ -71,6 +71,43 @@ def test_coerced_owner_row_cannot_grant_cancel(owner_id, caller_id):
     assert not any("cancelled" in sql for sql, _ in db.executed)
 
 
+@pytest.mark.parametrize(
+    "owner_id,caller_id",
+    [
+        (1, True),  # int(True) == 1 aliased a bool caller to user 1
+        (1, False),  # int(False) == 0 must not match any owner either
+        (7, 7.9),  # int() truncated a non-integral float to owner 7
+        (7, 7.5),
+        (7, ""),  # int("") raised ValueError instead of failing closed
+        (7, "   "),
+        (7, None),  # int(None) raised TypeError instead of failing closed
+        (7, "abc"),
+        (7, "²"),  # non-ASCII digit: int() raised ValueError
+    ],
+)
+def test_coerced_caller_cannot_grant_cancel(owner_id, caller_id):
+    """A caller-side bool/float/empty subject must fail closed, not alias.
+
+    The owner side was already strict, but ``int(user_id)`` on the caller
+    side still let ``True`` cancel user 1's request and ``7.9`` cancel
+    owner 7's, and crashed (ValueError/TypeError) on empty subjects.
+    """
+    db = _RowDB(owner_id)
+    with pytest.raises(PermissionError):
+        _manager(db).cancel_request(REQUEST_ID, caller_id)
+    assert db.status == "pending"
+    assert not any("cancelled" in sql for sql, _ in db.executed)
+
+
+@pytest.mark.parametrize("caller_id", [7, 7.0, "7", " 7 "])
+def test_canonical_int_like_caller_still_cancels(caller_id):
+    """Int-like caller encodings canonicalise to the genuine owner id."""
+    db = _RowDB(7)
+    result = _manager(db).cancel_request(REQUEST_ID, caller_id)
+    assert result["id"] == REQUEST_ID
+    assert result["status"] == "cancelled"
+
+
 def test_genuine_int_owner_still_cancels():
     """A real integer owner id still passes the gate."""
     db = _RowDB(7)

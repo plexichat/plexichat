@@ -3,7 +3,8 @@ Shared helpers mixin for the RelationshipManager.
 Provides validation, database helpers, and row converters.
 """
 
-from typing import Any, Callable, Dict, Optional, TypeVar
+import functools
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 import utils.logger as logger
 from src.core.base import BaseManager, SnowflakeID
@@ -43,6 +44,62 @@ _FRIEND_CHECK_TTL_SECONDS = 30.0
 # plugins can pass a limit directly, so cap it at the shared choke point too
 # instead of relying on each HTTP route to remember to bound its query param.
 MAX_RELATIONSHIP_LIST_LIMIT = 500
+
+
+def _strict_cached_id_list(value: Any) -> Optional[List[int]]:
+    """Hydrate a cached id list only when every element is a plain ``int``.
+
+    The ``user_friends:int:*`` / ``user_blocked_all:int:*`` entries are
+    peer-writable shared-cache values; the sole legitimate writers store a
+    list/tuple of plain ints built from authoritative rows. Hydrating with
+    ``[int(item) for item in value]`` laundered coerced elements into a
+    friendship/block verdict -- ``True`` became user 1, ``42.9`` became 42,
+    ``"042"`` became 42 -- and, for a bare string value in the blocked
+    lookup, iterated its characters (``"42"`` became ``[4, 2]``).
+    ``type(x) is int`` rejects bool (whose type is ``bool``) along with
+    float/str/dict elements. ``None`` means miss: the caller recomputes
+    from the authoritative rows.
+    """
+    if not isinstance(value, (list, tuple)):
+        return None
+    if any(type(item) is not int for item in value):
+        return None
+    return list(value)
+
+
+def _strict_cached_id_reader(
+    cached_reader: Callable[..., Any],
+) -> Callable[..., List[int]]:
+    """Recompute a cached single-user id list instead of hydrating bad types.
+
+    ``@cached`` returns the stored value verbatim, so the *single-user* readers
+    of the peer-writable ``user_friends:int:*`` / ``user_blocked:*`` /
+    ``user_blocked_all:int:*`` keys served ``[True]`` / ``["042"]`` / ``[42.9]``
+    straight to downstream ``{int(fid) for fid in ...}`` membership checks -- a
+    friend/block verdict for user 1/42. Apply the same ``_strict_cached_id_list``
+    discipline the bulk readers use: anything that is not a list/tuple of plain
+    ``int`` elements counts as a miss, so drop the entry and re-run the reader
+    against the authoritative rows (which repopulates the cache).
+
+    ``functools.wraps`` carries the ``invalidate`` / ``cache_key_prefix``
+    attributes through, so every existing ``getattr(reader, "invalidate")``
+    call site keeps working unchanged.
+    """
+    invalidate = getattr(cached_reader, "invalidate", None)
+
+    @functools.wraps(cached_reader)
+    def reader(self, user_id: SnowflakeID) -> List[int]:
+        ids = _strict_cached_id_list(cached_reader(self, user_id))
+        if ids is not None:
+            return ids
+        if callable(invalidate):
+            invalidate(self, user_id)
+        recomputed = _strict_cached_id_list(cached_reader(self, user_id))
+        # The authoritative rows are written as plain ints; if that ever stopped
+        # holding, fail closed with an empty set rather than pass coerced ids on.
+        return recomputed if recomputed is not None else []
+
+    return reader
 
 
 class RelationshipHelpersMixin(BaseManager):

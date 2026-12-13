@@ -2,6 +2,7 @@ import os
 import re
 import time
 import threading
+from pathlib import Path
 
 import utils.config as config
 import utils.logger as logger
@@ -57,17 +58,38 @@ def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
     innocuous (or own-id) link name stored in the row could otherwise
     resolve to another subject's ``dsar_<victim_id>`` export still inside
     the store and turn this account's erasure into a cross-subject scrub.
+
+    The normal stored form is backend-relative (``dsar/2026/11/...``), so a
+    bare ``realpath`` on it resolves against the process CWD and never sees
+    the in-store link. Relative paths are therefore also resolved against
+    the configured export root, exactly as the download/expiry helpers
+    resolve them via ``safe_join(export_root, storage_path)``.
     """
     path = request.get("storage_path") if isinstance(request, dict) else None
     if not path:
         return True
     path = str(path)
     try:
-        resolved_name = os.path.basename(os.path.realpath(path))
+        candidate_names = [
+            os.path.basename(path),
+            os.path.basename(os.path.realpath(path)),
+        ]
+        if not os.path.isabs(path):
+            default_local = str(
+                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
+            )
+            export_root = (
+                Path(config.get("dsar", {}).get("local_path", default_local))
+                .expanduser()
+                .resolve()
+            )
+            candidate_names.append(
+                os.path.basename(os.path.realpath(os.path.join(str(export_root), path)))
+            )
     except (OSError, ValueError, RuntimeError):
         return False
     embedded_ids = []
-    for candidate_name in (os.path.basename(path), resolved_name):
+    for candidate_name in candidate_names:
         match = _DSAR_EXPORT_NAME.fullmatch(candidate_name)
         if match is not None:
             embedded_ids.append(int(match.group(1)))

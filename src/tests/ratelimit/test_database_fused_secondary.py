@@ -25,6 +25,45 @@ pytestmark = pytest.mark.unit
 _UNIX_NOW = 1_700_000_000.0
 
 
+class _CommitOnConsumeCursor:
+    """Sqlite cursor that commits a RETURNING write once its rows are read.
+
+    Mirrors the Database layer: SQLite refuses to commit while a RETURNING
+    statement is still in progress, so the commit waits for the rows.
+    """
+
+    def __init__(self, cursor, conn):
+        self._cursor = cursor
+        self._conn = conn
+        self._committed = False
+
+    def _commit(self):
+        if not self._committed:
+            self._committed = True
+            self._conn.commit()
+
+    def fetchall(self):
+        try:
+            return self._cursor.fetchall()
+        finally:
+            self._commit()
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is None:
+            self._commit()
+        return row
+
+    def close(self):
+        try:
+            self._cursor.close()
+        finally:
+            self._commit()
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
 class _SqliteDbAdapter:
     """Thin real-SQLite adapter with the full surface DatabaseStorage uses."""
 
@@ -36,6 +75,8 @@ class _SqliteDbAdapter:
 
     def execute(self, sql, params=()):
         cursor = self._conn.execute(sql, tuple(params))
+        if "RETURNING" in sql.upper():
+            return _CommitOnConsumeCursor(cursor, self._conn)
         self._conn.commit()
         return cursor
 
@@ -235,6 +276,8 @@ class _FileDbAdapter(_SqliteDbAdapter):
     # Override the in-memory connection the base adapter would use.
     def execute(self, sql, params=()):
         cursor = self._conn().execute(sql, tuple(params))
+        if "RETURNING" in sql.upper():
+            return _CommitOnConsumeCursor(cursor, self._conn())
         self._conn().commit()
         return cursor
 
@@ -388,9 +431,9 @@ class TestSteadyStateSkipsInsert:
         for _ in range(20):
             allowed, _, _ = storage.eval_token_bucket("u:1", 1000, 0.0, 1)
             assert allowed is True
-        # SELECT + relative spend UPDATE per check (+ amortised cap prune).
+        # Folded refill/spend UPDATE ... RETURNING per check (+ cap prune).
         assert adapter.inserts == 0
-        assert adapter.statements <= 20 * 2 + 4
+        assert adapter.statements <= 20 + 4
         state = storage.get_bucket("u:1")
         assert state is not None
         assert state["tokens"] == 1000 - 21
@@ -409,9 +452,10 @@ class TestSteadyStateSkipsInsert:
         for _ in range(20):
             allowed, _, _ = storage.eval_token_bucket("u:1", 100000, 1000.0, 1)
             assert allowed is True
-        # SELECT + folded refill/spend UPDATE per check (+ cap prune).
+        # One UPDATE ... RETURNING probe per check (+ amortised cap prune):
+        # the SELECT-first read is gone on the allowed path.
         assert adapter.inserts == 0
-        assert adapter.statements <= 20 * 2 + 4
+        assert adapter.statements <= 20 + 4
         state = storage.get_bucket("u:1")
         assert state is not None
         # 21 spends landed; accrued refill can only add tokens back.
@@ -428,11 +472,117 @@ class TestSteadyStateSkipsInsert:
         for _ in range(20):
             allowed, remaining, _ = storage.eval_token_bucket("u:1", 10, 1.0, 1)
             assert allowed is False and remaining == 0
-        # SELECT only per denied check (+ amortised cap prune): the old
-        # separate refill UPDATE + re-SELECT ran on every denial even
-        # though formula refill loses nothing by not persisting it.
+        # Failed UPDATE probe (0 rows: nothing written) + SELECT per
+        # denied check (+ amortised cap prune): the probe-first allowed
+        # path trades one extra zero-row statement on denials for
+        # dropping the SELECT on every allowed check. Formula refill
+        # loses nothing by not persisting accrual on denial.
         assert adapter.inserts == 0
-        assert adapter.statements <= 20 + 4
+        assert adapter.statements <= 20 * 2 + 4
+        state = storage.get_bucket("u:1")
+        assert state is not None and state["tokens"] == 0.0
+
+    def test_token_bucket_returning_reports_exact_balance(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        # No-refill spends report the exact post-spend balance written
+        # by the RETURNING probe, draining to exactly zero.
+        for expected in (7, 4, 1):
+            allowed, remaining, _ = storage.eval_token_bucket("u:1", 10, 0.0, 3)
+            assert allowed is True and remaining == expected
+        allowed, remaining, _ = storage.eval_token_bucket("u:1", 10, 0.0, 3)
+        assert allowed is False and remaining == 1
+        state = storage.get_bucket("u:1")
+        assert state is not None and state["tokens"] == 1.0
+
+    def test_token_bucket_cost_above_capacity_denied(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        # Fresh key + cost > capacity: probe misses, row is created,
+        # denial reports the untouched full bucket.
+        allowed, remaining, _ = storage.eval_token_bucket("u:1", 5, 0.0, 10)
+        assert allowed is False and remaining == 5
+        state = storage.get_bucket("u:1")
+        assert state is not None and state["tokens"] == 5.0
+        allowed, remaining, _ = storage.eval_token_bucket("u:1", 5, 0.0, 5)
+        assert allowed is True and remaining == 0
+
+    def test_token_bucket_legacy_null_clock_spends(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.execute(
+            "INSERT INTO ratelimit_buckets (key, tokens, last_update, expires_at)"
+            " VALUES (?, ?, NULL, ?)",
+            ("u:1", 3.0, _UNIX_NOW + 86400),
+        )
+        allowed, remaining, _ = storage.eval_token_bucket("u:1", 10, 0.0, 1)
+        assert allowed is True and remaining == 2
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        assert state["tokens"] == 2.0 and state["last_update"] is not None
+
+    def test_token_bucket_fresh_key_skips_reread(self) -> None:
+        # Bucket creation must not re-SELECT the fresh row only to loop
+        # back to the probe: probe (miss) + SELECT (miss) + INSERT +
+        # probe (spend) = 4 statements, and the spend lands exactly once.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 10, 0.0, 1)
+        assert allowed is True and remaining == 9
+        assert adapter.statements == 4
+        state = storage.get_bucket("u:fresh")
+        assert state is not None and state["tokens"] == 9.0
+
+        # Fresh key with cost > capacity: the second probe misses and
+        # the diagnosis SELECT computes the denial (5 statements), the
+        # created full bucket untouched.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 5, 0.0, 10)
+        assert allowed is False and remaining == 5
+        assert adapter.statements == 5
+        state = storage.get_bucket("u:fresh")
+        assert state is not None and state["tokens"] == 5.0
+
+    def test_fused_fresh_key_skips_reread(self) -> None:
+        # Bucket creation must not re-SELECT the fresh row only to CAS
+        # against it: SELECT (miss) + INSERT + CAS UPDATE = 3 statements
+        # for a fresh fused spend, landing exactly once.
+        cfg = _config(hourly_limit=100)
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _, applied = self._fused(storage, cfg)
+        assert allowed is True and applied is True and remaining == 9
+        assert adapter.statements == 3
+        state = storage.get_bucket("u:1")
+        assert state is not None
+        assert state["tokens"] == 9.0 and state["hourly_count"] == 1
+
+        # Fresh key with cost > capacity: denial is computed from the
+        # synthesized full bucket (SELECT + INSERT = 2 statements); the
+        # created bucket stays untouched and no quota is consumed.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        allowed, remaining, _, applied = storage.eval_token_bucket_with_secondary(
+            "u:1",
+            5,
+            0.0,
+            10,
+            cfg.hourly_limit,
+            cfg.daily_limit,
+            _UNIX_NOW,
+            5,
+            apply_secondary=lambda s: apply_secondary_limits(s, cfg, 10, _UNIX_NOW),
+        )
+        assert allowed is False and applied is True and remaining == 5
+        assert adapter.statements == 2
+        state = storage.get_bucket("u:1")
+        assert state is not None and state["tokens"] == 5.0
+        assert "hourly_count" not in state
 
     def test_fused_denied_writes_nothing(self) -> None:
         adapter = _CountingAdapter()

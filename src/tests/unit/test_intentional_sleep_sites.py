@@ -49,6 +49,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "drain task queue so the audience fan-out completes before assertions",
     ),
+    "api/test_perf_edit_broadcast_preresolved.py": (
+        1,
+        "yield the event loop so the fire-and-forget edit broadcast runs before the assertions",
+    ),
     "api/test_pin_fanout_strips_viewer_fields.py": (
         1,
         "drain task queue so the fire-and-forget pin broadcast runs",
@@ -362,6 +366,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "test_valkey_docker.py": (
         2,
         "wait out a lock TTL; poll pub/sub for a message",
+    ),
+    "voice/test_aiortc_adapter_close_no_resurrection.py": (
+        1,
+        "yield the event loop until create_transport reaches its ICE wait before the test closes it",
     ),
     "voice/test_mediasoup_ws_close_no_resurrection.py": (
         1,

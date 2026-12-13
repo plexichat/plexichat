@@ -146,10 +146,23 @@ class _ThumbnailsMixin:
         alone must never be installed as a partial listing -- so the
         caller invalidates (a no-op then) and the next listing
         repopulates from the DB.
+
+        When every patch key is already an ``int`` (every internal caller
+        passes DB-row sizes or ``int(size)``), the merge updates the
+        listing directly from the caller's dict -- ``update`` copies the
+        entries under the lock and never retains the patch dict, so the
+        former per-patch ``converted`` rebuild was a pure copy of the
+        patch batch. Non-int keys keep the converting path below.
         """
         # Convert keys before touching the cache: a bad size must leave
-        # a live listing untouched, not half-patched.
-        converted = {int(size): url for size, url in urls.items()}
+        # a live listing untouched, not half-patched. The all-int scan
+        # preserves that guarantee (nothing is merged until every key is
+        # known convertible) without building a second dict; only a
+        # non-int key pays for the converting rebuild.
+        if all(type(size) is int for size in urls):
+            converted = urls
+        else:
+            converted = {int(size): url for size, url in urls.items()}
         cache, lock, clock = self._thumbnail_cache_state()
         key = int(file_id)
         with lock:
@@ -188,19 +201,19 @@ class _ThumbnailsMixin:
         ``execute_many``) fall back to per-row inserts so one bad row keeps
         the old partial-success semantics instead of losing the fan-out.
         """
-        inserted, _patch_urls = self._insert_thumbnail_rows_with_urls(rows)
+        inserted, _patch_urls_by_file = self._insert_thumbnail_rows_with_urls(rows)
         return inserted
 
     def _insert_thumbnail_rows_with_urls(self, rows):
         """``_insert_thumbnail_rows`` plus the URLs resolved for patching.
 
-        Returns ``(inserted, urls)`` where ``urls`` maps ``(file_id, size)``
-        to the ``get_url`` result already computed to patch a warmed
-        listing. The sync fan-out used to re-resolve every inserted size
-        after the insert (K patch resolutions + K caller resolutions);
-        it now reuses these and only resolves for a cold/failed file,
-        whose sizes were never resolved for patching. Cold files resolve
-        nothing here, exactly as before.
+        Returns ``(inserted, urls_by_file)`` where ``urls_by_file`` maps
+        ``file_id`` to the exact ``{size: url}`` dict resolved to patch
+        that file's warmed listing. The sync fan-out used to re-resolve
+        every inserted size after the insert (K patch resolutions + K
+        caller resolutions); it now reuses these and only resolves for a
+        cold/failed file, whose sizes were never resolved for patching.
+        Cold files resolve nothing here, exactly as before.
         """
         rows = list(rows)
         if not rows:
@@ -239,7 +252,12 @@ class _ThumbnailsMixin:
         paths_by_file: Dict[int, Dict[int, str]] = {}
         for row in inserted:
             paths_by_file.setdefault(row[1], {})[row[2]] = row[5]
-        patch_urls: Dict[tuple, str] = {}
+        # Reuse each file's patch dict verbatim for the caller instead of
+        # copying its entries into a second ``(file_id, size)``-keyed dict:
+        # ``_record_thumbnail_urls`` merges by value under the lock and
+        # never retains the patch dict, so sharing it here cannot leak
+        # into (or out of) the cached listing.
+        patch_urls_by_file: Dict[int, Dict[int, str]] = {}
         for file_id in paths_by_file.keys() | failed_file_ids:
             if file_id in failed_file_ids:
                 self._invalidate_thumbnail_urls(file_id)
@@ -251,8 +269,7 @@ class _ThumbnailsMixin:
                     size: self._storage.get_url(path)
                     for size, path in paths_by_file[file_id].items()
                 }
-                for size, url in urls.items():
-                    patch_urls[(file_id, size)] = url
+                patch_urls_by_file[file_id] = urls
                 if not self._record_thumbnail_urls(file_id, urls):
                     # Entry expired/vanished between probe and patch;
                     # nothing was installed, and the next listing
@@ -261,7 +278,7 @@ class _ThumbnailsMixin:
             except Exception:
                 self._invalidate_thumbnail_urls(file_id)
                 continue
-        return inserted, patch_urls
+        return inserted, patch_urls_by_file
 
     # ── sync generation (legacy paths) ─────────────────────────────────────────
 
@@ -300,13 +317,14 @@ class _ThumbnailsMixin:
             # Reuse the URLs the insert already resolved to patch a warmed
             # listing instead of resolving every size a second time; a
             # cold/failed file resolved none, so it falls back as before.
-            inserted_rows, patch_urls = self._insert_thumbnail_rows_with_urls(
+            inserted_rows, patch_urls_by_file = self._insert_thumbnail_rows_with_urls(
                 [row for _, _, row in stored]
             )
+            patch_urls = patch_urls_by_file.get(file_id, {})
             inserted = set(inserted_rows)
             for size, thumb_path, row in stored:
                 if row in inserted:
-                    url = patch_urls.get((file_id, size))
+                    url = patch_urls.get(size)
                     thumbnails[size] = (
                         url if url is not None else self._storage.get_url(thumb_path)
                     )

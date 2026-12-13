@@ -138,18 +138,58 @@ _FAIL_CLOSED_KEY_PREFIXES += ("admin_login:",)
 # fresh-install authentication path riding on it, so it gets no
 # disabled-limiter local-fallback carve-out.
 _FAIL_CLOSED_KEY_PREFIXES += ("user_discovery:",)
+# The per-user search budget (``search:per_user:<user id>``, default 60/min)
+# is charged by ``RateLimitMixin._check_rate_limit`` before every message /
+# server / user search. Its comment already claims the shared counter
+# "fails closed on a backend error, so neither multiplication is possible",
+# but that only fires on a raised exception: unregistered, a Valkey fault
+# inherits the global ``fail_open_on_backend_error`` override and hands back
+# a full allowance on every lookup, and a wholly unavailable store degrades
+# to a per-process dict multiplied by the worker count. User search is an
+# enumeration oracle (partial-username directory scan plus exact-email
+# blind-index lookup returning the matched account), and its scope gate
+# calls it a roster-enumeration oracle, so this budget must be registered
+# fail-closed like ``user_discovery:``. It shares the admin-login
+# disabled-limiter local-fallback carve-out below: the carve-out only
+# applies when no shared store was ever configured (the documented
+# single-instance deployment, where the in-process counter is the normal
+# backing and the self-test boots without external services), never to a
+# configured-but-unavailable store or to a backend fault, both of which
+# still deny.
+_FAIL_CLOSED_KEY_PREFIXES += ("search:per_user:",)
+# The per-user search-suggestions budget (``search:suggestions:<user id>``,
+# 300/min) is the only bound on autocomplete cache misses: each distinct
+# prefix runs a GROUP BY over the caller's whole search history (see
+# ``_check_suggestion_rate_limit`` in src/api/routes/search.py). Unregistered,
+# a Valkey fault inherits the global ``fail_open_on_backend_error`` override
+# and hands back a full allowance on every keystroke, reopening that read
+# amplifier, and a configured-but-unavailable store degrades to a
+# per-process dict multiplied by the worker count. Register it fail-closed
+# like ``search:per_user:`` and share its disabled-limiter local-fallback
+# carve-out: the carve-out only applies when no shared store was ever
+# configured (the documented single-instance deployment, where the
+# in-process counter is the normal backing), never to a
+# configured-but-unavailable store or to a backend fault.
+_FAIL_CLOSED_KEY_PREFIXES += ("search:suggestions:",)
 
 # A deployment that never configured a shared store may use the documented
 # single-instance in-process counter, but that exception is deliberately
-# limited to the admin login budgets (per-source and PASSWORD account):
-# without it a fresh install cannot authenticate at all. Every other
+# limited to the admin login budgets (per-source and PASSWORD account)
+# and the per-user search / search-suggestions budgets: without it a fresh
+# install cannot authenticate at all, and a no-store self-test cannot
+# search. Every other
 # bearer-credential budget (invite / ticket guesses, admin 2FA, token
 # verification, websocket handshakes, interaction callbacks, username
-# discovery) must
+# discovery, per-user search, search suggestions) must
 # keep its fail-closed guarantee even with no shared store -- a per-process
 # dict would multiply those budgets by the worker count, and the global
 # fail-open override would remove the bound entirely.
-_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES = ("admin_login_account:", "admin_login:")
+_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES = (
+    "admin_login_account:",
+    "admin_login:",
+    "search:per_user:",
+    "search:suggestions:",
+)
 
 
 def _shared_limiter_disabled() -> bool:
@@ -287,7 +327,14 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
         remaining = max(0, limit - current)
         allowed = current <= limit
         return allowed, remaining
-    except ValkeyOperationError as e:
+    except (ValkeyOperationError, TypeError, ValueError) as e:
+        # An unreadable script result (TypeError/ValueError from int()) is
+        # the same backend fault as a failed EVAL: the atomic script either
+        # recorded nothing or its count cannot be trusted, so this path must
+        # never fall through to a recording fallback tier (the in-memory
+        # dict above serves only the no-shared-store path). It denies below,
+        # or honours the operator fail-open override for legacy keys exactly
+        # like a ValkeyOperationError -- mirroring the antispam counter fix.
         logger.warning(f"Rate limit check failed for {key}: {e}")
         # A limiter backend error must not silently reopen an abuse corridor.
         # Security-critical namespaces NEVER fail open, and the deployment-wide

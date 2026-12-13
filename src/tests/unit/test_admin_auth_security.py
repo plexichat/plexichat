@@ -148,7 +148,16 @@ class TestAdminAuthSecurity:
         assert len(backup_updates) == 1
         backup_update = backup_updates[0]
         assert isinstance(backup_update.args[1], tuple)
-        assert backup_update.args[1] == ("BBB222", 1, "AAA111,BBB222")
+        # Both secret columns are CAS-bound to the snapshot this request
+        # verified against, so a concurrent OTP change cannot burn a code the
+        # caller never checked; the plaintext blob stays the final parameter.
+        assert backup_update.args[1] == (
+            "BBB222",
+            1,
+            "BASE32SECRET",
+            "",
+            "AAA111,BBB222",
+        )
 
     def test_regenerate_backup_codes_requires_enabled_otp(self, mocker):
         from src.core.admin import auth as admin_auth

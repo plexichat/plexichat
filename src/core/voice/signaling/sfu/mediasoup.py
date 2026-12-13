@@ -13,6 +13,8 @@ import httpx
 
 import utils.logger as logger
 
+from src.utils.security import DiscardingCookieJar
+
 from ..exceptions import SFUConnectionError, SFUTimeoutError
 from .paths import (
     path_segment,
@@ -98,7 +100,14 @@ class MediasoupAdapter(SFUAdapter):
             # Reopening builds a new adapter.
             raise RuntimeError("Mediasoup adapter is closed")
         if self._session is None:
-            self._session = httpx.AsyncClient(timeout=self._timeout)
+            # Discarding cookie jar: this pooled client serves every room
+            # for the adapter's lifetime, each request a one-shot mediasoup
+            # REST call. That API is a machine API that never uses cookies,
+            # so a Set-Cookie planted in one response must not persist and
+            # replay on later requests below the header gates.
+            self._session = httpx.AsyncClient(
+                timeout=self._timeout, cookies=DiscardingCookieJar()
+            )
         return self._session
 
     async def _request(

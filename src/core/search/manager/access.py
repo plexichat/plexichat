@@ -42,6 +42,26 @@ def _user_friends_cache_key(user_id: int) -> str:
     return f"{_USER_FRIENDS_CACHE_PREFIX}:int:{int(user_id)}"
 
 
+def _strict_cached_id_set(value: Any) -> Optional[set]:
+    """Hydrate a cached id list only when every element is a plain ``int``.
+
+    The ``user:servers:*`` / ``user_friends:*`` entries are peer-writable
+    shared-cache values; the sole legitimate writers store a list of plain
+    ints built from authoritative rows. ``{int(x) for x in cached}``
+    laundered anything else into a membership verdict -- ``True`` became
+    server 1, ``42.9`` became 42, ``"042"`` became 42 -- and raised
+    ``ValueError`` on every read for a truthy string such as ``"false"``.
+    ``type(x) is int`` rejects bool (whose type is ``bool``) along with
+    float/str/dict elements. ``None`` means miss: the caller recomputes
+    from the authoritative rows.
+    """
+    if not isinstance(value, list):
+        return None
+    if any(type(item) is not int for item in value):
+        return None
+    return set(value)
+
+
 class AccessControlMixin(SearchManagerBase):
     @staticmethod
     def _as_id(value) -> Optional[int]:
@@ -594,9 +614,9 @@ class AccessControlMixin(SearchManagerBase):
 
         cache_key = f"user:servers:{int(user_id)}"
         if valkey_available():
-            cached = cache_get(cache_key)
-            if isinstance(cached, list):
-                return {int(x) for x in cached}
+            cached_ids = _strict_cached_id_set(cache_get(cache_key))
+            if cached_ids is not None:
+                return cached_ids
         rows = self._db.fetch_all(
             "SELECT server_id FROM srv_members WHERE user_id = ?", (user_id,)
         )
@@ -624,9 +644,9 @@ class AccessControlMixin(SearchManagerBase):
             keys = [f"user:servers:{uid}" for uid in uniq]
             bulk = cache_get_many(keys) or {}
             for uid, key in zip(uniq, keys):
-                cached = bulk.get(key)
-                if isinstance(cached, list):
-                    result[uid] = {int(x) for x in cached}
+                cached_ids = _strict_cached_id_set(bulk.get(key))
+                if cached_ids is not None:
+                    result[uid] = cached_ids
                 else:
                     missing.append(uid)
         else:
@@ -688,9 +708,9 @@ class AccessControlMixin(SearchManagerBase):
             keys = [_user_friends_cache_key(uid) for uid in uniq]
             bulk = cache_get_many(keys) or {}
             for uid, key in zip(uniq, keys):
-                cached = bulk.get(key)
-                if isinstance(cached, list):
-                    result[uid] = {int(x) for x in cached}
+                cached_ids = _strict_cached_id_set(bulk.get(key))
+                if cached_ids is not None:
+                    result[uid] = cached_ids
                 else:
                     missing.append(uid)
         else:
