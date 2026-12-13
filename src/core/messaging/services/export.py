@@ -118,10 +118,28 @@ class TranscriptExportService(BaseService):
 
     @staticmethod
     def _storage_parent() -> Path:
-        """Base directory for transcript export artifacts."""
-        configured = config.get("transcript_export", {}).get("storage_dir")
+        """Base directory for transcript export artifacts.
+
+        A relative ``transcript_export.storage_dir`` is anchored to the
+        platform data base -- never the process CWD -- mirroring how
+        ``LocalStorage`` anchors a relative DSAR ``local_path`` and the
+        DSAR ``resolved_local_export_path()`` probes. A bare
+        ``Path(configured)`` left generation (``mkdtemp`` under the
+        relative parent, persisted in the record's ``file_path``) and the
+        download/cleanup confinement roots CWD-relative, so a worker
+        launched from -- or chdir'd to -- another directory wrote,
+        confined against, and swept a different tree than the worker
+        that produced the export. ``~`` is expanded and the result
+        resolved so confinement compares canonical paths.
+        """
+        configured = (config.get("transcript_export", {}) or {}).get("storage_dir")
         if configured:
-            return Path(configured)
+            expanded = Path(str(configured)).expanduser()
+            if not expanded.is_absolute():
+                from src.runtime_paths import data_base_dir
+
+                expanded = data_base_dir() / expanded
+            return expanded.resolve()
         return Path.home() / ".plexichat" / "data" / "transcript_exports"
 
     @classmethod
