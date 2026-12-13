@@ -46,6 +46,14 @@ fenced by a mid-compute invalidation that no republication follows
 (the next call recomputes and caches afresh), and a cleanly raising
 acquire (no queued publication/invalidation) whose gated foreground
 compute is fenced by a mid-compute invalidation plus republication.
+One further section completes the clean cold matrix after those twins:
+the cleanly raising acquire fenced by a mid-compute invalidation that
+no republication follows (the next call recomputes and caches afresh),
+the granted fenced compute whose release backend raises (the caller
+still receives its value, the claim stays held until the next call
+re-acquires and releases cleanly), and the granted fenced compute that
+itself raises mid-invalidation (the error propagates unmasked, the
+claim is still released in ``finally``, and the retry caches).
 """
 
 import asyncio
@@ -4876,3 +4884,504 @@ def test_sync_cold_clean_acquire_raise_fenced_by_mid_compute_republication(monke
     assert backend.set_calls == []
     assert backend.release_attempts == [], "released an untaken claim on recovery"
     assert backend.holders == {claim_key: "tok-sibling"}
+
+
+# ---------------------------------------------------------------------------
+# Clean cold matrix completion: raising acquire fenced by invalidation
+# alone, a raising release on the fenced granted compute, and a raising
+# (fenced) granted compute itself
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_cold_clean_acquire_raise_fenced_by_mid_compute_invalidation(
+    monkeypatch,
+):
+    """Cold clean raising acquire fenced by a mid-compute invalidation alone.
+
+    The claim backend raises immediately -- no queued publication or
+    invalidation has happened -- and the adoption read misses, so the
+    cold caller computes locally under the generation captured at
+    entry. While that gated foreground compute runs, a mutation deletes
+    the key and nothing republishes. The caller still receives its
+    computed value, but the fenced store must leave both tiers empty,
+    no release may be attempted (no token was ever held), and the next
+    call recomputes and caches afresh under the post-invalidation
+    generation. This is the invalidation-alone twin of the clean
+    acquire-raise republication cell above, completing the
+    granted/empty/raising x invalidation-alone/invalidation+republication
+    cold matrix.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_cold_acq_raise_midcompute_norepublish",
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        started.set()
+        await gate.wait()
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:91")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    async def raising_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.holders[claim_key] = "tok-sibling"
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "aacquire_lock", raising_acquire)
+
+    task = asyncio.create_task(load("user:91"))
+    await wait_until_async(
+        lambda: started.is_set(),
+        message="cold clean acquire-raise compute never started",
+    )
+
+    # Mutation lands mid-compute; nothing republishes afterwards.
+    invalidated.append(operations.cache_delete(key))
+    gate.set()
+
+    assert await task == {"v": 1, "key": "user:91"}
+    assert invalidated == [True]
+    assert calls == ["user:91"]
+    assert backend.release_attempts == [], "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, "fenced cold clean acquire-raise compute installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "fenced cold clean acquire-raise compute rewrote shared"
+    )
+    assert backend.set_calls == []
+
+    # The next call recomputes under the fresh generation and caches.
+    assert await load("user:91") == {"v": 2, "key": "user:91"}
+    assert calls == ["user:91", "user:91"]
+    assert backend.release_attempts == [], "released an untaken claim on recovery"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:91"}
+    assert backend.store[key] == {"v": 2, "key": "user:91"}
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_cold_clean_acquire_raise_fenced_by_mid_compute_invalidation(monkeypatch):
+    """Sync twin: clean raising acquire fenced by mid-compute invalidation alone."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_sync_cold_acq_raise_midcompute_norepublish",
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        started.set()
+        gate.wait(timeout=3)
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:92")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    def raising_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.holders[claim_key] = "tok-sibling"
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "acquire_lock", raising_acquire)
+
+    outcome = {}
+
+    def run_load():
+        try:
+            outcome["value"] = load("user:92")
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_load, daemon=True)
+    worker.start()
+    assert started.wait(timeout=3), (
+        "sync cold clean acquire-raise compute never started"
+    )
+
+    # Mutation lands mid-compute; nothing republishes afterwards.
+    invalidated.append(operations.cache_delete(key))
+    gate.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), "sync cold clean acquire-raise compute never finished"
+    assert "error" not in outcome, (
+        f"sync cold clean acquire-raise compute raised {outcome.get('error')!r}"
+    )
+    assert outcome["value"] == {"v": 1, "key": "user:92"}
+    assert invalidated == [True]
+    assert calls == ["user:92"]
+    assert backend.release_attempts == [], "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, (
+        "fenced sync cold clean acquire-raise compute installed L1"
+    )
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "fenced sync cold clean acquire-raise compute rewrote shared"
+    )
+    assert backend.set_calls == []
+
+    assert load("user:92") == {"v": 2, "key": "user:92"}
+    assert calls == ["user:92", "user:92"]
+    assert backend.release_attempts == [], "released an untaken claim on recovery"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:92"}
+    assert backend.store[key] == {"v": 2, "key": "user:92"}
+    assert backend.set_calls == [(key, 60)]
+
+
+@pytest.mark.asyncio
+async def test_async_cold_granted_fenced_compute_with_raising_release(
+    monkeypatch,
+):
+    """Cold granted compute fenced by invalidation alone; its release raises.
+
+    The claim is granted cleanly and the cold caller is inside its
+    foreground compute when a mutation deletes the key and nothing
+    republishes; the release backend then raises on the ``finally``
+    release. The caller must still receive its computed value (the
+    release failure is swallowed, as on the SWR path), the fenced
+    store must leave both tiers empty, and the release must have been
+    attempted with the granted token -- so the claim visibly stays
+    held by that token until the next call re-acquires it, recomputes,
+    caches afresh, and releases the new token cleanly.
+    """
+    backend = _TokenGuardBackend()
+    backend.fail_release_async = True
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_cold_granted_midcompute_release_raise",
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        started.set()
+        await gate.wait()
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:93")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    async def granted_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", granted_acquire)
+
+    task = asyncio.create_task(load("user:93"))
+    await wait_until_async(
+        lambda: started.is_set(), message="cold granted compute never started"
+    )
+
+    # Mutation lands mid-compute; nothing republishes afterwards.
+    invalidated.append(operations.cache_delete(key))
+    gate.set()
+
+    assert await task == {"v": 1, "key": "user:93"}
+    assert invalidated == [True]
+    assert calls == ["user:93"]
+    first_token = backend.issued_tokens[0]
+    assert backend.release_attempts == [(claim_key, first_token)], (
+        "fenced cold granted compute did not attempt its token-guarded release"
+    )
+    assert backend.holders == {claim_key: first_token}, (
+        "raising release freed the claim it never reached the backend with"
+    )
+    assert key not in _mem_cache, "fenced cold granted compute installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced cold granted compute rewrote shared"
+    assert backend.set_calls == []
+
+    # With releases working again, the next call recomputes, caches, and
+    # releases its own (new) token; the leaked first claim is superseded.
+    backend.fail_release_async = False
+    assert await load("user:93") == {"v": 2, "key": "user:93"}
+    assert calls == ["user:93", "user:93"]
+    assert backend.release_attempts == [
+        (claim_key, first_token),
+        (claim_key, backend.issued_tokens[-1]),
+    ]
+    assert backend.issued_tokens[-1] != first_token
+    assert backend.holders == {}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:93"}
+    assert backend.store[key] == {"v": 2, "key": "user:93"}
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_cold_granted_fenced_compute_with_raising_release(monkeypatch):
+    """Sync twin: fenced cold granted compute whose release raises."""
+    backend = _TokenGuardBackend()
+    backend.fail_release_sync = True
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_sync_cold_granted_midcompute_release_raise",
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        started.set()
+        gate.wait(timeout=3)
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:94")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    def granted_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", granted_acquire)
+
+    outcome = {}
+
+    def run_load():
+        try:
+            outcome["value"] = load("user:94")
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_load, daemon=True)
+    worker.start()
+    assert started.wait(timeout=3), "sync cold granted compute never started"
+
+    # Mutation lands mid-compute; nothing republishes afterwards.
+    invalidated.append(operations.cache_delete(key))
+    gate.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), "sync cold granted compute never finished"
+    assert "error" not in outcome, (
+        f"sync cold granted compute raised {outcome.get('error')!r}"
+    )
+    assert outcome["value"] == {"v": 1, "key": "user:94"}
+    assert invalidated == [True]
+    assert calls == ["user:94"]
+    first_token = backend.issued_tokens[0]
+    assert backend.release_attempts == [(claim_key, first_token)], (
+        "fenced sync cold granted compute did not attempt its release"
+    )
+    assert backend.holders == {claim_key: first_token}, (
+        "raising release freed the claim it never reached the backend with"
+    )
+    assert key not in _mem_cache, "fenced sync cold granted compute installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "fenced sync cold granted compute rewrote shared"
+    assert backend.set_calls == []
+
+    backend.fail_release_sync = False
+    assert load("user:94") == {"v": 2, "key": "user:94"}
+    assert calls == ["user:94", "user:94"]
+    assert backend.release_attempts == [
+        (claim_key, first_token),
+        (claim_key, backend.issued_tokens[-1]),
+    ]
+    assert backend.issued_tokens[-1] != first_token
+    assert backend.holders == {}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:94"}
+    assert backend.store[key] == {"v": 2, "key": "user:94"}
+    assert backend.set_calls == [(key, 60)]
+
+
+@pytest.mark.asyncio
+async def test_async_cold_granted_compute_error_fenced_by_mid_compute_invalidation(
+    monkeypatch,
+):
+    """Cold granted compute raises after a mid-compute invalidation.
+
+    The claim is granted cleanly and the cold caller is inside its
+    gated foreground compute when a mutation deletes the key; the
+    compute then raises instead of returning. The error must propagate
+    to the caller unmasked, the granted claim must still be released
+    with its own token from ``finally`` (the release must not be
+    skipped just because the store was fenced/skipped), nothing may be
+    cached in either tier, and the next call recomputes and caches
+    afresh under the post-invalidation generation.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_cold_granted_midcompute_compute_error",
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        started.set()
+        await gate.wait()
+        if len(calls) == 1:
+            raise RuntimeError("cold compute failed")
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:95")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    async def granted_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", granted_acquire)
+
+    task = asyncio.create_task(load("user:95"))
+    await wait_until_async(
+        lambda: started.is_set(), message="cold granted compute never started"
+    )
+
+    # Mutation lands mid-compute; the compute then raises.
+    invalidated.append(operations.cache_delete(key))
+    gate.set()
+
+    with pytest.raises(RuntimeError, match="cold compute failed"):
+        await task
+    assert invalidated == [True]
+    assert calls == ["user:95"]
+    first_token = backend.issued_tokens[0]
+    assert backend.release_attempts == [(claim_key, first_token)], (
+        "compute-error path skipped the finally release"
+    )
+    assert backend.holders == {}, "compute-error cold granted compute leaked its claim"
+    assert key not in _mem_cache, "failed cold granted compute installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "failed cold granted compute rewrote shared"
+    assert backend.set_calls == []
+
+    # The next call recomputes under the fresh generation and caches.
+    assert await load("user:95") == {"v": 2, "key": "user:95"}
+    assert calls == ["user:95", "user:95"]
+    assert backend.release_attempts == [
+        (claim_key, first_token),
+        (claim_key, backend.issued_tokens[-1]),
+    ]
+    assert backend.holders == {}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:95"}
+    assert backend.store[key] == {"v": 2, "key": "user:95"}
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_cold_granted_compute_error_fenced_by_mid_compute_invalidation(
+    monkeypatch,
+):
+    """Sync twin: fenced cold granted compute that itself raises."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_sync_cold_granted_midcompute_compute_error",
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        started.set()
+        gate.wait(timeout=3)
+        if len(calls) == 1:
+            raise RuntimeError("cold compute failed")
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:96")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    def granted_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", granted_acquire)
+
+    outcome = {}
+
+    def run_load():
+        try:
+            outcome["value"] = load("user:96")
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_load, daemon=True)
+    worker.start()
+    assert started.wait(timeout=3), "sync cold granted compute never started"
+
+    # Mutation lands mid-compute; the compute then raises.
+    invalidated.append(operations.cache_delete(key))
+    gate.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), "sync cold granted compute never finished"
+    assert "value" not in outcome
+    assert isinstance(outcome.get("error"), RuntimeError), (
+        f"sync cold granted compute raised {outcome.get('error')!r}"
+    )
+    assert str(outcome["error"]) == "cold compute failed"
+    assert invalidated == [True]
+    assert calls == ["user:96"]
+    first_token = backend.issued_tokens[0]
+    assert backend.release_attempts == [(claim_key, first_token)], (
+        "compute-error path skipped the finally release"
+    )
+    assert backend.holders == {}, (
+        "compute-error sync cold granted compute leaked its claim"
+    )
+    assert key not in _mem_cache, "failed sync cold granted compute installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, "failed sync cold granted compute rewrote shared"
+    assert backend.set_calls == []
+
+    assert load("user:96") == {"v": 2, "key": "user:96"}
+    assert calls == ["user:96", "user:96"]
+    assert backend.release_attempts == [
+        (claim_key, first_token),
+        (claim_key, backend.issued_tokens[-1]),
+    ]
+    assert backend.holders == {}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:96"}
+    assert backend.store[key] == {"v": 2, "key": "user:96"}
+    assert backend.set_calls == [(key, 60)]
