@@ -2,9 +2,8 @@
 Presence routes - User status and presence endpoints.
 """
 
-import functools
 import time
-from typing import Any, Optional
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends
 
@@ -204,61 +203,10 @@ async def _dispatch_presence_event(
         logger.debug(f"Failed to dispatch presence event for user {user_id}: {e}")
 
 
-def _strict_cached_id_list(value: Any) -> Optional[list]:
-    """Hydrate a cached id list only when every element is a plain ``int``.
-
-    The ``presence_targets:int:*`` entry is a peer-writable shared-cache
-    value; the sole legitimate writer stores plain ints built from the
-    audience query. Returning the stored value verbatim laundered coerced
-    elements into presence-recipient verdicts -- ``True`` became user 1,
-    ``42.9`` became 42, ``"042"`` became 42 -- for the dispatchers that
-    ``int()``-coerce their recipients. ``type(x) is int`` rejects bool
-    (whose type is ``bool``) along with float/str/dict elements. ``None``
-    means miss: the caller recomputes the audience from authoritative rows.
-    Mirrors ``_strict_cached_id_list`` for the relationship id readers.
-    """
-    if not isinstance(value, (list, tuple)):
-        return None
-    if any(type(item) is not int for item in value):
-        return None
-    return list(value)
-
-
-def _strict_presence_target_reader(cached_reader):
-    """Recompute a cached presence audience instead of hydrating bad types.
-
-    ``@cached`` returns the stored value verbatim, so a peer-written
-    ``[True]`` / ``["042"]`` / ``[42.9]`` audience reached recipient handling
-    as user 1/42. Apply the same plain-int discipline as the relationship
-    readers: anything else counts as a miss, so drop the entry and re-run
-    the reader (which repopulates the cache from authoritative rows).
-    ``functools.wraps`` carries the ``invalidate`` attribute through, so
-    existing ``_get_presence_targets.invalidate(user_id)`` call sites keep
-    working unchanged.
-    """
-    invalidate = getattr(cached_reader, "invalidate", None)
-
-    @functools.wraps(cached_reader)
-    def reader(user_id: int) -> list:
-        ids = _strict_cached_id_list(cached_reader(user_id))
-        if ids is not None:
-            return ids
-        if callable(invalidate):
-            invalidate(user_id)
-        recomputed = _strict_cached_id_list(cached_reader(user_id))
-        # The audience body only ever adds int()-parsed ids; if that ever
-        # stopped holding, fail closed with an empty audience rather than
-        # pass coerced ids on.
-        return recomputed if recomputed is not None else []
-
-    return reader
-
-
 # Shared, per-user key: every worker handling a presence change for this user
 # can miss it at the same instant. The process-local single-flight tier only
 # collapses misses inside one worker; collapse this fleet-wide stampede onto a
 # single short-lived claim so the expensive audience query runs once per burst.
-@_strict_presence_target_reader
 @cached(ttl=5, prefix="presence_targets", cross_worker_flight=True)
 def _get_presence_targets(user_id: int) -> list:
     """
