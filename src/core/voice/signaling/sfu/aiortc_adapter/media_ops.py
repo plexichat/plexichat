@@ -177,6 +177,13 @@ class MediaOpsMixin:
                         f"{producer_id} on peer {peer_id}: {e}"
                     )
 
+        if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+            # ``leave_room``/``close_room``/adapter ``close()`` tore this
+            # peer down while the renegotiation await above was in flight.
+            # Fail closed (as at entry) instead of storing a fresh consumer
+            # on the detached peer.
+            raise SFUConnectionError("Peer not in room")
+
         consumer = SFUConsumer(
             id=consumer_id,
             producer_id=producer_id,

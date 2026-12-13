@@ -47,6 +47,13 @@ It only set a local event, but that woke the awaiting ``create_transport``
 to read the (now closed) peer connection's local description and store a
 fresh transport on the detached peer. ``create_transport`` now revalidates
 room membership after the gather wait, before it stores anything.
+
+``consume`` had the same shape through a different await: it wires the
+producer track onto the peer and awaits renegotiation (offer creation plus
+sink delivery) *before* storing the new consumer on the peer. A peer that
+left during that await got the consumer stored on its detached peer object
+anyway. ``consume`` now revalidates room membership (captured peer
+identity) after the renegotiation await, before storing anything.
 """
 
 import asyncio
@@ -57,7 +64,11 @@ import pytest
 from src.core.voice.signaling.exceptions import SFUConnectionError
 from src.core.voice.signaling.sfu.aiortc_adapter import AiortcAdapter
 from src.core.voice.signaling.sfu.aiortc_adapter.models import AiortcPeer
-from src.core.voice.signaling.sfu.base import TransportDirection
+from src.core.voice.signaling.sfu.base import (
+    MediaKind,
+    SFUProducer,
+    TransportDirection,
+)
 
 
 @pytest.mark.asyncio
@@ -355,6 +366,118 @@ async def test_create_transport_live_peer_still_stores_after_ice():
 
     assert transport.id in peer.transports
     await adapter.close()
+
+
+class _ConsumeWaitFakePeerConnection:
+    """PC double whose ``createOffer`` completes only when released."""
+
+    def __init__(self, *, gated=True):
+        self.remoteDescription = object()
+        self.localDescription = None
+        self.signalingState = "stable"
+        self.iceGatheringState = "complete"
+        self.closed = False
+        self.added_tracks = []
+        self.create_offer_calls = 0
+        self._senders = []
+        self._offer_gate = asyncio.Event()
+        if not gated:
+            self._offer_gate.set()
+
+    def release_offer(self):
+        self._offer_gate.set()
+
+    async def createOffer(self):
+        self.create_offer_calls += 1
+        await self._offer_gate.wait()
+        return SimpleNamespace(sdp="v=0 offer", type="offer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+    def addTrack(self, track):
+        self.added_tracks.append(track)
+        sender = SimpleNamespace(track=track)
+        self._senders.append(sender)
+        return sender
+
+    def getSenders(self):
+        return list(self._senders)
+
+    def getReceivers(self):
+        return []
+
+    async def close(self):
+        self.closed = True
+
+
+class _FakeConsumeTrack:
+    """Hashable produced-track double (fan-out relays key on the track)."""
+
+    def __init__(self):
+        self.kind = "audio"
+        self.label = "fake-audio-track"
+        self.readyState = "live"
+
+
+def _consume_room(adapter, pc):
+    """Install a producing peer (user_2) and a consuming peer (user_1)."""
+    producer_peer = AiortcPeer(
+        peer_id="user_2",
+        pc=_ConsumeWaitFakePeerConnection(gated=False),
+        room_id="voice_1",
+    )
+    producer_peer.producers["prod-1"] = SFUProducer(
+        id="prod-1", kind=MediaKind.AUDIO, rtp_parameters={}, paused=False
+    )
+    producer_peer.producer_tracks["prod-1"] = _FakeConsumeTrack()
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer, "user_2": producer_peer}
+    return peer
+
+
+@pytest.mark.asyncio
+async def test_consume_live_peer_still_stores_after_renegotiation():
+    adapter = AiortcAdapter()
+    pc = _ConsumeWaitFakePeerConnection(gated=False)
+    peer = _consume_room(adapter, pc)
+    try:
+        consumer = await adapter.consume("voice_1", "user_1", "t-1", "prod-1", {})
+        assert consumer.id in peer.consumers
+        assert consumer.producer_id == "prod-1"
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_consume_fails_closed_when_peer_leaves_during_renegotiation():
+    adapter = AiortcAdapter()
+    pc = _ConsumeWaitFakePeerConnection(gated=True)
+    peer = _consume_room(adapter, pc)
+    try:
+        task = asyncio.create_task(
+            adapter.consume("voice_1", "user_1", "t-1", "prod-1", {})
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if pc.create_offer_calls:
+                break
+        assert pc.create_offer_calls == 1
+
+        # Teardown while ``consume`` is parked inside renegotiation offer
+        # creation: the peer is removed from the room and its PC closed.
+        await adapter.leave_room("voice_1", "user_1")
+        assert pc.closed is True
+        assert "user_1" not in adapter._rooms.get("voice_1", {})
+
+        # The late offer wake must fail closed instead of storing a fresh
+        # consumer on the detached peer.
+        pc.release_offer()
+        with pytest.raises(SFUConnectionError, match="not in room"):
+            await asyncio.wait_for(task, timeout=2)
+        assert peer.consumers == {}
+    finally:
+        await adapter.close()
 
 
 @pytest.mark.asyncio
