@@ -923,7 +923,10 @@ class TestResumeAuthSessionBinding:
         must snapshot this attempt's auth session from its own token
         verdict -- otherwise the value-conditional clear on the
         ``can_resume_session`` failure would read back (and strip) the
-        winner's binding as if it were this attempt's own.
+        winner's binding as if it were this attempt's own. The loser
+        must also not adjudicate or resume against the winner's binding,
+        so the post-verify re-check refuses before ``can_resume_session``
+        is consulted at all.
         """
         conn = Connection(
             websocket=mock_websocket,
@@ -948,9 +951,77 @@ class TestResumeAuthSessionBinding:
             {"token": "test_token", "session_id": "a" * 32, "seq": 0},
         )
 
-        assert response_op == GatewayOpcode.INVALID_SESSION
-        assert response_data["d"] is False
-        assert close_code is None
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
         assert conn.user_id is None
         assert conn.session_id is None
         assert conn.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_auth_only_bind_during_verify_cannot_borrow_winner_binding_to_resume(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """A losing RESUME must not borrow the winner's auth binding.
+
+        The target session was created under the winner's auth session.
+        This attempt verified under a DIFFERENT auth session of the
+        same user, but the winner bound its auth session on the socket
+        during the verify. Reading ``connection.auth_session_id`` back
+        for ``can_resume_session`` (as the handler used to) would
+        adjudicate the loser against the winner's binding, pass, and
+        resume the session -- resurrecting it for a presenter whose own
+        login was never admitted. The snapshot mismatch must refuse.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        winner_verdict = mock_auth_module.verify_token.return_value
+        winner_verdict.session_id = "concurrent-auth-session"
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+        assert session_id is not None
+        assert conn1.auth_session_id == "concurrent-auth-session"
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+
+        loser_verdict = mock_auth_module.verify_token.return_value
+        loser_verdict.session_id = "auth-session"
+
+        def _bind_winner_during_verify(*args, **kwargs):
+            conn2.auth_session_id = "concurrent-auth-session"
+            return loser_verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_winner_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert conn2.user_id is None
+        assert conn2.session_id is None
+        assert conn2.auth_session_id == "concurrent-auth-session"
+        # The winner's session was not taken over.
+        resumed = session_manager.get_session(session_id)
+        assert resumed is not None
+        assert resumed.connection_id == conn1.connection_id

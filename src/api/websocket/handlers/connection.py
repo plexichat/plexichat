@@ -167,6 +167,28 @@ class ConnectionHandler:
         ):
             connection.auth_session_id = None
 
+    @staticmethod
+    def _attempt_binding_is_current(
+        connection: Connection, attempt_auth_session_id: Any
+    ) -> bool:
+        """Whether the live auth binding is still this attempt's own.
+
+        ``_verify_token`` binds ``auth_session_id`` only into an unset
+        slot, so a concurrent winner that bound only its auth session
+        during this attempt's verify leaves the winner's value in place.
+        Proceeding would then bind this attempt's identity/session to
+        the winner's login (``create_session``/``resume_session`` read
+        ``connection.auth_session_id`` back), and RESUME's eligibility
+        check would adjudicate this attempt against the winner's
+        binding. Two ``None`` values match (bot tokens); a present value
+        on exactly one side does not. Present values compare by string
+        form, mirroring ``_auth_session_binding_matches``.
+        """
+        current = getattr(connection, "auth_session_id", None)
+        if current is None or attempt_auth_session_id is None:
+            return current is None and attempt_auth_session_id is None
+        return str(current) == str(attempt_auth_session_id)
+
     async def handle_identify(
         self,
         connection: Connection,
@@ -252,9 +274,15 @@ class ConnectionHandler:
         # by a concurrent dispatch or closed by the heartbeat monitor
         # during that window. Binding now would overwrite the concurrent
         # identity (two sessions, one socket) or resurrect a dead socket
-        # to READY. ``auth_session_id`` alone does not fail this check --
-        # ``_verify_token`` just bound it for this attempt.
-        if not self._is_fresh_unauthenticated(connection):
+        # to READY. A live ``auth_session_id`` that is not this attempt's
+        # own snapshot means a concurrent attempt bound only its auth
+        # session during the verify: ``create_session`` would record
+        # THAT login on this attempt's gateway session, so refuse here
+        # and leave the winner's binding untouched (the conditional
+        # clear below is a no-op in that case).
+        if not self._is_fresh_unauthenticated(connection) or (
+            not self._attempt_binding_is_current(connection, attempt_auth_session_id)
+        ):
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
@@ -265,6 +293,10 @@ class ConnectionHandler:
             logger.warning(
                 f"User {user_id} exceeded max connections; identify rejected"
             )
+            # Do not leave this attempt's just-verified binding recorded
+            # on an unauthenticated socket: a later single-session
+            # revoke must only match sockets that actually authenticated.
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.RATE_LIMITED)
 
         compress = data.get("compress", False)
@@ -383,17 +415,25 @@ class ConnectionHandler:
         # may have been bound concurrently or closed during that window.
         # Resuming now would hijack the target session and rebind a
         # socket that is no longer fresh -- or resurrect a dead one.
-        if not self._is_fresh_unauthenticated(connection):
+        # A live ``auth_session_id`` that is not this attempt's snapshot
+        # is a concurrent winner's auth-only bind: adjudicating (and
+        # resuming) against it would lend this attempt the winner's
+        # login, so refuse and leave the winner's binding untouched.
+        if not self._is_fresh_unauthenticated(connection) or (
+            not self._attempt_binding_is_current(connection, attempt_auth_session_id)
+        ):
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
-        # The verified token's auth-session binding (recorded on the
-        # connection by ``_verify_token``) must match the login that
-        # created this gateway session. Same user under a different auth
-        # session (e.g. the originating device was revoked) is refused;
-        # the client falls back to a fresh IDENTIFY on INVALID_SESSION.
+        # The verified token's auth-session binding must match the login
+        # that created this gateway session. Same user under a different
+        # auth session (e.g. the originating device was revoked) is
+        # refused; the client falls back to a fresh IDENTIFY on
+        # INVALID_SESSION. Adjudicate against this attempt's snapshot,
+        # not the live connection value (now known equal, but the
+        # snapshot is the authoritative verdict for this attempt).
         if not self._session_manager.can_resume_session(
-            session_id, user_id, auth_session_id=connection.auth_session_id
+            session_id, user_id, auth_session_id=attempt_auth_session_id
         ):
             # INVALID_SESSION does not close the socket, so do not leave
             # the just-verified binding recorded on this still-

@@ -263,7 +263,12 @@ class TestIdentifyHandler:
         ``auth_session_id`` has not set ``user_id``/``session_id`` yet,
         so this attempt's ``_verify_token`` would pass the freshness
         check and overwrite the winner's binding with its own --
-        corrupting revoke matching for the winner's socket.
+        corrupting revoke matching for the winner's socket. The loser
+        must also not proceed to IDENTIFY under the winner's binding:
+        ``create_session`` reads ``connection.auth_session_id`` back, so
+        a proceeding loser would record the winner's login on its own
+        gateway session. The post-verify re-check therefore refuses
+        when the live binding is not this attempt's snapshot.
         """
         verdict = mock_auth_module.verify_token.return_value
         assert verdict.session_id == "auth-session"
@@ -280,7 +285,11 @@ class TestIdentifyHandler:
             sample_identify_payload,
         )
 
-        assert close_code is None
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert connection.user_id is None
+        assert connection.session_id is None
         assert connection.auth_session_id == "concurrent-auth-session"
 
     @pytest.mark.asyncio
