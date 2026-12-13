@@ -104,6 +104,13 @@ _HANDLERS = [
     rr.mark_all_server_read,
 ]
 
+# Owner-scoped reads returning the same read state as the guarded
+# GET /users/@me/unread sibling.
+_READ_HANDLERS = [
+    rr.get_unread_count,
+    rr.get_last_read,
+]
+
 
 @pytest.mark.parametrize("handler", _HANDLERS, ids=lambda h: h.__name__)
 def test_bot_token_refused_before_backend(handler, backend_sentinel):
@@ -122,5 +129,26 @@ def test_user_token_passes_the_identity_gate(handler, backend_sentinel):
 
 @pytest.mark.parametrize("handler", _HANDLERS, ids=lambda h: h.__name__)
 def test_handler_source_calls_require_user_token(handler):
+    """Static guard so a future edit cannot silently drop the runtime check."""
+    assert "require_user_token(current_user)" in inspect.getsource(handler)
+
+
+@pytest.mark.parametrize("handler", _READ_HANDLERS, ids=lambda h: h.__name__)
+def test_bot_token_refused_before_backend_read(handler, backend_sentinel):
+    with pytest.raises(HTTPException) as exc:
+        _call(handler, _BOT)
+    assert exc.value.status_code == 403
+    assert exc.value.detail["error"]["code"] == 403
+
+
+@pytest.mark.parametrize("handler", _READ_HANDLERS, ids=lambda h: h.__name__)
+def test_user_token_passes_the_identity_gate_read(handler, backend_sentinel):
+    """Control: a human session is not rejected by the identity gate."""
+    with pytest.raises(_ReachedBackend):
+        _call(handler, _USER)
+
+
+@pytest.mark.parametrize("handler", _READ_HANDLERS, ids=lambda h: h.__name__)
+def test_read_handler_source_calls_require_user_token(handler):
     """Static guard so a future edit cannot silently drop the runtime check."""
     assert "require_user_token(current_user)" in inspect.getsource(handler)
