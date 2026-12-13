@@ -18,7 +18,9 @@ from src.core.search.models import (
     ParsedQuery,
     QueryFilter,
 )
+from src.core.search.manager.message_search import MessageSearchMixin
 from src.core.search.query.filters import FilterProcessor
+from src.core.search.query.ranking import RankingEngine
 
 
 class CountingProcessor(FilterProcessor):
@@ -156,3 +158,80 @@ class TestFilterPlanCache:
         kept = proc.apply_filters(rows, parsed, user_id=7)
         assert [r.id for r in kept] == [1, 2]
         assert proc.check_calls == 0
+
+
+class _MentionsParser:
+    def parse(self, query):
+        return ParsedQuery(raw_query=query)
+
+
+class _PassThroughFilters:
+    def apply_filters(self, results, parsed, user_id, **_kwargs):
+        return results
+
+
+class _MentionsIndexer:
+    def __init__(self, hits):
+        self.hits = hits
+
+    def search_messages(self, **_kwargs):
+        return list(self.hits)
+
+    def search_messages_page(self, **_kwargs):
+        return list(self.hits), None
+
+
+class _MentionsManager(MessageSearchMixin):
+    """Manager stub whose indexer returns one fixed page of hits."""
+
+    def __init__(self, indexer):
+        self._indexer = indexer
+        self._config = {"result_limit": 100, "result_cache_ttl_seconds": 0}
+        self._query_parser = _MentionsParser()
+        self._filter_processor = _PassThroughFilters()
+        self._ranking_engine = RankingEngine()
+        self._check_rate_limit = lambda user_id: None
+        self._get_accessible_conversations = lambda *a, **k: [1]
+        self._verify_results_visible = lambda uid, rows, cache=None: rows
+        self._get_timestamp = lambda: 0
+
+    def _enrich_message_results(self, results, user_id):
+        return results
+
+
+def _mention_hits():
+    # Scores descend in list order so ranking preserves backend order.
+    contents = [
+        (1, "hi <@42>"),
+        (2, "hi <@!42>"),
+        (3, "hi <@43>"),
+        (4, None),
+        (5, "plain text"),
+    ]
+    return [
+        MessageSearchResult(id=i, message_id=i, content=c, score=float(60 - 10 * i))
+        for i, c in contents
+    ]
+
+
+def test_manager_mentions_user_keeps_both_forms_on_both_paths():
+    # The manager ``mentions_user`` comprehensions (offset and paged) format
+    # their needles once and bind each row's content once; the kept set must
+    # still be exactly the two mention forms, with None content dropped.
+    for path in ("offset", "paged"):
+        mgr = _MentionsManager(_MentionsIndexer(_mention_hits()))
+        if path == "offset":
+            kept = [
+                r.id
+                for r in mgr.search_messages(
+                    user_id=7, query="hi", mentions_user=42, limit=10
+                )
+            ]
+        else:
+            kept = [
+                r.id
+                for r in mgr.search_messages_page(
+                    user_id=7, query="hi", mentions_user=42, limit=10
+                ).results
+            ]
+        assert kept == [1, 2], path

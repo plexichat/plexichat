@@ -175,13 +175,20 @@ class MessageSearchMixin(SearchManagerBase):
 
         if mentions_user is not None:
             # Mention needles are invariant across rows: format them once
-            # instead of per row in the comprehension below.
-            mention_needles = (f"<@{mentions_user}>", f"<@!{mentions_user}>")
+            # instead of per row in the comprehension below. Unpack them to
+            # locals and bind each row's content once (walrus) so a
+            # non-matching row -- the common case -- pays neither a second
+            # tuple index nor a second ``r.content or ""`` evaluation, the
+            # same single-bind shape the structured-filter predicate uses.
+            mention_needle, mention_bang_needle = (
+                f"<@{mentions_user}>",
+                f"<@!{mentions_user}>",
+            )
             results = [
                 r
                 for r in results
-                if mention_needles[0] in (r.content or "")
-                or mention_needles[1] in (r.content or "")
+                if mention_needle in (content := r.content or "")
+                or mention_bang_needle in content
             ]
 
         # Fold each quoted phrase once for the whole request and thread the
@@ -366,11 +373,14 @@ class MessageSearchMixin(SearchManagerBase):
             if has_attachments is not None:
                 filtered = [r for r in filtered if r.has_attachments == has_attachments]
             if mentions_user is not None:
+                # Unpack the once-per-scan needles to locals and bind each
+                # row's content once (walrus), as on the offset path above.
+                mention_needle, mention_bang_needle = mention_needles
                 filtered = [
                     r
                     for r in filtered
-                    if mention_needles[0] in (r.content or "")
-                    or mention_needles[1] in (r.content or "")
+                    if mention_needle in (content := r.content or "")
+                    or mention_bang_needle in content
                 ]
 
             filtered = self._filter_processor.apply_filters(
