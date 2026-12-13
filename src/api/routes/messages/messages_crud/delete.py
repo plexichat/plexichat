@@ -347,7 +347,29 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
             # only server membership, not channels.view on a private channel.
             # The id range check above runs first so a malformed id is a 400
             # instead of a 404 that discloses whether the channel exists.
-            _require_channel_view(cid, current_user.user_id, api.get_servers())
+            _bulk_verdict = _require_channel_view(
+                cid, current_user.user_id, api.get_servers()
+            )
+            if not isinstance(_bulk_verdict, dict):
+                _bulk_verdict = None
+            # Scalars only, resolved before the mutation below: a conclusive
+            # DIRECT grant on the addressed channel already proved its
+            # server_id in this request, so the MESSAGE_DELETE_BULK emit
+            # reuses it instead of re-probing get_channel(cid). Alias,
+            # genuine-DM and unproven verdicts keep the probe below exactly
+            # as before (guild_id derivation and downstream scope unchanged).
+            _bulk_guild_id = None
+            _bulk_verdict_resolved = False
+            if _bulk_verdict is not None and not _bulk_verdict.get("non_server"):
+                try:
+                    if int(_bulk_verdict.get("channel_id") or 0) == int(cid) and (
+                        _bulk_verdict.get("server_id")
+                    ):
+                        _bulk_guild_id = int(_bulk_verdict["server_id"])
+                        _bulk_verdict_resolved = True
+                except (TypeError, ValueError):
+                    _bulk_guild_id = None
+                    _bulk_verdict_resolved = False
 
             deleted = messaging.delete_messages_bulk(
                 current_user.user_id, cid, message_ids
@@ -357,8 +379,8 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                 from src.core.events.gateway_emit import emit_message_delete_bulk
 
                 servers_mod = api.get_servers()
-                guild_id = None
-                if servers_mod:
+                guild_id = _bulk_guild_id if _bulk_verdict_resolved else None
+                if not _bulk_verdict_resolved and servers_mod:
                     try:
                         channel = servers_mod.get_channel(cid, current_user.user_id)
                         guild_id = getattr(channel, "server_id", None)
