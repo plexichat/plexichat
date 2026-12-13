@@ -249,6 +249,41 @@ class TestIdentifyHandler:
         assert connection.auth_session_id == "concurrent-auth-session"
 
     @pytest.mark.asyncio
+    async def test_identify_auth_only_bind_during_verify_keeps_its_auth_session(
+        self,
+        opcode_handler,
+        connection,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """An auth-only concurrent bind survives a losing verify's bind.
+
+        The identity-based bind guard alone misses this case: a
+        concurrent attempt whose verify already bound only
+        ``auth_session_id`` has not set ``user_id``/``session_id`` yet,
+        so this attempt's ``_verify_token`` would pass the freshness
+        check and overwrite the winner's binding with its own --
+        corrupting revoke matching for the winner's socket.
+        """
+        verdict = mock_auth_module.verify_token.return_value
+        assert verdict.session_id == "auth-session"
+
+        def _bind_auth_only_during_verify(*args, **kwargs):
+            connection.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_auth_only_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert close_code is None
+        assert connection.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
     async def test_identify_disconnected_during_verify_fails(
         self,
         opcode_handler,

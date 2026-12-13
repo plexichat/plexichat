@@ -906,3 +906,51 @@ class TestResumeAuthSessionBinding:
         assert conn2.user_id is None
         assert conn2.session_id is None
         assert conn2.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_auth_only_bind_during_verify_survives_failed_resume(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+    ):
+        """An auth-only winner bound during verify is neither overwritten
+        nor cleared by the losing RESUME.
+
+        ``_verify_token`` must not overwrite a concurrently bound
+        ``auth_session_id`` when identity is still unset, and the handler
+        must snapshot this attempt's auth session from its own token
+        verdict -- otherwise the value-conditional clear on the
+        ``can_resume_session`` failure would read back (and strip) the
+        winner's binding as if it were this attempt's own.
+        """
+        conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn)
+
+        verdict = mock_auth_module.verify_token.return_value
+        assert verdict.session_id == "auth-session"
+
+        def _bind_auth_only_during_verify(*args, **kwargs):
+            conn.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_auth_only_during_verify
+        session_manager.can_resume_session = lambda *args, **kwargs: False
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": "a" * 32, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data["d"] is False
+        assert close_code is None
+        assert conn.user_id is None
+        assert conn.session_id is None
+        assert conn.auth_session_id == "concurrent-auth-session"

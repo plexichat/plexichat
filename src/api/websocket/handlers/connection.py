@@ -234,7 +234,18 @@ class ConnectionHandler:
         )
         if user_id is None:
             return None, None, int(GatewayCloseCode.AUTHENTICATION_FAILED)
-        attempt_auth_session_id = getattr(connection, "auth_session_id", None)
+        # Snapshot this attempt's verified auth session from the token
+        # verdict, not the connection: if a concurrent attempt bound only
+        # ``auth_session_id`` during the verify, ``_verify_token`` leaves
+        # the winner's value in place, and reading it back here would make
+        # a later failure-path clear treat the winner's binding as this
+        # attempt's own and strip it.
+        _verified = verified_token_info.get("value")
+        attempt_auth_session_id = (
+            getattr(_verified, "session_id", None)
+            if _verified is not None
+            else getattr(connection, "auth_session_id", None)
+        )
 
         # Re-check freshness at the binding point: the entry check ran
         # before the awaited verify, and the socket may have been bound
@@ -343,16 +354,29 @@ class ConnectionHandler:
         ip_address = getattr(client, "host", None) if client else None
         headers = getattr(connection.websocket, "headers", None)
         user_agent = headers.get("User-Agent") if headers is not None else None
+        verified_token_info: dict = {}
         user_id = await self._verify_token(
             token,
             ip_address=ip_address,
             user_agent=user_agent,
             is_selftest=connection.is_selftest,
             bind_connection=connection,
+            token_info_out=verified_token_info,
         )
         if user_id is None:
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
-        attempt_auth_session_id = getattr(connection, "auth_session_id", None)
+        # Snapshot this attempt's verified auth session from the token
+        # verdict, not the connection (mirrors IDENTIFY): if a concurrent
+        # attempt bound only ``auth_session_id`` during the verify,
+        # ``_verify_token`` leaves the winner's value in place, and reading
+        # it back here would make the failure-path clears below treat the
+        # winner's binding as this attempt's own and strip it.
+        _verified = verified_token_info.get("value")
+        attempt_auth_session_id = (
+            getattr(_verified, "session_id", None)
+            if _verified is not None
+            else getattr(connection, "auth_session_id", None)
+        )
 
         # Re-check freshness at the binding point (mirrors IDENTIFY):
         # the entry check ran before the awaited verify, and the socket
@@ -525,10 +549,17 @@ class ConnectionHandler:
             # The handlers' post-verify re-check refuses the bind with
             # ALREADY_AUTHENTICATED; here we simply must not clobber.
             # A missing ``state`` (bare test doubles) counts as fresh.
+            # ``auth_session_id`` must also still be unset: a concurrent
+            # attempt may have bound only its auth session (its own verify
+            # finished) without identifying yet, so identity being unset
+            # does not mean this attempt owns the binding slot -- writing
+            # here would overwrite the winner's auth session (or, for a
+            # bot token carrying ``None``, clear it outright).
             bind_state = getattr(bind_connection, "state", None)
             still_fresh = (
                 getattr(bind_connection, "user_id", None) is None
                 and getattr(bind_connection, "session_id", None) is None
+                and getattr(bind_connection, "auth_session_id", None) is None
                 and (
                     bind_state is None
                     or bind_state
