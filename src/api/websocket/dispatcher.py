@@ -2035,11 +2035,14 @@ class GatewayDispatcher:
         # replayed nothing. A malformed ceiling is treated like the
         # ``None`` no-ceiling case, widening only to the bounded buffer
         # ``get_replay_events`` already returned.
-        if (
-            isinstance(ceiling, bool)
-            or not isinstance(ceiling, int)
-            or ceiling < 0
-        ):
+        # ``type(...) is int``, not ``isinstance``: an int subclass (an
+        # IntEnum, or a subclass overriding ``__lt__``/``__gt__``) passes
+        # the isinstance guard yet its comparisons cannot be trusted --
+        # a lying subclass silently disabled the bound and replayed
+        # frames already delivered live. Only a plain int (``type`` is
+        # exactly ``int``, which also excludes ``bool``) may bound the
+        # window; every other mark takes the same no-ceiling fallback.
+        if type(ceiling) is not int or ceiling < 0:
             ceiling = None
 
         count = 0
@@ -2061,11 +2064,15 @@ class GatewayDispatcher:
             # connection; never replay it a second time.
             if ceiling is not None:
                 event_sequence = event_payload.get("s")
-                if (
-                    isinstance(event_sequence, int)
-                    and not isinstance(event_sequence, bool)
-                    and event_sequence > ceiling
-                ):
+                # Only a plain-int ``s`` can be proven at or below the
+                # ceiling. An int subclass passes ``isinstance`` yet its
+                # overridden comparisons can lie a live-delivered frame
+                # back under the mark, and any other type cannot be
+                # ordered against it at all -- withhold fail-closed
+                # rather than replay what cannot be proven in-window.
+                # (``Session.get_replay_events`` already drops malformed
+                # ``s`` on the real path; this guards direct buffers.)
+                if type(event_sequence) is not int or event_sequence > ceiling:
                     continue
             # Strip the private replay-scope marker before it can cross the
             # wire, and re-check the resuming principal's CURRENT access to

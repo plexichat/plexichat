@@ -45,6 +45,20 @@ def _frames(socket):
     return [call.args[0] for call in socket.send_json.await_args_list]
 
 
+class _IntSubclass(int):
+    """Honest int subclass -- passes ``isinstance`` but is not a plain int."""
+
+
+class _LyingInt(int):
+    """Int subclass whose comparisons always report 'not beyond'."""
+
+    def __lt__(self, other):
+        return False
+
+    def __gt__(self, other):
+        return False
+
+
 async def _setup_resumed_with_live_frame(session_manager, dispatcher, first):
     """Buffer s=1,2 pre-resume and s=3 delivered live after it (ceiling=2)."""
     session_manager.add_connection(first)
@@ -76,7 +90,7 @@ class TestResumeReplayCeilingMalformedMark:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "malformed_ceiling",
-        ["2", True, 2.0, float("nan"), float("inf"), -1, [2]],
+        ["2", True, 2.0, float("nan"), float("inf"), -1, [2], _IntSubclass(2), _LyingInt(2)],
     )
     async def test_malformed_ceiling_replays_bounded_buffer(
         self,
@@ -115,3 +129,26 @@ class TestResumeReplayCeilingMalformedMark:
         second.resume_replay_ceiling = None
         assert await dispatcher.replay_events(second, 0) == 3
         assert [frame["s"] for frame in _frames(second_ws)] == [1, 2, 3]
+
+    @pytest.mark.asyncio
+    async def test_frame_with_lying_int_subclass_sequence_is_withheld(
+        self, session_manager, dispatcher, authenticated_connection
+    ):
+        second, second_ws = await _setup_resumed_with_live_frame(
+            session_manager, dispatcher, authenticated_connection
+        )
+        assert second.resume_replay_ceiling == 2
+        # A frame whose ``s`` is an int subclass with lying comparisons
+        # sits above the ceiling but reports itself below it; appended
+        # directly to the buffer (outside ``add_replay_event``), it must
+        # not be replayed -- only a plain-int ``s`` can be proven
+        # in-window, so the frame is withheld fail-closed.
+        session = session_manager.get_session(second.session_id)
+        session.replay_events.append(
+            {"op": 0, "t": "TEST", "s": _LyingInt(4), "d": {"n": 99}}
+        )
+
+        replayed = await dispatcher.replay_events(second, 0)
+
+        assert replayed == 2
+        assert [frame["s"] for frame in _frames(second_ws)] == [1, 2]
