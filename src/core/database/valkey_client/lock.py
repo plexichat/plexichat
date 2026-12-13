@@ -54,6 +54,22 @@ def _bounded_lock_ttl_ms(lock_timeout: int) -> int:
     return min(ttl, _MAX_LOCK_TTL_MS)
 
 
+def _script_applied(result: Any) -> bool:
+    """Whether an owner-validated Lua script reports it applied (returns 1).
+
+    The scripts return integer ``1``/``0``; only an exact ``1`` proves the
+    token still owned the key. Truthiness is not a substitute: a script
+    result arriving as ``"0"``/``b"0"`` (or any other unreadable value) is
+    truthy, and ``bool(result)`` read that as a successful release/renewal --
+    a stale holder kept writing under a lease it no longer owned. An
+    unreadable result fails closed like a backend error.
+    """
+    try:
+        return int(result) == 1
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 # Contended-lock polling uses full-jitter exponential backoff. With a fixed
 # poll interval every worker that began contending at the same instant stays
 # phase-locked: once the holder releases, all N workers re-issue SET NX on the
@@ -316,7 +332,7 @@ class LockMixin(ValkeyClientBase):
             result = self.eval_lua(
                 _RELEASE_SCRIPT, [f"lock:{self._sanitize_key(key)}"], [token]
             )
-            return bool(result)
+            return _script_applied(result)
         except Exception as e:
             logger.error(f"Failed to release lock for {key}: {e}")
             return False
@@ -330,7 +346,7 @@ class LockMixin(ValkeyClientBase):
             result = await self.aeval_lua(
                 _RELEASE_SCRIPT, [f"lock:{self._sanitize_key(key)}"], [token]
             )
-            return bool(result)
+            return _script_applied(result)
         except Exception as e:
             logger.error(f"Failed to release lock (async) for {key}: {e}")
             return False
@@ -354,7 +370,7 @@ class LockMixin(ValkeyClientBase):
                 [f"lock:{self._sanitize_key(key)}"],
                 [token, ttl_ms],
             )
-            return bool(result)
+            return _script_applied(result)
         except Exception as e:
             logger.error(f"Failed to renew lock for {key}: {e}")
             return False
@@ -373,7 +389,7 @@ class LockMixin(ValkeyClientBase):
                 [f"lock:{self._sanitize_key(key)}"],
                 [token, ttl_ms],
             )
-            return bool(result)
+            return _script_applied(result)
         except Exception as e:
             logger.error(f"Failed to renew lock (async) for {key}: {e}")
             return False

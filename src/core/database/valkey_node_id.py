@@ -120,7 +120,22 @@ def refresh_lease(lease: "NodeIdLease") -> str:
         except Exception as exc:
             logger.warning("Could not refresh Snowflake node-id lease: %s", exc)
             return "error"
-        return "ok" if result else "lost"
+        # The script returns integer 1 (refreshed) / 0 (lost). Only an exact
+        # 1 proves ownership: truthiness read a "0"/b"0"/garbage result --
+        # all truthy -- as "ok", so a stolen lease was re-armed forever and
+        # two workers emitted snowflakes under one node id. An unreadable
+        # result proves neither, so it is a retriable "error" like a failed
+        # EVAL, never "ok".
+        try:
+            return "ok" if int(result) == 1 else "lost"
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.warning(
+                "Could not refresh Snowflake node-id lease: unreadable "
+                "script result %r (%s)",
+                result,
+                exc,
+            )
+            return "error"
 
     try:
         if client.get(lease.key) != lease.token:
