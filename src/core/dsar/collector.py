@@ -15,6 +15,8 @@ import utils.logger as logger
 
 from .config import legally_required_pii_fields
 from .privacy import (
+    ExportScopeViolation,
+    _canonical_subject_id,
     redact_internal_fields,
     scrub_third_party_pii,
     verify_export_scope,
@@ -99,6 +101,21 @@ class DataCollector:
 
         Returns a dictionary with all categories populated.
         """
+        # Canonicalise the caller-side subject once, before any collector
+        # binds it: collectors pass it raw to ``WHERE <owner> = ?``, where
+        # ``True`` aliases user 1 on SQLite and a float/text encoding only
+        # matches by driver affinity. Int-like encodings (``int``,
+        # integral ``float``, ASCII digit ``str``) become ``int`` so the
+        # envelope, every collector query, and the scope gate agree; a
+        # bool, non-integral float (never truncated), empty or non-ASCII
+        # subject fails closed here instead of collecting user 1's rows
+        # in memory for the post-filter gate to reject afterwards.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            raise ExportScopeViolation(
+                f"export subject id={user_id!r} is not a valid subject identifier"
+            )
+        user_id = subject_id
         export_time = int(time.time())
         export_version = "1.0"
 
@@ -175,6 +192,23 @@ class DataCollector:
 
         Maintains the original counting logic for DSAR preview accuracy.
         """
+        # Canonicalise the caller-side subject before any ``= ?`` binding,
+        # mirroring ``collect_all``: without this ``count_records(True)``
+        # returned user 1's counts on SQLite (``WHERE user_id = True``
+        # matches user 1 in every table, and the voice needle matched a
+        # JSON ``[true]`` participant), and a ``"5"``/``5.0`` subject only
+        # matched int columns by driver affinity. Non-canonical
+        # *non-string* subjects (bool, non-integral float -- never
+        # truncated --, ``None``) have no identity and count nothing,
+        # with no query issued. Non-numeric *strings* keep their legacy
+        # literal-needle semantics for the voice filter (``"_"``/``"%"``
+        # escape tests; ``""`` short-circuits there and matches no row
+        # in the ``= ?`` tables).
+        canonical_subject_id = _canonical_subject_id(user_id)
+        if canonical_subject_id is not None:
+            user_id = canonical_subject_id
+        elif not isinstance(user_id, str):
+            return {"voice_voice_calls": 0}
         counts = {}
         tables = [
             ("auth_users", "identity"),

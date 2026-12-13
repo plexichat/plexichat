@@ -569,10 +569,23 @@ def assert_export_subject_active(db, user_id) -> None:
     authoritative ``auth_users`` row at every consumption point and fail
     closed on a missing, locked, non-active or unreadable subject row.
     """
+    # Canonicalise the caller-side subject before binding it: the raw
+    # value aliased ``True`` to user 1 on SQLite (``WHERE id = True``
+    # matches id 1), so a bool subject passed this live-state gate for
+    # user 1's account. Integral floats / ASCII digit strings normalise
+    # to ``int`` (the same rule ``verify_export_scope`` uses); a bool, a
+    # non-integral float (never truncated to a neighbouring user), an
+    # empty string, or a non-ASCII digit string such as "١" has no
+    # canonical identity and fails closed without a query.
+    subject_id = _canonical_subject_id(user_id)
+    if subject_id is None:
+        raise ExportSubjectInactiveError(
+            "Export subject is not a valid subject identifier"
+        )
     try:
         row = db.fetch_one(
             "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
-            (user_id,),
+            (subject_id,),
         )
     except Exception as exc:
         raise ExportSubjectInactiveError("Cannot verify export subject state") from exc

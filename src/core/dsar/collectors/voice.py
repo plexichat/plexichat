@@ -43,6 +43,11 @@ def _normalise_subject_id(value: Any) -> Any:
 
 def _same_subject(left: Any, right: Any) -> bool:
     """True when both values normalise to the same typed identity."""
+    # A bool on either side is never a subject identity: both sides
+    # normalising ``True`` to the string ``"True"`` would otherwise make
+    # a bool subject match a JSON ``[true]`` participant exactly.
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
     left_id = _normalise_subject_id(left)
     right_id = _normalise_subject_id(right)
     return type(left_id) is type(right_id) and left_id == right_id
