@@ -531,3 +531,87 @@ def test_bulk_member_ids_chunks_beyond_one_statement():
     assert _member_mgr(db).get_server_member_user_ids(candidates, 700) == members
     assert len(db.fetch_all_calls) == 2
     assert all(len(params) <= 501 for _q, params in db.fetch_all_calls)
+
+
+# --- broadcast_to_server: the remaining channel-less guild fan-out arm ---
+#
+# ``broadcast_to_server`` scopes its gate to ``(server_id, None)`` but did
+# not pass the bulk membership verdict, so it alone kept paying one
+# pairwise ``get_server`` per socket after ``dispatch_event`` and
+# ``dispatch_raw_to_users`` gained theirs. It now resolves the same
+# fresh-rows bulk set once, trusted only after one live probe; any doubt
+# keeps the pairwise path with exactly the previous semantics.
+
+
+@pytest.mark.asyncio
+async def test_broadcast_to_server_resolves_membership_in_bulk_once(monkeypatch):
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_server_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def get_server_member_user_ids(self, user_ids, server_id):
+            bulk_calls.append((list(user_ids), server_id))
+            return set(ALLOWED)
+
+        def get_server(self, server_id, user_id):
+            get_server_calls.append((server_id, user_id))
+            if user_id in ALLOWED:
+                return SimpleNamespace(id=server_id)
+            return None
+
+    counts = _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+    # Audience resolution is not what this measures; hand back the stale
+    # snapshot (all six) the live re-check must narrow to current members.
+    monkeypatch.setattr(
+        dispatcher, "_resolve_server_member_ids", lambda sid: set(ALL_RECIPIENTS)
+    )
+
+    sent = await dispatcher.broadcast_to_server(700, _event_channel_less())
+
+    # Only bulk members receive the frame; 1002/1005 left the guild.
+    assert sent == len(ALLOWED)
+    assert bulk_calls == [(ALL_RECIPIENTS, 700)]
+    assert checker_calls == []
+    assert counts == {"servers": 1, "messaging": 1, "relationships": 1}
+    # Measured: pairwise get_server drops 6 -> 1 (the live probe, 1000).
+    assert get_server_calls == [(700, 1000)]
+
+
+@pytest.mark.asyncio
+async def test_broadcast_to_server_falls_back_to_pairwise_when_probe_fails(
+    monkeypatch,
+):
+    """A falsy live probe discards the bulk set on this arm too."""
+    clear_live_dispatch_channel_exists_cache()
+    bulk_calls = []
+    get_server_calls = []
+    checker_calls = []
+
+    class _Servers:
+        def get_server_member_user_ids(self, user_ids, server_id):
+            bulk_calls.append((list(user_ids), server_id))
+            return set(ALL_RECIPIENTS)
+
+        def get_server(self, server_id, user_id):
+            get_server_calls.append((server_id, user_id))
+            return None
+
+    _wire(monkeypatch, _Servers(), _relationships(checker_calls))
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager(_connections()))
+    )
+    monkeypatch.setattr(
+        dispatcher, "_resolve_server_member_ids", lambda sid: set(ALL_RECIPIENTS)
+    )
+
+    sent = await dispatcher.broadcast_to_server(700, _event_channel_less())
+
+    assert sent == 0
+    assert bulk_calls == [(ALL_RECIPIENTS, 700)]
+    assert get_server_calls[0] == (700, 1000)
+    assert sorted(set(get_server_calls)) == [(700, uid) for uid in ALL_RECIPIENTS]

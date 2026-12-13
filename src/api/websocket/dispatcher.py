@@ -2822,6 +2822,22 @@ class GatewayDispatcher:
         # ``dispatch_event``) instead of one authority resolution per socket.
         broadcast_scope = (server_id, None)
         authz_bundle = _resolve_live_authz_bundle(broadcast_scope)
+        # Bulk guild-membership verdict for the whole broadcast in one
+        # fresh-rows read, trusted only after one live get_server probe
+        # (see ``_live_fanout_server_member_set``), exactly as in
+        # ``dispatch_event`` / ``dispatch_raw_to_users``. Without it this
+        # channel-less arm was the last fan-out still paying one pairwise
+        # get_server verdict per socket; any doubt leaves the sentinel in
+        # place and the gate keeps its per-recipient pairwise call.
+        fanout_server_members = _SERVER_MEMBER_UNSET
+        if authz_bundle is not None:
+            fanout_server_members = _live_fanout_server_member_set(
+                connections,
+                broadcast_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_server_member_user_ids,
+                get_server=authz_bundle.get_server,
+            )
         for conn in connections:
             if not conn.is_authenticated:
                 continue
@@ -2841,6 +2857,7 @@ class GatewayDispatcher:
             if not self._live_dispatch_authorized(
                 getattr(conn, "user_id", None),
                 broadcast_scope,
+                server_member_verdict=fanout_server_members,
                 authz_bundle=authz_bundle,
             ):
                 logger.debug(
