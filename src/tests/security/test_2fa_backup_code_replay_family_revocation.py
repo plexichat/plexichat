@@ -23,7 +23,10 @@ from src.utils import encryption
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
-CAS_SQL = "SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?"
+CAS_SQL = (
+    "SET backup_codes_hash = ? WHERE id = ? "
+    "AND totp_secret_encrypted = ? AND backup_codes_hash = ?"
+)
 
 
 def _live_sessions(db, user_id):
@@ -86,6 +89,48 @@ def test_backup_code_replay_revokes_derived_session_family(auth_manager, db):
 
     # The session minted by the first redemption must not stay live.
     assert _live_sessions(db, user.id) == 0
+
+
+def test_backup_burn_refuses_when_secret_rotated_after_snapshot(auth_manager, db):
+    """The burn is bound to the verified encrypted-secret snapshot.
+
+    A sibling rotating ``totp_secret_encrypted`` between the user-row read
+    and the burn (leaving ``backup_codes_hash`` untouched) must make the
+    burn a no-op: the stale caller verified a backup code against the old
+    second factor and must not burn the rotated credential's code or mint
+    a session over it. The backup blob alone matched, so without the
+    secret predicate this redemption would have succeeded.
+    """
+    user, code = _make_user(auth_manager, "sec225_backup_stale_secret")
+    mgr = auth_manager._get_manager()
+    blob_before = mgr._db.fetch_one(
+        "SELECT backup_codes_hash FROM auth_users WHERE id = ?", (user.id,)
+    )["backup_codes_hash"]
+
+    real_execute = mgr._db.execute
+
+    def rotating_execute(sql, params=None):
+        if CAS_SQL in sql:
+            real_execute(
+                "UPDATE auth_users SET totp_secret_encrypted = ? WHERE id = ?",
+                ("ENC:rotated-secret", user.id),
+            )
+        return real_execute(sql, params)
+
+    clear_twofa_attempts()
+    with patch.object(mgr._db, "execute", rotating_execute):
+        with pytest.raises(TwoFactorInvalidError):
+            auth_manager.complete_2fa(
+                _challenge(auth_manager, "sec225_backup_stale_secret"), code
+            )
+
+    row = mgr._db.fetch_one(
+        "SELECT backup_codes_hash, totp_secret_encrypted FROM auth_users WHERE id = ?",
+        (user.id,),
+    )
+    assert row["totp_secret_encrypted"] == "ENC:rotated-secret"
+    # The stale burn lost its CAS: the backup code was not consumed.
+    assert row["backup_codes_hash"] == blob_before
 
 
 def test_wrong_backup_code_replay_does_not_revoke(auth_manager, db):

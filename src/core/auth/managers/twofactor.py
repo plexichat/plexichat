@@ -591,6 +591,14 @@ class TwoFactorMixin(AuthManagerProtocol):
             # slot: a duplicated digest (e.g. minted before generation
             # deduplication, or by a legacy writer) would otherwise survive
             # in the list and let the same single-use code be redeemed again.
+            # Bind the burn to the verified ``totp_secret_encrypted``
+            # snapshot too (mirroring the admin verify/disable backup burns):
+            # a sibling rotating the TOTP secret between the user-row read
+            # above and this write must not leave a stale caller burning a
+            # backup code of the rotated credential and minting a session
+            # over the new second factor. The backup-blob predicate stays
+            # last so existing fake-DB doubles keyed on the final parameter
+            # keep working.
             matched_hash = backup_hashes[index]
             remaining_hashes = [
                 entry
@@ -598,10 +606,12 @@ class TwoFactorMixin(AuthManagerProtocol):
                 if entry_index != index and entry != matched_hash
             ]
             cursor = self._db.execute(
-                "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
+                "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? "
+                "AND totp_secret_encrypted = ? AND backup_codes_hash = ?",
                 (
                     json.dumps(remaining_hashes),
                     user_id,
+                    user_row["totp_secret_encrypted"],
                     user_row["backup_codes_hash"],
                 ),
             )
