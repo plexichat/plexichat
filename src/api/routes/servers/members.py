@@ -350,9 +350,20 @@ def get_server_members(
                 status = getattr(pres, "status", None)
                 if status and hasattr(status, "value"):
                     status = status.value
-                presence_data = PresenceResponse(
-                    status=str(status) if status else "offline"
-                )
+                status_str = str(status) if status else "offline"
+                # A bot token's user_id is its owner, so the bulk call above
+                # returns the owner's own (unscrubbed) entry to the bot: an
+                # invisible owner would render as "invisible" here while
+                # every other viewer sees "offline". Project the bot's
+                # self-entry as any non-self viewer sees it. Visible
+                # statuses are unchanged (members may see them anyway).
+                if (
+                    status_str == "invisible"
+                    and user_id == int(curr_user_id)
+                    and getattr(current_user, "token_type", "user") != "user"
+                ):
+                    status_str = "offline"
+                presence_data = PresenceResponse(status=status_str)
 
             result.append(
                 MemberResponse(
