@@ -1920,6 +1920,23 @@ class GatewayDispatcher:
         # so replaying them would put the identical ``s`` on the wire twice.
         # ``None`` for direct replay callers that never resumed.
         ceiling = getattr(connection, "resume_replay_ceiling", None)
+        # Only a plain non-negative int may bound the window -- every other
+        # consumer of a sequence mark (the client offset in
+        # ``Session.get_replay_events``, the session watermark) requires
+        # exactly that. The ceiling was compared against each frame's ``s``
+        # unchecked: a string/list mark raised ``TypeError`` mid-replay,
+        # ``True`` read as ``1`` and dropped missed frames, ``2.0`` was
+        # coerced to ``2``, ``NaN``/``inf`` silently disabled the bound
+        # (replaying frames already delivered live), and a negative mark
+        # replayed nothing. A malformed ceiling is treated like the
+        # ``None`` no-ceiling case, widening only to the bounded buffer
+        # ``get_replay_events`` already returned.
+        if (
+            isinstance(ceiling, bool)
+            or not isinstance(ceiling, int)
+            or ceiling < 0
+        ):
+            ceiling = None
 
         count = 0
         # Per-replay memo of scope verdicts. One RESUME replays up to
