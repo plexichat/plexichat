@@ -10,7 +10,14 @@ the raw value to ``WHERE <owner> = ?`` queries:
 * ``DataCollector.count_records(True)`` returned user 1's per-table
   counts, and its voice needle matched a JSON ``[true]`` participant;
 * ``DataCollector.collect_all(True)`` collected user 1's rows into
-  memory across every collector before the scope gate rejected them.
+  memory across every collector before the scope gate rejected them;
+* the ``DSARManager`` subject-facing lookups/updates bound the raw
+  caller subject in ``WHERE user_id = ?``, so ``True`` read user 1's
+  request list/status/export file, flipped user 1's export to
+  ``downloaded``, and (via ``request_export(True)``) filed an export
+  request owned by user 1; the harvester's duplicate
+  ``_export_subject_is_active(db, True)`` gate likewise passed for
+  user 1;
 
 Int-like encodings (``int``, integral ``float``, ASCII digit ``str``)
 canonicalise to ``int`` at these entrypoints; a bool, a non-integral
@@ -30,6 +37,8 @@ import pytest
 
 from src.core.dsar.collector import DataCollector
 from src.core.dsar.collectors import VoiceCollector
+from src.core.dsar.harvester import _export_subject_is_active
+from src.core.dsar.manager import DSARManager
 from src.core.dsar.privacy import (
     ExportScopeViolation,
     ExportSubjectInactiveError,
@@ -183,6 +192,134 @@ def test_collect_all_canonicalises_int_like_subject(subject):
         assert 5.0 not in params or all(
             type(param) is int for param in params if param == 5 or param == 5.0
         )
+
+
+class _ManagerDB(_RecordingDB):
+    """Recording DB plus the write path ``DSARManager`` uses."""
+
+    def execute(self, query, params=()):
+        self.calls.append((query, tuple(params), []))
+        cursor = self._connection.execute(query, tuple(params))
+        self._connection.commit()
+        return cursor
+
+
+class _FakeAuditLog:
+    def __init__(self) -> None:
+        self.events = []
+
+    def log_event(self, *args, **kwargs):
+        self.events.append((args, kwargs))
+
+
+def _manager_db() -> _ManagerDB:
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute(
+        "CREATE TABLE auth_users ("
+        " id INTEGER PRIMARY KEY,"
+        " account_locked INTEGER,"
+        " deletion_status TEXT)"
+    )
+    connection.execute(
+        "CREATE TABLE dsar_requests ("
+        " id INTEGER PRIMARY KEY,"
+        " user_id INTEGER,"
+        " status TEXT,"
+        " requested_at INTEGER,"
+        " format TEXT,"
+        " metadata TEXT,"
+        " expires_at INTEGER,"
+        " storage_path TEXT,"
+        " storage_backend TEXT,"
+        " checksum TEXT,"
+        " file_size_bytes INTEGER,"
+        " completed_at INTEGER)"
+    )
+    connection.executemany(
+        "INSERT INTO auth_users VALUES (?, 0, 'active')", [(1,), (5,)]
+    )
+    connection.executemany(
+        "INSERT INTO dsar_requests"
+        " (id, user_id, status, requested_at, format)"
+        " VALUES (?, ?, ?, ?, 'json')",
+        [(100, 1, "ready", 1), (101, 5, "pending", 2)],
+    )
+    return _ManagerDB(connection)
+
+
+def _manager(db) -> DSARManager:
+    manager = DSARManager(db)
+    manager._audit_log = _FakeAuditLog()
+    manager._invalidate_cache = lambda _pattern: None
+    return manager
+
+
+@pytest.mark.parametrize("subject", [True, False, 1.9, "", "١", None, "abc"])
+def test_manager_subject_lookups_reject_non_canonical_subject(subject):
+    db = _manager_db()
+    manager = _manager(db)
+
+    assert manager.get_user_requests(subject) == []
+    assert manager.get_request_status(100, subject) is None
+    assert manager.get_export_file(100, subject) is None
+    manager.mark_export_downloaded(100, subject)
+
+    # Fail closed before any query could alias True -> user 1, and the
+    # ready row must not have flipped to downloaded.
+    assert db.calls == []
+    db.calls.clear()
+    row = db.fetch_one("SELECT status FROM dsar_requests WHERE id = 100")
+    assert row["status"] == "ready"
+
+
+@pytest.mark.parametrize("subject", [1, 1.0, "1", " 1 "])
+def test_manager_subject_lookups_bind_canonical_int(subject):
+    db = _manager_db()
+    manager = _manager(db)
+
+    assert [row["id"] for row in manager.get_user_requests(subject)] == [100]
+    assert manager.get_request_status(100, subject) is not None
+    # No storage_path on the fixture row, so the lookup ends unavailable --
+    # but it must have run bound to canonical int 1, not the raw encoding.
+    assert manager.get_export_file(100, subject) is None
+
+    subject_params = [
+        params[1] if "WHERE id = ?" in query else params[0]
+        for query, params, _rows in db.calls
+        if "dsar_requests" in query and "user_id = ?" in query
+    ]
+    assert subject_params
+    assert all(type(param) is int and param == 1 for param in subject_params)
+
+
+@pytest.mark.parametrize("subject", [True, False, 1.9, "", "١", None, "abc"])
+def test_request_export_rejects_non_canonical_subject(subject):
+    db = _manager_db()
+    manager = _manager(db)
+
+    with pytest.raises(ValueError):
+        manager.request_export(subject, format="json")
+
+    assert db.calls == []
+    assert manager._audit_log.events == []
+
+
+@pytest.mark.parametrize("subject", [True, False, 1.9, "", "١", None, "abc"])
+def test_harvester_subject_gate_rejects_non_canonical_subject(subject):
+    db = _manager_db()
+
+    assert _export_subject_is_active(db, subject) is False
+    assert db.calls == []
+
+
+@pytest.mark.parametrize("subject", [1, 1.0, "1", " 1 "])
+def test_harvester_subject_gate_accepts_int_like_subject_as_int(subject):
+    db = _manager_db()
+
+    assert _export_subject_is_active(db, subject) is True
+    assert db.calls[0][1] == (1,)
+    assert type(db.calls[0][1][0]) is int
 
 
 def test_voice_collector_bool_subject_matches_no_participant():

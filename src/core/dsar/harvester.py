@@ -19,6 +19,7 @@ from .export_formats import (
 )
 from .config import export_quotas, get_dsar_config, resolved_local_export_path
 from .privacy import (
+    _canonical_subject_id,
     assert_export_ready,
     assert_export_subject_active,
     ExportSubjectInactiveError,
@@ -37,10 +38,14 @@ def _export_subject_is_active(db, user_id) -> bool:
     so no fresh PII artifact is generated for an account that can no longer
     act.
     """
+    # Canonicalise before binding: raw True aliases user 1 on SQLite.
+    subject_id = _canonical_subject_id(user_id)
+    if subject_id is None:
+        return False
     try:
         row = db.fetch_one(
             "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
-            (user_id,),
+            (subject_id,),
         )
     except Exception as exc:
         logger.warning(

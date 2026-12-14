@@ -143,6 +143,14 @@ class DSARManager:
         """
         Create a new DSAR export request.
         """
+        # Canonicalise before binding: raw True would insert user 1 on
+        # SQLite, and a float/str encoding only matches by affinity.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            raise ValueError(
+                f"DSAR subject id={user_id!r} is not a valid subject identifier"
+            )
+        user_id = subject_id
         allowed_formats = {"json", "zip"}
         if format not in allowed_formats:
             raise ValueError(
@@ -363,6 +371,11 @@ class DSARManager:
         ``limit=None`` preserves the historical unbounded read for
         internal callers.
         """
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return []
+        user_id = subject_id
         # Validate before any DB read. SQLite reads a negative LIMIT as
         # *unlimited*, so route through bounded_int instead of trusting
         # raw values. ``None`` keeps the internal unbounded read.
@@ -398,6 +411,11 @@ class DSARManager:
         self, request_id: int, user_id: int
     ) -> Optional[Dict[str, Any]]:
         """Get a specific DSAR request status (user can only see their own)."""
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return None
+        user_id = subject_id
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ? AND user_id = ?",
             (request_id, user_id),
@@ -466,6 +484,11 @@ class DSARManager:
         Get storage path, backend, and checksum for download.
         User can only access their own requests.
         """
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return None
+        user_id = subject_id
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ? AND user_id = ?",
             (request_id, user_id),
@@ -560,6 +583,11 @@ class DSARManager:
         Idempotent: only flips a 'ready' row, leaving 'downloaded' rows
         untouched.
         """
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return
+        user_id = subject_id
         self._db.execute(
             "UPDATE dsar_requests SET status = 'downloaded' WHERE id = ? "
             "AND user_id = ? AND status = 'ready'",
