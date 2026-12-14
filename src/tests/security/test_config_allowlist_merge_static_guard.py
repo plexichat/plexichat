@@ -77,6 +77,10 @@ DOCUMENTED_NON_ALLOWLISTS: Dict[ConfigPath, str] = {
         "broad-by-design: catalog of awardable badges"
     ),
     ("voice", "stun_urls"): ("broad-by-design: default STUN infrastructure endpoints"),
+    ("search", "elasticsearch", "hosts"): (
+        "broad-by-design: default Elasticsearch cluster endpoints; an operational "
+        "list, not a request-authorization gate"
+    ),
     ("selftest", "excluded_endpoints"): (
         "self-test exclusion list; operational, not a request authorization gate"
     ),

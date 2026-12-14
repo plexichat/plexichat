@@ -61,6 +61,18 @@ def _is_allowed(path: str, allowed: Iterable[str]) -> bool:
     return False
 
 
+def _has_allowed_descendant(path: str, allowed: Iterable[str]) -> bool:
+    """True when *path* exists only to hold an allowed path under it.
+
+    Env-injected leaves such as ``search.elasticsearch.hosts`` may arrive with
+    their whole parent block (``search.elasticsearch``), which the defaults do
+    not declare. The parent is then not a typo: it is the container for an
+    allowed leaf, so it must not be reported as unknown.
+    """
+    prefix = path + "."
+    return any(base.startswith(prefix) for base in allowed)
+
+
 def validate(
     document: Dict[str, Any],
     schema: Schema,
@@ -87,7 +99,9 @@ def validate(
             present.add(path)
             if isinstance(value, dict):
                 if path not in nodes and path not in leaves:
-                    if not _is_allowed(path, allowed):
+                    if not _is_allowed(path, allowed) and not _has_allowed_descendant(
+                        path, allowed
+                    ):
                         result.unknown.append(path)
                 walk(value, path)
                 continue
