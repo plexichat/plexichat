@@ -525,6 +525,54 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         if supports_txn:
             self._db.begin_transaction()
         try:
+            # SECURITY: minting a fresh client secret is a credential-minting
+            # write, so the owner's LIVE account state must gate it exactly
+            # as it gates bot-token rotation (regenerate_bot_token), webhook
+            # token/signing-key rotation, session rotation and API access
+            # token creation. ``_owns_application`` above proves the caller
+            # is the row owner, but a lockout sets ``account_locked = 1`` and
+            # a deletion schedule sets a non-active ``deletion_status``
+            # without touching ``app_applications``, so the app row alone
+            # cannot express a suspended/being-deleted owner. Without this
+            # gate, rotating a locked/deleting owner's secret handed that
+            # dead account a fresh bearer secret -- dormant only while the
+            # lock held and revived the moment a lockout lapsed or a
+            # deletion was cancelled. Re-read the authoritative owner row
+            # under the held transaction, immediately before any write, and
+            # fail closed: a missing row, a locked account, or a non-active
+            # deletion status denies the rotation (the rollback above then
+            # discards the transaction, leaving the old hash and every grant
+            # untouched). DB doubles without ``fetch_one`` keep their
+            # historical behaviour, mirroring the tolerant doubles in the
+            # bot/session rotators; rows that do not project the state
+            # columns likewise keep their historical result.
+            _fetch_owner = getattr(self._db, "fetch_one", None)
+            if callable(_fetch_owner):
+                owner_row = _fetch_owner(
+                    "SELECT account_locked, deletion_status "
+                    "FROM auth_users WHERE id = ?",
+                    (app.owner_id,),
+                )
+                if owner_row is None:
+                    raise ApplicationAccessDeniedError(
+                        "You do not own this application"
+                    )
+                _get = getattr(owner_row, "get", None)
+                if callable(_get):
+                    _locked = _get("account_locked")
+                    _status = _get("deletion_status")
+                elif isinstance(owner_row, (tuple, list)) and len(owner_row) >= 2:
+                    _locked, _status = owner_row[0], owner_row[1]
+                else:
+                    _locked = _status = None
+                if bool(_locked) or str(_status or "active").lower() not in (
+                    "active",
+                    "none",
+                    "",
+                ):
+                    raise ApplicationAccessDeniedError(
+                        "You do not own this application"
+                    )
             self._db.execute(
                 "UPDATE app_oauth_tokens SET revoked = 1 "
                 "WHERE application_id = ? AND revoked = 0",
