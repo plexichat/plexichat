@@ -190,3 +190,32 @@ def test_verify_fails_closed_on_surrogate_hash(tmp_path: Path) -> None:
     write_manifest(tmp_path, {"index.html": "\ud800"}, _signing_key())
     assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_ERROR
     assert verify_manifest(tmp_path, _signing_key()) is False
+
+
+def test_verify_fails_closed_on_huge_int_token(tmp_path: Path) -> None:
+    """A >4300-digit integer token is VERIFY_ERROR/False, never a crash.
+
+    The JSON parser raises a plain ``ValueError`` (not ``JSONDecodeError``)
+    for an integer past Python's int-str digit limit. That escaped both
+    handlers: ``files_match_manifest`` needs no signing key, so a tampered
+    ``manifest.json`` crashed the key-migration cross-check instead of
+    failing closed.
+    """
+    _write(tmp_path / "index.html", b"<html></html>")
+    huge = "9" * 5000
+    for payload in (
+        '{"files": {"index.html": %s}}' % huge,
+        '{"files": {"index.html": "%s"}, "x": %s}'
+        % (hashlib.sha256(b"<html></html>").hexdigest(), huge),
+    ):
+        (tmp_path / "manifest.json").write_text(payload, encoding="utf-8")
+        assert files_match_manifest(tmp_path) is False
+        (tmp_path / "manifest.json.hmac").write_text(
+            hmac.new(
+                _signing_key(), payload.encode(), hashlib.sha256
+            ).hexdigest()
+            + "\n",
+            encoding="utf-8",
+        )
+        assert verify_manifest_detailed(tmp_path, _signing_key()) == VERIFY_ERROR
+        assert verify_manifest(tmp_path, _signing_key()) is False

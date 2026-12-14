@@ -239,6 +239,7 @@ def verify_manifest_detailed(
         UnicodeDecodeError,
         UnicodeEncodeError,
         json.JSONDecodeError,
+        ValueError,
         RecursionError,
     ) as exc:
         # SECURITY: an undecodable .hmac sidecar (or signed manifest) is a
@@ -247,7 +248,10 @@ def verify_manifest_detailed(
         # closed as VERIFY_ERROR instead of escaping past the caller. A
         # lone-surrogate hash from a JSON ``\ud800`` escape likewise raises
         # ``UnicodeEncodeError`` when compared above, and a pathologically
-        # nested document raises ``RecursionError`` in the parser.
+        # nested document raises ``RecursionError`` in the parser. A plain
+        # ``ValueError`` (not a ``JSONDecodeError``) escapes the parser for
+        # an integer token past the int-str digit limit (4300 digits), so
+        # it is caught explicitly here.
         logger.warning("static_client: manifest read/parse error: %s", exc)
         return VERIFY_ERROR
 
@@ -266,7 +270,16 @@ def files_match_manifest(
     manifest_path = install_dir / _MANIFEST_FILE
     try:
         manifest = json.loads(manifest_path.read_bytes())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
+        # ``ValueError`` beyond ``JSONDecodeError``: the parser raises it
+        # plain for an integer token past the int-str digit limit (4300
+        # digits), which must fail closed like any other tampered payload.
         return False
     if not isinstance(manifest, dict):
         return False
