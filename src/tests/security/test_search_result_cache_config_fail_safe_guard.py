@@ -19,6 +19,13 @@ fail-safes: absent / null / garbage / bool / non-finite values charge
 the sane defaults (TTL 2.0s, 128 entries); a finite value is honoured
 as written, including ``<= 0`` TTL -- the explicit cache opt-out tests
 rely on, which disables the cache (the safe direction).
+
+Overflow follow-up: finite-but-absurd values (TTL ``1e308``, entries
+``10**15``) are ``inf`` for every practical purpose -- the TTL never
+expires and the size cap never evicts. Values above the
+``CEILING_TTL_SECONDS`` / ``CEILING_MAX_ENTRIES`` ceilings therefore
+charge the defaults too, while values at or below the ceilings are
+still honoured as written.
 """
 
 from __future__ import annotations
@@ -31,6 +38,8 @@ import pytest
 
 from src.core.search.manager.result_cache import (
     CACHE_MISS,
+    CEILING_MAX_ENTRIES,
+    CEILING_TTL_SECONDS,
     DEFAULT_MAX_ENTRIES,
     DEFAULT_TTL_SECONDS,
     SearchResultCache,
@@ -133,6 +142,55 @@ def test_absent_garbage_or_nonfinite_entries_charges_default(raw) -> None:
 )
 def test_finite_entries_are_honoured(raw, expected) -> None:
     assert _fail_safe_max_entries(raw) == expected
+
+
+# --- Overflow ceilings --------------------------------------------------------
+# Finite on paper, unbounded in effect: ``elapsed >= 1e308`` never fires
+# and a ``10**15``-entry cap never evicts, exactly like ``inf``.
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [1e308, 1e18, 10**9, "1e308", CEILING_TTL_SECONDS + 1, CEILING_TTL_SECONDS * 10],
+    ids=["1e308", "1e18", "1e9-int", "str-1e308", "ceiling-plus-1", "ceiling-x10"],
+)
+def test_overflow_ttl_charges_default(raw) -> None:
+    assert _fail_safe_ttl_seconds(raw) == DEFAULT_TTL_SECONDS
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [1e18, 10**15, 10**12, "1e15", CEILING_MAX_ENTRIES + 1, CEILING_MAX_ENTRIES * 10],
+    ids=["1e18", "1e15-int", "1e12-int", "str-1e15", "ceiling-plus-1", "ceiling-x10"],
+)
+def test_overflow_entries_charges_default(raw) -> None:
+    assert _fail_safe_max_entries(raw) == DEFAULT_MAX_ENTRIES
+
+
+def test_values_at_ceiling_are_still_honoured() -> None:
+    assert _fail_safe_ttl_seconds(CEILING_TTL_SECONDS) == CEILING_TTL_SECONDS
+    assert _fail_safe_max_entries(CEILING_MAX_ENTRIES) == CEILING_MAX_ENTRIES
+
+
+def test_overflow_ttl_does_not_serve_ancient_entries() -> None:
+    cache = get_result_cache(
+        _Host({"result_cache_ttl_seconds": 1e308, "result_cache_max_entries": 10**15}),
+        "probe",
+    )
+    assert cache.ttl_seconds == DEFAULT_TTL_SECONDS
+    assert cache.max_entries == DEFAULT_MAX_ENTRIES
+    cache.put("k", [1])
+    cache._entries["k"].stored_at -= 10**9
+    assert cache.get("k") is CACHE_MISS
+
+
+def test_overflow_entries_still_evict() -> None:
+    cache = SearchResultCache(ttl_seconds=1e308, max_entries=10**15)
+    assert cache.ttl_seconds == DEFAULT_TTL_SECONDS
+    assert cache.max_entries == DEFAULT_MAX_ENTRIES
+    for i in range(DEFAULT_MAX_ENTRIES + 5):
+        cache.put(i, [i])
+    assert len(cache) == DEFAULT_MAX_ENTRIES
 
 
 # --- Config-path enforcement ------------------------------------------------

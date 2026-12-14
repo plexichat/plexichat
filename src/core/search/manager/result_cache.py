@@ -37,6 +37,14 @@ from typing import Any, Dict, Hashable, Iterable, Optional, Tuple
 #: Defaults, overridable per manager via ``_config`` (see ``get_result_cache``).
 DEFAULT_TTL_SECONDS = 2.0
 DEFAULT_MAX_ENTRIES = 128
+#: Overflow ceilings for the configurable bounds, far above the defaults
+#: above (and any plausible burst-collapse window / working set) but far
+#: below values that are finite yet effectively unbounded: a TTL of
+#: ``1e308`` never expires (``elapsed >= 1e308`` is always False, exactly
+#: like ``inf``) and a size cap of ``10**15`` never evicts. Finite values
+#: above these ceilings charge the defaults instead of being honoured.
+CEILING_TTL_SECONDS = 3600.0
+CEILING_MAX_ENTRIES = 4096
 CONFIG_TTL_KEY = "result_cache_ttl_seconds"
 CONFIG_MAX_ENTRIES_KEY = "result_cache_max_entries"
 
@@ -58,7 +66,11 @@ def _fail_safe_ttl_seconds(raw: Any) -> float:
     silently disabled the expiry bound that caps staleness after an
     index or permission change. A finite value is honoured as written,
     including ``<= 0`` -- the explicit cache opt-out tests rely on,
-    which disables the cache (the safe direction).
+    which disables the cache (the safe direction) -- up to
+    ``CEILING_TTL_SECONDS``. A finite value above the ceiling (e.g.
+    ``1e308`` or ``"1e999"``-scale magnitudes that stay finite) charges
+    the default: it is ``inf`` for every practical purpose and would
+    otherwise serve arbitrarily stale entries.
     """
     if raw is None or type(raw) is bool:
         return DEFAULT_TTL_SECONDS
@@ -66,7 +78,9 @@ def _fail_safe_ttl_seconds(raw: Any) -> float:
         parsed = float(raw)
     except (TypeError, ValueError, OverflowError):
         return DEFAULT_TTL_SECONDS
-    return parsed if math.isfinite(parsed) else DEFAULT_TTL_SECONDS
+    if not math.isfinite(parsed) or parsed > CEILING_TTL_SECONDS:
+        return DEFAULT_TTL_SECONDS
+    return parsed
 
 
 def _fail_safe_max_entries(raw: Any) -> int:
@@ -76,7 +90,10 @@ def _fail_safe_max_entries(raw: Any) -> int:
     default instead of reaching ``int()`` raw -- a garbage string or
     ``inf`` raised ``ValueError``/``OverflowError`` on every search
     entry point. A finite value is honoured as written (the caller
-    clamps it to at least 1).
+    clamps it to at least 1), up to ``CEILING_MAX_ENTRIES``. A finite
+    value above the ceiling charges the default: a cap of ``10**15``
+    entries never evicts and unbounds the process-local caches'
+    memory exactly as ``inf`` would.
     """
     if raw is None or type(raw) is bool:
         return DEFAULT_MAX_ENTRIES
@@ -84,7 +101,7 @@ def _fail_safe_max_entries(raw: Any) -> int:
         parsed = float(raw)
     except (TypeError, ValueError, OverflowError):
         return DEFAULT_MAX_ENTRIES
-    if not math.isfinite(parsed):
+    if not math.isfinite(parsed) or parsed > CEILING_MAX_ENTRIES:
         return DEFAULT_MAX_ENTRIES
     return int(parsed)
 
