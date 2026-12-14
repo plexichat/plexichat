@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -43,6 +44,19 @@ def config_sha256(doc: Any) -> str:
     """Stable sha256 of a config document (sorted keys, compact JSON)."""
     encoded = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _reject_nonfinite_constant(token: str) -> float:
+    # ``json`` routes the non-standard Infinity/-Infinity/NaN literals here.
+    raise ValueError(f"non-finite constant in snapshot payload: {token}")
+
+
+def _finite_float(token: str) -> float:
+    # A numeric token such as ``1e999`` otherwise parses to float infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number in snapshot payload: {token}")
+    return value
 
 
 def _sign(version: int, sha: str, sign_key: str) -> str:
@@ -91,10 +105,26 @@ def fetch_snapshot(
             # tampered payload, not a crash -- decode inside the fail-closed
             # handler below (UnicodeDecodeError is a ValueError).
             raw = raw.decode("utf-8")
-        payload = json.loads(raw)
+        # SECURITY: reject non-finite numbers anywhere in the payload --
+        # ``1e999``/``Infinity``/``NaN`` inside ``doc`` otherwise parse to
+        # float inf/nan, canonicalise via ``config_sha256`` (allow_nan), and
+        # are applied as the merged config instead of failing closed.
+        payload = json.loads(
+            raw,
+            parse_constant=_reject_nonfinite_constant,
+            parse_float=_finite_float,
+        )
         if not isinstance(payload, dict):
             return None
-        version = int(payload["version"])
+        # SECURITY: require a plain int version (INCR starts at 1). The old
+        # ``int()`` coercion accepted bool/float/str forms -- truncating
+        # e.g. 1.9 to 1 -- and a signed payload's version representation
+        # could be tampered (1 -> true/1.0/"1") while still verifying,
+        # because the signature is computed over the coerced int.
+        raw_version = payload["version"]
+        if type(raw_version) is not int or raw_version < 1:
+            return None
+        version = raw_version
         sha = str(payload["sha"])
         doc = payload["doc"]
         if not isinstance(doc, dict):

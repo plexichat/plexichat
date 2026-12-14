@@ -144,11 +144,68 @@ def test_fetch_fails_closed_on_overflow_version():
     """
     sha = config_sha256({"a": 1})
     for overflow in ("1e999", "-1e999", "Infinity", "1e400"):
-        raw = (
-            '{"version": %s, "sha": "%s", "doc": {"a": 1}, "signature": null}'
-            % (overflow, sha)
+        raw = '{"version": %s, "sha": "%s", "doc": {"a": 1}, "signature": null}' % (
+            overflow,
+            sha,
         )
         client = _FakeClient()
         client.store["plexichat:config:snapshot"] = raw
         assert fetch_snapshot(client) is None
         assert fetch_snapshot(client, sign_key="topsecret") is None
+
+
+def test_fetch_fails_closed_on_coerced_version():
+    """Bool/float/str versions return None, never a coerced int.
+
+    ``int()`` used to accept ``true``/``1.0``/``1.9``/``"1"`` -- truncating
+    1.9 to 1 -- and because the signature is computed over the coerced int,
+    a signed payload's version representation could be tampered (1 ->
+    true/1.0/"1") while still verifying. A plain-int INCR version (>= 1)
+    is the only legitimate form.
+    """
+    from utils.config.snapshot import _sign
+
+    sha = config_sha256({"a": 1})
+    signature = _sign(1, sha, "topsecret")
+    for coerced in ("true", "1.0", "1.9", '"1"', "1e2", "0", "-3"):
+        raw = '{"version": %s, "sha": "%s", "doc": {"a": 1}, "signature": "%s"}' % (
+            coerced,
+            sha,
+            signature,
+        )
+        client = _FakeClient()
+        client.store["plexichat:config:snapshot"] = raw
+        assert fetch_snapshot(client, sign_key="topsecret") is None
+        assert fetch_snapshot(client) is None
+
+
+def test_fetch_fails_closed_on_nonfinite_doc_values():
+    """Non-finite numbers inside ``doc`` return None, signed or not.
+
+    ``1e999``/``Infinity``/``NaN`` in the doc parsed to float inf/nan,
+    canonicalised through ``config_sha256`` (allow_nan) so the sha (and,
+    for a published doc, the signature) matched, and the non-finite values
+    were applied as config instead of failing closed.
+    """
+    import json
+
+    from utils.config.snapshot import _sign
+
+    for doc_raw in (
+        '{"a": 1e999}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": NaN}',
+        '{"a": [1, {"b": 1e400}]}',
+    ):
+        sha = config_sha256(json.loads(doc_raw))
+        signature = _sign(3, sha, "topsecret")
+        raw = '{"version": 3, "sha": "%s", "doc": %s, "signature": "%s"}' % (
+            sha,
+            doc_raw,
+            signature,
+        )
+        client = _FakeClient()
+        client.store["plexichat:config:snapshot"] = raw
+        assert fetch_snapshot(client, sign_key="topsecret") is None
+        assert fetch_snapshot(client) is None
