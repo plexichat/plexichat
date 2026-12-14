@@ -264,12 +264,16 @@ class FilterProcessor:
             # The mention needles are invariant per predicate: build them
             # once here (the plan cache then reuses this predicate across
             # pages) instead of formatting both f-strings and re-entering
-            # ``_check_mentions`` on every row.
-            needles = (f"<@{target_user_id}>", f"<@!{target_user_id}>")
+            # ``_check_mentions`` on every row. Bind them as separate
+            # default-arg locals (not a tuple) so a non-matching row --
+            # the common case -- pays neither subscript per row, the
+            # same unpacked shape the manager mention filters use.
+            mention_needle = f"<@{target_user_id}>"
+            mention_bang_needle = f"<@!{target_user_id}>"
 
-            def _mentions(r, needles=needles):
+            def _mentions(r, needle=mention_needle, bang_needle=mention_bang_needle):
                 content = r.content or ""
-                return needles[0] in content or needles[1] in content
+                return needle in content or bang_needle in content
 
             return _mentions
 

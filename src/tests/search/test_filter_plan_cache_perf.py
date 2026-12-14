@@ -158,6 +158,10 @@ class TestFilterPlanCache:
         kept = proc.apply_filters(rows, parsed, user_id=7)
         assert [r.id for r in kept] == [1, 2]
         assert proc.check_calls == 0
+        # The needles are bound as two unpacked default-arg locals, not
+        # indexed out of a tuple on every row.
+        predicate = proc._build_filter_function(parsed.filters[0], user_id=7)
+        assert predicate.__defaults__ == ("<@42>", "<@!42>")
 
 
 class _MentionsParser:
