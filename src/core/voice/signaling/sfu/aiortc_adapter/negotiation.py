@@ -150,7 +150,18 @@ class NegotiationMixin:
             return False
         try:
             offer = await peer.pc.createOffer()
+            if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                # ``leave_room``/``close_room``/adapter ``close()`` tore
+                # this peer down while createOffer was in flight (the
+                # produce/consume callers revalidate before awaiting, not
+                # during): do not install a local description on the
+                # detached peer connection or deliver its offer.
+                return False
             await peer.pc.setLocalDescription(offer)
+            if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                # Torn down while setLocalDescription was in flight: the
+                # detached peer must not receive the sink delivery either.
+                return False
         except Exception as exc:
             logger.debug(f"Renegotiation offer failed for peer {peer_id}: {exc}")
             return False

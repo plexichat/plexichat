@@ -66,6 +66,15 @@ revalidates each snapshot target before forwarding to it: a target torn
 down during an earlier forwarding await must not receive the track (its
 ``addTrack``/renegotiation would run on the detached peer connection),
 while a still-live publisher still returns its producer.
+
+``_request_renegotiation`` is the shared chokepoint ``produce`` forwarding
+and ``consume`` wiring both await, so its own awaits had the remaining
+window: a target torn down by ``leave_room``/``close_room``/``close()``
+while ``createOffer`` (or ``setLocalDescription``) was in flight still got
+the local description installed on its detached peer connection and the
+offer delivered through the sink for the departed peer. It now revalidates
+the captured peer identity against the live room after each of those
+awaits and reports ``False`` without touching the detached peer.
 """
 
 import asyncio
@@ -204,6 +213,7 @@ async def test_renegotiation_offer_not_delivered_after_close():
     delivered = []
     adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
     peer = AiortcPeer(peer_id="user_1", pc=_FakePeerConnection(), room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
 
     # Fresh adapter: the offer is built and delivered through the sink.
     assert await adapter._request_renegotiation("voice_1", "user_1", peer) is True
@@ -244,6 +254,7 @@ async def test_request_renegotiation_after_close_does_not_touch_peer_pc():
     adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
     pc = _FakePeerConnection()
     peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
 
     assert await adapter._request_renegotiation("voice_1", "user_1", peer) is True
     assert pc.create_offer_calls == 1
@@ -584,6 +595,43 @@ async def test_produce_skips_forwarding_target_that_left_during_forwarding():
         assert producer.id in producer_peer.producers
         assert third_pc.added_tracks == []
         assert third_pc.create_offer_calls == 0
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_renegotiation_skips_peer_that_left_during_offer_creation():
+    adapter = AiortcAdapter()
+    delivered = []
+    adapter.set_renegotiation_sink(lambda *args: delivered.append(args))
+    pc = _ConsumeWaitFakePeerConnection(gated=True)
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    other = AiortcPeer(
+        peer_id="user_2",
+        pc=_ConsumeWaitFakePeerConnection(gated=False),
+        room_id="voice_1",
+    )
+    adapter._rooms["voice_1"] = {"user_1": peer, "user_2": other}
+    try:
+        task = asyncio.create_task(
+            adapter._request_renegotiation("voice_1", "user_1", peer)
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if pc.create_offer_calls:
+                break
+        assert pc.create_offer_calls == 1
+
+        # The renegotiation target tears down while createOffer is in
+        # flight. Releasing the gate must not install a local description
+        # on the detached PC or deliver an offer for the departed peer.
+        await adapter.leave_room("voice_1", "user_1")
+        assert "user_1" not in adapter._rooms.get("voice_1", {})
+
+        pc.release_offer()
+        assert await asyncio.wait_for(task, timeout=2) is False
+        assert pc.localDescription is None
+        assert delivered == []
     finally:
         await adapter.close()
 
