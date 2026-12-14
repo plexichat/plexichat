@@ -793,7 +793,7 @@ class TestResumeAuthSessionBinding:
         )
         session_manager.add_connection(conn2)
 
-        def _bind_and_fail(connection, _session_id, _seq):
+        def _bind_and_fail(connection, _session_id, _seq, auth_session_id=None):
             connection.set_identified(999, "f" * 32, 513)
             connection.auth_session_id = "concurrent-auth-session"
             return None
@@ -888,7 +888,7 @@ class TestResumeAuthSessionBinding:
         )
         session_manager.add_connection(conn2)
 
-        def _bind_auth_only_and_fail(connection, _session_id, _seq):
+        def _bind_auth_only_and_fail(connection, _session_id, _seq, auth_session_id=None):
             connection.auth_session_id = "concurrent-auth-session"
             return None
 
@@ -1025,3 +1025,76 @@ class TestResumeAuthSessionBinding:
         resumed = session_manager.get_session(session_id)
         assert resumed is not None
         assert resumed.connection_id == conn1.connection_id
+
+    @pytest.mark.asyncio
+    async def test_resume_heals_unbound_session_to_attempt_snapshot_not_late_rebind(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """An unbound session heals to THIS attempt's snapshot, not a late rebind.
+
+        The handler adjudicates ``can_resume_session`` against its
+        verified snapshot, but ``resume_session`` used to re-read the
+        live connection binding for both its defense-in-depth origin
+        check and the heal that binds a legacy unbound session to the
+        presenter. A concurrent winner rebinding only
+        ``auth_session_id`` between those checks (here, during the
+        ``can_resume_session`` call) would therefore be healed INTO
+        the session entry as its origin -- borrowing the winner's
+        login for a session this presenter verified under a different
+        one, and breaking later origin checks for the real presenter.
+        The handler passes its snapshot through, so the heal records
+        the verdict this attempt verified under.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        # An unbound (bot-era/legacy) gateway session: no origin login.
+        mock_auth_module.verify_token.return_value.session_id = None
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+        assert session_id is not None
+        created = session_manager.get_session(session_id)
+        assert created is not None
+        assert created.auth_session_id is None
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+        mock_auth_module.verify_token.return_value.session_id = "auth-session"
+
+        original_can_resume = session_manager.can_resume_session
+
+        def _rebind_winner_after_can_resume(*args, **kwargs):
+            verdict = original_can_resume(*args, **kwargs)
+            conn2.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        session_manager.can_resume_session = _rebind_winner_after_can_resume
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data is not None
+        assert response_data["t"] == "RESUMED"
+        assert close_code is None
+        healed = session_manager.get_session(session_id)
+        assert healed is not None
+        assert healed.auth_session_id == "auth-session"
+        assert healed.connection_id == conn2.connection_id

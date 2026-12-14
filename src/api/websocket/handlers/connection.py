@@ -303,7 +303,15 @@ class ConnectionHandler:
         if compress:
             connection.enable_compression()
 
-        session = self._session_manager.create_session(connection, user_id, intents)
+        # Record this attempt's verified snapshot as the gateway session's
+        # originating login, not whatever is live on the connection when
+        # create_session runs: the check above proved them equal at that
+        # instant, but the cap check just consumed is not part of the
+        # binding verdict, and a concurrent winner binding only its auth
+        # session in between must not be recorded as this session's origin.
+        session = self._session_manager.create_session(
+            connection, user_id, intents, auth_session_id=attempt_auth_session_id
+        )
 
         # One bounded, per-IDENTIFY status memo shared by READY enrichment and
         # the online-transition dispatch. Fresh per call: no cross-user/worker
@@ -447,7 +455,14 @@ class ConnectionHandler:
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
-        session = self._session_manager.resume_session(connection, session_id, seq)
+        # Hand resume_session this attempt's snapshot (mirrors
+        # can_resume_session above): its defense-in-depth origin check
+        # and unbound-session heal must adjudicate against the verified
+        # verdict, not the connection's live value, which a concurrent
+        # winner could have rebound between the checks and this call.
+        session = self._session_manager.resume_session(
+            connection, session_id, seq, auth_session_id=attempt_auth_session_id
+        )
         if not session:
             # Same guard as the can_resume failure above: only clear this
             # attempt's own binding, never a concurrent winner's.

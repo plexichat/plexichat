@@ -2148,6 +2148,7 @@ class SessionManager:
         connection: Connection,
         user_id: int,
         intents: int,
+        auth_session_id: Any = _UNSET_AUTH_SESSION,
     ) -> Session:
         """
         Create a new session for a connection.
@@ -2156,6 +2157,16 @@ class SessionManager:
             connection: Connection to create session for
             user_id: User ID
             intents: Gateway intents
+            auth_session_id: Verified auth-session binding snapshot for
+                this attempt (see ``can_resume_session``). When supplied
+                (the IDENTIFY handler always does), the gateway session
+                is tied to the originating login from this verdict, not
+                to whatever value happens to be live on the connection
+                when this runs -- a concurrent winner that bound only
+                its auth session during the cap check must not be
+                recorded as this session's origin. The sentinel default
+                preserves the legacy read-the-connection behaviour for
+                direct/internal callers that have no verdict snapshot.
 
         Returns:
             Created session
@@ -2166,11 +2177,15 @@ class SessionManager:
             user_id=user_id,
             intents=intents,
             connection_id=connection.connection_id,
-            # IDENTIFY verified the token (and bound ``auth_session_id`` on
-            # the connection) before calling this, so the gateway session
-            # is tied to the originating login from birth. RESUME later
-            # refuses presenters bound to a different auth session.
-            auth_session_id=getattr(connection, "auth_session_id", None),
+            # IDENTIFY verified the token before calling this, so the
+            # gateway session is tied to the originating login from
+            # birth. RESUME later refuses presenters bound to a
+            # different auth session.
+            auth_session_id=(
+                getattr(connection, "auth_session_id", None)
+                if auth_session_id is _UNSET_AUTH_SESSION
+                else auth_session_id
+            ),
         )
 
         with self._lock:
@@ -2379,6 +2394,7 @@ class SessionManager:
         connection: Connection,
         session_id: str,
         sequence: int,
+        auth_session_id: Any = _UNSET_AUTH_SESSION,
     ) -> Optional[Session]:
         """
         Resume an existing session.
@@ -2387,10 +2403,26 @@ class SessionManager:
             connection: New connection
             session_id: Session ID to resume
             sequence: Last sequence number received
+            auth_session_id: Verified auth-session binding snapshot for
+                this attempt (see ``can_resume_session``). When supplied
+                (the RESUME handler always does), both the defense-in-
+                depth origin check and the unbound-session heal below
+                adjudicate against this verdict rather than the value
+                live on the connection at call time, so a concurrent
+                winner that bound only its auth session after the
+                handler's check cannot lend this presenter its login
+                (or be healed into an unbound session entry) here. The
+                sentinel default preserves the legacy read-the-
+                connection behaviour for direct/internal callers.
 
         Returns:
             Resumed session or None
         """
+        presenter_auth_session_id = (
+            getattr(connection, "auth_session_id", None)
+            if auth_session_id is _UNSET_AUTH_SESSION
+            else auth_session_id
+        )
         session = self.get_session(session_id, refresh=True)
         if not session:
             return None
@@ -2413,7 +2445,7 @@ class SessionManager:
         # successful resume below heals an unbound session to the
         # presenter's binding so later resumes are checked strictly.
         if not _auth_session_binding_matches(
-            session.auth_session_id, getattr(connection, "auth_session_id", None)
+            session.auth_session_id, presenter_auth_session_id
         ):
             return None
 
@@ -2456,7 +2488,7 @@ class SessionManager:
             if session.auth_session_id is None:
                 # Heal a legacy/bot-era unbound session to the presenter's
                 # verified binding; persisted below with the snapshot.
-                session.auth_session_id = getattr(connection, "auth_session_id", None)
+                session.auth_session_id = presenter_auth_session_id
             # The client may have received fewer events than this worker has
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.
