@@ -82,7 +82,7 @@ def close_user_gateway_connections(
             if not is_setup():
                 return
             await get_dispatcher().close_user_connections(
-                user_id=int(user_id), reason=reason
+                user_id=user_id, reason=reason
             )
         except Exception:
             logger.warning(
@@ -131,8 +131,8 @@ def close_session_gateway_connections(
             if not is_setup():
                 return
             await get_dispatcher().close_session_connections(
-                user_id=int(user_id),
-                auth_session_id=int(auth_session_id),
+                user_id=user_id,
+                auth_session_id=auth_session_id,
                 reason=reason,
             )
         except Exception:

@@ -3126,13 +3126,34 @@ class GatewayDispatcher:
         :meth:`close_all_connections`'s drain-before-close handshake and is
         non-raising: one bad socket cannot block revocation of the others.
         Returns the number of connections closed.
+
+        Owner matching is canonical, mirroring
+        :meth:`close_session_connections`: the target and each stored
+        ``user_id`` are compared via ``_canonical_decimal_id``, so a socket
+        bound under the string twin (``"9401"``) is still closed by the
+        int-typed revoke, while a bool/float target or stored identity --
+        which ``int()`` would silently coerce onto user 1 or a truncated
+        id -- never matches. The previous ``int(user_id)`` plus the
+        ``_user_connections`` dict lookup missed the string twin entirely
+        and coerced ``True``/``9401.9`` onto real owners.
         """
-        try:
-            uid = int(user_id)
-        except (TypeError, ValueError, OverflowError):
+        uid = _canonical_decimal_id(user_id)
+        if uid is None:
             return 0
         with self._lock:
-            connections = self._session_manager.get_user_connections(uid)
+            get_all = getattr(self._session_manager, "get_all_connections", None)
+            if callable(get_all):
+                connections = [
+                    conn
+                    for conn in get_all()
+                    if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
+                ]
+            else:
+                connections = [
+                    conn
+                    for conn in self._session_manager.get_user_connections(uid)
+                    if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
+                ]
 
         if not connections:
             return 0
