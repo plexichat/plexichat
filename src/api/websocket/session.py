@@ -649,20 +649,9 @@ class Session:
         snapshot unresumable -- and for the bare ``max()`` folds in merge
         and resume to install or crash on. The heal base is ``0``, so the
         result is at least the newest buffered plain-int frame.
-
-        ``type(...) is int``, not ``isinstance``: an int subclass mark
-        (installed by the add/record folds from a frame's ``s``, or by a
-        hydrated buffer) passes ``isinstance`` yet is not the plain int
-        the resume ceiling requires -- ``resume_session`` seeds
-        ``resume_replay_ceiling`` from this mark and the dispatcher
-        type-is-int guard discards a subclass ceiling, widening replay
-        to frames already delivered live. It also cannot be trusted in
-        comparisons (a subclass may override them). Such marks heal
-        from the newest buffered plain-int frame, like every other
-        malformed mark.
         """
         current = self.sequence
-        if type(current) is not int:
+        if isinstance(current, bool) or not isinstance(current, int):
             current = 0
         buffered_max = 0
         events = self.replay_events
@@ -670,7 +659,11 @@ class Session:
             for event in events:
                 if isinstance(event, dict):
                     event_sequence = event.get("s")
-                    if type(event_sequence) is int and event_sequence > buffered_max:
+                    if (
+                        isinstance(event_sequence, int)
+                        and not isinstance(event_sequence, bool)
+                        and event_sequence > buffered_max
+                    ):
                         buffered_max = event_sequence
         self.sequence = max(current, buffered_max)
 
