@@ -128,7 +128,7 @@ def compute_value(
     resolver: CellResolver,
     sheet: Optional[str] = None,
     named_ranges: Optional[Dict[str, Any]] = None,
-    _evaluator_cache: Optional[Dict[int, FormulaEvaluator]] = None,
+    _evaluator_cache: Optional[Dict[Any, FormulaEvaluator]] = None,
 ) -> Any:
     """Top-level entry: return the display/computed value for a cell.
 
@@ -139,15 +139,26 @@ def compute_value(
     An optional *named_ranges* dict maps range names (case-insensitive) to
     cell references (e.g., ``{"SALES": "A1:A100"}``).
 
-    An optional *_evaluator_cache* dict (keyed by ``id(resolver)``) allows
-    callers that evaluate many cells with the same resolver to reuse a
-    single ``FormulaEvaluator`` instance, preserving its memoization cache
-    across calls.  Without this, every ``compute_value`` call created a
-    fresh evaluator, discarding previously computed results.
+    An optional *_evaluator_cache* dict allows callers that evaluate many
+    cells with the same resolver to reuse a single ``FormulaEvaluator``
+    instance, preserving its memoization cache across calls.  Without
+    this, every ``compute_value`` call created a fresh evaluator,
+    discarding previously computed results.  The cache key is the
+    complete evaluator identity -- ``id(resolver)`` plus the
+    ``named_ranges`` content -- because an evaluator is built with the
+    named ranges of its first call; keying on the resolver alone would
+    silently serve the first call's named ranges to later calls that
+    pass a different mapping for the same resolver.
     """
     if value_type == "formula" and formula:
         if _evaluator_cache is not None:
-            key = id(resolver)
+            ranges_key = tuple(
+                sorted(
+                    (str(name), repr(definition))
+                    for name, definition in (named_ranges or {}).items()
+                )
+            )
+            key = (id(resolver), ranges_key)
             evaluator = _evaluator_cache.get(key)
             if evaluator is None:
                 evaluator = FormulaEvaluator(resolver, named_ranges=named_ranges)
