@@ -693,32 +693,52 @@ class DatabaseStorage(RateLimitStorage):
                 (key,),
             )
             if not row:
+                cap = float(capacity)
+                spend = float(cost)
+                # Insert the already-spent balance when this fresh row
+                # can pay, the untouched full bucket when it cannot:
+                # ``insert_or_ignore`` returns True only when its row
+                # landed (the Database protocol's bool), and that row
+                # is the whole result -- the spend (or the exact
+                # denial, mirroring the fused path's synthetic denial)
+                # is already installed at ``now``, so no second probe
+                # is needed. Fresh allowed drops from 4 statements
+                # (probe + SELECT + INSERT + probe) to 3. When the
+                # insert was ignored (False: a concurrent creator won,
+                # our values were discarded) fall through to the probe
+                # loop unchanged.
+                inserted_tokens = cap - spend if cap >= spend else cap
                 created = self._db.insert_or_ignore(
                     "ratelimit_buckets",
                     ["key", "tokens", "last_update", "expires_at"],
-                    (key, float(capacity), float(now), float(expires_at)),
+                    (key, inserted_tokens, float(now), float(expires_at)),
                 )
-                # No re-probe / re-read for a fresh denial this call
-                # created: ``insert_or_ignore`` returns True only when
-                # its row landed (the Database protocol's bool), and
-                # that row is a full bucket at ``now``, so when
-                # capacity cannot pay cost the denial is exact (mirrors
-                # the fused path's synthetic denial) and the created
-                # bucket stays untouched -- no second probe plus its
-                # diagnosis SELECT. On an allowed spend the next probe
-                # is the spend write itself, not a redundancy. When the
-                # insert was ignored (a concurrent creator won) or a
-                # double does not surface the bool, fall through to the
-                # probe loop unchanged.
-                cap = float(capacity)
-                spend = float(cost)
-                if created is True and cap < spend:
-                    remaining = int(cap)
-                    if refill_rate > 0:
-                        reset_after = max(0.0, (spend - cap) / refill_rate)
-                    else:
-                        reset_after = float(ttl)
-                    return False, remaining, reset_after
+                if created is True:
+                    if cap < spend:
+                        remaining = int(cap)
+                        if refill_rate > 0:
+                            reset_after = max(0.0, (spend - cap) / refill_rate)
+                        else:
+                            reset_after = float(ttl)
+                        return False, remaining, reset_after
+                    return True, max(0, int(inserted_tokens)), 0.0
+                if created is None and cap >= spend:
+                    # A double that does not surface the protocol bool
+                    # may still have landed our spent row; falling
+                    # through to the probe would spend twice. Re-read
+                    # (this non-protocol path only) and shortcut only
+                    # when the landed balance is exactly the spend we
+                    # inserted.
+                    landed = self._db.fetch_one(
+                        "SELECT tokens FROM ratelimit_buckets WHERE key = ?",
+                        (key,),
+                    )
+                    if landed:
+                        try:
+                            if float(landed["tokens"]) == inserted_tokens:
+                                return True, max(0, int(inserted_tokens)), 0.0
+                        except (TypeError, ValueError):
+                            pass
                 continue
 
             try:

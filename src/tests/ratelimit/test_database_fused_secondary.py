@@ -526,15 +526,16 @@ class TestSteadyStateSkipsInsert:
 
     def test_token_bucket_fresh_key_skips_reread(self) -> None:
         # Bucket creation must not re-SELECT the fresh row only to loop
-        # back to the probe: probe (miss) + SELECT (miss) + INSERT +
-        # probe (spend -- the spend write itself) = 4 statements, and
-        # the spend lands exactly once.
+        # back to the probe: probe (miss) + SELECT (miss) + INSERT of
+        # the already-spent balance (insert_or_ignore's bool proves
+        # this call created it, so the spend lands in the INSERT
+        # itself) = 3 statements, and the spend lands exactly once.
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 10, 0.0, 1)
         assert allowed is True and remaining == 9
-        assert adapter.statements == 4
+        assert adapter.statements == 3
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 9.0
 
