@@ -422,8 +422,16 @@ class AtomicWindowCounter:
                         raise TypeError(
                             f"unexpected counter result type {type(raw_current).__name__}"
                         )
+                    # A fractional float must not truncate into an allow
+                    # verdict: int(1.5) == 1 would undercount the window
+                    # (mirrors the lock _script_applied fractional
+                    # rejection). Integer-valued floats (1.0) are unchanged.
+                    if isinstance(raw_current, float) and not raw_current.is_integer():
+                        raise ValueError(
+                            f"unexpected counter result {raw_current!r}"
+                        )
                     current = int(raw_current)
-                except (ValkeyOperationError, TypeError, ValueError) as e:
+                except (ValkeyOperationError, TypeError, ValueError, OverflowError) as e:
                     logger.warning(
                         "DM spam counter script failed for %s: %s; "
                         "denying without fallback recording",
