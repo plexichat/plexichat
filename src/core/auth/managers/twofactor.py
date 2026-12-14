@@ -1092,7 +1092,8 @@ class TwoFactorMixin(AuthManagerProtocol):
 
     def regenerate_backup_codes(self, user_id: int, password: str) -> List[str]:
         user = self._db.fetch_one(
-            "SELECT password_hash, totp_enabled FROM auth_users WHERE id = ?",
+            "SELECT password_hash, totp_enabled, totp_secret_encrypted "
+            "FROM auth_users WHERE id = ?",
             (user_id,),
         )
         if not user:
@@ -1104,19 +1105,28 @@ class TwoFactorMixin(AuthManagerProtocol):
         codes = totp_module.generate_backup_codes()
         # SECURITY: CAS the regeneration against the exact credential snapshot
         # verified above. The SELECT and the password check operate on a
-        # snapshot of ``password_hash`` and ``totp_enabled``; a sibling worker
-        # that rotates the password (or disables 2FA) between that read and this
-        # write would otherwise let a caller holding the OLD password mint a
-        # fresh set of backup codes on the account's CURRENT credentials.
-        # Re-stating both verified values in the WHERE makes the authorization
-        # atomic with the write: zero matched rows (or a driver that cannot
-        # report a row count) means the snapshot went stale, so deny.
+        # snapshot of ``password_hash``, ``totp_enabled`` and
+        # ``totp_secret_encrypted``; a sibling worker that rotates the password
+        # (or disables 2FA, or disables and re-confirms a NEW TOTP secret --
+        # ``totp_enabled`` is 1 again and the password is unchanged) between
+        # that read and this write would otherwise let a caller holding the OLD
+        # password mint a fresh set of backup codes on the account's CURRENT
+        # credentials, disclosing them over the new second factor. Re-stating
+        # the verified values in the WHERE makes the authorization atomic with
+        # the write: zero matched rows (or a driver that cannot report a row
+        # count) means the snapshot went stale, so deny. The plain
+        # ``totp_secret_encrypted = ?`` predicate (mirroring disable_2fa and
+        # the backup burn) also fails closed when the snapshot secret is
+        # missing/NULL. The password predicate stays last so existing fake-DB
+        # doubles keyed on the final parameter keep working.
         cursor = self._db.execute(
             "UPDATE auth_users SET backup_codes_hash = ? "
-            "WHERE id = ? AND totp_enabled = 1 AND password_hash = ?",
+            "WHERE id = ? AND totp_enabled = 1 AND totp_secret_encrypted = ? "
+            "AND password_hash = ?",
             (
                 json.dumps(totp_module.hash_backup_codes(codes)),
                 user_id,
+                user.get("totp_secret_encrypted"),
                 user["password_hash"],
             ),
         )
