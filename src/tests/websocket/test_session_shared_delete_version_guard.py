@@ -10,6 +10,7 @@ no live Valkey and no sleeps.
 """
 
 import json
+import time
 
 from src.api.websocket import session as session_module
 from src.api.websocket.session import Session, SessionManager
@@ -117,3 +118,105 @@ def test_expected_snapshot_binding_spares_replacement_owner(monkeypatch):
     assert client.delete_calls == 0
     assert client.scripts == []
     assert mgr._sessions.get("sid") is replacement
+
+
+def _refresh_and_persist(client, key, sess, version):
+    # A record_event/resume refresh landing on the SAME object, followed by
+    # its successful persist: activity is fresh and the shared record has
+    # advanced to ``version`` under the validation snapshot's feet.
+    sess.update_activity()
+    sess.shared_version = version
+    client.store[key] = json.dumps(
+        {"session_id": sess.session_id, "user_id": sess.user_id, "v": version}
+    )
+
+
+def test_cleanup_pin_spares_session_refreshed_at_delete_entry(monkeypatch):
+    # cleanup_stale_sessions revalidated the v3 snapshot as stale, then --
+    # before _delete_shared_session read its CAS version -- the same object
+    # was refreshed and persisted as v4. The delete must be pinned to the
+    # version captured at revalidation, so the CAS refuses instead of
+    # re-reading v4 off the mutated snapshot and deleting the live record
+    # (leaving a locally spared session whose shared tier is gone for good).
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    mgr._session_timeout_ms = 1000
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3)
+    sess.last_activity = -1000.0
+    mgr._sessions["sid"] = sess
+    client.store[key] = json.dumps({"session_id": "sid", "user_id": 7, "v": 3})
+
+    real_delete = mgr._delete_shared_session
+
+    def splicing_delete(session_id, **kwargs):
+        _refresh_and_persist(client, key, sess, 4)
+        return real_delete(session_id, **kwargs)
+
+    monkeypatch.setattr(mgr, "_delete_shared_session", splicing_delete)
+
+    assert mgr.cleanup_stale_sessions() == 0
+    assert mgr._sessions.get("sid") is sess
+    assert json.loads(client.store[key])["v"] == 4
+    assert client.delete_calls == 0
+    assert len(client.scripts) == 1
+
+
+def test_eviction_pin_spares_session_refreshed_at_delete_entry(monkeypatch):
+    client = _VersionedDeleteClient()
+    monkeypatch.setattr(session_module, "valkey_available", lambda: True)
+    monkeypatch.setattr(session_module, "get_valkey_client", lambda: client)
+    mgr = SessionManager(session_timeout_ms=1000, max_local_sessions=1)
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3)
+    sess.last_activity = -1000.0
+    sess.last_activity_epoch = 1.0
+    warm = Session(session_id="warm", user_id=8, intents=0)
+    mgr._sessions["sid"] = sess
+    mgr._sessions["warm"] = warm
+    client.store[key] = json.dumps({"session_id": "sid", "user_id": 7, "v": 3})
+
+    real_delete = mgr._delete_shared_session
+
+    def splicing_delete(session_id, **kwargs):
+        _refresh_and_persist(client, key, sess, 4)
+        return real_delete(session_id, **kwargs)
+
+    monkeypatch.setattr(mgr, "_delete_shared_session", splicing_delete)
+
+    mgr._evict_sessions_if_needed()
+    assert mgr._sessions.get("sid") is sess
+    assert mgr._sessions.get("warm") is warm
+    assert json.loads(client.store[key])["v"] == 4
+    assert client.delete_calls == 0
+    assert len(client.scripts) == 1
+
+
+def test_can_resume_timeout_pin_spares_session_refreshed_at_remove(monkeypatch):
+    # The timeout branch revalidated idleness under the lock, but a refresh
+    # landing before remove_session entered its delete re-read the bumped
+    # CAS version off the same object and deleted + popped the now-live
+    # session. Pinning the version captured under the lock fails the CAS
+    # closed, sparing both tiers (a later resume attempt re-decides).
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    mgr._session_timeout_ms = 1000
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3)
+    sess.last_activity_epoch = time.time() - 100.0
+    mgr._sessions["sid"] = sess
+    client.store[key] = json.dumps({"session_id": "sid", "user_id": 7, "v": 3})
+
+    real_remove = mgr.remove_session
+
+    def splicing_remove(session_id, **kwargs):
+        _refresh_and_persist(client, key, sess, 4)
+        return real_remove(session_id, **kwargs)
+
+    monkeypatch.setattr(mgr, "remove_session", splicing_remove)
+
+    assert mgr.can_resume_session("sid", 7) is False
+    assert mgr._sessions.get("sid") is sess
+    assert json.loads(client.store[key])["v"] == 4
+    assert client.delete_calls == 0
+    assert len(client.scripts) == 1

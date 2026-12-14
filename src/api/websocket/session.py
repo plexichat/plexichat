@@ -649,9 +649,20 @@ class Session:
         snapshot unresumable -- and for the bare ``max()`` folds in merge
         and resume to install or crash on. The heal base is ``0``, so the
         result is at least the newest buffered plain-int frame.
+
+        ``type(...) is int``, not ``isinstance``: an int subclass mark
+        (installed by the add/record folds from a frame's ``s``, or by a
+        hydrated buffer) passes ``isinstance`` yet is not the plain int
+        the resume ceiling requires -- ``resume_session`` seeds
+        ``resume_replay_ceiling`` from this mark and the dispatcher
+        type-is-int guard discards a subclass ceiling, widening replay
+        to frames already delivered live. It also cannot be trusted in
+        comparisons (a subclass may override them). Such marks heal
+        from the newest buffered plain-int frame, like every other
+        malformed mark.
         """
         current = self.sequence
-        if isinstance(current, bool) or not isinstance(current, int):
+        if type(current) is not int:
             current = 0
         buffered_max = 0
         events = self.replay_events
@@ -659,11 +670,7 @@ class Session:
             for event in events:
                 if isinstance(event, dict):
                     event_sequence = event.get("s")
-                    if (
-                        isinstance(event_sequence, int)
-                        and not isinstance(event_sequence, bool)
-                        and event_sequence > buffered_max
-                    ):
+                    if type(event_sequence) is int and event_sequence > buffered_max:
                         buffered_max = event_sequence
         self.sequence = max(current, buffered_max)
 
@@ -1208,7 +1215,11 @@ class SessionManager:
         return bool(client.set_json(key, payload, ttl=ttl))
 
     def _delete_shared_session(
-        self, session_id: str, *, _expected_session: Optional[Session] = None
+        self,
+        session_id: str,
+        *,
+        _expected_session: Optional[Session] = None,
+        _expected_version: Optional[int] = None,
     ) -> bool:
         """Drop a session's shared record only while it is still ours.
 
@@ -1234,6 +1245,15 @@ class SessionManager:
         the id, fail closed without touching the broker, and take the CAS
         version from the expected snapshot rather than re-reading whichever
         object happens to be registered when this runs.
+
+        Callers that revalidated under ``_lock`` should also pass
+        ``_expected_version`` -- the snapshot's ``shared_version`` captured
+        at that revalidation. Identity alone does not pin the version: a
+        refresh landing on the SAME object between the revalidation and
+        this delete bumps ``shared_version`` (and the peer record) in
+        place, so re-reading it here would match the refreshed record and
+        delete a live session the caller had just ruled stale. A pinned
+        version mismatches the refreshed peer record and fails closed.
         """
         if not valkey_available():
             return True
@@ -1251,11 +1271,14 @@ class SessionManager:
         current = self._sessions.get(session_id)
         if _expected_session is not None and current is not _expected_session:
             return False
-        expected = getattr(
-            _expected_session if _expected_session is not None else current,
-            "shared_version",
-            -1,
-        )
+        if _expected_version is not None:
+            expected = _expected_version
+        else:
+            expected = getattr(
+                _expected_session if _expected_session is not None else current,
+                "shared_version",
+                -1,
+            )
         try:
             expected = int(expected)
         except (TypeError, ValueError):
@@ -1365,7 +1388,13 @@ class SessionManager:
             with self._lock:
                 if not _still_evictable(sid, sess, stale_target):
                     continue
-            if not self._delete_shared_session(sid, _expected_session=sess):
+                # Pin the CAS version at revalidation: a refresh+persist on
+                # this same object before the delete below must mismatch,
+                # not be re-read as the expected version.
+                expected_version = sess.shared_version
+            if not self._delete_shared_session(
+                sid, _expected_session=sess, _expected_version=expected_version
+            ):
                 continue
             dropped.append((sid, sess, stale_target))
         evicted = 0
@@ -2190,7 +2219,11 @@ class SessionManager:
         return shared
 
     def remove_session(
-        self, session_id: str, *, _expected_session: Optional[Session] = None
+        self,
+        session_id: str,
+        *,
+        _expected_session: Optional[Session] = None,
+        _expected_version: Optional[int] = None,
     ) -> Optional[Session]:
         """Remove a local and shared session.
 
@@ -2204,8 +2237,10 @@ class SessionManager:
         shared delete and again before the local pop: a replacement or
         rehydrated object registered under the same id between validation
         and either step is spared, instead of being deleted/popped on the
-        old snapshot's say-so. Legacy callers passing only an id keep the
-        unconditional behaviour.
+        old snapshot's say-so. ``_expected_version`` pins the CAS version
+        captured at validation (see ``_delete_shared_session``) so a
+        refresh+persist on the same object in between also spares it.
+        Legacy callers passing only an id keep the unconditional behaviour.
         """
         if (
             _expected_session is not None
@@ -2213,7 +2248,9 @@ class SessionManager:
         ):
             return None
         if not self._delete_shared_session(
-            session_id, _expected_session=_expected_session
+            session_id,
+            _expected_session=_expected_session,
+            _expected_version=_expected_version,
         ):
             return None
         with self._lock:
@@ -2267,7 +2304,11 @@ class SessionManager:
             # Bind the removal to the exact snapshot validated above: a
             # replacement registered under the same id in between must not
             # be deleted/popped on this snapshot's say-so.
-            self.remove_session(session_id, _expected_session=session)
+            self.remove_session(
+                session_id,
+                _expected_session=session,
+                _expected_version=session.shared_version,
+            )
             return False
 
         timeout_seconds = self._session_timeout_ms / 1000
@@ -2281,8 +2322,16 @@ class SessionManager:
                     self._sessions.get(session_id) is session
                     and time.time() - session.last_activity_epoch > timeout_seconds
                 )
+                # Pin the version under the same lock: a refresh+persist on
+                # this object after the unlock must not be re-read as the
+                # expected CAS version by the delete below.
+                expected_version = session.shared_version
             if still_expired:
-                self.remove_session(session_id, _expected_session=session)
+                self.remove_session(
+                    session_id,
+                    _expected_session=session,
+                    _expected_version=expected_version,
+                )
             return False
 
         return True
@@ -2357,7 +2406,11 @@ class SessionManager:
         # Never resume a session whose persisted creation time is past the
         # absolute lifetime, even if its activity timestamp is still fresh.
         if not self._session_creation_valid(session.created_at_epoch):
-            self.remove_session(session_id, _expected_session=session)
+            self.remove_session(
+                session_id,
+                _expected_session=session,
+                _expected_version=session.shared_version,
+            )
             return None
 
         # Same defense in depth for the auth-session binding: a connection
@@ -2663,7 +2716,15 @@ class SessionManager:
             with self._lock:
                 if not _still_stale(session_id, session, time.monotonic()):
                     continue
-            if not self._delete_shared_session(session_id, _expected_session=session):
+                # Pin the CAS version at revalidation (see the eviction
+                # loop): a refresh+persist on this same object before the
+                # delete must fail the CAS closed, not supply its version.
+                expected_version = session.shared_version
+            if not self._delete_shared_session(
+                session_id,
+                _expected_session=session,
+                _expected_version=expected_version,
+            ):
                 continue
             with self._lock:
                 if not _still_stale(session_id, session, time.monotonic()):
