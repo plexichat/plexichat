@@ -208,6 +208,12 @@ class DSARManager:
         """
         Admin approves a DSAR request.
         """
+        # Validate both caller ids before binding (same gate as
+        # generate_manual): raw True/1.0 would alias request/admin 1 on
+        # SQLite, and an empty/non-canonical admin id must fail closed
+        # rather than be stored as the approving caller.
+        request_id = validate_export_id(request_id, "request id")
+        admin_id = validate_export_id(admin_id, "admin id")
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -254,6 +260,10 @@ class DSARManager:
         """
         Admin denies a DSAR request.
         """
+        # Validate both caller ids before binding (see approve_request):
+        # raw True/1.0 aliases request/admin 1, empty fails closed.
+        request_id = validate_export_id(request_id, "request id")
+        admin_id = validate_export_id(admin_id, "admin id")
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -307,6 +317,10 @@ class DSARManager:
         """
         User cancels their own DSAR request.
         """
+        # Validate the request id before binding: raw True/1.0 would
+        # alias request 1 even though the caller-subject check below is
+        # canonical. Int-like string ids bind as canonical int.
+        request_id = validate_export_id(request_id, "request id")
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -318,6 +332,9 @@ class DSARManager:
         # Only a genuine int from the authoritative row may attest ownership.
         if not _is_genuine_request_owner(request["user_id"], user_id):
             raise PermissionError("Cannot cancel another user's request")
+        # Rebind the canonical caller int so audit/return paths below
+        # never carry a raw float/str encoding of the subject.
+        user_id = _canonical_subject_id(user_id)
 
         if request["status"] in ("ready", "downloaded", "expired", "failed"):
             raise ValueError(f"Cannot cancel request in status: {request['status']}")
@@ -416,6 +433,11 @@ class DSARManager:
         if subject_id is None:
             return None
         user_id = subject_id
+        # Same gate for the request id: raw True/1.0 aliases request 1.
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ? AND user_id = ?",
             (request_id, user_id),
@@ -489,6 +511,10 @@ class DSARManager:
         if subject_id is None:
             return None
         user_id = subject_id
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ? AND user_id = ?",
             (request_id, user_id),
@@ -588,6 +614,10 @@ class DSARManager:
         if subject_id is None:
             return
         user_id = subject_id
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return
         self._db.execute(
             "UPDATE dsar_requests SET status = 'downloaded' WHERE id = ? "
             "AND user_id = ? AND status = 'ready'",
@@ -648,6 +678,9 @@ class DSARManager:
         # core callers get the same id validation and row binding.
         req_id = validate_export_id(request_id, "request id")
         acting_admin = validate_export_id(admin_id, "admin id")
+        # Bind the validated int below, never the raw caller encoding:
+        # a string request id must not reach the UPDATEs/builders raw.
+        request_id = req_id
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (req_id,)
         )
@@ -684,7 +717,9 @@ class DSARManager:
         from .collector import DataCollector
         from .export_formats import ExportFormatGenerator
 
-        user_id = request["user_id"]
+        # Bind the canonical subject int downstream (assert above has
+        # already rejected a subject with no canonical identity).
+        user_id = _canonical_subject_id(request["user_id"])
         export_format = request.get("format", "json")
 
         # The claim carries a lease token (same columns as the expiry sweep):
@@ -881,6 +916,10 @@ class DSARManager:
 
     def _get_request_by_id(self, request_id: int) -> Optional[Dict[str, Any]]:
         """Get a request by ID."""
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -1046,8 +1085,8 @@ class DSARManager:
         # An audit-write failure must never stop the actual scrub.
         try:
             self._get_audit_log().log_deletion_event(
-                int(request.get("user_id") or 0),
-                int(request.get("id") or 0),
+                _canonical_subject_id(request.get("user_id")) or 0,
+                _canonical_subject_id(request.get("id")) or 0,
                 str(storage_backend or "local"),
                 str(storage_path),
                 removed,

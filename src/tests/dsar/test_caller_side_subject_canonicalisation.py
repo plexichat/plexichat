@@ -37,7 +37,7 @@ import pytest
 
 from src.core.dsar.collector import DataCollector
 from src.core.dsar.collectors import VoiceCollector
-from src.core.dsar.harvester import _export_subject_is_active
+from src.core.dsar.harvester import DSARHarvester, _export_subject_is_active
 from src.core.dsar.manager import DSARManager
 from src.core.dsar.privacy import (
     ExportScopeViolation,
@@ -320,6 +320,131 @@ def test_harvester_subject_gate_accepts_int_like_subject_as_int(subject):
     assert _export_subject_is_active(db, subject) is True
     assert db.calls[0][1] == (1,)
     assert type(db.calls[0][1][0]) is int
+
+
+def _alias_db() -> _ManagerDB:
+    """DB whose id=1 row is the alias target of a bool/float/str ``1``."""
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute(
+        "CREATE TABLE auth_users ("
+        " id INTEGER PRIMARY KEY,"
+        " account_locked INTEGER,"
+        " deletion_status TEXT)"
+    )
+    connection.execute(
+        "CREATE TABLE dsar_requests ("
+        " id INTEGER PRIMARY KEY,"
+        " user_id INTEGER,"
+        " status TEXT,"
+        " requested_at INTEGER,"
+        " format TEXT,"
+        " metadata TEXT,"
+        " expires_at INTEGER,"
+        " storage_path TEXT,"
+        " storage_backend TEXT,"
+        " checksum TEXT,"
+        " file_size_bytes INTEGER,"
+        " completed_at INTEGER,"
+        " admin_id INTEGER,"
+        " denial_reason TEXT,"
+        " claimed_at INTEGER,"
+        " claim_token TEXT)"
+    )
+    connection.executemany(
+        "INSERT INTO auth_users VALUES (?, 0, 'active')", [(1,), (5,), (99,)]
+    )
+    connection.executemany(
+        "INSERT INTO dsar_requests"
+        " (id, user_id, status, requested_at, format)"
+        " VALUES (?, ?, ?, ?, 'json')",
+        [(1, 1, "pending", 1), (2, 1, "ready", 2), (3, 5, "pending", 3)],
+    )
+    return _ManagerDB(connection)
+
+
+@pytest.mark.parametrize(
+    "request_id", [True, False, 1.0, 1.9, "", "١", None, "abc"]
+)
+def test_manager_request_id_aliasing_rejects_non_canonical_id(request_id):
+    db = _alias_db()
+    manager = _manager(db)
+
+    assert manager.get_request_status(request_id, 1) is None
+    assert manager.get_export_file(request_id, 1) is None
+    manager.mark_export_downloaded(request_id, 1)
+    with pytest.raises(ValueError):
+        manager.approve_request(request_id, 99)
+    with pytest.raises(ValueError):
+        manager.deny_request(request_id, 99, "no")
+    with pytest.raises(ValueError):
+        manager.cancel_request(request_id, 1)
+
+    assert db.calls == []
+    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")[
+        "status"
+    ] == "pending"
+    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 2")[
+        "status"
+    ] == "ready"
+
+
+@pytest.mark.parametrize("request_id", [1, "1", " 1 "])
+def test_manager_request_id_int_like_binds_canonical_int(request_id):
+    db = _alias_db()
+    manager = _manager(db)
+
+    row = manager.get_request_status(request_id, 1)
+    assert row is not None and row["id"] == 1
+    assert db.calls[0][1] == (1, 1)
+    assert all(type(param) is int for param in db.calls[0][1])
+
+
+@pytest.mark.parametrize("admin_id", [True, False, 99.0, 99.9, "", "١", None])
+def test_admin_decision_rejects_non_canonical_admin_id(admin_id):
+    db = _alias_db()
+    manager = _manager(db)
+
+    with pytest.raises(ValueError):
+        manager.approve_request(1, admin_id)
+    with pytest.raises(ValueError):
+        manager.deny_request(1, admin_id, "no")
+
+    assert db.calls == []
+    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")[
+        "status"
+    ] == "pending"
+
+
+@pytest.mark.parametrize("admin_id", [99, "99", " 99 "])
+def test_admin_decision_binds_canonical_admin_int(admin_id):
+    db = _alias_db()
+    manager = _manager(db)
+
+    result = manager.approve_request(1, admin_id)
+    assert result["status"] == "approved"
+    stored = db.fetch_one("SELECT admin_id FROM dsar_requests WHERE id = 1")
+    assert stored["admin_id"] == 99
+    assert type(stored["admin_id"]) is int
+
+
+@pytest.mark.parametrize("request_id", [True, 1.0, "", "١", None])
+def test_harvester_claim_rejects_non_canonical_request_id(request_id):
+    db = _alias_db()
+    harvester = DSARHarvester(db)
+
+    assert (
+        harvester._claim_generation(request_id, 1_700_000_000) is None
+    )
+    token, won = harvester._claim_expired_rows([request_id], 1_700_000_000)
+    assert won == []
+
+    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")[
+        "status"
+    ] == "pending"
+    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 2")[
+        "status"
+    ] == "ready"
 
 
 def test_voice_collector_bool_subject_matches_no_participant():
