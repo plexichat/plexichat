@@ -310,7 +310,12 @@ def _cross_worker_revocation_target(
     if not is_revocation:
         return None
 
-    uid = _coerce_envelope_scope_id(event_data.get("user_id"))
+    # Canonical owner parsing, mirroring ``close_user_connections`` /
+    # ``close_session_connections`` downstream: int() coercion here would
+    # truncate a float subject (42.9 -> user 42, 101.9 -> session 101) onto
+    # a real owner before the dispatcher's bool/float rejection ever sees
+    # it. Decimal-string twins (the form emitters publish) still parse.
+    uid = _canonical_decimal_id(event_data.get("user_id"))
     if uid is None:
         # Fail safe: without an authoritative subject we must not close anyone.
         return None
@@ -321,9 +326,14 @@ def _cross_worker_revocation_target(
         raw_ids = event_data.get("session_ids")
     if isinstance(raw_ids, (list, tuple)):
         for raw in raw_ids[:_MAX_REMOTE_REVOCATION_SESSIONS]:
-            sid = _coerce_envelope_scope_id(raw)
+            sid = _canonical_decimal_id(raw)
             if sid is not None:
                 session_ids.append(sid)
+        if raw_ids and not session_ids:
+            # The emitter enumerated sessions but none is a canonical id:
+            # fail closed (ordinary fan-out, no server-side close) rather
+            # than widening an empty result into a user-wide close.
+            return None
     return [uid], session_ids
 
 
