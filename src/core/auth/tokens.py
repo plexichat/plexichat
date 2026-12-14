@@ -342,7 +342,7 @@ def unrevoke_api_access_token(token_id: int, unrevoked_by: Optional[int]) -> boo
 
 def rotate_api_access_token(
     token_id: int,
-    rotated_by: Optional[int],
+    rotated_by: int,
     token_value: Optional[str] = None,
 ) -> Optional[AccessToken]:
     return (

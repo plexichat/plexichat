@@ -10,7 +10,7 @@ from src.core.bounded_lru import BoundedLRU
 from src.core.database import cached, invalidate_pattern
 
 from ..models import AccessToken, AuditEventType
-from ..exceptions import UserNotFoundError
+from ..exceptions import PermissionDeniedError, UserNotFoundError
 from ..tokens import is_expired, MAX_TOKEN_LENGTH
 
 
@@ -528,9 +528,25 @@ class ApiTokenMixin(AuthManagerProtocol):
     def rotate_api_access_token(
         self,
         token_id: int,
-        rotated_by: Optional[int],
+        rotated_by: int,
         token_value: Optional[str] = None,
     ) -> Optional[AccessToken]:
+        # SECURITY: rotation revokes the old permanent credential and mints
+        # a fresh bearer secret, so the acting administrator is mandatory
+        # and fail-closed. ``rotated_by`` used to be ``Optional`` and an
+        # absent/``None`` actor sailed through every downstream helper
+        # (revoke/create accept ``None`` for system tokens), so any core
+        # caller could rotate any API access token with no authenticated
+        # admin attached to the transition -- the same fail-open shape the
+        # webhook signing-key rotation fix closed. Require a genuine
+        # ``int`` actor (``type()`` also rejects ``bool``, an ``int``
+        # subclass, and coercible ``str``/``float`` ids) before any read
+        # or write, mirroring the genuine-owner gates on the bot/app
+        # credential rotators.
+        if type(rotated_by) is not int:
+            raise PermissionDeniedError(
+                "API access token rotation requires an authenticated administrator"
+            )
         existing = self._db.fetch_one(
             "SELECT * FROM auth_api_access_tokens WHERE id = ? AND revoked = 0",
             (token_id,),

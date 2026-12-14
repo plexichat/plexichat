@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.core.auth.exceptions import PermissionDeniedError
 from src.core.auth.managers.api_token import ApiTokenMixin
 
 pytestmark = [pytest.mark.security, pytest.mark.unit, pytest.mark.auth]
@@ -115,7 +116,21 @@ class _RotationManager(ApiTokenMixin):
 
 
 def _rotate(db):
-    return _RotationManager(db).rotate_api_access_token(11, None)
+    return _RotationManager(db).rotate_api_access_token(11, 7)
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_rotate_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``rotated_by`` was Optional and an absent actor rotated
+    # the credential anyway (revoke/create accept None for system tokens).
+    # An absent or non-genuine actor must be denied before any write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).rotate_api_access_token(11, actor)
+
+    assert db.writes == []
+    assert db.committed is False and db.rolled_back is False
 
 
 def test_new_token_scopes_and_old_revoke_share_one_transaction():
