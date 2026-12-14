@@ -2479,6 +2479,20 @@ class SessionManager:
             return None
 
         with self._lock:
+            # Revalidate under the lock before mutating anything: the
+            # checks above ran before the cap check, and a concurrent
+            # winner resuming this same (still unbound at check time)
+            # session in that window heals its origin to the winner's
+            # login -- or a refresh installs a replacement object.
+            # Proceeding on the stale verdict would let this presenter
+            # own a session bound to another login; the heal below
+            # (``is None``) alone does not refuse that takeover.
+            if self._sessions.get(session_id) is not session:
+                return None
+            if not _auth_session_binding_matches(
+                session.auth_session_id, presenter_auth_session_id
+            ):
+                return None
             old_conn_id = session.connection_id
             if old_conn_id and old_conn_id in self._connections:
                 old_conn = self._connections[old_conn_id]

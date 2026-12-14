@@ -674,6 +674,55 @@ class TestResumeAuthSessionBinding:
             is True
         )
 
+    def test_resume_session_revalidates_origin_under_lock_after_cap_check(
+        self, session_manager, connection, mock_websocket
+    ):
+        """A winner healing an unbound session in the cap window wins.
+
+        ``resume_session`` adjudicates the presenter snapshot against
+        the session origin before the per-user cap check, then takes
+        over/heals the session under the lock. Between that check and
+        the lock, a concurrent winner resuming the same unbound
+        session can heal its origin to the winner's login. Re-reading
+        the origin only to decide ``is None`` at heal time is not
+        enough: this presenter verified under a different login, so
+        adjudicating again under the lock must refuse the takeover
+        instead of letting the presenter own a session now bound to
+        the winner's login (replaying its buffer under that origin).
+        """
+        connection.auth_session_id = None
+        session = session_manager.create_session(
+            connection, user_id=12345, intents=513, auth_session_id=None
+        )
+        assert session.auth_session_id is None
+        # Dead old socket: resume allocates a new counted slot, so the
+        # cap check runs between the origin check and the lock section.
+        session.connection_id = "dead-old-conn"
+
+        intruder = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        intruder.auth_session_id = 111
+        session_manager.add_connection(intruder)
+
+        def _winner_heals_during_cap_check(_user_id):
+            session.auth_session_id = 222
+            return True
+
+        session_manager.can_user_connect = _winner_heals_during_cap_check
+
+        assert (
+            session_manager.resume_session(
+                intruder, session.session_id, 0, auth_session_id=111
+            )
+            is None
+        )
+        assert session.connection_id == "dead-old-conn"
+        assert session.auth_session_id == 222
+        assert intruder.is_authenticated is False
+
     @pytest.mark.asyncio
     async def test_failed_bot_verification_does_not_bind_auth_session(
         self, opcode_handler, session_manager, mock_websocket, mock_auth_module
