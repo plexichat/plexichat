@@ -83,6 +83,20 @@ class RecipientResolutionCache:
         with self._lock:
             cached = self._entries.get(key, _MISSING)
             if cached is not _MISSING:
+                if not isinstance(cached, (list, tuple)) or any(
+                    type(item) is not int for item in cached
+                ):
+                    # A corrupt/coerced payload must not be replayed:
+                    # downstream fan-out may ``int()``-coerce recipients, so
+                    # ``[True]`` / ``["042"]`` / ``[42.9]`` would become an
+                    # audience verdict for users 1/42 the authoritative
+                    # resolution never attested. ``type(x) is int`` rejects
+                    # bool along with float/str/dict elements. Drop the entry
+                    # and count a miss so the caller recomputes (and
+                    # reprimes) from its authoritative sources.
+                    del self._entries[key]
+                    self._misses += 1
+                    return None
                 self._hits += 1
                 self._entries.move_to_end(key)
                 return list(cached)  # type: ignore[arg-type]
