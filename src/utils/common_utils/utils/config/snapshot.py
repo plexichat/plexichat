@@ -59,6 +59,26 @@ def _finite_float(token: str) -> float:
     return value
 
 
+def _contains_lone_surrogate(value: Any) -> bool:
+    # A JSON ``\ud800`` escape decodes to a lone-surrogate str that no UTF-8
+    # encoding can represent. Walk iteratively so a deeply nested doc cannot
+    # turn the check itself into a RecursionError escape.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
+
+
 def _sign(version: int, sha: str, sign_key: str) -> str:
     message = f"{version}:{sha}".encode("utf-8")
     return hmac.new(sign_key.encode("utf-8"), message, hashlib.sha256).hexdigest()
@@ -125,11 +145,35 @@ def fetch_snapshot(
         if type(raw_version) is not int or raw_version < 1:
             return None
         version = raw_version
-        sha = str(payload["sha"])
+        # SECURITY: require a plain-str sha (never ``str()``-coerce a
+        # number/list/dict into the field the signature is computed over),
+        # a dict doc, and a ``str``/``None`` signature. The old ``str(sha)``
+        # coercion and the unsigned path's unchecked signature let a
+        # tampered payload return a ``Snapshot`` violating its
+        # ``sha: str`` / ``signature: Optional[str]`` contract.
+        raw_sha = payload["sha"]
+        if not isinstance(raw_sha, str):
+            return None
+        sha = raw_sha
         doc = payload["doc"]
         if not isinstance(doc, dict):
             return None
         signature = payload.get("signature")
+        if signature is not None and not isinstance(signature, str):
+            return None
+        # SECURITY: reject lone surrogates in the doc (keys or values, at
+        # any depth) and in sha/signature. ``config_sha256`` escapes them
+        # via ``ensure_ascii``, so a surrogate-bearing doc's sha -- and,
+        # for a formerly published doc, its signature -- still matched and
+        # the surrogates were applied as merged config, where no UTF-8
+        # downstream encoding can represent them. A legitimate config
+        # document never contains a lone surrogate.
+        if (
+            _contains_lone_surrogate(doc)
+            or _contains_lone_surrogate(sha)
+            or (signature is not None and _contains_lone_surrogate(signature))
+        ):
+            return None
         if config_sha256(doc) != sha:
             return None
         if sign_key:

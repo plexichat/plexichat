@@ -209,3 +209,54 @@ def test_fetch_fails_closed_on_nonfinite_doc_values():
         client.store["plexichat:config:snapshot"] = raw
         assert fetch_snapshot(client, sign_key="topsecret") is None
         assert fetch_snapshot(client) is None
+
+
+def test_fetch_fails_closed_on_lone_surrogate_doc():
+    """Lone-surrogate strings anywhere in ``doc`` return None.
+
+    A JSON ``\\ud800`` escape decodes to a str no UTF-8 encoding can
+    represent. ``config_sha256`` escapes surrogates (``ensure_ascii``), so
+    their sha -- and a signature computed over that sha -- still matched
+    and the surrogates were returned as the merged config doc.
+    """
+    import json
+
+    from utils.config.snapshot import _sign
+
+    for doc in ({"a": "\ud800"}, {"\ud800": 1}, {"a": [{"b": "x\udfffy"}]}):
+        sha = config_sha256(doc)
+        signature = _sign(3, sha, "topsecret")
+        raw = json.dumps({"version": 3, "sha": sha, "doc": doc, "signature": signature})
+        client = _FakeClient()
+        client.store["plexichat:config:snapshot"] = raw
+        assert fetch_snapshot(client, sign_key="topsecret") is None
+        assert fetch_snapshot(client) is None
+
+
+def test_fetch_fails_closed_on_malformed_signature_when_unsigned():
+    """Non-str / lone-surrogate ``signature`` fails closed even unsigned.
+
+    The signature type was only checked when a ``sign_key`` was configured,
+    so an unsigned read returned a ``Snapshot`` whose ``signature`` field
+    (typed ``Optional[str]``) held an int/list/dict or a lone-surrogate
+    str. A coerced (non-str) ``sha`` must likewise never verify.
+    """
+    import json
+
+    for bad_signature in (123, ["x"], {"sig": "x"}, "\ud800" * 64):
+        client = _FakeClient()
+        publish_snapshot(client, {"a": 1}, sign_key="topsecret")
+        payload = json.loads(client.store["plexichat:config:snapshot"])
+        payload["signature"] = bad_signature
+        client.store["plexichat:config:snapshot"] = json.dumps(payload)
+        assert fetch_snapshot(client) is None
+        assert fetch_snapshot(client, sign_key="topsecret") is None
+
+    for bad_sha in (123, ["x"], {"sha": "x"}, True, None):
+        client = _FakeClient()
+        publish_snapshot(client, {"a": 1}, sign_key="topsecret")
+        payload = json.loads(client.store["plexichat:config:snapshot"])
+        payload["sha"] = bad_sha
+        client.store["plexichat:config:snapshot"] = json.dumps(payload)
+        assert fetch_snapshot(client) is None
+        assert fetch_snapshot(client, sign_key="topsecret") is None
