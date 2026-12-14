@@ -140,15 +140,71 @@ def purge_server_recursive(db: Any, server_id: int) -> None:
     the conversations behind the server's channels are removed before the
     server row itself. Shared with the self-test cleanup, which relied on this
     ordering to keep the server's conversations from surviving as orphans.
+
+    The whole purge is one transaction when the DB supports it (the
+    kick_member / purge_temporary_members pattern), so a sibling writer on
+    another connection is serialized against the deletes instead of landing
+    a role grant or a join between the child (srv_member_roles) delete and
+    the parent (srv_members) delete -- which, with foreign keys off on the
+    SQLite purge paths, left an orphaned grant row for a deleted member,
+    and with keys on aborted the purge mid-way with earlier deletes already
+    autocommitted. The member-id snapshot taken here lets the row purge
+    re-sweep those ids after the parent deletes (see the sweep at the end
+    of ``_purge_server_recursive_rows``) for writers that still interleave
+    on the same connection; DB doubles without transaction control keep
+    the legacy autocommit path, where the sweep still applies.
     """
     sid = int(server_id)
-    _execute(
-        db,
-        "DELETE FROM srv_member_roles WHERE member_id IN "
-        "(SELECT id FROM srv_members WHERE server_id = ?)",
-        (sid,),
+    member_ids = [
+        int(row["id"])
+        for row in _rows(db, "SELECT id FROM srv_members WHERE server_id = ?", (sid,))
+    ]
+    supports_txn = (
+        hasattr(db, "begin_transaction")
+        and hasattr(db, "commit")
+        and hasattr(db, "rollback")
     )
-    _execute(db, "DELETE FROM srv_members WHERE server_id = ?", (sid,))
+    if supports_txn:
+        db.begin_transaction()
+    try:
+        _purge_server_recursive_rows(db, sid, member_ids)
+    except Exception:
+        if supports_txn:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        raise
+    if supports_txn:
+        db.commit()
+
+
+def _purge_server_recursive_rows(db: Any, sid: int, member_ids: List[int]) -> None:
+    """Row deletes for ``purge_server_recursive`` (runs inside its txn)."""
+
+    def _delete_member_roles_then_members() -> None:
+        # Child before parent (FK order). A sibling grant landing between
+        # the two statements makes the parent delete fail its FK check on
+        # engines with keys enforced (and leaves an orphan where keys are
+        # off, caught by the final sweep below): re-run the child delete
+        # -- which now includes the interleaved grant -- and retry the
+        # parent delete a bounded number of times before giving up and
+        # letting the caller's transaction roll the whole purge back.
+        for attempt in range(3):
+            _execute(
+                db,
+                "DELETE FROM srv_member_roles WHERE member_id IN "
+                "(SELECT id FROM srv_members WHERE server_id = ?)",
+                (sid,),
+            )
+            try:
+                _execute(db, "DELETE FROM srv_members WHERE server_id = ?", (sid,))
+                return
+            except Exception:
+                if attempt == 2:
+                    raise
+
+    _delete_member_roles_then_members()
     _execute(
         db,
         "DELETE FROM srv_channel_overrides WHERE channel_id IN "
@@ -211,6 +267,22 @@ def purge_server_recursive(db: Any, server_id: int) -> None:
         "automod_rate_tracking",
     ):
         _execute(db, f"DELETE FROM {table} WHERE server_id = ?", (sid,))
+    # Sibling-grant/join sweep: restate the child-before-parent member
+    # deletes. A grant (or a fresh join) landing after the first
+    # srv_member_roles delete but before the srv_members delete above
+    # would otherwise survive as an orphan referencing a deleted member
+    # (foreign keys are off on the SQLite purge paths), and a join landing
+    # after the first member delete would survive the server delete. The
+    # snapshot-id sweep runs last so it also catches a grant landing
+    # between this sweep's own child and parent deletes.
+    _delete_member_roles_then_members()
+    for chunk in _probe_chunks(member_ids):
+        placeholders = ",".join("?" * len(chunk))
+        _execute(
+            db,
+            f"DELETE FROM srv_member_roles WHERE member_id IN ({placeholders})",
+            tuple(chunk),
+        )
     _execute(db, "DELETE FROM srv_servers WHERE id = ?", (sid,))
 
 
