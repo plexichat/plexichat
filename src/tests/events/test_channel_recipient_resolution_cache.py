@@ -288,6 +288,42 @@ def test_cache_is_bounded_and_expires_on_epoch_change():
     assert cache.stats()["size"] <= 2
 
 
+def test_cache_front_prune_is_exact_across_epoch_boundaries():
+    """Front-popping stale epochs removes exactly the old scan's set.
+
+    ``put`` used to walk every entry on every call to drop earlier-epoch
+    ones. It now pops from the LRU front until the current epoch: stale
+    entries always form a prefix because ``put`` is the only inserter and
+    prunes before inserting, and ``get`` only moves current-epoch keys.
+    Pin the equivalence: same-epoch puts retain every entry (including
+    one a ``get`` refreshed behind a fresher front entry), and the first
+    put past the boundary drops exactly the stale set.
+    """
+    clock = [0.0]
+    cache = RecipientResolutionCache(
+        max_entries=8, ttl_seconds=10, clock=lambda: clock[0]
+    )
+
+    cache.put(("a",), [1])
+    cache.put(("b",), [2])
+    clock[0] = 9.0
+    # Refresh "a" inside its epoch: it moves behind "b" in the LRU but
+    # still belongs to epoch 0.
+    assert cache.get(("a",)) == [1]
+    # A same-epoch put must not drop any retained entry.
+    cache.put(("c",), [3])
+    assert cache.stats()["size"] == 3
+
+    # First put at the next epoch drops exactly the stale set.
+    clock[0] = 10.0
+    cache.put(("d",), [4])
+    assert cache.stats()["size"] == 1
+    assert cache.get(("a",)) is None
+    assert cache.get(("b",)) is None
+    assert cache.get(("c",)) is None
+    assert cache.get(("d",)) == [4]
+
+
 def test_cached_recipient_list_is_returned_by_value():
     cache = RecipientResolutionCache(ttl_seconds=100, clock=lambda: 0.0)
     cache.put((CHANNEL,), [2, 3])
