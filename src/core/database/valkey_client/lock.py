@@ -62,9 +62,14 @@ def _script_applied(result: Any) -> bool:
     result arriving as ``"0"``/``b"0"`` (or any other unreadable value) is
     truthy, and ``bool(result)`` read that as a successful release/renewal --
     a stale holder kept writing under a lease it no longer owned. An
-    unreadable result fails closed like a backend error.
+    unreadable result fails closed like a backend error. That includes a
+    fractional float: ``int(1.5) == 1`` truncated to a successful verdict,
+    so reject non-integer floats outright (mirrors the snowflake lease
+    refresh verdict).
     """
     try:
+        if isinstance(result, float) and not result.is_integer():
+            return False
         return int(result) == 1
     except (TypeError, ValueError, OverflowError):
         return False
