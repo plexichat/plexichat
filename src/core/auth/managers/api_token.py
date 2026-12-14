@@ -493,8 +493,21 @@ class ApiTokenMixin(AuthManagerProtocol):
         return claimed
 
     def unrevoke_api_access_token(
-        self, token_id: int, unrevoked_by: Optional[int]
+        self, token_id: int, unrevoked_by: int
     ) -> bool:
+        # SECURITY: unrevoking resurrects the exact bearer secret a prior
+        # revocation disabled (often precisely because it leaked), so the
+        # acting administrator is mandatory and fail-closed, mirroring
+        # rotate_api_access_token. ``unrevoked_by`` used to be ``Optional``
+        # and an absent actor cleared ``revoked`` anyway, so any core
+        # caller could revive any revoked permanent credential with no
+        # authenticated admin attached. Require a genuine ``int`` actor
+        # (``type()`` also rejects ``bool`` and coercible ``str``/``float``
+        # ids) before any write.
+        if type(unrevoked_by) is not int:
+            raise PermissionDeniedError(
+                "API access token unrevoke requires an authenticated administrator"
+            )
         cursor = self._db.execute(
             "UPDATE auth_api_access_tokens SET revoked = 0, revoked_at = NULL, revoked_by = NULL WHERE id = ? AND revoked = 1",
             (token_id,),

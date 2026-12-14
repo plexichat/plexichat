@@ -332,7 +332,7 @@ def revoke_api_access_token(token_id: int, revoked_by: Optional[int]) -> bool:
     )
 
 
-def unrevoke_api_access_token(token_id: int, unrevoked_by: Optional[int]) -> bool:
+def unrevoke_api_access_token(token_id: int, unrevoked_by: int) -> bool:
     return (
         _get_auth_manager()
         .get_instance()

@@ -133,6 +133,38 @@ def test_rotate_without_genuine_admin_actor_fails_closed(actor):
     assert db.committed is False and db.rolled_back is False
 
 
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_unrevoke_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``unrevoked_by`` was Optional and an absent actor
+    # resurrected the revoked bearer secret anyway. Unrevoke is the
+    # credential-lifecycle sibling of rotation (it restores the exact
+    # secret a revocation disabled), so an absent or non-genuine actor
+    # must be denied before any write, exactly as rotate now requires.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).unrevoke_api_access_token(11, actor)
+
+    assert db.writes == []
+
+
+def test_unrevoke_with_genuine_admin_actor_still_works(monkeypatch):
+    db = _GapDB()
+    monkeypatch.setattr(
+        "src.core.auth.managers.api_token.invalidate_pattern", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "src.core.auth.managers.api_token._invalidate_api_token_verify_cache",
+        lambda: None,
+    )
+
+    assert _RotationManager(db).unrevoke_api_access_token(11, 7) is True
+    assert len(db.writes) == 1
+    assert db.writes[0][0].startswith(
+        "UPDATE auth_api_access_tokens SET revoked = 0"
+    )
+
+
 def test_new_token_scopes_and_old_revoke_share_one_transaction():
     db = _GapDB()
 
