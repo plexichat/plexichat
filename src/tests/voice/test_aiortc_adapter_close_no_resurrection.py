@@ -61,7 +61,11 @@ iterating the live room dict. A producing peer torn down during one of
 those awaits mutated the dict mid-iteration (``RuntimeError``) and could
 still be handed back a phantom producer for the departed peer. ``produce``
 now iterates a snapshot and revalidates the captured producing peer after
-the forwarding awaits, failing closed as at entry.
+the forwarding awaits, failing closed as at entry. The same loop also
+revalidates each snapshot target before forwarding to it: a target torn
+down during an earlier forwarding await must not receive the track (its
+``addTrack``/renegotiation would run on the detached peer connection),
+while a still-live publisher still returns its producer.
 """
 
 import asyncio
@@ -545,6 +549,41 @@ async def test_produce_fails_closed_when_publisher_leaves_during_forwarding():
             await asyncio.wait_for(task, timeout=2)
         assert producer_peer.producers == {}
         assert producer_peer.producer_tracks == {}
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_produce_skips_forwarding_target_that_left_during_forwarding():
+    adapter = AiortcAdapter()
+    gated_pc = _ConsumeWaitFakePeerConnection(gated=True)
+    producer_peer = _produce_room(adapter, gated_pc)
+    third_pc = _ConsumeWaitFakePeerConnection(gated=False)
+    third_peer = AiortcPeer(peer_id="user_3", pc=third_pc, room_id="voice_1")
+    adapter._rooms["voice_1"]["user_3"] = third_peer
+    try:
+        task = asyncio.create_task(
+            adapter.produce("voice_1", "user_1", "t-1", MediaKind.VIDEO, {})
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if gated_pc.create_offer_calls:
+                break
+        assert gated_pc.create_offer_calls == 1
+        assert gated_pc.added_tracks
+
+        # A later snapshot target tears down while ``produce`` is parked
+        # forwarding to user_2. The publisher stays live, so forwarding
+        # must skip the departed target instead of adding the track (and
+        # building an offer) on its detached peer connection.
+        await adapter.leave_room("voice_1", "user_3")
+        assert "user_3" not in adapter._rooms.get("voice_1", {})
+
+        gated_pc.release_offer()
+        producer = await asyncio.wait_for(task, timeout=2)
+        assert producer.id in producer_peer.producers
+        assert third_pc.added_tracks == []
+        assert third_pc.create_offer_calls == 0
     finally:
         await adapter.close()
 

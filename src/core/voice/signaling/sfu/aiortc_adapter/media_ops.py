@@ -124,6 +124,14 @@ class MediaOpsMixin:
                 continue
             if self._rooms.get(room_id, {}).get(peer_id) is not peer:
                 break
+            if self._rooms.get(room_id, {}).get(other_id) is not other_peer:
+                # This snapshot target was torn down (``leave_room`` /
+                # ``close_room`` / ``close()``) during an earlier
+                # forwarding await. Skip it rather than adding the track
+                # and renegotiating on its detached peer connection; a
+                # rejoining peer under the same id is picked up by
+                # ``join_room``'s existing-producer forwarding instead.
+                continue
             await self._forward_track_to_peer(track, producer_id, kind, other_peer)
 
         if self._rooms.get(room_id, {}).get(peer_id) is not peer:
