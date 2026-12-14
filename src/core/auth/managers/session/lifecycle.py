@@ -26,7 +26,11 @@ from ...tokens import (
 from ..protocol import AuthManagerProtocol
 
 from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
-from ...session_lifetime import absolute_session_expired
+from ...session_lifetime import (
+    absolute_session_expired,
+    bounded_session_hours_or_none,
+    resolve_session_expire_hours,
+)
 
 
 from typing import Dict, Tuple
@@ -82,13 +86,20 @@ class LifecycleMixin(AuthManagerProtocol):
         sessions always use ``expire_hours``. A null/absent override disables
         the trusted duration entirely, making the feature opt-in per deploy.
         """
-        if (
+        # Bound both durations like the session-cookie fallback does:
+        # a bare int() here let float("inf") escape as OverflowError on
+        # login, a huge finite value mint an unbounded expires_at (the
+        # cookie gate at year 2100 then advertised 1s for a session the
+        # DB/bearer path kept alive far longer), and bool/zero/negative
+        # values mint an already-dead session. Junk trusted override
+        # disables the override; junk expire_hours fails closed to 720h.
+        trusted = bool(
             device_id
+            and isinstance(sessions_config, dict)
             and sessions_config.get("trusted_expire_hours") is not None
             and self._device_is_trusted_by_id(user_id, device_id)
-        ):
-            return int(sessions_config["trusted_expire_hours"])
-        return int(sessions_config.get("expire_hours", 720))
+        )
+        return resolve_session_expire_hours(sessions_config, trusted=trusted)
 
     def _device_is_trusted_by_id(self, user_id: int, device_id: int) -> bool:
         """Trust lookup keyed by the session's tracked device id (server-side
@@ -434,25 +445,27 @@ class LifecycleMixin(AuthManagerProtocol):
                         sessions_config.get("trusted_extend_threshold_hours")
                         is not None
                     ):
-                        extend_threshold_hours = int(
-                            sessions_config["trusted_extend_threshold_hours"]
+                        _trusted_threshold = bounded_session_hours_or_none(
+                            sessions_config["trusted_extend_threshold_hours"],
+                            minimum=0,
                         )
+                        if _trusted_threshold is not None:
+                            extend_threshold_hours = _trusted_threshold
                     elif sessions_config.get("trusted_expire_hours") is not None:
-                        extend_threshold_hours = int(
-                            sessions_config["trusted_expire_hours"]
+                        _trusted_threshold = bounded_session_hours_or_none(
+                            sessions_config["trusted_expire_hours"],
+                            minimum=0,
                         )
+                        if _trusted_threshold is not None:
+                            extend_threshold_hours = _trusted_threshold
                 extend_threshold = extend_threshold_hours * 3600 * 1000
                 if (
                     extend_threshold_hours == 0
                     or (row["expires_at"] - now) <= extend_threshold
                 ):
-                    if (
-                        trusted
-                        and sessions_config.get("trusted_expire_hours") is not None
-                    ):
-                        expire_hours = int(sessions_config["trusted_expire_hours"])
-                    else:
-                        expire_hours = sessions_config.get("expire_hours", 720)
+                    expire_hours = resolve_session_expire_hours(
+                        sessions_config, trusted=trusted
+                    )
                     new_expires = now + (expire_hours * 3600 * 1000)
                     updates.append("expires_at = ?")
                     params.append(new_expires)
