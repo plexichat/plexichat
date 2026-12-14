@@ -300,7 +300,7 @@ class SignatureMixin(WebhookManagerTrait):
         signature fails verification as soon as this method returns.
         """
         row = self._db.fetch_one(
-            "SELECT server_id, channel_id FROM webhook_webhooks WHERE id = ?",
+            "SELECT server_id, channel_id, creator_id FROM webhook_webhooks WHERE id = ?",
             (webhook_id,),
         )
         if not row:
@@ -347,6 +347,22 @@ class SignatureMixin(WebhookManagerTrait):
                 raise PermissionDeniedError(
                     "Missing permission to manage webhooks", "webhooks.manage"
                 )
+            # SECURITY: rotating the signing key is a credential-minting
+            # write, so live owner state gates it exactly as it gates the
+            # minted key's uses (verify_payload / sign_payload feed the
+            # delivery and execution paths that re-check the creator via
+            # verify_webhook_owner_active). Gate the creator -- whose state
+            # decides whether the fresh key can ever be relied on -- and the
+            # acting user, under the held lock immediately before the
+            # UPDATE, mirroring regenerate_token. Without this, rotating a
+            # locked/deleting creator's webhook handed that dead account a
+            # fresh signing secret that revived the moment the lockout
+            # lapsed or a deletion was cancelled. Lazy import: crud imports
+            # this module's lock helper lazily too, so keep the cycle lazy.
+            from .crud import _require_webhook_mint_owner_active
+
+            _require_webhook_mint_owner_active(self._db, row["creator_id"])
+            _require_webhook_mint_owner_active(self._db, user_id)
             self._db.execute(
                 """UPDATE webhook_webhooks
                    SET signing_key_public = ?, signing_key_private_encrypted = ?,
