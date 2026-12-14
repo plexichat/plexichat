@@ -78,6 +78,15 @@ def get_cached_shared_member_ids(user_id: Any) -> Any:
         # payload) is a miss, so the caller recomputes from the authoritative
         # table instead of widening the audience with garbage.
         return _MISS
+    if any(type(item) is not int for item in value):
+        # A corrupt list payload must not be replayed either: downstream
+        # fan-out (presence targets, profile/presence gates) ``int()``-
+        # coerces shared-member ids, so ``[True]`` / ``["042"]`` / ``[42.9]``
+        # would become an audience verdict for users 1/42 the authoritative
+        # rows never attested. ``type(x) is int`` rejects bool along with
+        # float/str/dict elements; treat it as a miss so the caller
+        # recomputes (and reprimes) from ``srv_members``.
+        return _MISS
     return list(value)
 
 
