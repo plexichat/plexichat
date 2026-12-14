@@ -5,6 +5,7 @@ Presence handlers - Handle presence-related opcodes (presence_update, typing).
 from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
 from collections import OrderedDict
 import asyncio
+import heapq
 import threading
 import time
 
@@ -50,6 +51,8 @@ _typing_audience_cache = TypingAudienceCache(
 # every read, so a warm list never widens visibility.
 _TYPING_DM_PARTICIPANTS_TTL_S = 10.0
 _MAX_TYPING_DM_PARTICIPANTS = 4096
+_DM_PARTICIPANT_EXPIRY_HEAP_FACTOR = 2
+_DM_PARTICIPANT_HEAP_POP_FALLBACK = 64
 
 
 class _TypingDmParticipantsCache:
@@ -75,6 +78,8 @@ class _TypingDmParticipantsCache:
         "_misses",
         "_lock",
         "_earliest_expiry",
+        "_expiries",
+        "_generation",
     )
 
     def __init__(
@@ -88,21 +93,33 @@ class _TypingDmParticipantsCache:
         if self._ttl <= 0:
             raise ValueError("ttl_seconds must be positive")
         self._clock = clock or time.monotonic
-        # key -> (stored_at, participant ids)
-        self._entries: "OrderedDict[tuple, Tuple[float, List[int]]]" = OrderedDict()
+        # key -> (stored_at, generation, participant ids). ``generation``
+        # tags the entry's current heap item so stale items left behind by
+        # an overwrite, get-expiry deletion or LRU eviction are skipped.
+        self._entries: "OrderedDict[tuple, Tuple[float, int, List[int]]]" = (
+            OrderedDict()
+        )
         self._hits = 0
         self._misses = 0
         self._lock = threading.Lock()
         # Earliest expiry (stored_at + ttl) among retained entries, or inf
-        # when empty. Never exceeds the true earliest retained expiry:
-        # inserts only lower it via min(), deletions (get-expiry, overwrite,
-        # LRU eviction) can only raise the true value, and the full prune
-        # below recomputes it exactly. So ``now < _earliest_expiry`` proves
-        # nothing is expired and the prune scan can be skipped -- unlike the
-        # epoch caches, front-popping would be inexact here because a
-        # ``get`` moves an entry behind fresher ones without extending its
-        # per-entry window.
+        # when empty: the deadline at the head of the ``_expiries`` min-heap
+        # once stale heads are discarded. Unlike the epoch caches,
+        # front-popping the LRU would be inexact here because a ``get``
+        # moves an entry behind fresher ones without extending its
+        # per-entry window, so expiry order is tracked by deadline instead
+        # (the same min-heap the typing/heartbeat write coalescers use).
+        # ``put`` then only ever pops expired heap heads -- work
+        # proportional to the entries actually expiring -- instead of
+        # walking every retained entry whenever the earliest horizon has
+        # passed, which in a low-rate steady state (retained span wider
+        # than the TTL) recurs on nearly every put.
         self._earliest_expiry = float("inf")
+        # Min-heap of (deadline, generation, key). Generation is unique per
+        # put, so heap ordering never compares keys (they hold the messaging
+        # object, which is not orderable).
+        self._expiries: "List[Tuple[float, int, tuple]]" = []
+        self._generation = 0
 
     def _expired(self, stored_at: float, now: float) -> bool:
         return (now - stored_at) >= self._ttl
@@ -115,7 +132,7 @@ class _TypingDmParticipantsCache:
             if entry is None:
                 self._misses += 1
                 return None
-            stored_at, value = entry
+            stored_at, _generation, value = entry
             if self._expired(stored_at, now):
                 del self._entries[parts]
                 self._misses += 1
@@ -129,30 +146,97 @@ class _TypingDmParticipantsCache:
         now = self._clock()
         stored = list(recipients)
         with self._lock:
-            if now >= self._earliest_expiry:
-                # Something may have expired: prune exactly as before and
-                # recompute the earliest retained expiry. Same-window puts
-                # skip this whole-LRU walk (measured median warm-put cost
-                # at 4096 entries fell from ~836us to low single digits),
-                # so the scan runs at most once per expiry horizon instead
-                # of on every miss.
-                earliest = float("inf")
-                for key in [
-                    k
-                    for k, (stored_at, _value) in self._entries.items()
-                    if self._expired(stored_at, now)
-                ]:
-                    del self._entries[key]
-                for stored_at, _value in self._entries.values():
-                    if stored_at + self._ttl < earliest:
-                        earliest = stored_at + self._ttl
-                self._earliest_expiry = earliest
-            self._entries[parts] = (now, stored)
+            self._prune_expired_locked(now)
+            self._generation += 1
+            generation = self._generation
+            self._entries[parts] = (now, generation, stored)
             self._entries.move_to_end(parts)
-            if now + self._ttl < self._earliest_expiry:
-                self._earliest_expiry = now + self._ttl
+            heapq.heappush(self._expiries, (now + self._ttl, generation, parts))
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
+            self._refresh_earliest_locked()
+            self._compact_expiries_locked()
+
+    def _prune_expired_locked(self, now: float) -> None:
+        """Drop only entries whose deadline has passed.
+
+        Pops heap heads while their deadline is at most ``now``; items
+        whose generation no longer matches the live entry (overwritten,
+        get-expired or LRU-evicted) are skipped lazily. Cost is
+        proportional to the entries actually expiring, not to the whole
+        retained LRU -- the horizon-gated whole-LRU walk this replaces
+        (two passes: delete expired, then recompute the earliest expiry)
+        recurred on nearly every put in a low-rate steady state whose
+        retained span exceeds the TTL, because each recomputed earliest
+        survivor expires within the next put interval. If more than
+        ``_DM_PARTICIPANT_HEAP_POP_FALLBACK`` heap items prove expired,
+        the prune finishes with one fused linear pass instead of
+        O(log n) pops per entry.
+        """
+        expiries = self._expiries
+        entries = self._entries
+        pops = 0
+        while expiries and expiries[0][0] <= now:
+            deadline, generation, key = heapq.heappop(expiries)
+            pops += 1
+            if pops > _DM_PARTICIPANT_HEAP_POP_FALLBACK:
+                # Mass expiry (e.g. a full cache idle past its TTL): heap
+                # pops cost O(log n) each, so finish with one fused linear
+                # pass -- collect expired keys and survivor heap items
+                # together -- instead of popping every expired item. The
+                # scan deletes exactly the ``_expired`` set, as before.
+                doomed = []
+                survivors = []
+                for live_key, (stored_at, live_gen, _value) in entries.items():
+                    if self._expired(stored_at, now):
+                        doomed.append(live_key)
+                    else:
+                        survivors.append((stored_at + self._ttl, live_gen, live_key))
+                for live_key in doomed:
+                    del entries[live_key]
+                heapq.heapify(survivors)
+                self._expiries = survivors
+                return
+            entry = entries.get(key)
+            if entry is None or entry[1] != generation:
+                continue
+            if not self._expired(entry[0], now):
+                # Deadline arithmetic and the subtraction expiry check can
+                # disagree by a float ulp at the boundary; keep the entry
+                # (its next ``get`` still expires it lazily) and stop.
+                heapq.heappush(expiries, (deadline, generation, key))
+                break
+            del entries[key]
+
+    def _refresh_earliest_locked(self) -> None:
+        """Set ``_earliest_expiry`` to the earliest live deadline (or inf).
+
+        Discards stale heap heads (overwritten, get-expired or evicted
+        entries) so the head is always a live entry's deadline. Caller
+        holds ``_lock``.
+        """
+        expiries = self._expiries
+        entries = self._entries
+        while expiries:
+            _deadline, generation, key = expiries[0]
+            entry = entries.get(key)
+            if entry is not None and entry[1] == generation:
+                break
+            heapq.heappop(expiries)
+        self._earliest_expiry = expiries[0][0] if expiries else float("inf")
+
+    def _compact_expiries_locked(self) -> None:
+        """Rebuild the heap from live entries when stale items accumulate."""
+        if (
+            len(self._expiries)
+            <= _DM_PARTICIPANT_EXPIRY_HEAP_FACTOR * self._max_entries
+        ):
+            return
+        self._expiries = [
+            (stored_at + self._ttl, generation, key)
+            for key, (stored_at, generation, _value) in self._entries.items()
+        ]
+        heapq.heapify(self._expiries)
 
     def stats(self) -> Dict[str, int]:
         with self._lock:
@@ -166,6 +250,7 @@ class _TypingDmParticipantsCache:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._expiries.clear()
             self._hits = 0
             self._misses = 0
             self._earliest_expiry = float("inf")
