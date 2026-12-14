@@ -295,7 +295,20 @@ class FilterProcessor:
             return lambda r: r.has_attachments
 
         if value_lower == "link":
-            return lambda r: self._has_link(r.content)
+            # Inline the link needles here (the last structured-filter
+            # predicate still re-entering a helper per row, like
+            # mentions: did before ``_check_mentions`` was inlined): a
+            # non-matching row -- the common case -- pays no
+            # ``self._has_link`` attribute lookup or call frame, and
+            # binds ``r.content`` once. The needles are literals, so
+            # inlining them directly measured faster than binding them
+            # as default-arg locals. ``_has_link`` itself is kept for
+            # direct callers.
+            def _has_link_pred(r):
+                content = r.content or ""
+                return "http://" in content or "https://" in content
+
+            return _has_link_pred
 
         if value_lower == "image":
             return lambda r: "image" in (r.attachment_types or [])

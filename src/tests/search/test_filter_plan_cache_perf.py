@@ -163,6 +163,33 @@ class TestFilterPlanCache:
         predicate = proc._build_filter_function(parsed.filters[0], user_id=7)
         assert predicate.__defaults__ == ("<@42>", "<@!42>")
 
+    def test_has_link_predicate_inlines_needles_not_per_row(self):
+        # The has:link predicate was the last structured-filter path still
+        # re-entering a helper (``self._has_link``) on every row. It now
+        # inlines both link needles and binds each row's content once;
+        # ``_has_link`` remains for direct callers.
+        class CountingLink(FilterProcessor):
+            def __init__(self):
+                super().__init__()
+                self.link_calls = 0
+
+            def _has_link(self, content):
+                self.link_calls += 1
+                return super()._has_link(content)
+
+        proc = CountingLink()
+        parsed = _parsed([QueryFilter(FilterType.HAS_ATTACHMENT, "link")])
+        rows = [
+            MessageSearchResult(id=1, message_id=1, content="see http://x.test"),
+            MessageSearchResult(id=2, message_id=2, content="see https://x.test"),
+            MessageSearchResult(id=3, message_id=3, content="no link here"),
+            MessageSearchResult(id=4, message_id=4, content=None),
+            MessageSearchResult(id=5, message_id=5, content=""),
+        ]
+        kept = proc.apply_filters(rows, parsed, user_id=7)
+        assert [r.id for r in kept] == [1, 2]
+        assert proc.link_calls == 0
+
 
 class _MentionsParser:
     def parse(self, query):
