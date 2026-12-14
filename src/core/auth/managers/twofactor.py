@@ -290,15 +290,21 @@ class TwoFactorMixin(AuthManagerProtocol):
                 # server in the same operation that creates the counter, so
                 # there is no no-TTL window for a crash/failed round trip to
                 # exploit. The returned count is still authoritative.
-                current = int(
-                    client.eval_lua(
-                        _2FA_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds]
-                    )
+                raw_current = client.eval_lua(
+                    _2FA_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds]
                 )
+                # A fractional float must not truncate into an allow
+                # verdict: int(1.5) == 1 would undercount the attempt
+                # window (mirrors the rate-limit/antispam fractional
+                # rejection). Integer-valued floats (1.0) are unchanged;
+                # inf/nan are non-integer here and fail closed below.
+                if isinstance(raw_current, float) and not raw_current.is_integer():
+                    raise ValueError(f"unexpected counter result {raw_current!r}")
+                current = int(raw_current)
                 if current > max_attempts:
                     raise TwoFactorInvalidError("Too many attempts; try again later")
                 return
-            except (ValkeyOperationError, TypeError, ValueError):
+            except (ValkeyOperationError, TypeError, ValueError, OverflowError):
                 # An unreadable script result (TypeError/ValueError from
                 # int()) is the same backend fault as a failed EVAL: deny
                 # here and never fall through to the process-local LRU
