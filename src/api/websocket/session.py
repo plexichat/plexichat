@@ -2308,15 +2308,27 @@ class SessionManager:
         # on every resume/dispatch, so a session created long ago (possibly
         # before a privilege/ban/membership change) would otherwise stay
         # resumable forever. Revalidate the persisted creation time too.
+        # Pin the CAS version from the fetched snapshot BEFORE the
+        # creation check: a refresh+persist on this same object landing
+        # during (or after) that check must mismatch the removal below,
+        # not be re-read as the expected version at the call site.
+        expected_version = session.shared_version
         if not self._session_creation_valid(session.created_at_epoch):
             # Bind the removal to the exact snapshot validated above: a
             # replacement registered under the same id in between must not
             # be deleted/popped on this snapshot's say-so.
-            self.remove_session(
-                session_id,
-                _expected_session=session,
-                _expected_version=session.shared_version,
-            )
+            with self._lock:
+                still_invalid = self._sessions.get(
+                    session_id
+                ) is session and not self._session_creation_valid(
+                    session.created_at_epoch
+                )
+            if still_invalid:
+                self.remove_session(
+                    session_id,
+                    _expected_session=session,
+                    _expected_version=expected_version,
+                )
             return False
 
         timeout_seconds = self._session_timeout_ms / 1000
@@ -2430,12 +2442,25 @@ class SessionManager:
         # Defense in depth: direct callers may skip ``can_resume_session``.
         # Never resume a session whose persisted creation time is past the
         # absolute lifetime, even if its activity timestamp is still fresh.
+        # Pin the CAS version from the fetched snapshot BEFORE the
+        # creation check, as in can_resume_session: a refresh+persist on
+        # this same object landing during (or after) that check must
+        # mismatch the removal below, not be re-read as the expected
+        # version at the call site.
+        expected_version = session.shared_version
         if not self._session_creation_valid(session.created_at_epoch):
-            self.remove_session(
-                session_id,
-                _expected_session=session,
-                _expected_version=session.shared_version,
-            )
+            with self._lock:
+                still_invalid = self._sessions.get(
+                    session_id
+                ) is session and not self._session_creation_valid(
+                    session.created_at_epoch
+                )
+            if still_invalid:
+                self.remove_session(
+                    session_id,
+                    _expected_session=session,
+                    _expected_version=expected_version,
+                )
             return None
 
         # Same defense in depth for the auth-session binding: a connection

@@ -220,3 +220,72 @@ def test_can_resume_timeout_pin_spares_session_refreshed_at_remove(monkeypatch):
     assert json.loads(client.store[key])["v"] == 4
     assert client.delete_calls == 0
     assert len(client.scripts) == 1
+
+
+def _splicing_creation_check(mgr, client, key, sess):
+    real_valid = mgr._session_creation_valid
+
+    def splicing_valid(created_at_epoch, **kwargs):
+        verdict = real_valid(created_at_epoch, **kwargs)
+        _refresh_and_persist(client, key, sess, 4)
+        return verdict
+
+    return splicing_valid
+
+
+def test_can_resume_creation_pin_spares_session_refreshed_during_check(monkeypatch):
+    # The creation-expiry branch read ``session.shared_version`` at the
+    # remove_session call site, AFTER the creation check. A refresh+persist
+    # landing on the same object during that check bumped the version in
+    # place, so the removal re-read v4 and deleted the refreshed record
+    # (and popped it) on a snapshot validated at v3. Pinning the version
+    # captured under the lock at revalidation fails the CAS closed,
+    # sparing both tiers; a later resume attempt re-decides.
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3)
+    sess.created_at_epoch = 0.0
+    mgr._sessions["sid"] = sess
+    client.store[key] = json.dumps({"session_id": "sid", "user_id": 7, "v": 3})
+
+    monkeypatch.setattr(
+        mgr,
+        "_session_creation_valid",
+        _splicing_creation_check(mgr, client, key, sess),
+    )
+
+    assert mgr.can_resume_session("sid", 7) is False
+    assert mgr._sessions.get("sid") is sess
+    assert json.loads(client.store[key])["v"] == 4
+    assert client.delete_calls == 0
+    assert len(client.scripts) == 1
+
+
+def test_resume_creation_pin_spares_session_refreshed_during_check(monkeypatch):
+    # Same gap on the resume_session defense-in-depth branch: the version
+    # was re-read after the creation check, so a refresh+persist landing
+    # during the check supplied the CAS version that deleted its own
+    # refreshed record.
+    from types import SimpleNamespace
+
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3)
+    sess.created_at_epoch = 0.0
+    mgr._sessions["sid"] = sess
+    client.store[key] = json.dumps({"session_id": "sid", "user_id": 7, "v": 3})
+
+    monkeypatch.setattr(
+        mgr,
+        "_session_creation_valid",
+        _splicing_creation_check(mgr, client, key, sess),
+    )
+
+    connection = SimpleNamespace(connection_id="c2", auth_session_id=None)
+    assert mgr.resume_session(connection, "sid", 0) is None
+    assert mgr._sessions.get("sid") is sess
+    assert json.loads(client.store[key])["v"] == 4
+    assert client.delete_calls == 0
+    assert len(client.scripts) == 1
