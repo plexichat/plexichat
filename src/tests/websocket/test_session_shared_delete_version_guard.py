@@ -51,6 +51,9 @@ class _VersionedDeleteClient:
         self.delete_calls += 1
         return self.store.pop(key, None) is not None
 
+    def get(self, key):
+        return self.store.get(key)
+
 
 def _wire(monkeypatch, client):
     monkeypatch.setattr(session_module, "valkey_available", lambda: True)
@@ -289,3 +292,47 @@ def test_resume_creation_pin_spares_session_refreshed_during_check(monkeypatch):
     assert json.loads(client.store[key])["v"] == 4
     assert client.delete_calls == 0
     assert len(client.scripts) == 1
+
+
+def test_decode_creation_check_splice_spares_newer_local(monkeypatch):
+    # _decode_shared_session adjudicated the payload version against the
+    # local snapshot BEFORE its creation check. A refresh+persist landing
+    # on the same local object during that check advanced it past the
+    # payload, yet the stale decode was still returned and merged over /
+    # installed in place of the newer local object, silently dropping it
+    # from the map. Re-adjudicating the version after the creation check
+    # fails the stale decode closed; a later fetch re-decides against the
+    # v5 record and returns the spared local object.
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3)
+    mgr._sessions["sid"] = sess
+    now = time.time()
+    client.store[key] = json.dumps(
+        {
+            "session_id": "sid",
+            "user_id": 7,
+            "v": 4,
+            "sequence": 1,
+            "intents": 1,
+            "created_at_epoch": now,
+            "last_activity_epoch": now,
+            "replay_events": [],
+        }
+    )
+
+    real_valid = mgr._session_creation_valid
+
+    def splicing_valid(created_at_epoch, **kwargs):
+        verdict = real_valid(created_at_epoch, **kwargs)
+        _refresh_and_persist(client, key, sess, 5)
+        return verdict
+
+    monkeypatch.setattr(mgr, "_session_creation_valid", splicing_valid)
+
+    assert mgr.get_session("sid", refresh=True) is None
+    assert mgr._sessions.get("sid") is sess
+    assert sess.shared_version == 5
+    assert json.loads(client.store[key])["v"] == 5
+    assert client.delete_calls == 0
