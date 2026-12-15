@@ -30,6 +30,7 @@ from ...session_lifetime import (
     absolute_session_expired,
     bounded_extend_threshold_hours,
     bounded_session_hours_or_none,
+    bounded_token_verify_rate_limit,
     resolve_session_expire_hours,
 )
 
@@ -290,8 +291,19 @@ class LifecycleMixin(AuthManagerProtocol):
     ) -> TokenInfo:
         if is_malformed_token_input(token):
             raise TokenInvalidError("Invalid token")
-        security_cfg = self._config.get("security", {})
-        rate_limit = security_cfg.get("token_verify_rate_limit")
+        security_cfg = (
+            self._config.get("security", {})
+            if isinstance(self._config, dict)
+            else {}
+        )
+        # Bound the guess-budget re-read like the session TTLs below: a bare
+        # int() let junk/non-finite values crash every verify and huge
+        # values mint an unbounded budget (rejected only downstream).
+        rate_limit = bounded_token_verify_rate_limit(
+            security_cfg.get("token_verify_rate_limit")
+            if isinstance(security_cfg, dict)
+            else None
+        )
         if rate_limit and ip_address and not is_selftest:
             from src.core.database.cache import check_rate_limit
 
@@ -301,7 +313,7 @@ class LifecycleMixin(AuthManagerProtocol):
             # malformed sources fold onto the shared sentinel.
             allowed, _ = check_rate_limit(
                 key=f"token_verify:{canonical_rate_limit_ip(ip_address)}",
-                limit=int(rate_limit),
+                limit=rate_limit,
                 window_seconds=60,
             )
             if not allowed:

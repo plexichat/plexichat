@@ -64,6 +64,32 @@ def bounded_extend_threshold_hours(value: Any) -> int:
     return EXTEND_THRESHOLD_HOURS_DEFAULT if resolved is None else resolved
 
 
+#: Fallback per-minute guess budget when ``token_verify_rate_limit`` is
+#: present but malformed/out-of-range. Kept at the shipped config default.
+TOKEN_VERIFY_RATE_LIMIT_DEFAULT = 100
+#: Mirrors the ceiling ``check_rate_limit`` itself enforces on its limit.
+TOKEN_VERIFY_RATE_LIMIT_MAX = 1_000_000
+
+
+def bounded_token_verify_rate_limit(value: Any) -> Optional[int]:
+    """``token_verify_rate_limit`` resolved fail-closed, or None if disabled.
+
+    Absent/falsy values (``None``/``False``/``0``/``""``) keep the verify
+    paths' historical disabled semantics. A truthy malformed value -- bool
+    ``True``, junk strings, ``float("inf")``/``nan`` (a bare ``int()`` raised
+    ``OverflowError``/``ValueError`` on every verify), negative or huge
+    counts (which the limiter's own bound rejected downstream) -- resolves
+    to the shipped 100/min default instead of crashing verification or
+    minting an effectively unbounded guessing budget.
+    """
+    if not value:
+        return None
+    resolved = bounded_session_hours_or_none(
+        value, minimum=1, maximum=TOKEN_VERIFY_RATE_LIMIT_MAX
+    )
+    return TOKEN_VERIFY_RATE_LIMIT_DEFAULT if resolved is None else resolved
+
+
 def resolve_session_expire_hours(sessions_config: Any, trusted: bool = False) -> int:
     """Session TTL in hours from a (possibly malformed) sessions config.
 
