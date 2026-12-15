@@ -198,6 +198,33 @@ def test_add_scope_without_genuine_admin_actor_fails_closed(actor):
     assert db.writes == []
 
 
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_remove_scope_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``remove_api_access_token_scope`` took no actor at all,
+    # so any core caller could delete the last scope rule on an
+    # enforce-mode token -- leaving it scopeless and disabling IP
+    # enforcement exactly like ``scope_mode="none"`` -- with no
+    # authenticated admin attached. Deny before any write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).remove_api_access_token_scope(11, 22, actor)
+
+    assert db.writes == []
+
+
+def test_remove_scope_with_genuine_admin_actor_still_works(monkeypatch):
+    db = _GapDB()
+    monkeypatch.setattr(
+        "src.core.auth.managers.api_token._invalidate_api_token_verify_cache",
+        lambda: None,
+    )
+
+    assert _RotationManager(db).remove_api_access_token_scope(11, 22, 7) is True
+    assert len(db.writes) == 1
+    assert db.writes[0][0].startswith("DELETE FROM auth_api_access_token_scopes")
+
+
 def test_new_token_scopes_and_old_revoke_share_one_transaction():
     db = _GapDB()
 

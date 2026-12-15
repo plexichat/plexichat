@@ -125,13 +125,16 @@ def test_remove_scope_audit_uses_server_actor_not_body(monkeypatch):
     monkeypatch.setattr(security, "_require_admin_reauth", lambda *a, **k: None)
     monkeypatch.setattr(
         "src.core.auth.remove_api_access_token_scope",
-        lambda token_id, scope_id: removed.append((token_id, scope_id)) or True,
+        lambda token_id, scope_id, removed_by: removed.append(
+            (token_id, scope_id, removed_by)
+        )
+        or True,
     )
 
     result = asyncio.run(security.remove_access_token_scope(_Req(), 11, 22))
 
     assert result.success is True
-    assert removed == [(11, 22)]
+    assert removed == [(11, 22, _ADMIN_ID)]
     assert seen["admin_id"] == _ADMIN_ID
     assert seen["action"] == "security.token.scope.remove"
     assert seen["target_id"] == 22

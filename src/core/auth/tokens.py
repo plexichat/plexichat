@@ -365,11 +365,13 @@ def add_api_access_token_scope(
     )
 
 
-def remove_api_access_token_scope(token_id: int, scope_id: int) -> bool:
+def remove_api_access_token_scope(
+    token_id: int, scope_id: int, removed_by: int
+) -> bool:
     return (
         _get_auth_manager()
         .get_instance()
-        .remove_api_access_token_scope(token_id, scope_id)
+        .remove_api_access_token_scope(token_id, scope_id, removed_by)
     )
 
 

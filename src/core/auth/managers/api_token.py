@@ -720,7 +720,23 @@ class ApiTokenMixin(AuthManagerProtocol):
         _invalidate_api_token_verify_cache()
         return dict(row)
 
-    def remove_api_access_token_scope(self, token_id: int, scope_id: int) -> bool:
+    def remove_api_access_token_scope(
+        self, token_id: int, scope_id: int, removed_by: int
+    ) -> bool:
+        # SECURITY: removing the last scope rule on an enforce-mode token
+        # leaves it scopeless, and the verifier only denies on scope
+        # mismatch when scopes exist -- so this DELETE alone disables IP
+        # enforcement exactly like ``scope_mode="none"`` on update. This
+        # helper previously took no actor at all, so any core caller could
+        # strip a token's scopes with no authenticated administrator
+        # attached (the route step-up alone was the only gate). Require a
+        # genuine ``int`` actor (``type()`` also rejects ``bool`` and
+        # coercible ``str``/``float`` ids) before any write, mirroring
+        # update/add-scope.
+        if type(removed_by) is not int:
+            raise PermissionDeniedError(
+                "API access token scope change requires an authenticated administrator"
+            )
         cursor = self._db.execute(
             "DELETE FROM auth_api_access_token_scopes WHERE id = ? AND token_id = ?",
             (scope_id, token_id),
