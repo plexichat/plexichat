@@ -3157,7 +3157,10 @@ class GatewayDispatcher:
         which ``int()`` would silently coerce onto user 1 or a truncated
         id -- never matches. The previous ``int(user_id)`` plus the
         ``_user_connections`` dict lookup missed the string twin entirely
-        and coerced ``True``/``9401.9`` onto real owners.
+        and coerced ``True``/``9401.9`` onto real owners. Managers
+        without ``get_all_connections`` are queried under both the int
+        and string-twin keys (de-duplicated) so the fallback cannot
+        reintroduce that survivor.
         """
         uid = _canonical_decimal_id(user_id)
         if uid is None:
@@ -3171,11 +3174,21 @@ class GatewayDispatcher:
                     if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
                 ]
             else:
-                connections = [
-                    conn
-                    for conn in self._session_manager.get_user_connections(uid)
-                    if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
-                ]
+                # Legacy managers without ``get_all_connections`` look the
+                # owner up by exact dict key (the real ``_user_connections``
+                # shape), so an int-only query misses a socket bound under
+                # the string twin. Query both forms, de-duplicate matches
+                # (an int-coercing manager returns the same socket twice),
+                # and keep the canonical filter on every candidate.
+                connections = []
+                seen_conn_ids = set()
+                for key in (uid, str(uid)):
+                    for conn in self._session_manager.get_user_connections(key):
+                        if id(conn) in seen_conn_ids:
+                            continue
+                        if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid:
+                            seen_conn_ids.add(id(conn))
+                            connections.append(conn)
 
         if not connections:
             return 0

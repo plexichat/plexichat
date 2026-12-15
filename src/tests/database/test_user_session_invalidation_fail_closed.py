@@ -243,3 +243,31 @@ def test_no_shared_tier_still_evicts_local(monkeypatch):
     assert session_cache.invalidate_user_sessions(9103) == 1
     assert mem_cache_get("session:s-9103") is None
     assert client.delete_calls == []
+
+
+def test_no_shared_tier_bool_float_owners_are_never_swept(monkeypatch):
+    # The local sweep canonicalises both sides via ``_glob_safe_id``: a
+    # bool target must not alias user 1 and a float target must not
+    # truncate onto a real owner, and stored bool/float owners must
+    # never match a genuine int target -- while the int/string twins
+    # of the real owner still sweep.
+    client = _StubClient({})
+    _wire(monkeypatch, client, available=False)
+    _mem_cache.clear()
+    mem_cache_set("session:s-bool", {"user_id": True, "v": "live"}, 60)
+    mem_cache_set("session:s-float", {"user_id": 9401.0, "v": "live"}, 60)
+    mem_cache_set("session:s-plain", {"user_id": 9401, "v": "live"}, 60)
+    mem_cache_set("session:s-twin", {"user_id": "9401", "v": "live"}, 60)
+
+    assert session_cache.invalidate_user_sessions(True) == 0
+    assert session_cache.invalidate_user_sessions(9401.9) == 0
+    assert session_cache.invalidate_user_sessions(9401.0) == 0
+    for key in ("session:s-bool", "session:s-float", "session:s-plain", "session:s-twin"):
+        assert mem_cache_get(key) is not None
+
+    assert session_cache.invalidate_user_sessions(9401) == 2
+
+    assert mem_cache_get("session:s-plain") is None
+    assert mem_cache_get("session:s-twin") is None
+    assert mem_cache_get("session:s-bool") is not None
+    assert mem_cache_get("session:s-float") is not None

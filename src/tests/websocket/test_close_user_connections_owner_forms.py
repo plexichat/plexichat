@@ -75,6 +75,21 @@ class _LegacySessionManager:
         return list(self._by_user.get(int(user_id), []))
 
 
+class _DictLookupSessionManager:
+    """Legacy shape mirroring the real dict lookup, without ``get_all``.
+
+    ``get_user_connections`` does an exact ``dict.get`` on a mapping keyed
+    by the stored ``user_id`` form, so an int key misses a string-twin
+    binding and vice versa -- the real ``_user_connections`` behaviour.
+    """
+
+    def __init__(self, by_key):
+        self._by_key = by_key
+
+    def get_user_connections(self, user_id):
+        return list(self._by_key.get(user_id, []))
+
+
 def _close(dispatcher, user_id):
     return asyncio.run(dispatcher.close_user_connections(user_id))
 
@@ -143,3 +158,45 @@ def test_legacy_manager_without_get_all_still_closes_canonical_match():
     assert len(plain.websocket.closed) == 1
     assert not other.websocket.closed
     assert _close(dispatcher, True) == 0
+
+
+def test_legacy_dict_lookup_manager_string_twin_binding_is_closed():
+    # The fallback for managers without ``get_all_connections`` queried
+    # only the int key, so a dict-lookup manager (the real manager's
+    # ``_user_connections`` shape) never returned a string-twin binding:
+    # it survived the user-wide revoke the docstring promises to close.
+    # Both int and string-twin keys are queried, matches de-duplicated,
+    # and bool/float stored identities are still filtered out.
+    twin = _fake_conn("9401", "conn-string-twin")
+    plain = _fake_conn(9401, "conn-plain")
+    bool_bound = _fake_conn(True, "conn-bool-user")
+    float_bound = _fake_conn(9401.0, "conn-float-user")
+    other = _fake_conn("9402", "conn-other-user")
+    dispatcher = GatewayDispatcher(
+        _DictLookupSessionManager(
+            {
+                9401: [plain, float_bound],
+                "9401": [twin, bool_bound],
+                "9402": [other],
+            }
+        )
+    )
+
+    assert _close(dispatcher, 9401) == 2
+
+    assert len(twin.websocket.closed) == 1
+    assert len(plain.websocket.closed) == 1
+    assert not bool_bound.websocket.closed
+    assert not float_bound.websocket.closed
+    assert not other.websocket.closed
+
+
+def test_legacy_int_coercing_manager_match_is_closed_once():
+    # A manager that int()-coerces its lookup key returns the same
+    # connection for both the int and string-twin queries; the close
+    # must still happen (and be counted) exactly once.
+    plain = _fake_conn(9401, "conn-plain")
+    dispatcher = GatewayDispatcher(_LegacySessionManager({9401: [plain]}))
+
+    assert _close(dispatcher, 9401) == 1
+    assert len(plain.websocket.closed) == 1
