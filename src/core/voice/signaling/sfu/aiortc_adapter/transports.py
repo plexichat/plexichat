@@ -59,6 +59,12 @@ class TransportsMixin:
                 )
             pc.createDataChannel("transport-init-" + transport_id)
             offer = await pc.createOffer()
+            if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                # ``leave_room``/``close_room``/adapter ``close()`` tore
+                # this peer down while createOffer was in flight: do not
+                # install a local description on the detached (closed)
+                # peer connection.
+                raise SFUConnectionError("Peer not in room")
             await pc.setLocalDescription(offer)
             if pc.iceGatheringState != "complete":
                 done = asyncio.Event()

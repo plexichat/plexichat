@@ -402,6 +402,7 @@ class _ConsumeWaitFakePeerConnection:
         self.closed = False
         self.added_tracks = []
         self.create_offer_calls = 0
+        self.handlers = {}
         self._senders = []
         self._offer_gate = asyncio.Event()
         if not gated:
@@ -432,6 +433,16 @@ class _ConsumeWaitFakePeerConnection:
 
     async def close(self):
         self.closed = True
+
+    def createDataChannel(self, label):
+        return SimpleNamespace(label=label)
+
+    def on(self, event):
+        def decorator(fn):
+            self.handlers[event] = fn
+            return fn
+
+        return decorator
 
 
 class _FakeConsumeTrack:
@@ -653,3 +664,69 @@ async def test_create_transport_fails_closed_when_peer_leaves_during_ice():
     with pytest.raises(SFUConnectionError, match="not in room"):
         await asyncio.wait_for(task, timeout=2)
     assert peer.transports == {}
+
+
+@pytest.mark.asyncio
+async def test_create_transport_skips_set_local_when_peer_leaves_during_create_offer():
+    adapter = AiortcAdapter()
+    pc = _ConsumeWaitFakePeerConnection(gated=True)
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
+    try:
+        task = asyncio.create_task(
+            adapter.create_transport("voice_1", "user_1", TransportDirection.SEND)
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if pc.create_offer_calls:
+                break
+        assert pc.create_offer_calls == 1
+
+        # Teardown while ``create_transport`` is parked inside createOffer:
+        # releasing the gate must not install a local description on the
+        # detached PC (the revalidation after the ICE wait came too late).
+        await adapter.leave_room("voice_1", "user_1")
+        assert "user_1" not in adapter._rooms.get("voice_1", {})
+
+        pc.release_offer()
+        with pytest.raises(SFUConnectionError, match="not in room"):
+            await asyncio.wait_for(task, timeout=2)
+        assert pc.localDescription is None
+        assert peer.transports == {}
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_negotiationneeded_skips_set_local_when_peer_leaves_during_create_offer(
+    monkeypatch,
+):
+    fake_pc = _ConsumeWaitFakePeerConnection(gated=True)
+    monkeypatch.setattr(
+        "src.core.voice.signaling.sfu.aiortc_adapter.rooms._make_rtc_peer_connection",
+        lambda: fake_pc,
+    )
+    adapter = AiortcAdapter()
+    try:
+        await adapter.create_room("voice_1")
+        await adapter.join_room("voice_1", "user_1")
+
+        task = asyncio.create_task(fake_pc.handlers["negotiationneeded"]())
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if fake_pc.create_offer_calls:
+                break
+        assert fake_pc.create_offer_calls == 1
+
+        # Teardown while the captured ``negotiationneeded`` handler is
+        # parked inside createOffer: releasing the gate must not install
+        # a local description on the detached PC. The handler checked
+        # room membership before createOffer, but not after the await.
+        await adapter.leave_room("voice_1", "user_1")
+        assert "user_1" not in adapter._rooms.get("voice_1", {})
+
+        fake_pc.release_offer()
+        await asyncio.wait_for(task, timeout=2)
+        assert fake_pc.localDescription is None
+    finally:
+        await adapter.close()
