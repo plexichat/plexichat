@@ -202,8 +202,17 @@ def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
     if not isinstance(payload, dict):
         return {}, True
     try:
-        size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    except (TypeError, ValueError):
+        # SECURITY: ``allow_nan=False`` makes NaN/Infinity fail closed here
+        # instead of passing the size check and being emitted as invalid
+        # JSON by the send path, and ``RecursionError`` (pathologically deep
+        # nesting in the C encoder) is treated like every other
+        # unserializable payload -- omitted/flagged, never an escape past
+        # this fail-closed handler (mirrors ``fetch_snapshot`` and
+        # ``verify_manifest_detailed``).
+        size = len(
+            json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        )
+    except (TypeError, ValueError, RecursionError):
         return {}, True
     if size > _MAX_SNAPSHOT_PAYLOAD_BYTES:
         return {}, True
