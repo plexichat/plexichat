@@ -119,6 +119,26 @@ def _get_request_or_404(request_id: int) -> dict:
     return dict(row)
 
 
+def _canonical_admin_id(admin_id) -> int:
+    """Bind the acting admin through the canonical export-id gate.
+
+    The handlers used a bare ``int(admin_id)`` before handing the id to the
+    DSAR core, whose ``validate_export_id`` gate then saw only the coerced
+    value: ``int(True)`` became admin 1, ``int(99.9)`` truncated to 99 and
+    ``int("٩٩")`` silently read as 99, so a non-canonical acting-admin id was
+    attributed to a different admin instead of failing closed (and the raw
+    value still reached the admin audit row). Validate the authenticated
+    admin id itself and bind the canonical int everywhere downstream.
+    """
+    try:
+        return validate_export_id(admin_id, "admin id")
+    except InvalidExportInput:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid admin ID"}},
+        )
+
+
 def _handle_value_error(exc: ValueError) -> HTTPException:
     return HTTPException(
         status_code=400,
@@ -219,8 +239,9 @@ async def approve_data_export(request: Request, request_id: SnowflakeIDParam):
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request ID"}},
         )
+    acting_admin = _canonical_admin_id(admin_id)
     try:
-        await run_in_threadpool(approve_request, req_id, int(admin_id))
+        await run_in_threadpool(approve_request, req_id, acting_admin)
     except ValueError as e:
         raise _handle_mutation_error(req_id, e)
     except Exception as e:
@@ -232,13 +253,13 @@ async def approve_data_export(request: Request, request_id: SnowflakeIDParam):
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
-    logger.info(f"Admin {admin_id} approved data-export request {req_id}")
+    logger.info(f"Admin {acting_admin} approved data-export request {req_id}")
     # A DSAR approval is a privileged decision over another user's personal
     # data: leave a queryable admin_audit_log row in addition to the DSAR
     # hash-chained event written by the core.
     log_admin_mutation(
         request,
-        admin_id,
+        acting_admin,
         "data_export.approve",
         "dsar_request",
         req_id,
@@ -263,8 +284,9 @@ async def deny_data_export(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request ID"}},
         )
+    acting_admin = _canonical_admin_id(admin_id)
     try:
-        await run_in_threadpool(deny_request, req_id, int(admin_id), body.reason)
+        await run_in_threadpool(deny_request, req_id, acting_admin, body.reason)
     except ValueError as e:
         raise _handle_mutation_error(req_id, e)
     except Exception as e:
@@ -276,11 +298,11 @@ async def deny_data_export(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
-    logger.info(f"Admin {admin_id} denied data-export request {req_id}")
+    logger.info(f"Admin {acting_admin} denied data-export request {req_id}")
     # Same forced privileged audit trail for the denial decision.
     log_admin_mutation(
         request,
-        admin_id,
+        acting_admin,
         "data_export.deny",
         "dsar_request",
         req_id,
@@ -302,8 +324,9 @@ async def generate_data_export(request: Request, request_id: SnowflakeIDParam):
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request ID"}},
         )
+    acting_admin = _canonical_admin_id(admin_id)
     try:
-        result = await run_in_threadpool(generate_manual, req_id, int(admin_id))
+        result = await run_in_threadpool(generate_manual, req_id, acting_admin)
     except ValueError as e:
         raise _handle_mutation_error(req_id, e)
     except Exception as e:
@@ -325,7 +348,7 @@ async def generate_data_export(request: Request, request_id: SnowflakeIDParam):
     # row in the queryable admin audit trail.
     log_admin_mutation(
         request,
-        admin_id,
+        acting_admin,
         "data_export.generate",
         "dsar_request",
         req_id,
