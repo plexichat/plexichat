@@ -148,9 +148,7 @@ def test_overflow_rate_limit_charges_default(monkeypatch, value) -> None:
 def test_rate_limit_at_ceiling_is_still_honoured(monkeypatch, value) -> None:
     calls = _record_charges(monkeypatch)
     _Limiter({"rate_limit_per_minute": value})._check_rate_limit(4242)
-    assert calls == [
-        ("search:per_user:4242", _CEILING_RATE_LIMIT_PER_MINUTE, 60)
-    ]
+    assert calls == [("search:per_user:4242", _CEILING_RATE_LIMIT_PER_MINUTE, 60)]
 
 
 @pytest.mark.parametrize("value", [0, -3], ids=["zero", "negative"])

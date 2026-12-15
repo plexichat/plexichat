@@ -41,15 +41,22 @@ def test_scalar_session_ids_fails_closed_not_user_wide(malformed):
 
 
 def test_top_level_scalar_session_ids_fails_closed():
-    assert _cross_worker_revocation_target("SECURITY_ALERT", _alert(top_level=101)) is None
-    assert _cross_worker_revocation_target("SECURITY_ALERT", _alert(top_level="101")) is None
+    assert (
+        _cross_worker_revocation_target("SECURITY_ALERT", _alert(top_level=101)) is None
+    )
+    assert (
+        _cross_worker_revocation_target("SECURITY_ALERT", _alert(top_level="101"))
+        is None
+    )
 
 
 def test_malformed_detail_does_not_fall_back_to_top_level():
     # The detail location is authoritative when present; a malformed
     # detail bound must not silently defer to a different list.
     assert (
-        _cross_worker_revocation_target("SECURITY_ALERT", _alert(101.9, top_level=[101]))
+        _cross_worker_revocation_target(
+            "SECURITY_ALERT", _alert(101.9, top_level=[101])
+        )
         is None
     )
 
@@ -73,6 +80,7 @@ def test_none_detail_falls_back_to_valid_top_level_list():
 
 
 def test_valid_list_session_ids_unchanged():
-    assert _cross_worker_revocation_target(
-        "SECURITY_ALERT", _alert(["101", 202])
-    ) == ([42], [101, 202])
+    assert _cross_worker_revocation_target("SECURITY_ALERT", _alert(["101", 202])) == (
+        [42],
+        [101, 202],
+    )

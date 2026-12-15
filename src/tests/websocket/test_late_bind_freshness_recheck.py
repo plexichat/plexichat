@@ -90,7 +90,11 @@ class TestIdentifyLateBindAfterCapCheck:
 
 class TestResumeLateBindAfterEligibilityCheck:
     async def _unbound_session_id(
-        self, opcode_handler, session_manager, mock_websocket, mock_auth_module,
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
         sample_identify_payload,
     ):
         conn1 = Connection(
@@ -116,7 +120,10 @@ class TestResumeLateBindAfterEligibilityCheck:
         sample_identify_payload,
     ):
         conn1, session_id = await self._unbound_session_id(
-            opcode_handler, session_manager, mock_websocket, mock_auth_module,
+            opcode_handler,
+            session_manager,
+            mock_websocket,
+            mock_auth_module,
             sample_identify_payload,
         )
 
@@ -165,7 +172,10 @@ class TestResumeLateBindAfterEligibilityCheck:
         sample_identify_payload,
     ):
         conn1, session_id = await self._unbound_session_id(
-            opcode_handler, session_manager, mock_websocket, mock_auth_module,
+            opcode_handler,
+            session_manager,
+            mock_websocket,
+            mock_auth_module,
             sample_identify_payload,
         )
 

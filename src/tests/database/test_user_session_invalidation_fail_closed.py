@@ -262,7 +262,12 @@ def test_no_shared_tier_bool_float_owners_are_never_swept(monkeypatch):
     assert session_cache.invalidate_user_sessions(True) == 0
     assert session_cache.invalidate_user_sessions(9401.9) == 0
     assert session_cache.invalidate_user_sessions(9401.0) == 0
-    for key in ("session:s-bool", "session:s-float", "session:s-plain", "session:s-twin"):
+    for key in (
+        "session:s-bool",
+        "session:s-float",
+        "session:s-plain",
+        "session:s-twin",
+    ):
         assert mem_cache_get(key) is not None
 
     assert session_cache.invalidate_user_sessions(9401) == 2

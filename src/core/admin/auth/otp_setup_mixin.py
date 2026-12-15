@@ -310,7 +310,9 @@ class OTPSetupMixin:
             if not verified:
                 if backup_codes_hashed:
                     try:
-                        hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
+                        hashed_list = _backup_codes_hashed_for_request(
+                            backup_codes_hashed
+                        )
                         for i, h in enumerate(hashed_list):
                             h_str = str(h)
                             # Backup-code digests are secret-derived values: route
@@ -378,7 +380,9 @@ class OTPSetupMixin:
                 if getattr(cursor, "rowcount", 0) != 1:
                     return _refuse("Invalid OTP or backup code")
             elif verified_backup_index is not None and backup_codes_plaintext:
-                codes = [item for item in str(backup_codes_plaintext).split(",") if item]
+                codes = [
+                    item for item in str(backup_codes_plaintext).split(",") if item
+                ]
                 if verified_backup_index >= len(codes):
                     return _refuse("Invalid OTP or backup code")
                 # Burn every copy of the matched plaintext code (see above).

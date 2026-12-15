@@ -37,9 +37,10 @@ def test_float_and_bool_user_id_is_not_a_revocation_target():
 
 def test_string_twin_and_int_targets_still_revoke():
     # Emitters publish ids as decimal strings; the twin must keep working.
-    assert _cross_worker_revocation_target(
-        "SECURITY_ALERT", _alert("42", ["101"])
-    ) == ([42], [101])
+    assert _cross_worker_revocation_target("SECURITY_ALERT", _alert("42", ["101"])) == (
+        [42],
+        [101],
+    )
     assert _cross_worker_revocation_target("SECURITY_LOGOUT", {"user_id": 42}) == (
         [42],
         [],
@@ -50,12 +51,10 @@ def test_float_session_id_fails_closed_not_user_wide():
     # A malformed-only session list must not widen into closing every
     # socket of the user (empty list means user-wide).
     assert (
-        _cross_worker_revocation_target("SECURITY_ALERT", _alert("42", [101.9]))
-        is None
+        _cross_worker_revocation_target("SECURITY_ALERT", _alert("42", [101.9])) is None
     )
     assert (
-        _cross_worker_revocation_target("SECURITY_ALERT", _alert("42", [True]))
-        is None
+        _cross_worker_revocation_target("SECURITY_ALERT", _alert("42", [True])) is None
     )
 
 

@@ -95,9 +95,17 @@ def test_2fa_unreadable_result_denies_without_local_write(monkeypatch, result) -
 
 @pytest.mark.parametrize(
     "result,expected",
-    [(1.0, (True, 4)), (5.0, (True, 0)), (6.0, (False, 0)), (1, (True, 4)), ("1", (True, 4))],
+    [
+        (1.0, (True, 4)),
+        (5.0, (True, 0)),
+        (6.0, (False, 0)),
+        (1, (True, 4)),
+        ("1", (True, 4)),
+    ],
 )
-def test_check_rate_limit_integer_results_unchanged(monkeypatch, result, expected) -> None:
+def test_check_rate_limit_integer_results_unchanged(
+    monkeypatch, result, expected
+) -> None:
     client = _GarbageResultClient(result)
     monkeypatch.setattr(rl_mod, "get_client", lambda: client)
     monkeypatch.setattr(rl_mod, "is_available", lambda: True)
@@ -105,7 +113,9 @@ def test_check_rate_limit_integer_results_unchanged(monkeypatch, result, expecte
 
 
 @pytest.mark.parametrize("result", [1.5, 0.5, 2.9, float("inf"), float("nan")])
-def test_antispam_fractional_counter_denies_without_fallback(monkeypatch, result) -> None:
+def test_antispam_fractional_counter_denies_without_fallback(
+    monkeypatch, result
+) -> None:
     client = _GarbageResultClient(result)
     monkeypatch.setattr(detector_mod, "get_client", lambda: client)
     monkeypatch.setattr(detector_mod, "is_available", lambda: True)
@@ -118,8 +128,13 @@ def test_antispam_fractional_counter_denies_without_fallback(monkeypatch, result
         assert dict(detector_mod._LOCAL_WINDOWS) == {}
 
 
-@pytest.mark.parametrize("result,limit,expected", [(1.0, 1, True), (2.0, 1, False), (1, 1, True), ("1", 1, True)])
-def test_antispam_integer_counter_verdicts_unchanged(monkeypatch, result, limit, expected) -> None:
+@pytest.mark.parametrize(
+    "result,limit,expected",
+    [(1.0, 1, True), (2.0, 1, False), (1, 1, True), ("1", 1, True)],
+)
+def test_antispam_integer_counter_verdicts_unchanged(
+    monkeypatch, result, limit, expected
+) -> None:
     client = _GarbageResultClient(result)
     monkeypatch.setattr(detector_mod, "get_client", lambda: client)
     monkeypatch.setattr(detector_mod, "is_available", lambda: True)
@@ -146,9 +161,12 @@ def test_2fa_fractional_counter_denies_without_local_write(monkeypatch, result) 
 
 
 @pytest.mark.parametrize(
-    "result,max_attempts,denied", [(1.0, 1, False), (2.0, 1, True), (1, 1, False), ("1", 1, False)]
+    "result,max_attempts,denied",
+    [(1.0, 1, False), (2.0, 1, True), (1, 1, False), ("1", 1, False)],
 )
-def test_2fa_integer_counter_verdicts_unchanged(monkeypatch, result, max_attempts, denied) -> None:
+def test_2fa_integer_counter_verdicts_unchanged(
+    monkeypatch, result, max_attempts, denied
+) -> None:
     client = _GarbageResultClient(result)
     import src.core.database.valkey_client as vc
 

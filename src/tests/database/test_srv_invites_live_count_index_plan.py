@@ -274,9 +274,7 @@ class TestSrvInvitesLiveCountIndexes:
             (_LIVE_INVITE_CAP_BREACH_BY_SERVER, exact_s),
         ):
             for cap in (1, 3, 10, exact, exact + 1, _UNCAPPED):
-                breach = indexed_db.execute(
-                    probe, (7, 7, NOW, cap - 1)
-                ).fetchone()[0]
+                breach = indexed_db.execute(probe, (7, 7, NOW, cap - 1)).fetchone()[0]
                 assert bool(breach) == (exact >= cap), f"cap={cap}"
 
     def test_fused_cap_breach_probe_matches_counts(self, indexed_db):

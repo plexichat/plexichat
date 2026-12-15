@@ -467,10 +467,7 @@ def _invalidate_mem_user_sessions(user_id: int, count: bool = True) -> int:
     counted = 0
     for key in mem_cache_matching_keys("session:*"):
         entry = mem_cache_get(key)
-        if (
-            not isinstance(entry, dict)
-            or _glob_safe_id(entry.get("user_id")) != target
-        ):
+        if not isinstance(entry, dict) or _glob_safe_id(entry.get("user_id")) != target:
             continue
         deleted = mem_cache_delete(key)
         # The shared-backed mark described the copy this sweep matched;

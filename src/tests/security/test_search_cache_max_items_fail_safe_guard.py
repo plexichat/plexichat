@@ -89,7 +89,14 @@ def test_absent_garbage_or_nonfinite_size_charges_default(raw) -> None:
 @pytest.mark.parametrize(
     "raw,expected",
     [(0, 0), (7, 7), ("16", 16), (16.9, 16), (-3, -3), ("-2", -2)],
-    ids=["zero", "int", "numeric-string", "float-truncated", "negative", "str-negative"],
+    ids=[
+        "zero",
+        "int",
+        "numeric-string",
+        "float-truncated",
+        "negative",
+        "str-negative",
+    ],
 )
 def test_finite_size_is_honoured(raw, expected) -> None:
     assert _fail_safe_max_size(raw) == expected
@@ -103,7 +110,15 @@ def test_finite_size_is_honoured(raw, expected) -> None:
 @pytest.mark.parametrize(
     "raw",
     [1e308, 1e18, 10**15, 10**12, "1e15", CEILING_MAX_SIZE + 1, CEILING_MAX_SIZE * 10],
-    ids=["1e308", "1e18", "1e15-int", "1e12-int", "str-1e15", "ceiling-plus-1", "ceiling-x10"],
+    ids=[
+        "1e308",
+        "1e18",
+        "1e15-int",
+        "1e12-int",
+        "str-1e15",
+        "ceiling-plus-1",
+        "ceiling-x10",
+    ],
 )
 def test_overflow_size_charges_default(raw) -> None:
     assert _fail_safe_max_size(raw) == DEFAULT_MAX_SIZE
@@ -165,22 +180,20 @@ def test_update_max_size_is_fail_safe() -> None:
     ids=["garbage", "none", "inf", "nan", "1e15-int", "true", "str-1e15"],
 )
 def test_filter_processor_cache_size_charges_default(monkeypatch, raw) -> None:
-    monkeypatch.setattr(
-        filters_mod.config, "get", lambda key, default=None: raw
-    )
+    monkeypatch.setattr(filters_mod.config, "get", lambda key, default=None: raw)
     processor = FilterProcessor()
     assert processor._user_cache.max_size == DEFAULT_MAX_SIZE
     assert processor._channel_cache.max_size == DEFAULT_MAX_SIZE
     # Storing through the name-cache path must not raise and must evict.
     for i in range(DEFAULT_MAX_SIZE + 5):
-        processor._store_name_cache(processor._user_cache, processor._user_cache_expires, f"user{i}", i)
+        processor._store_name_cache(
+            processor._user_cache, processor._user_cache_expires, f"user{i}", i
+        )
     assert len(processor._user_cache) == DEFAULT_MAX_SIZE
 
 
 def test_filter_processor_explicit_size_honoured(monkeypatch) -> None:
-    monkeypatch.setattr(
-        filters_mod.config, "get", lambda key, default=None: 5
-    )
+    monkeypatch.setattr(filters_mod.config, "get", lambda key, default=None: 5)
     processor = FilterProcessor()
     assert processor._user_cache.max_size == 5
     assert processor._channel_cache.max_size == 5

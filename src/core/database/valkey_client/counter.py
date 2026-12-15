@@ -19,9 +19,7 @@ def _strict_counter_value(result: Any) -> int:
     if isinstance(result, float) and not result.is_integer():
         raise ValueError(f"unexpected counter result {result!r}")
     if not isinstance(result, (int, float, str, bytes, bytearray)):
-        raise TypeError(
-            f"unexpected counter result type {type(result).__name__}"
-        )
+        raise TypeError(f"unexpected counter result type {type(result).__name__}")
     return int(result)
 
 

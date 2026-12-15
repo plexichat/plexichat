@@ -130,7 +130,9 @@ def test_username_cache_prune_is_exact_across_epochs():
     rollover, and the first put of a new epoch drops all stale entries.
     """
     now = [1000.0]
-    cache = hp._TypingUsernameCache(max_entries=4096, ttl_seconds=10.0, clock=lambda: now[0])
+    cache = hp._TypingUsernameCache(
+        max_entries=4096, ttl_seconds=10.0, clock=lambda: now[0]
+    )
 
     for uid in range(50):
         cache.put(uid, f"user-{uid}")

@@ -344,9 +344,7 @@ async def test_channel_less_fanout_resolves_membership_in_bulk_once(monkeypatch)
         cast(SessionManager, _SessionManager(_connections()))
     )
 
-    sent = await dispatcher.dispatch_event(
-        _event_channel_less(), list(ALL_RECIPIENTS)
-    )
+    sent = await dispatcher.dispatch_event(_event_channel_less(), list(ALL_RECIPIENTS))
 
     # Only bulk members receive the frame; 1002/1005 left the guild.
     assert sent == len(ALLOWED)
@@ -388,9 +386,7 @@ async def test_channel_less_fanout_falls_back_to_pairwise_when_probe_fails(
         cast(SessionManager, _SessionManager(_connections()))
     )
 
-    sent = await dispatcher.dispatch_event(
-        _event_channel_less(), list(ALL_RECIPIENTS)
-    )
+    sent = await dispatcher.dispatch_event(_event_channel_less(), list(ALL_RECIPIENTS))
 
     assert sent == 0
     assert bulk_calls == [(ALL_RECIPIENTS, 700)]
@@ -479,9 +475,7 @@ class _MemberDB:
         if self.crafted_rows is not None:
             return list(self.crafted_rows)
         return [
-            {"user_id": uid}
-            for uid in (params or ())[1:]
-            if uid in self.member_ids
+            {"user_id": uid} for uid in (params or ())[1:] if uid in self.member_ids
         ]
 
 
@@ -519,7 +513,9 @@ def test_bulk_member_ids_deleted_server_yields_empty_without_member_query():
 
 def test_bulk_member_ids_no_genuine_int_candidates_skips_queries():
     db = _MemberDB(member_ids={1000})
-    assert _member_mgr(db).get_server_member_user_ids([True, "1000", None], 700) == set()
+    assert (
+        _member_mgr(db).get_server_member_user_ids([True, "1000", None], 700) == set()
+    )
     assert db.fetch_one_calls == []
     assert db.fetch_all_calls == []
 

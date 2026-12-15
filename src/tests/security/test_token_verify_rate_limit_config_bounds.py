@@ -113,9 +113,7 @@ _MIXINS = [VerificationMixin, LifecycleMixin]
 @pytest.mark.parametrize("mixin", _MIXINS)
 @pytest.mark.parametrize("bad", _BAD_LIMITS)
 def test_verify_with_bad_rate_limit_uses_bounded_default(monkeypatch, mixin, bad):
-    captured = _run(
-        monkeypatch, mixin, {"security": {"token_verify_rate_limit": bad}}
-    )
+    captured = _run(monkeypatch, mixin, {"security": {"token_verify_rate_limit": bad}})
     assert captured["limit"] == 100
     assert captured["window_seconds"] == 60
 
@@ -123,9 +121,7 @@ def test_verify_with_bad_rate_limit_uses_bounded_default(monkeypatch, mixin, bad
 @pytest.mark.parametrize("mixin", _MIXINS)
 @pytest.mark.parametrize(("raw", "expected"), _GOOD_LIMITS)
 def test_verify_with_legitimate_rate_limit_preserved(monkeypatch, mixin, raw, expected):
-    captured = _run(
-        monkeypatch, mixin, {"security": {"token_verify_rate_limit": raw}}
-    )
+    captured = _run(monkeypatch, mixin, {"security": {"token_verify_rate_limit": raw}})
     assert captured["limit"] == expected
 
 

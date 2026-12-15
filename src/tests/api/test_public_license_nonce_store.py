@@ -154,7 +154,9 @@ def test_consume_exact_zero_verdicts(monkeypatch, verdict) -> None:
     assert NonceStore().consume("nonce") is False
 
 
-@pytest.mark.parametrize("verdict", [2, -1, "2", "-1", 1.5, None, "garbage", b"garbage", []])
+@pytest.mark.parametrize(
+    "verdict", [2, -1, "2", "-1", 1.5, None, "garbage", b"garbage", []]
+)
 def test_consume_malformed_verdict_fails_closed(monkeypatch, verdict) -> None:
     """A malformed consume verdict must fail closed (503), never read as owned.
 

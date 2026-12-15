@@ -170,9 +170,7 @@ def test_local_download_ignores_cwd_only_file(export_env, tmp_path, monkeypatch)
     assert _download(_row(rid, rel, backend="local")) is None
 
 
-def test_relative_local_path_anchors_to_data_base_not_cwd(
-    tmp_path, monkeypatch
-):
+def test_relative_local_path_anchors_to_data_base_not_cwd(tmp_path, monkeypatch):
     """A relative ``dsar.local_path`` must anchor where the backend writes.
 
     ``LocalStorage`` anchors a relative base path to the platform data

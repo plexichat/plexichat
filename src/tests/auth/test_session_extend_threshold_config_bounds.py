@@ -136,7 +136,9 @@ def _near_expiry(db, session_id, remaining_hours=12):
 
 
 def _assert_rearmed(db, session_id, expected_hours=24):
-    row = db.fetch_one("SELECT expires_at FROM auth_sessions WHERE id = ?", (session_id,))
+    row = db.fetch_one(
+        "SELECT expires_at FROM auth_sessions WHERE id = ?", (session_id,)
+    )
     expected = int(time.time() * 1000) + expected_hours * _HOUR_MS
     assert abs(row["expires_at"] - expected) < 60_000
 

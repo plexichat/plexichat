@@ -125,9 +125,7 @@ def test_batch_reader_ids_invalidate_drops_cached_entry():
     )
 
     assert service.get_batch_reader_ids(USER, list(MIDS)) == {101: [10], 102: [20]}
-    invalidate = getattr(
-        MessageStatusService.get_batch_reader_ids, "invalidate", None
-    )
+    invalidate = getattr(MessageStatusService.get_batch_reader_ids, "invalidate", None)
     assert callable(invalidate)
     invalidate(service, USER, list(MIDS))
 

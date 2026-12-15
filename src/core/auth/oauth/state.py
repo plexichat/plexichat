@@ -394,9 +394,7 @@ class OAuthStateManager:
         return resolved if minimum <= resolved <= maximum else default
 
     @staticmethod
-    def _bounded_token_bytes(
-        value: Any, floor: int, default: int, ceiling: int
-    ) -> int:
+    def _bounded_token_bytes(value: Any, floor: int, default: int, ceiling: int) -> int:
         """Clamp a configured CSPRNG byte count into ``[floor, ceiling]``.
 
         Fail closed: a malformed value (bool, string junk, None) resolves to

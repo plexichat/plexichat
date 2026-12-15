@@ -160,9 +160,7 @@ def test_unrevoke_with_genuine_admin_actor_still_works(monkeypatch):
 
     assert _RotationManager(db).unrevoke_api_access_token(11, 7) is True
     assert len(db.writes) == 1
-    assert db.writes[0][0].startswith(
-        "UPDATE auth_api_access_tokens SET revoked = 0"
-    )
+    assert db.writes[0][0].startswith("UPDATE auth_api_access_tokens SET revoked = 0")
 
 
 @pytest.mark.parametrize("actor", [None, True, "7", 7.0])

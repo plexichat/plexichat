@@ -320,9 +320,7 @@ def purge_user_memberships(db: Any, user_id: int) -> None:
     """
     member_ids: List[int] = []
     try:
-        rows = db.fetch_all(
-            "SELECT id FROM srv_members WHERE user_id = ?", (user_id,)
-        )
+        rows = db.fetch_all("SELECT id FROM srv_members WHERE user_id = ?", (user_id,))
     except Exception:
         rows = None
     for row in rows or []:

@@ -83,9 +83,7 @@ class VerificationMixin(AuthManagerProtocol):
         if is_malformed_token_input(token):
             raise TokenInvalidError("Invalid token")
         security_cfg = (
-            self._config.get("security", {})
-            if isinstance(self._config, dict)
-            else {}
+            self._config.get("security", {}) if isinstance(self._config, dict) else {}
         )
         # Bound the guess-budget re-read like the session TTLs below: a bare
         # int() let junk/non-finite values crash every verify and huge

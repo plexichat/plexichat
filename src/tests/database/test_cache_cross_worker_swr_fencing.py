@@ -7758,9 +7758,7 @@ async def test_async_cold_clean_acquire_raise_compute_error_without_mid_compute_
     assert calls == ["user:127"]
     assert backend.release_attempts == [], "released an untaken claim"
     assert backend.holders == {claim_key: "tok-sibling"}
-    assert key not in _mem_cache, (
-        "failed cold clean acquire-raise compute installed L1"
-    )
+    assert key not in _mem_cache, "failed cold clean acquire-raise compute installed L1"
     assert key not in decorators._swr_meta
     assert key not in backend.store, (
         "failed cold clean acquire-raise compute re-wrote shared"
@@ -8395,6 +8393,7 @@ def test_sync_cold_clean_acquire_raise_compute_fenced_by_mid_compute_exact_patte
     assert backend.store[key] == {"v": 2, "key": "user:130"}
     assert backend.set_calls == [(key, 60)]
 
+
 # ---------------------------------------------------------------------------
 # Cold pattern-flavor completion: the swapped-flavor twins of the six
 # landed cold mid-compute pattern cells above. Each landed cell fences
@@ -8491,6 +8490,7 @@ async def test_async_cold_granted_compute_fenced_by_mid_compute_wildcard_pattern
     assert backend.store[key] == {"v": 2, "key": "user:131"}
     assert backend.set_calls == [(key, 60)]
 
+
 def test_sync_cold_granted_compute_fenced_by_mid_compute_wildcard_pattern_invalidation(
     monkeypatch,
 ):
@@ -8577,6 +8577,7 @@ def test_sync_cold_granted_compute_fenced_by_mid_compute_wildcard_pattern_invali
     assert backend.store[key] == {"v": 2, "key": "user:132"}
     assert backend.set_calls == [(key, 60)]
 
+
 @pytest.mark.asyncio
 async def test_async_cold_empty_token_compute_fenced_by_mid_compute_exact_pattern_invalidation(
     monkeypatch,
@@ -8658,6 +8659,7 @@ async def test_async_cold_empty_token_compute_fenced_by_mid_compute_exact_patter
     assert backend.store[key] == {"v": 2, "key": "user:133"}
     assert backend.set_calls == [(key, 60)]
 
+
 def test_sync_cold_empty_token_compute_fenced_by_mid_compute_exact_pattern_invalidation(
     monkeypatch,
 ):
@@ -8734,6 +8736,7 @@ def test_sync_cold_empty_token_compute_fenced_by_mid_compute_exact_pattern_inval
     assert _mem_cache[key][1] == {"v": 2, "key": "user:134"}
     assert backend.store[key] == {"v": 2, "key": "user:134"}
     assert backend.set_calls == [(key, 60)]
+
 
 @pytest.mark.asyncio
 async def test_async_cold_clean_acquire_raise_compute_fenced_by_mid_compute_wildcard_pattern_invalidation(
@@ -8824,6 +8827,7 @@ async def test_async_cold_clean_acquire_raise_compute_fenced_by_mid_compute_wild
     assert backend.store[key] == {"v": 2, "key": "user:135"}
     assert backend.set_calls == [(key, 60)]
 
+
 def test_sync_cold_clean_acquire_raise_compute_fenced_by_mid_compute_wildcard_pattern_invalidation(
     monkeypatch,
 ):
@@ -8906,6 +8910,7 @@ def test_sync_cold_clean_acquire_raise_compute_fenced_by_mid_compute_wildcard_pa
     assert _mem_cache[key][1] == {"v": 2, "key": "user:136"}
     assert backend.store[key] == {"v": 2, "key": "user:136"}
     assert backend.set_calls == [(key, 60)]
+
 
 @pytest.mark.asyncio
 async def test_async_cold_granted_compute_error_fenced_by_mid_compute_exact_pattern_invalidation(
@@ -8998,6 +9003,7 @@ async def test_async_cold_granted_compute_error_fenced_by_mid_compute_exact_patt
     assert backend.store[key] == {"v": 2, "key": "user:137"}
     assert backend.set_calls == [(key, 60)]
 
+
 def test_sync_cold_granted_compute_error_fenced_by_mid_compute_exact_pattern_invalidation(
     monkeypatch,
 ):
@@ -9086,6 +9092,7 @@ def test_sync_cold_granted_compute_error_fenced_by_mid_compute_exact_pattern_inv
     assert _mem_cache[key][1] == {"v": 2, "key": "user:138"}
     assert backend.store[key] == {"v": 2, "key": "user:138"}
     assert backend.set_calls == [(key, 60)]
+
 
 @pytest.mark.asyncio
 async def test_async_cold_empty_token_compute_error_fenced_by_mid_compute_wildcard_pattern_invalidation(
@@ -9176,6 +9183,7 @@ async def test_async_cold_empty_token_compute_error_fenced_by_mid_compute_wildca
     assert backend.store[key] == {"v": 2, "key": "user:139"}
     assert backend.set_calls == [(key, 60)]
 
+
 def test_sync_cold_empty_token_compute_error_fenced_by_mid_compute_wildcard_pattern_invalidation(
     monkeypatch,
 ):
@@ -9259,6 +9267,7 @@ def test_sync_cold_empty_token_compute_error_fenced_by_mid_compute_wildcard_patt
     assert _mem_cache[key][1] == {"v": 2, "key": "user:140"}
     assert backend.store[key] == {"v": 2, "key": "user:140"}
     assert backend.set_calls == [(key, 60)]
+
 
 @pytest.mark.asyncio
 async def test_async_cold_clean_acquire_raise_compute_error_fenced_by_mid_compute_exact_pattern_invalidation(
@@ -9349,6 +9358,7 @@ async def test_async_cold_clean_acquire_raise_compute_error_fenced_by_mid_comput
     assert _mem_cache[key][1] == {"v": 2, "key": "user:141"}
     assert backend.store[key] == {"v": 2, "key": "user:141"}
     assert backend.set_calls == [(key, 60)]
+
 
 def test_sync_cold_clean_acquire_raise_compute_error_fenced_by_mid_compute_exact_pattern_invalidation(
     monkeypatch,

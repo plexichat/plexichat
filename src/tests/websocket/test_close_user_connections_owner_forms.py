@@ -98,9 +98,7 @@ def test_string_form_binding_is_closed_by_int_typed_revoke():
     target = _fake_conn("9401", "conn-string-twin")
     plain = _fake_conn(9401, "conn-plain")
     other_user = _fake_conn("9402", "conn-other-user")
-    dispatcher = GatewayDispatcher(
-        _FakeSessionManager([target, plain, other_user])
-    )
+    dispatcher = GatewayDispatcher(_FakeSessionManager([target, plain, other_user]))
 
     assert _close(dispatcher, 9401) == 2
 

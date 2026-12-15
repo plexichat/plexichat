@@ -385,9 +385,7 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                             suffix_len = len(suffix_bucket) if suffix_bucket else 0
                             prefix_total = 0
                             prefix_buckets = []
-                            for bucket in _shared_backed_prefix_buckets(
-                                first_segment
-                            ):
+                            for bucket in _shared_backed_prefix_buckets(first_segment):
                                 prefix_buckets.append(bucket)
                                 prefix_total += len(bucket)
                                 if prefix_total > suffix_len:
@@ -398,9 +396,7 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                                 )
                             else:
                                 candidates = [
-                                    key
-                                    for bucket in prefix_buckets
-                                    for key in bucket
+                                    key for bucket in prefix_buckets for key in bucket
                                 ]
         if candidates is None and _IDENTITY_NORMCASE and isinstance(pattern, str):
             last_segment = _literal_suffix_last_segment(pattern)

@@ -321,9 +321,7 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
     full_key = f"{_COUNTER_KEY_PREFIX}{key}"
 
     try:
-        raw_current = client.eval_lua(
-            _INCR_EXPIRE_SCRIPT, [full_key], [window_seconds]
-        )
+        raw_current = client.eval_lua(_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds])
         # A fractional float must not truncate into an allow verdict:
         # int(1.5) == 1 would undercount the window (mirrors the lock
         # _script_applied fractional rejection). Integer-valued floats

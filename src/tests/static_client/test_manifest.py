@@ -211,9 +211,7 @@ def test_verify_fails_closed_on_huge_int_token(tmp_path: Path) -> None:
         (tmp_path / "manifest.json").write_text(payload, encoding="utf-8")
         assert files_match_manifest(tmp_path) is False
         (tmp_path / "manifest.json.hmac").write_text(
-            hmac.new(
-                _signing_key(), payload.encode(), hashlib.sha256
-            ).hexdigest()
+            hmac.new(_signing_key(), payload.encode(), hashlib.sha256).hexdigest()
             + "\n",
             encoding="utf-8",
         )

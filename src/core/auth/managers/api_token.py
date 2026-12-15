@@ -504,9 +504,7 @@ class ApiTokenMixin(AuthManagerProtocol):
                 logger.debug(f"api token revoke audit failed: {exc}")
         return claimed
 
-    def unrevoke_api_access_token(
-        self, token_id: int, unrevoked_by: int
-    ) -> bool:
+    def unrevoke_api_access_token(self, token_id: int, unrevoked_by: int) -> bool:
         # SECURITY: unrevoking resurrects the exact bearer secret a prior
         # revocation disabled (often precisely because it leaked), so the
         # acting administrator is mandatory and fail-closed, mirroring
