@@ -213,6 +213,12 @@ def get_result_cache(
     disable the cache (``ttl_seconds=0``) without reconstructing the manager.
     """
     config = getattr(manager, "_config", {}) or {}
+    if not isinstance(config, dict):
+        # A garbage (non-dict) ``_config`` container must not crash every
+        # search entry point with ``AttributeError`` on ``.get``; fall back
+        # to the module defaults for TTL/size (mirrors the guarded
+        # ``search`` section merge in ``SearchManagerBase._load_config``).
+        config = {}
     if ttl_seconds is None:
         ttl_seconds = config.get(CONFIG_TTL_KEY, DEFAULT_TTL_SECONDS)
     if max_entries is None:

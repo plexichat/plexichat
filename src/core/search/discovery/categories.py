@@ -33,6 +33,12 @@ class CategoryManager:
 
         # Cache size limit from config (under the "valkey" or legacy "redis" block).
         valkey_cfg = config.get("valkey") or config.get("redis") or {}
+        if not isinstance(valkey_cfg, dict):
+            # A garbage (non-dict) valkey/redis section must not crash
+            # construction with ``AttributeError`` on ``.get``; fall back
+            # to the default cap (mirrors the guarded ``search`` section
+            # merge in ``SearchManagerBase._load_config``).
+            valkey_cfg = {}
         max_cache = valkey_cfg.get("cache_max_items", 1000)
 
         self._cache = CappedDict(max_size=max_cache)

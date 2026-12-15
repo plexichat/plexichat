@@ -89,7 +89,12 @@ class FilterProcessor:
         # never depends on this (lookup checks the value cache first
         # and re-stamps on every store).
         cap = 2 * getattr(cache, "max_size", 0)
-        if cap and len(expires) > cap:
+        # An explicit ``cache_max_items`` of 0 (or a negative cap) disables
+        # value caching -- every store evicts immediately -- but must not
+        # disable deadline pruning: ``cap`` is then ``<= 0`` and the old
+        # ``if cap`` guard skipped pruning forever, so this side-table
+        # grew without bound on distinct resolved names.
+        if len(expires) > max(cap, 0):
             now = self._clock()
             for stale in [
                 k
