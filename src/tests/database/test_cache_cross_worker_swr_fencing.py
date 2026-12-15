@@ -82,6 +82,16 @@ that itself raises (again with no release attempted). In every case
 the caller still receives its computed value (or its unmasked compute
 error) while the fenced store leaves both tiers untouched, and the
 next call recomputes and caches afresh.
+One further section swaps the compute outcome for each acquire
+outcome on that same pattern-API cold path: a wildcard pattern
+fencing a granted cold compute that raises (its granted claim is
+still released from ``finally``), an exact-key pattern fencing an
+empty-token cold compute that raises, and an exact-key pattern
+fencing a cleanly raising-acquire cold compute that returns (the
+latter two with no release attempted for the untaken claim). In
+every case the caller still receives its computed value (or its
+unmasked compute error) while the fenced store leaves both tiers
+untouched, and the next call recomputes and caches afresh.
 One further section completes the granted raising-release quadrant
 and the no-invalidation compute-error baselines: a granted compute
 that returns after a mid-compute invalidation plus republication
@@ -7844,4 +7854,543 @@ def test_sync_cold_clean_acquire_raise_compute_error_without_mid_compute_invalid
     assert backend.holders == {claim_key: "tok-sibling"}
     assert _mem_cache[key][1] == {"v": 2, "key": "user:128"}
     assert backend.store[key] == {"v": 2, "key": "user:128"}
+    assert backend.set_calls == [(key, 60)]
+
+
+# ---------------------------------------------------------------------------
+# Cold mid-compute pattern invalidation with the compute outcome swapped
+# for each acquire outcome: a wildcard pattern fencing a granted cold
+# compute that raises, an exact-key pattern fencing an empty-token cold
+# compute that raises, and an exact-key pattern fencing a cleanly
+# raising-acquire cold compute that returns. These are the orthogonal
+# twins of the six pattern cells above (granted/returns, empty/returns,
+# raising-acquire/raises); the direct-delete cells already cover these
+# outcome pairings, but none of them race a running cold foreground
+# compute against the pattern API.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_cold_granted_compute_error_fenced_by_mid_compute_wildcard_pattern_invalidation(
+    monkeypatch,
+):
+    """Cold granted compute raises after a wildcard pattern invalidation.
+
+    The claim is granted cleanly and the cold caller is inside its
+    gated foreground compute (under the generation captured at entry)
+    when a namespace mutation invalidates ``<prefix>:*`` through
+    ``invalidate_pattern`` -- the KEYS-scan pattern path, not
+    ``cache_delete`` -- and nothing republishes; the compute then
+    raises instead of returning. The error must propagate unmasked,
+    the granted claim must still be released with its own token from
+    ``finally`` (the release must not be skipped just because the
+    store was fenced/skipped), nothing may be cached in either tier,
+    and the next call recomputes and caches afresh under the
+    post-invalidation generation. This is the wildcard-pattern,
+    compute-raises twin of the exact-pattern granted cell above.
+    """
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_cold_granted_midcompute_error_pattern_wildcard",
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        started.set()
+        await gate.wait()
+        if len(calls) == 1:
+            raise RuntimeError("cold compute failed")
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:117")
+    claim_key = decorators._cross_worker_claim_key(key)
+    pattern = f"{load.cache_key_prefix}:*"
+
+    async def granted_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "aacquire_lock", granted_acquire)
+
+    task = asyncio.create_task(load("user:117"))
+    await wait_until_async(
+        lambda: started.is_set(), message="cold granted compute never started"
+    )
+
+    # Namespace mutation lands mid-compute via the wildcard pattern
+    # API; nothing republishes afterwards. The compute then raises.
+    invalidated.append(operations.invalidate_pattern(pattern))
+    gate.set()
+
+    with pytest.raises(RuntimeError, match="cold compute failed"):
+        await task
+    # The KEYS scan found no shared copy yet and no local copy existed;
+    # the generation bump alone is what fences the compute.
+    assert invalidated == [0]
+    assert calls == ["user:117"]
+    first_token = backend.issued_tokens[0]
+    assert backend.release_attempts == [(claim_key, first_token)], (
+        "compute-error path skipped the finally release"
+    )
+    assert backend.holders == {}, "compute-error cold granted compute leaked its claim"
+    assert key not in _mem_cache, "pattern-fenced cold granted compute installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "pattern-fenced cold granted compute re-wrote shared"
+    )
+    assert backend.set_calls == []
+
+    # The next call recomputes under the fresh generation and caches.
+    assert await load("user:117") == {"v": 2, "key": "user:117"}
+    assert calls == ["user:117", "user:117"]
+    assert backend.release_attempts == [
+        (claim_key, first_token),
+        (claim_key, backend.issued_tokens[-1]),
+    ]
+    assert backend.holders == {}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:117"}
+    assert backend.store[key] == {"v": 2, "key": "user:117"}
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_cold_granted_compute_error_fenced_by_mid_compute_wildcard_pattern_invalidation(
+    monkeypatch,
+):
+    """Sync twin: wildcard pattern mid-compute fences a granted compute that raises."""
+    backend = _TokenGuardBackend()
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_sync_cold_granted_midcompute_error_pattern_wildcard",
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        started.set()
+        gate.wait(timeout=3)
+        if len(calls) == 1:
+            raise RuntimeError("cold compute failed")
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:118")
+    claim_key = decorators._cross_worker_claim_key(key)
+    pattern = f"{load.cache_key_prefix}:*"
+
+    def granted_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.acquire_attempts += 1
+        return backend._issue(key_arg)
+
+    monkeypatch.setattr(backend, "acquire_lock", granted_acquire)
+
+    outcome = {}
+
+    def run_load():
+        try:
+            outcome["value"] = load("user:118")
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_load, daemon=True)
+    worker.start()
+    assert started.wait(timeout=3), "sync cold granted compute never started"
+
+    # Namespace mutation lands mid-compute via the wildcard pattern
+    # API; nothing republishes afterwards. The compute then raises.
+    invalidated.append(operations.invalidate_pattern(pattern))
+    gate.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), "sync cold granted compute never finished"
+    assert "value" not in outcome
+    assert isinstance(outcome.get("error"), RuntimeError), (
+        f"sync cold granted compute raised {outcome.get('error')!r}"
+    )
+    assert str(outcome["error"]) == "cold compute failed"
+    # The KEYS scan found no shared copy yet and no local copy existed;
+    # the generation bump alone is what fences the compute.
+    assert invalidated == [0]
+    assert calls == ["user:118"]
+    first_token = backend.issued_tokens[0]
+    assert backend.release_attempts == [(claim_key, first_token)], (
+        "compute-error path skipped the finally release"
+    )
+    assert backend.holders == {}, (
+        "pattern-fenced sync cold granted compute leaked its claim"
+    )
+    assert key not in _mem_cache, (
+        "pattern-fenced sync cold granted compute installed L1"
+    )
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "pattern-fenced sync cold granted compute re-wrote shared"
+    )
+    assert backend.set_calls == []
+
+    assert load("user:118") == {"v": 2, "key": "user:118"}
+    assert calls == ["user:118", "user:118"]
+    assert backend.release_attempts == [
+        (claim_key, first_token),
+        (claim_key, backend.issued_tokens[-1]),
+    ]
+    assert backend.holders == {}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:118"}
+    assert backend.store[key] == {"v": 2, "key": "user:118"}
+    assert backend.set_calls == [(key, 60)]
+
+
+@pytest.mark.asyncio
+async def test_async_cold_empty_token_compute_error_fenced_by_mid_compute_exact_pattern_invalidation(
+    monkeypatch,
+):
+    """Cold empty-token compute raises after an exact pattern invalidation.
+
+    The claim is answered with an empty token and the adoption read
+    misses, so the cold caller is inside its gated foreground
+    fallback compute (under the generation captured at entry) when a
+    namespace mutation invalidates the exact key through
+    ``invalidate_pattern`` -- the direct-DEL pattern path, not
+    ``cache_delete`` -- and nothing republishes; the compute then
+    raises instead of returning. The error must propagate unmasked,
+    no release may be attempted for the untaken claim (the release
+    backend is armed to raise, so any attempt would be recorded),
+    nothing may be cached in either tier, and the next call
+    recomputes and caches afresh under the post-invalidation
+    generation. This is the exact-pattern, compute-raises twin of
+    the wildcard-pattern empty-token cell above.
+    """
+    backend = _TokenGuardBackend()
+    backend.fail_release_async = True
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_cold_empty_midcompute_error_pattern_exact",
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        started.set()
+        await gate.wait()
+        if len(calls) == 1:
+            raise RuntimeError("cold compute failed")
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:119")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    async def empty_token_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.holders[claim_key] = "tok-sibling"
+        return ""
+
+    monkeypatch.setattr(backend, "aacquire_lock", empty_token_acquire)
+
+    task = asyncio.create_task(load("user:119"))
+    await wait_until_async(
+        lambda: started.is_set(), message="cold empty-token compute never started"
+    )
+
+    # Namespace mutation lands mid-compute via the exact-key pattern
+    # API; nothing republishes afterwards. The compute then raises.
+    invalidated.append(operations.invalidate_pattern(key))
+    gate.set()
+
+    with pytest.raises(RuntimeError, match="cold compute failed"):
+        await task
+    # One shared DEL from the direct-DEL path; no local copy existed.
+    assert invalidated == [1]
+    assert calls == ["user:119"]
+    assert backend.release_attempts == [], "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, "pattern-fenced cold empty compute-error installed L1"
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "pattern-fenced cold empty compute-error re-wrote shared"
+    )
+    assert backend.set_calls == []
+
+    # The next call recomputes under the fresh generation and caches,
+    # still without releasing the untaken claim.
+    assert await load("user:119") == {"v": 2, "key": "user:119"}
+    assert calls == ["user:119", "user:119"]
+    assert backend.release_attempts == [], "released an untaken claim on recovery"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:119"}
+    assert backend.store[key] == {"v": 2, "key": "user:119"}
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_cold_empty_token_compute_error_fenced_by_mid_compute_exact_pattern_invalidation(
+    monkeypatch,
+):
+    """Sync twin: exact pattern mid-compute fences an empty-token compute that raises."""
+    backend = _TokenGuardBackend()
+    backend.fail_release_sync = True
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_sync_cold_empty_midcompute_error_pattern_exact",
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        started.set()
+        gate.wait(timeout=3)
+        if len(calls) == 1:
+            raise RuntimeError("cold compute failed")
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:120")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    def empty_token_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.holders[claim_key] = "tok-sibling"
+        return ""
+
+    monkeypatch.setattr(backend, "acquire_lock", empty_token_acquire)
+
+    outcome = {}
+
+    def run_load():
+        try:
+            outcome["value"] = load("user:120")
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_load, daemon=True)
+    worker.start()
+    assert started.wait(timeout=3), "sync cold empty-token compute never started"
+
+    # Namespace mutation lands mid-compute via the exact-key pattern
+    # API; nothing republishes afterwards. The compute then raises.
+    invalidated.append(operations.invalidate_pattern(key))
+    gate.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), "sync cold empty-token compute never finished"
+    assert "value" not in outcome
+    assert isinstance(outcome.get("error"), RuntimeError), (
+        f"sync cold empty-token compute raised {outcome.get('error')!r}"
+    )
+    assert str(outcome["error"]) == "cold compute failed"
+    # One shared DEL from the direct-DEL path; no local copy existed.
+    assert invalidated == [1]
+    assert calls == ["user:120"]
+    assert backend.release_attempts == [], "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, (
+        "pattern-fenced sync cold empty compute-error installed L1"
+    )
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "pattern-fenced sync cold empty compute-error re-wrote shared"
+    )
+    assert backend.set_calls == []
+
+    assert load("user:120") == {"v": 2, "key": "user:120"}
+    assert calls == ["user:120", "user:120"]
+    assert backend.release_attempts == [], "released an untaken claim on recovery"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:120"}
+    assert backend.store[key] == {"v": 2, "key": "user:120"}
+    assert backend.set_calls == [(key, 60)]
+
+
+@pytest.mark.asyncio
+async def test_async_cold_clean_acquire_raise_compute_fenced_by_mid_compute_exact_pattern_invalidation(
+    monkeypatch,
+):
+    """Cold clean raising acquire: compute returns after an exact pattern invalidation.
+
+    The claim backend raises immediately -- no queued publication or
+    invalidation has happened -- and the adoption read misses, so the
+    cold caller computes locally under the generation captured at
+    entry. While that gated compute runs, a namespace mutation
+    invalidates the exact key through ``invalidate_pattern`` -- the
+    direct-DEL pattern path, not ``cache_delete`` -- and nothing
+    republishes; the compute then returns instead of raising. The
+    caller still receives its computed value, but the fenced store
+    must leave both tiers empty and no release may be attempted for
+    the untaken claim (the release backend is armed to raise, so any
+    attempt would be recorded), and the next call recomputes and
+    caches afresh. This is the exact-pattern, compute-returns twin
+    of the wildcard-pattern raising-acquire cell above.
+    """
+    backend = _TokenGuardBackend()
+    backend.fail_release_async = True
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_cold_acq_raise_midcompute_pattern_exact",
+        cross_worker_flight=True,
+    )
+    async def load(key):
+        calls.append(key)
+        started.set()
+        await gate.wait()
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:129")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    async def raising_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.holders[claim_key] = "tok-sibling"
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "aacquire_lock", raising_acquire)
+
+    task = asyncio.create_task(load("user:129"))
+    await wait_until_async(
+        lambda: started.is_set(),
+        message="cold clean acquire-raise compute never started",
+    )
+
+    # Namespace mutation lands mid-compute via the exact-key pattern
+    # API; nothing republishes afterwards. The compute then returns.
+    invalidated.append(operations.invalidate_pattern(key))
+    gate.set()
+
+    assert await task == {"v": 1, "key": "user:129"}
+    # One shared DEL from the direct-DEL path; no local copy existed.
+    assert invalidated == [1]
+    assert calls == ["user:129"]
+    assert backend.release_attempts == [], "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, (
+        "pattern-fenced cold clean acquire-raise compute installed L1"
+    )
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "pattern-fenced cold clean acquire-raise compute re-wrote shared"
+    )
+    assert backend.set_calls == []
+
+    # The next call recomputes under the fresh generation and caches,
+    # still without releasing the untaken claim.
+    assert await load("user:129") == {"v": 2, "key": "user:129"}
+    assert calls == ["user:129", "user:129"]
+    assert backend.release_attempts == [], "released an untaken claim on recovery"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:129"}
+    assert backend.store[key] == {"v": 2, "key": "user:129"}
+    assert backend.set_calls == [(key, 60)]
+
+
+def test_sync_cold_clean_acquire_raise_compute_fenced_by_mid_compute_exact_pattern_invalidation(
+    monkeypatch,
+):
+    """Sync twin: clean raising acquire, compute returns after exact pattern."""
+    backend = _TokenGuardBackend()
+    backend.fail_release_sync = True
+    _wire(monkeypatch, backend)
+    calls = []
+    invalidated = []
+    started = threading.Event()
+    gate = threading.Event()
+
+    @decorators.cached(
+        ttl=60,
+        prefix="cwfence_sync_cold_acq_raise_midcompute_pattern_exact",
+        cross_worker_flight=True,
+    )
+    def load(key):
+        calls.append(key)
+        started.set()
+        gate.wait(timeout=3)
+        return {"v": len(calls), "key": key}
+
+    key = generate_cache_key(load.cache_key_prefix, "user:130")
+    claim_key = decorators._cross_worker_claim_key(key)
+
+    def raising_acquire(key_arg, timeout=None, lock_timeout=None):
+        assert key_arg == claim_key
+        assert timeout == _CROSS_WORKER_WAIT_TIMEOUT_SECONDS
+        assert lock_timeout == _CROSS_WORKER_CLAIM_TTL_SECONDS * 1000
+        backend.holders[claim_key] = "tok-sibling"
+        raise RuntimeError("claim backend down")
+
+    monkeypatch.setattr(backend, "acquire_lock", raising_acquire)
+
+    outcome = {}
+
+    def run_load():
+        try:
+            outcome["value"] = load("user:130")
+        except BaseException as exc:  # surfaced by the assertions below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_load, daemon=True)
+    worker.start()
+    assert started.wait(timeout=3), (
+        "sync cold clean acquire-raise compute never started"
+    )
+
+    # Namespace mutation lands mid-compute via the exact-key pattern
+    # API; nothing republishes afterwards. The compute then returns.
+    invalidated.append(operations.invalidate_pattern(key))
+    gate.set()
+    worker.join(timeout=3)
+    assert not worker.is_alive(), "sync cold clean acquire-raise compute never finished"
+    assert "error" not in outcome, (
+        f"sync cold clean acquire-raise compute raised {outcome.get('error')!r}"
+    )
+    assert outcome["value"] == {"v": 1, "key": "user:130"}
+    # One shared DEL from the direct-DEL path; no local copy existed.
+    assert invalidated == [1]
+    assert calls == ["user:130"]
+    assert backend.release_attempts == [], "released an untaken claim"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert key not in _mem_cache, (
+        "pattern-fenced sync cold clean acquire-raise compute installed L1"
+    )
+    assert key not in decorators._swr_meta
+    assert key not in backend.store, (
+        "pattern-fenced sync cold clean acquire-raise compute re-wrote shared"
+    )
+    assert backend.set_calls == []
+
+    assert load("user:130") == {"v": 2, "key": "user:130"}
+    assert calls == ["user:130", "user:130"]
+    assert backend.release_attempts == [], "released an untaken claim on recovery"
+    assert backend.holders == {claim_key: "tok-sibling"}
+    assert _mem_cache[key][1] == {"v": 2, "key": "user:130"}
+    assert backend.store[key] == {"v": 2, "key": "user:130"}
     assert backend.set_calls == [(key, 60)]
