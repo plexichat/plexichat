@@ -554,15 +554,17 @@ class TestSteadyStateSkipsInsert:
 
     def test_fused_fresh_key_skips_reread(self) -> None:
         # Bucket creation must not re-SELECT the fresh row only to CAS
-        # against it: SELECT (miss) + INSERT + CAS UPDATE = 3 statements
-        # for a fresh fused spend, landing exactly once.
+        # against it: SELECT (miss) + INSERT of the already-spent
+        # balance and quota (insert_or_ignore's bool proves this call
+        # created it, so spend+quota land exactly once in the INSERT)
+        # = 2 statements for a fresh fused spend.
         cfg = _config(hourly_limit=100)
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _, applied = self._fused(storage, cfg)
         assert allowed is True and applied is True and remaining == 9
-        assert adapter.statements == 3
+        assert adapter.statements == 2
         state = storage.get_bucket("u:1")
         assert state is not None
         assert state["tokens"] == 9.0 and state["hourly_count"] == 1

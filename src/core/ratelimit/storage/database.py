@@ -886,28 +886,28 @@ class DatabaseStorage(RateLimitStorage):
             # guaranteed no-op statement on every fused check. Only insert
             # on a miss, with the same full-bucket defaults as before.
             synthetic = False
+            fresh_insert = False
             row = self._db.fetch_one(
                 "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
                 (key,),
             )
             if not row:
-                self._db.insert_or_ignore(
-                    "ratelimit_buckets",
-                    ["key", "tokens", "last_update", "expires_at"],
-                    (key, float(capacity), float(now), float(expires_at)),
-                )
-                # No re-read of the fresh row (mirrors the plain path):
-                # synthesize the full-bucket row just ensured. Whether
-                # we created it or a concurrent creator did, the CAS
-                # UPDATE below guards the exact tokens/last_update/data,
-                # so a differing concurrent row misses there and retries
-                # through the SELECT above; a vanished row does the same.
+                # Defer the creating INSERT until the spend and quota are
+                # computed below (mirrors the plain path's spent insert):
+                # synthesize the full bucket, then at the write point a
+                # single INSERT installs spent+quota and its protocol
+                # bool proves this call created the row (no CAS round
+                # trip, no float32 equality guard needed); a denial
+                # inserts the untouched full bucket first (see below).
+                # An ignored insert (False: a concurrent creator won)
+                # discards our values and retries through the SELECT.
                 row = {
                     "tokens": float(capacity),
                     "last_update": float(now),
                     "data": None,
                 }
                 synthetic = True
+                fresh_insert = True
 
             old_tokens = row["tokens"]
             old_last_update = row["last_update"]
@@ -967,6 +967,14 @@ class DatabaseStorage(RateLimitStorage):
                     reset_after = max(0.0, (cost - refilled) / refill_rate)
                 else:
                     reset_after = ttl_seconds
+                if fresh_insert:
+                    # Fresh-row creation is pinned: a fresh denial still
+                    # creates the untouched full bucket (no quota spent).
+                    self._db.insert_or_ignore(
+                        "ratelimit_buckets",
+                        ["key", "tokens", "last_update", "expires_at"],
+                        (key, float(capacity), float(now), float(expires_at)),
+                    )
                 return False, remaining, reset_after, True
 
             try:
@@ -1005,6 +1013,61 @@ class DatabaseStorage(RateLimitStorage):
             bucket_type = state.get("bucket_type", "route")
             new_data = json.dumps(state)
 
+            allowed = denied_reset is None
+            reset_after = float(denied_reset) if denied_reset is not None else 0.0
+            if fresh_insert:
+                # Spend the fresh bucket in the creating INSERT (mirrors
+                # the plain path): the protocol bool proves this call
+                # created the row, so spent+quota land exactly once with
+                # no CAS UPDATE -- SELECT+INSERT = 2 statements. False
+                # (a concurrent creator won, our values discarded) and an
+                # unverifiable None retry through the SELECT above
+                # instead of re-applying the quota to a landed row.
+                created = self._db.insert_or_ignore(
+                    "ratelimit_buckets",
+                    [
+                        "key",
+                        "bucket_type",
+                        "tokens",
+                        "last_update",
+                        "expires_at",
+                        "data",
+                    ],
+                    (
+                        key,
+                        bucket_type,
+                        tokens_after,
+                        last_after,
+                        expires_at,
+                        new_data,
+                    ),
+                )
+                if created is True:
+                    return allowed, remaining, max(0.0, reset_after), applied
+                if created is None:
+                    landed = self._db.fetch_one(
+                        "SELECT tokens, last_update, data"
+                        " FROM ratelimit_buckets WHERE key = ?",
+                        (key,),
+                    )
+                    if landed:
+                        try:
+                            if (
+                                float(landed["tokens"]) == tokens_after
+                                and float(landed["last_update"]) == last_after
+                                and landed["data"] == new_data
+                            ):
+                                return (
+                                    allowed,
+                                    remaining,
+                                    max(0.0, reset_after),
+                                    applied,
+                                )
+                        except (TypeError, ValueError):
+                            pass
+                time.sleep(min(0.005, 0.0005 * (attempt + 1)))
+                continue
+
             cursor = self._db.execute(
                 """UPDATE ratelimit_buckets
                    SET tokens = ?, last_update = ?, expires_at = ?, bucket_type = ?, data = ?
@@ -1021,8 +1084,6 @@ class DatabaseStorage(RateLimitStorage):
                 time.sleep(min(0.005, 0.0005 * (attempt + 1)))
                 continue
 
-            allowed = denied_reset is None
-            reset_after = float(denied_reset) if denied_reset is not None else 0.0
             return allowed, remaining, max(0.0, reset_after), applied
 
         raise RateLimitStoreUnavailable(
