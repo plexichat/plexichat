@@ -238,191 +238,230 @@ class OTPSetupMixin:
         # single-use CAS below no longer matches it. Pin TOTP codes to the
         # canonical ASCII grammar (same gate as verify_otp/verify_otp_setup);
         # backup codes keep their separate XXXX-XXXX hex branch below.
-        if _is_canonical_totp_code(code) and pyotp.TOTP(secret).verify(
-            code, valid_window=1
-        ):
-            now_ms = int(time.time() * 1000)
-            # Same whole-window single-use claim as verify_otp: the exact-code
-            # CAS alone leaves the adjacent still-valid codes of this window
-            # live, and the secret/password verified above can rotate before
-            # this write. Re-assert BOTH secret columns of the verified
-            # snapshot (mirroring verify_otp/verify_otp_setup): on a legacy
-            # row whose secret sits in the plaintext column (encrypted
-            # empty), a sibling rotating only ``totp_secret`` left the
-            # encrypted predicate (``'' = ''``) satisfied, so the stale
-            # caller claimed the window over the new second factor and the
-            # final disable below cleared it. Encrypted stays last so
-            # existing fake-DB doubles keyed on the final parameter work.
-            cursor = self._db.execute(
-                "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
-                "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
-                "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
-                "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
-                "AND COALESCE(totp_secret_encrypted, '') = ?",
-                (
-                    code,
-                    now_ms,
-                    admin_id,
-                    plaintext_secret or "",
-                    code,
-                    _admin_totp_window_floor_ms(now_ms),
-                    encrypted_secret or "",
-                ),
-            )
-            if getattr(cursor, "rowcount", 0) != 1:
-                return False, "Code already used — wait for next code"
-            verified = True
+        # SECURITY: the single-use TOTP claim, the backup-code burn, the
+        # session eviction and the final state write below are ONE credential
+        # transition authorised against the password-verified snapshot read
+        # above. They used to autocommit one by one, so a sibling rotating
+        # only the password between that read and the final CAS (every
+        # secret-bound intermediate write still matched) let this stale
+        # caller burn a backup code and delete every admin session of the
+        # NEW credential before the final CAS refused the disable. Hold
+        # every write in one transaction and roll back on any refusal so a
+        # lost race leaves the rotated credential untouched. Fall back to
+        # legacy autocommit only for DB doubles/drivers without transaction
+        # control (mirrors the user-facing disable_2fa).
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
 
-        if not verified:
-            if backup_codes_hashed:
+        def _rollback_disable() -> None:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception:
+                    # Best-effort cleanup only; the transaction mixin
+                    # discards a connection whose rollback failed.
+                    pass
+
+        def _refuse(message):
+            _rollback_disable()
+            return False, message
+
+        try:
+            if _is_canonical_totp_code(code) and pyotp.TOTP(secret).verify(
+                code, valid_window=1
+            ):
+                now_ms = int(time.time() * 1000)
+                # Same whole-window single-use claim as verify_otp: the exact-code
+                # CAS alone leaves the adjacent still-valid codes of this window
+                # live, and the secret/password verified above can rotate before
+                # this write. Re-assert BOTH secret columns of the verified
+                # snapshot (mirroring verify_otp/verify_otp_setup): on a legacy
+                # row whose secret sits in the plaintext column (encrypted
+                # empty), a sibling rotating only ``totp_secret`` left the
+                # encrypted predicate (``'' = ''``) satisfied, so the stale
+                # caller claimed the window over the new second factor and the
+                # final disable below cleared it. Encrypted stays last so
+                # existing fake-DB doubles keyed on the final parameter work.
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
+                    "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                    "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+                    "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
+                    "AND COALESCE(totp_secret_encrypted, '') = ?",
+                    (
+                        code,
+                        now_ms,
+                        admin_id,
+                        plaintext_secret or "",
+                        code,
+                        _admin_totp_window_floor_ms(now_ms),
+                        encrypted_secret or "",
+                    ),
+                )
+                if getattr(cursor, "rowcount", 0) != 1:
+                    return _refuse("Code already used — wait for next code")
+                verified = True
+
+            if not verified:
+                if backup_codes_hashed:
+                    try:
+                        hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
+                        for i, h in enumerate(hashed_list):
+                            h_str = str(h)
+                            # Backup-code digests are secret-derived values: route
+                            # the comparison through the constant-time helper, as
+                            # verify_otp() does. A plain ``==`` leaks the stored
+                            # digest through comparison timing.
+                            if constant_time_compare(
+                                candidate_sha256, h_str
+                            ) or _verify_pwd(normalized.lower(), h_str):
+                                verified_backup_index = i
+                                verified = True
+                                break
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                if not verified and backup_codes_plaintext:
+                    codes = [
+                        item for item in str(backup_codes_plaintext).split(",") if item
+                    ]
+                    # Legacy plaintext codes are secrets too. Scan the whole list
+                    # with a constant-time comparator instead of ``in``/``index``,
+                    # which short-circuit and leak the value and index by timing.
+                    matched = -1
+                    for i, stored in enumerate(codes):
+                        if constant_time_compare(normalized, stored) and matched == -1:
+                            matched = i
+                    if matched != -1:
+                        verified_backup_index = matched
+                        verified = True
+            if not verified:
+                return _refuse("Invalid OTP or backup code")
+
+            if verified_backup_index is not None and backup_codes_hashed:
                 try:
                     hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
-                    for i, h in enumerate(hashed_list):
-                        h_str = str(h)
-                        # Backup-code digests are secret-derived values: route
-                        # the comparison through the constant-time helper, as
-                        # verify_otp() does. A plain ``==`` leaks the stored
-                        # digest through comparison timing.
-                        if constant_time_compare(
-                            candidate_sha256, h_str
-                        ) or _verify_pwd(normalized.lower(), h_str):
-                            verified_backup_index = i
-                            verified = True
-                            break
                 except (json.JSONDecodeError, TypeError):
-                    pass
-            if not verified and backup_codes_plaintext:
-                codes = [
-                    item for item in str(backup_codes_plaintext).split(",") if item
-                ]
-                # Legacy plaintext codes are secrets too. Scan the whole list
-                # with a constant-time comparator instead of ``in``/``index``,
-                # which short-circuit and leak the value and index by timing.
-                matched = -1
-                for i, stored in enumerate(codes):
-                    if constant_time_compare(normalized, stored) and matched == -1:
-                        matched = i
-                if matched != -1:
-                    verified_backup_index = matched
-                    verified = True
-        if not verified:
-            return False, "Invalid OTP or backup code"
+                    hashed_list = []
+                if verified_backup_index >= len(hashed_list):
+                    return _refuse("Invalid OTP or backup code")
+                # Burn every copy of the matched digest, not just the matched
+                # slot, so a duplicated stored digest cannot be redeemed twice.
+                # Bind the burn to BOTH secret columns of the verified snapshot
+                # (mirroring the TOTP claim and the final disable below): on a
+                # legacy plaintext-secret row, a sibling rotating only
+                # ``totp_secret`` after the password-verify read left the backup
+                # blob predicate satisfied, so this stale caller burned a backup
+                # code and then revoked every session of the new credential
+                # before the final CAS refused the disable. The backup-blob
+                # predicate stays last so existing fake-DB doubles keyed on the
+                # final parameter keep working.
+                matched_hash = hashed_list[verified_backup_index]
+                remaining = [entry for entry in hashed_list if entry != matched_hash]
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET backup_codes_hash = ? WHERE id = ? "
+                    "AND COALESCE(totp_secret, '') = ? "
+                    "AND COALESCE(totp_secret_encrypted, '') = ? "
+                    "AND backup_codes_hash = ?",
+                    (
+                        json.dumps(remaining),
+                        admin_id,
+                        plaintext_secret or "",
+                        encrypted_secret or "",
+                        backup_codes_hashed,
+                    ),
+                )
+                if getattr(cursor, "rowcount", 0) != 1:
+                    return _refuse("Invalid OTP or backup code")
+            elif verified_backup_index is not None and backup_codes_plaintext:
+                codes = [item for item in str(backup_codes_plaintext).split(",") if item]
+                if verified_backup_index >= len(codes):
+                    return _refuse("Invalid OTP or backup code")
+                # Burn every copy of the matched plaintext code (see above).
+                # Same both-secret-columns CAS as the hashed branch: the
+                # plaintext backup blob stays the final parameter for the
+                # existing fake-DB doubles.
+                matched_code = codes[verified_backup_index]
+                codes = [entry for entry in codes if entry != matched_code]
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET backup_codes = ?, backup_codes_hash = NULL "
+                    "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                    "AND COALESCE(totp_secret_encrypted, '') = ? "
+                    "AND backup_codes = ?",
+                    (
+                        (",").join(codes) if codes else None,
+                        admin_id,
+                        plaintext_secret or "",
+                        encrypted_secret or "",
+                        backup_codes_plaintext,
+                    ),
+                )
+                if getattr(cursor, "rowcount", 0) != 1:
+                    return _refuse("Invalid OTP or backup code")
 
-        if verified_backup_index is not None and backup_codes_hashed:
-            try:
-                hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
-            except (json.JSONDecodeError, TypeError):
-                hashed_list = []
-            if verified_backup_index >= len(hashed_list):
-                return False, "Invalid OTP or backup code"
-            # Burn every copy of the matched digest, not just the matched
-            # slot, so a duplicated stored digest cannot be redeemed twice.
-            # Bind the burn to BOTH secret columns of the verified snapshot
-            # (mirroring the TOTP claim and the final disable below): on a
-            # legacy plaintext-secret row, a sibling rotating only
-            # ``totp_secret`` after the password-verify read left the backup
-            # blob predicate satisfied, so this stale caller burned a backup
-            # code and then revoked every session of the new credential
-            # before the final CAS refused the disable. The backup-blob
-            # predicate stays last so existing fake-DB doubles keyed on the
-            # final parameter keep working.
-            matched_hash = hashed_list[verified_backup_index]
-            remaining = [entry for entry in hashed_list if entry != matched_hash]
+            # SECURITY: disabling OTP is a credential transition, so every
+            # outstanding admin session must die with it. ``validate_session``
+            # authenticates a session row by token/expiry/lock state alone and
+            # never re-checks OTP state, so leaving ``admin_sessions`` rows in
+            # place would let a session minted under the old second factor keep
+            # full admin access after the disable -- bypassing the
+            # ``must_setup_otp = 1`` forced re-enrollment below and surviving a
+            # compromise-driven disable. Mirror the password-change path and
+            # delete every session for this admin (the caller re-authenticates
+            # and is forced through OTP setup on the next login). Run this
+            # BEFORE the state write so a revocation failure aborts the disable
+            # fail-closed with OTP still enabled instead of leaving a disabled
+            # account whose old sessions still work.
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id = ?",
+                (admin_id,),
+            )
+
+            password_hash = (
+                secret_row.get("password_hash")
+                if isinstance(secret_row, dict)
+                else (secret_row[2] if len(secret_row) > 2 else None)
+            )
+            # The disable is a credential transition authorized against a snapshot
+            # read earlier in this call. Re-assert the verified secret AND password
+            # in the write itself (the user-facing disable_2fa got the same CAS in
+            # SEC-128): a sibling worker rotating either credential in between must
+            # make this a no-op, not disable the NEW credential with a stale code.
+            # Bind BOTH secret columns (mirroring verify_otp_setup's enable):
+            # on a legacy plaintext-secret row, rotating only ``totp_secret``
+            # after the claim left the encrypted predicate (``'' = ''``)
+            # satisfied, so this stale caller cleared the new second factor.
+            # The password predicate stays last so existing fake-DB doubles
+            # keyed on the final parameter keep working.
             cursor = self._db.execute(
-                "UPDATE admin_users SET backup_codes_hash = ? WHERE id = ? "
-                "AND COALESCE(totp_secret, '') = ? "
-                "AND COALESCE(totp_secret_encrypted, '') = ? "
-                "AND backup_codes_hash = ?",
+                """
+                UPDATE admin_users
+                SET totp_enabled = 0, totp_secret = NULL, totp_secret_encrypted = NULL,
+                    backup_codes = NULL, backup_codes_hash = NULL, must_setup_otp = 1
+                WHERE id = ? AND totp_enabled = 1
+                  AND COALESCE(totp_secret, '') = ?
+                  AND COALESCE(totp_secret_encrypted, '') = ?
+                  AND COALESCE(password_hash, '') = ?
+                """,
                 (
-                    json.dumps(remaining),
                     admin_id,
                     plaintext_secret or "",
                     encrypted_secret or "",
-                    backup_codes_hashed,
+                    password_hash or "",
                 ),
             )
-            if getattr(cursor, "rowcount", 0) != 1:
-                return False, "Invalid OTP or backup code"
-        elif verified_backup_index is not None and backup_codes_plaintext:
-            codes = [item for item in str(backup_codes_plaintext).split(",") if item]
-            if verified_backup_index >= len(codes):
-                return False, "Invalid OTP or backup code"
-            # Burn every copy of the matched plaintext code (see above).
-            # Same both-secret-columns CAS as the hashed branch: the
-            # plaintext backup blob stays the final parameter for the
-            # existing fake-DB doubles.
-            matched_code = codes[verified_backup_index]
-            codes = [entry for entry in codes if entry != matched_code]
-            cursor = self._db.execute(
-                "UPDATE admin_users SET backup_codes = ?, backup_codes_hash = NULL "
-                "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
-                "AND COALESCE(totp_secret_encrypted, '') = ? "
-                "AND backup_codes = ?",
-                (
-                    (",").join(codes) if codes else None,
-                    admin_id,
-                    plaintext_secret or "",
-                    encrypted_secret or "",
-                    backup_codes_plaintext,
-                ),
-            )
-            if getattr(cursor, "rowcount", 0) != 1:
-                return False, "Invalid OTP or backup code"
-
-        # SECURITY: disabling OTP is a credential transition, so every
-        # outstanding admin session must die with it. ``validate_session``
-        # authenticates a session row by token/expiry/lock state alone and
-        # never re-checks OTP state, so leaving ``admin_sessions`` rows in
-        # place would let a session minted under the old second factor keep
-        # full admin access after the disable -- bypassing the
-        # ``must_setup_otp = 1`` forced re-enrollment below and surviving a
-        # compromise-driven disable. Mirror the password-change path and
-        # delete every session for this admin (the caller re-authenticates
-        # and is forced through OTP setup on the next login). Run this
-        # BEFORE the state write so a revocation failure aborts the disable
-        # fail-closed with OTP still enabled instead of leaving a disabled
-        # account whose old sessions still work.
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ?",
-            (admin_id,),
-        )
-
-        password_hash = (
-            secret_row.get("password_hash")
-            if isinstance(secret_row, dict)
-            else (secret_row[2] if len(secret_row) > 2 else None)
-        )
-        # The disable is a credential transition authorized against a snapshot
-        # read earlier in this call. Re-assert the verified secret AND password
-        # in the write itself (the user-facing disable_2fa got the same CAS in
-        # SEC-128): a sibling worker rotating either credential in between must
-        # make this a no-op, not disable the NEW credential with a stale code.
-        # Bind BOTH secret columns (mirroring verify_otp_setup's enable):
-        # on a legacy plaintext-secret row, rotating only ``totp_secret``
-        # after the claim left the encrypted predicate (``'' = ''``)
-        # satisfied, so this stale caller cleared the new second factor.
-        # The password predicate stays last so existing fake-DB doubles
-        # keyed on the final parameter keep working.
-        cursor = self._db.execute(
-            """
-            UPDATE admin_users
-            SET totp_enabled = 0, totp_secret = NULL, totp_secret_encrypted = NULL,
-                backup_codes = NULL, backup_codes_hash = NULL, must_setup_otp = 1
-            WHERE id = ? AND totp_enabled = 1
-              AND COALESCE(totp_secret, '') = ?
-              AND COALESCE(totp_secret_encrypted, '') = ?
-              AND COALESCE(password_hash, '') = ?
-            """,
-            (
-                admin_id,
-                plaintext_secret or "",
-                encrypted_secret or "",
-                password_hash or "",
-            ),
-        )
-        if not _conditional_update_consumed(cursor):
-            return False, "OTP changed concurrently; retry"
-        return True, "OTP disabled"
+            if not _conditional_update_consumed(cursor):
+                return _refuse("OTP changed concurrently; retry")
+            if supports_txn:
+                self._db.commit()
+            return True, "OTP disabled"
+        except Exception:
+            _rollback_disable()
+            raise
 
     def regenerate_backup_codes(
         self, admin_id: int, current_password: str
