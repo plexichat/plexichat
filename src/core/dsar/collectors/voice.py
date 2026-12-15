@@ -53,6 +53,21 @@ def _same_subject(left: Any, right: Any) -> bool:
     return type(left_id) is type(right_id) and left_id == right_id
 
 
+def _canonical_int_subject_id(value: Any) -> Any:
+    """Return the canonical int subject id, or ``None`` when there is none.
+
+    Reuses :func:`_normalise_subject_id`: int-like encodings (``int``,
+    integral ``float``, ASCII digit ``str``) become ``int``, while a
+    ``bool`` (normalised to ``"True"``/``"False"``, never an id), a
+    non-integral float, an empty/non-ASCII/non-numeric string, or
+    ``None`` has no canonical identity and must fail closed instead of
+    binding raw to ``WHERE <owner> = ?`` -- on SQLite a raw ``True``
+    there aliases user 1.
+    """
+    subject_id = _normalise_subject_id(value)
+    return subject_id if type(subject_id) is int else None
+
+
 class VoiceCollector(BaseCollector):
     """Collects voice state, call, and artifact data."""
 
@@ -67,15 +82,21 @@ class VoiceCollector(BaseCollector):
 
     def _collect_voice_states(self, user_id: int) -> List[Dict[str, Any]]:
         """Collect voice_states."""
+        # Canonicalise before binding: raw True would alias user 1 on
+        # SQLite (DataCollector.collect_all already canonicalises, but a
+        # direct caller of this collector must fail closed too).
+        subject_id = _canonical_int_subject_id(user_id)
+        if subject_id is None:
+            return []
         try:
             rows = self._db.fetch_all(
-                "SELECT * FROM voice_states WHERE user_id = ?", (user_id,)
+                "SELECT * FROM voice_states WHERE user_id = ?", (subject_id,)
             )
             return [dict(row) for row in rows]
         except Exception as e:
             import utils.logger as logger
 
-            logger.error(f"Failed to collect voice states for user {user_id}: {e}")
+            logger.error(f"Failed to collect voice states for user {subject_id}: {e}")
             return []
 
     def _collect_voice_calls(self, user_id: int) -> List[Dict[str, Any]]:
@@ -124,32 +145,38 @@ class VoiceCollector(BaseCollector):
 
     def _collect_call_artifacts(self, user_id: int) -> List[Dict[str, Any]]:
         """Collect voice_call type artifacts."""
+        subject_id = _canonical_int_subject_id(user_id)
+        if subject_id is None:
+            return []
         try:
             rows = self._db.fetch_all(
                 """
                 SELECT * FROM artifacts
                 WHERE author_id = ? AND artifact_type = 'voice_call'
                 """,
-                (user_id,),
+                (subject_id,),
             )
             return [dict(row) for row in rows]
         except Exception as e:
             import utils.logger as logger
 
             logger.error(
-                f"Failed to collect voice call artifacts for user {user_id}: {e}"
+                f"Failed to collect voice call artifacts for user {subject_id}: {e}"
             )
             return []
 
     def _collect_transcripts(self, user_id: int) -> List[Dict[str, Any]]:
         """Collect transcript type artifacts with flattened text."""
+        subject_id = _canonical_int_subject_id(user_id)
+        if subject_id is None:
+            return []
         try:
             rows = self._db.fetch_all(
                 """
                 SELECT * FROM artifacts
                 WHERE author_id = ? AND artifact_type = 'transcript'
                 """,
-                (user_id,),
+                (subject_id,),
             )
             result = []
             for row in rows:
@@ -167,5 +194,5 @@ class VoiceCollector(BaseCollector):
         except Exception as e:
             import utils.logger as logger
 
-            logger.error(f"Failed to collect transcripts for user {user_id}: {e}")
+            logger.error(f"Failed to collect transcripts for user {subject_id}: {e}")
             return []
