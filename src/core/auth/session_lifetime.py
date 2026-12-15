@@ -45,6 +45,25 @@ def bounded_session_expire_hours(value: Any) -> int:
     return SESSION_EXPIRE_HOURS_DEFAULT if resolved is None else resolved
 
 
+#: Fallback extend-on-activity threshold when the configured value is absent
+#: or malformed. Kept at the historical 24h default both verify paths used.
+EXTEND_THRESHOLD_HOURS_DEFAULT = 24
+
+
+def bounded_extend_threshold_hours(value: Any) -> int:
+    """``extend_threshold_hours`` resolved fail-closed to the 24h default.
+
+    ``0`` is preserved (the always-extend sentinel the verify paths check
+    for); malformed/non-finite/out-of-range values -- bool/None/junk, where
+    ``"junk" * 3600`` would allocate a huge string before the comparison
+    raised ``TypeError``, ``float("inf")`` would make every verification
+    re-arm the session, and a negative value would silently disable
+    extension -- resolve to the default instead of reaching the multiply.
+    """
+    resolved = bounded_session_hours_or_none(value, minimum=0)
+    return EXTEND_THRESHOLD_HOURS_DEFAULT if resolved is None else resolved
+
+
 def resolve_session_expire_hours(sessions_config: Any, trusted: bool = False) -> int:
     """Session TTL in hours from a (possibly malformed) sessions config.
 
@@ -80,13 +99,14 @@ def absolute_session_expired(
     likewise not a denial -- the schema makes the column non-null, and denying
     a legacy row on an unreadable timestamp would lock users out.
     """
-    if absolute_timeout_hours is None:
-        return False
-    try:
-        hours = int(absolute_timeout_hours)
-    except (TypeError, ValueError):
-        return False
-    if hours <= 0:
+    # Resolve through the shared bound: a bare ``int()`` here let
+    # ``float("inf")`` escape as ``OverflowError`` on every verify (the
+    # catch missed it), bool ``True`` silently became a 1h cap, and a
+    # huge finite value minted an effectively uncapped lifetime. Junk,
+    # non-finite and out-of-range values leave the cap disabled, exactly
+    # like the documented missing/unparseable and ``<= 0`` cases.
+    hours = bounded_session_hours_or_none(absolute_timeout_hours, minimum=0)
+    if not hours:
         return False
     if not isinstance(created_at, int) or isinstance(created_at, bool):
         return False

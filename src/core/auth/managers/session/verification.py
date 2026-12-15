@@ -22,6 +22,7 @@ from ..protocol import AuthManagerProtocol
 from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 from ...session_lifetime import (
     absolute_session_expired,
+    bounded_extend_threshold_hours,
     bounded_session_hours_or_none,
     resolve_session_expire_hours,
 )
@@ -229,7 +230,13 @@ class VerificationMixin(AuthManagerProtocol):
         should_update = (now - last_activity) > 60000
         sessions_config = self._config.get("sessions", {})
         if sessions_config.get("extend_on_activity", True):
-            extend_threshold_hours = sessions_config.get("extend_threshold_hours", 24)
+            # Bound the base threshold like the trusted overrides below: a
+            # raw re-read let a string/junk value crash verification in the
+            # multiply, inf/huge values re-arm on every verify, and a
+            # negative value silently disable extension.
+            extend_threshold_hours = bounded_extend_threshold_hours(
+                sessions_config.get("extend_threshold_hours", 24)
+            )
             extend_threshold = extend_threshold_hours * 3600 * 1000
             if (
                 extend_threshold_hours == 0
@@ -242,8 +249,8 @@ class VerificationMixin(AuthManagerProtocol):
             params = [now]
 
             if sessions_config.get("extend_on_activity", True):
-                extend_threshold_hours = sessions_config.get(
-                    "extend_threshold_hours", 24
+                extend_threshold_hours = bounded_extend_threshold_hours(
+                    sessions_config.get("extend_threshold_hours", 24)
                 )
                 # Trusted-device sessions re-arm to their own (longer)
                 # duration with their own threshold. Fallback chain:
