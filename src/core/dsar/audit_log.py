@@ -69,13 +69,16 @@ class DSARLog:
         # sidecar all derive from this one value, so a bare relative path
         # split the hash chain (and minted a per-CWD key) across workers
         # launched from different directories. ``~`` is expanded and the
-        # result resolved so every derivation names the same canonical file.
+        # result made absolute lexically (``os.path.abspath``, not
+        # ``Path.resolve``) so a symlinked log path still reaches the
+        # ``O_NOFOLLOW`` custody check in ``_open_log_append`` as a symlink
+        # and is refused, mirroring the DeletionLog/AuditChain anchoring.
         expanded = Path(str(raw_path)).expanduser()
         if not expanded.is_absolute():
             from src.runtime_paths import data_base_dir
 
             expanded = data_base_dir() / expanded
-        self.file_path = str(expanded.resolve())
+        self.file_path = os.path.abspath(str(expanded))
         # SECURITY: msvcrt byte-range lock on Windows uses this
         # sidecar file. Two Plexichat processes share it so they
         # cannot both write to the audit log.

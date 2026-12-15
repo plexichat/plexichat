@@ -10,6 +10,9 @@ values belong under the platform data base (``PLEXICHAT_DATA_DIR`` here).
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 import src.core.dsar.audit_log as audit_mod
@@ -49,5 +52,22 @@ def test_relative_audit_log_path_anchors_to_data_base_not_cwd(tmp_path, monkeypa
 def test_absolute_audit_log_path_is_preserved(tmp_path):
     target = tmp_path / "somewhere" / "audit.jsonl"
     log = DSARLog(file_path=str(target))
-    assert log.file_path == str(target.resolve())
+    assert log.file_path == os.path.abspath(str(target))
     assert log._key_error is None
+
+
+def test_symlinked_audit_log_path_still_refused_after_anchoring(tmp_path):
+    target = tmp_path / "elsewhere" / "real.jsonl"
+    target.parent.mkdir(parents=True)
+    target.write_text("")
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(target)
+
+    log = DSARLog(file_path=str(link))
+    # Lexical anchoring must not resolve the symlink away before the
+    # O_NOFOLLOW custody check in _open_log_append can refuse it.
+    assert log.file_path == os.path.abspath(str(link))
+    assert Path(log.file_path).is_symlink()
+    with pytest.raises(OSError):
+        log.log_event(1, "EXPORTED", "dsar_request:1")
+    assert target.read_text() == ""
