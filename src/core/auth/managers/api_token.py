@@ -364,13 +364,25 @@ class ApiTokenMixin(AuthManagerProtocol):
     def update_api_access_token(
         self,
         token_id: int,
-        updated_by: Optional[int],
+        updated_by: int,
         name: Optional[str] = None,
         description: Optional[str] = None,
         expires_at: Optional[int] = None,
         clear_expiry: bool = False,
         scope_mode: Optional[str] = None,
     ) -> Optional[AccessToken]:
+        # SECURITY: updating can clear expiry (reviving an expired bearer
+        # forever) or set scope_mode="none" (disabling IP enforcement), so
+        # the acting administrator is mandatory and fail-closed, mirroring
+        # rotate/unrevoke. ``updated_by`` used to be ``Optional`` and was
+        # only written to the audit detail, so an absent actor weakened the
+        # credential policy anyway. Require a genuine ``int`` actor
+        # (``type()`` also rejects ``bool`` and coercible ``str``/``float``
+        # ids) before any read or write.
+        if type(updated_by) is not int:
+            raise PermissionDeniedError(
+                "API access token update requires an authenticated administrator"
+            )
         # Fetch full row upfront so we can construct the result from memory
         # instead of doing a second SELECT after the UPDATE.
         row = self._db.fetch_one(
@@ -661,8 +673,20 @@ class ApiTokenMixin(AuthManagerProtocol):
         token_id: int,
         scope_type: str,
         value: str,
-        created_by: Optional[int],
+        created_by: int,
     ) -> Dict[str, Any]:
+        # SECURITY: adding a scope widens where the bearer secret may be
+        # used from (adding a broad CIDR to an enforce-mode token), so the
+        # acting administrator is mandatory and fail-closed, mirroring
+        # rotate/unrevoke. ``created_by`` used to be ``Optional`` and was
+        # only stored on the scope row, so an absent actor widened the
+        # credential policy anyway. Require a genuine ``int`` actor
+        # (``type()`` also rejects ``bool`` and coercible ``str``/``float``
+        # ids) before any read or write.
+        if type(created_by) is not int:
+            raise PermissionDeniedError(
+                "API access token scope change requires an authenticated administrator"
+            )
         normalized_type, normalized_value = self._normalize_access_token_scope(
             scope_type, value
         )

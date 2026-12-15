@@ -304,7 +304,7 @@ def get_api_access_token(token_id: int) -> Optional[AccessToken]:
 
 def update_api_access_token(
     token_id: int,
-    updated_by: Optional[int],
+    updated_by: int,
     name: Optional[str] = None,
     description: Optional[str] = None,
     expires_at: Optional[int] = None,
@@ -356,7 +356,7 @@ def add_api_access_token_scope(
     token_id: int,
     scope_type: str,
     value: str,
-    created_by: Optional[int],
+    created_by: int,
 ) -> Dict[str, Any]:
     return (
         _get_auth_manager()

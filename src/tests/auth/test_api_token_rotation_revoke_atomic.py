@@ -165,6 +165,39 @@ def test_unrevoke_with_genuine_admin_actor_still_works(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_update_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``updated_by`` was Optional and only reached the audit
+    # detail, so an absent actor could clear expiry / set scope_mode="none"
+    # (weakening the credential or reviving it permanently) with no
+    # authenticated admin attached. Deny before any read or write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).update_api_access_token(
+            11, actor, clear_expiry=True, scope_mode="none"
+        )
+
+    assert db.writes == []
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_add_scope_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``created_by`` was Optional and only stored on the scope
+    # row, so an absent actor could widen an enforce-mode token's IP
+    # allow-list with no authenticated admin attached. Exercise the real
+    # mixin method (the rotation double overrides it) and deny before
+    # any read or write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        ApiTokenMixin.add_api_access_token_scope(
+            _RotationManager(db), 11, "cidr", "198.51.100.0/24", actor
+        )
+
+    assert db.writes == []
+
+
 def test_new_token_scopes_and_old_revoke_share_one_transaction():
     db = _GapDB()
 
