@@ -190,6 +190,35 @@ class TestFilterPlanCache:
         assert [r.id for r in kept] == [1, 2]
         assert proc.link_calls == 0
 
+    def test_exact_phrase_pass_keeps_all_phrases_and_folds_every_row(self):
+        # The exact-phrase pass spells its first-missing-phrase
+        # short-circuit as an explicit loop instead of building a
+        # generator per row. The kept set/order (every phrase must be
+        # present, case-insensitively) and the ``content_lowers`` side
+        # table (a fold for every examined row, kept or dropped, for
+        # the ranking stage to reuse) are unchanged.
+        proc = CountingProcessor()
+        rows = [
+            MessageSearchResult(id=1, message_id=1, content="Hello World, QUICK brown"),
+            MessageSearchResult(id=2, message_id=2, content="hello world only"),
+            MessageSearchResult(id=3, message_id=3, content="quick brown only"),
+            MessageSearchResult(id=4, message_id=4, content="unrelated body"),
+        ]
+        parsed = ParsedQuery(
+            raw_query='"hello world" "quick brown"',
+            exact_phrases=["Hello World", "QUICK brown"],
+        )
+        content_lowers: dict = {}
+        kept = proc.apply_filters(
+            rows, parsed, user_id=7, content_lowers=content_lowers
+        )
+        assert [r.id for r in kept] == [1]
+        assert content_lowers == {id(r): r.content.lower() for r in rows}
+
+        single = ParsedQuery(raw_query='"hello world"', exact_phrases=["hello world"])
+        kept_single = proc.apply_filters(list(rows), single, user_id=7)
+        assert [r.id for r in kept_single] == [1, 2]
+
 
 class _MentionsParser:
     def parse(self, query):

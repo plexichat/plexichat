@@ -156,9 +156,12 @@ class FilterProcessor:
         # case-folding a result's content is invariant across phrases.
         # Fold each phrase once up front and each content once per result
         # in a single pass, instead of re-lowering surviving contents once
-        # per phrase (the previous per-phrase comprehensions). ``all()``
-        # short-circuits on the first missing phrase, so the kept set and
-        # its order are identical to the sequential filtering.
+        # per phrase (the previous per-phrase comprehensions). The inner
+        # loop breaks on the first missing phrase, so the kept set and
+        # its order are identical to the sequential filtering; spelling
+        # it as an explicit loop avoids building a generator (and calling
+        # ``all()``) for every row, which measured far slower than the
+        # loop on the common one-phrase path.
         if parsed_query.exact_phrases:
             if phrase_lowers is None or len(phrase_lowers) != len(
                 parsed_query.exact_phrases
@@ -171,7 +174,10 @@ class FilterProcessor:
                 content_lower = result.content.lower()
                 if content_lowers is not None:
                     content_lowers[id(result)] = content_lower
-                if all(phrase_lower in content_lower for phrase_lower in phrase_lowers):
+                for phrase_lower in phrase_lowers:
+                    if phrase_lower not in content_lower:
+                        break
+                else:
                     kept.append(result)
             filtered = kept
 
