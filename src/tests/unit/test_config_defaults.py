@@ -77,6 +77,29 @@ def test_default_config_matches_its_own_schema():
     assert validate(defaults, build_schema(defaults)).ok
 
 
+def test_default_config_accepts_remote_search_blocks():
+    """A config carrying the search.elasticsearch/meilisearch blocks must validate.
+
+    Both blocks are documented (docs/deployment/configuration/config-search.md)
+    and read by ``src/core/search/manager/base.py``. An existing install that
+    still lists them -- even with ``search.backend: sqlite_fts5`` -- used to fail
+    startup in production with "Unknown configuration keys" and crash-loop.
+    """
+    from src.config_defaults import get_default_config
+    from src.config_schema import build_schema, validate
+
+    defaults = get_default_config()
+    doc = get_default_config()
+    doc["search"]["elasticsearch"]["hosts"] = ["http://elasticsearch:9200"]
+    doc["search"]["meilisearch"] = {
+        "host": "http://meilisearch:7700",
+        "api_key": None,
+        "index_prefix": "plexichat",
+    }
+
+    assert validate(doc, build_schema(defaults)).ok
+
+
 def test_default_config_is_independent_per_call():
     from src.config_defaults import get_default_config
 

@@ -46,8 +46,8 @@ _KEYS = [
 ]
 # Repeated many times: keys recur across every payload in a fan-out.
 _PROBE_KEYS = _KEYS * 40  # 800 classifications per pass
-_REPS = 100  # 80,000 classifications per timed pass
-_ROUNDS = 5  # timed passes per path; the best (least-disturbed) one is compared
+_REPS = 50  # 40,000 classifications per timed pass (~5 ms of CPU)
+_ROUNDS = 3  # timed passes per path; the best (least-disturbed) one is compared
 
 
 def _uncached_is_id_field(key: str) -> bool:
@@ -72,6 +72,15 @@ def test_id_field_classification_is_memoized():
     assert info.hits == len(_PROBE_KEYS) - info.misses
 
 
+def _cpu_time_pass(classify) -> float:
+    """CPU seconds spent classifying ``_PROBE_KEYS`` ``_REPS`` times."""
+    started = time.process_time()
+    for _ in range(_REPS):
+        for key in _PROBE_KEYS:
+            classify(key)
+    return time.process_time() - started
+
+
 def test_memoized_classification_is_faster_than_recomputing():
     # Warm both paths so import/first-call costs do not skew the comparison.
     for key in _PROBE_KEYS[: len(_KEYS)]:
@@ -83,24 +92,15 @@ def test_memoized_classification_is_faster_than_recomputing():
     ref_samples = []
     cached_samples = []
     try:
-        # Alternate the two paths round by round and keep the best sample of
-        # each. A single wall-clock sample is dominated by one scheduler
-        # stall on a loaded CI box (a ~200ms deschedule over a ~12ms loop
-        # inverted this ratio 10x in a full-suite run), while best-of-N is
-        # stable: the memoized path measured 0.32-0.44 of the reference
-        # across 20 trials under load, single samples spiked to 0.86.
+        # Measure CPU time, not wall-clock: both paths are pure CPU work, and
+        # wall-clock samples include the time the runner descheduled us -- a
+        # single stall inside one sample pushed this ratio to 0.76 (limit 0.75)
+        # on a loaded CI box. ``process_time`` counts only our own cycles, so
+        # best-of-N over three alternating rounds stays near the real ratio
+        # (~0.3-0.4) without inflating the sample size.
         for _ in range(_ROUNDS):
-            t0 = time.perf_counter()
-            for _ in range(_REPS):
-                for key in _PROBE_KEYS:
-                    _uncached_is_id_field(key)
-            ref_samples.append(time.perf_counter() - t0)
-
-            t0 = time.perf_counter()
-            for _ in range(_REPS):
-                for key in _PROBE_KEYS:
-                    is_id_field(key)
-            cached_samples.append(time.perf_counter() - t0)
+            ref_samples.append(_cpu_time_pass(_uncached_is_id_field))
+            cached_samples.append(_cpu_time_pass(is_id_field))
     finally:
         if gc_was_enabled:
             gc.enable()
