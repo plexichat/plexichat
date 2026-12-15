@@ -1551,6 +1551,17 @@ class SessionManager:
                     f"invalid or expired creation time"
                 )
                 return None
+            # Re-adjudicate the version guard after the creation check: a
+            # refresh+persist landing on the local snapshot during that
+            # check may have advanced it past this payload (or installed a
+            # newer replacement). Returning this stale decode would let
+            # the hydration/merge path install it over the newer local
+            # object, so fail closed and let a later fetch re-decide.
+            current_local = self._sessions.get(session_id)
+            if current_local is not None and raw_version < getattr(
+                current_local, "shared_version", -1
+            ):
+                return None
             # ``last_activity_epoch`` is peer-written too. ``float()``
             # coercion accepted numeric strings, and NaN/Infinity passed
             # the inactivity check below (``now - nan > timeout`` and
