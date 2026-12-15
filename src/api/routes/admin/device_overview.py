@@ -13,6 +13,7 @@ and coarse metadata.
 from typing import Any, Dict, List
 
 import utils.logger as logger
+from src.core.auth.session_lifetime import bounded_session_hours_or_none
 from src.core.telemetry.scrubbing import redact_secrets
 
 # Config fallbacks mirrored from src/config_defaults_authentication.py so the
@@ -67,21 +68,42 @@ def _bulk_lookup(
     return rows
 
 
+def _bounded_hours_or_default(value: Any, default: int, *, minimum: int = 1) -> int:
+    resolved = bounded_session_hours_or_none(value, minimum=minimum)
+    return default if resolved is None else resolved
+
+
 def _sessions_policy(config: Dict[str, Any]) -> Dict[str, Any]:
     """Return the effective session-duration policy with defaults applied.
 
     A null trusted_expire_hours means the trusted override is disabled —
     both durations then equal expire_hours.
+
+    Durations resolve through the same fail-closed 1..8760h bound the
+    manager/cookie paths use (see ``session_lifetime``): a bare ``int()``
+    here let ``float("inf")`` escape as ``OverflowError`` on the admin
+    overview and let huge values report an unbounded ``duration_hours``.
+    Junk ``expire_hours`` falls back to this overview's 168h default; a
+    junk ``trusted_expire_hours`` disables the override, mirroring the
+    manager's null/absent semantics. A non-dict sessions block defaults.
     """
-    sessions = dict(config.get("sessions", {}))
-    expire_hours = int(sessions.get("expire_hours", _DEFAULTS["expire_hours"]))
+    raw_sessions = config.get("sessions", {}) if isinstance(config, dict) else {}
+    sessions = dict(raw_sessions) if isinstance(raw_sessions, dict) else {}
+    expire_hours = _bounded_hours_or_default(
+        sessions.get("expire_hours", _DEFAULTS["expire_hours"]),
+        _DEFAULTS["expire_hours"],
+    )
     trusted_raw = sessions.get(
         "trusted_expire_hours", _DEFAULTS["trusted_expire_hours"]
     )
-    trusted_expire_hours = None if trusted_raw is None else int(trusted_raw)
+    trusted_expire_hours = (
+        None if trusted_raw is None else bounded_session_hours_or_none(trusted_raw)
+    )
 
-    extend_threshold = int(
-        sessions.get("extend_threshold_hours", _DEFAULTS["extend_threshold_hours"])
+    extend_threshold = _bounded_hours_or_default(
+        sessions.get("extend_threshold_hours", _DEFAULTS["extend_threshold_hours"]),
+        _DEFAULTS["extend_threshold_hours"],
+        minimum=0,
     )
     trusted_extend_raw = sessions.get(
         "trusted_extend_threshold_hours",
@@ -90,7 +112,15 @@ def _sessions_policy(config: Dict[str, Any]) -> Dict[str, Any]:
             "trusted_expire_hours", _DEFAULTS["trusted_extend_threshold_hours"]
         ),
     )
-    trusted_extend = None if trusted_extend_raw is None else int(trusted_extend_raw)
+    trusted_extend = (
+        None
+        if trusted_extend_raw is None
+        else _bounded_hours_or_default(
+            trusted_extend_raw,
+            _DEFAULTS["trusted_extend_threshold_hours"],
+            minimum=0,
+        )
+    )
 
     return {
         "expire_hours": expire_hours,

@@ -8,6 +8,7 @@ and that the admin router exposes the endpoint behind the right scope.
 
 from unittest.mock import patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -62,6 +63,77 @@ class TestSessionsPolicy:
         )
         assert policy["trusted_override_enabled"] is False
         assert policy["effective_trusted_expire_hours"] == 24
+
+    _BAD_HOURS = [
+        None,
+        True,
+        False,
+        "junk",
+        ["24"],
+        {"hours": 24},
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        0,
+        -1,
+        -720,
+        8761,
+        10**9,
+        10**18,
+        10**30,
+        1e308,
+    ]
+
+    @pytest.mark.parametrize("bad_hours", _BAD_HOURS)
+    def test_bad_expire_hours_fails_closed_to_overview_default(self, bad_hours):
+        policy = _sessions_policy({"sessions": {"expire_hours": bad_hours}})
+        assert policy["expire_hours"] == 168
+
+    @pytest.mark.parametrize("bad_trusted", _BAD_HOURS)
+    def test_bad_trusted_hours_disable_override(self, bad_trusted):
+        policy = _sessions_policy(
+            {"sessions": {"expire_hours": 24, "trusted_expire_hours": bad_trusted}}
+        )
+        assert policy["trusted_expire_hours"] is None
+        assert policy["trusted_override_enabled"] is False
+        assert policy["effective_trusted_expire_hours"] == 24
+
+    @pytest.mark.parametrize(
+        ("raw_expire", "raw_trusted"),
+        [(24, 720), (8760, 8760), ("24", "720"), (720, 24)],
+    )
+    def test_legitimate_expire_hours_preserved(self, raw_expire, raw_trusted):
+        policy = _sessions_policy(
+            {
+                "sessions": {
+                    "expire_hours": raw_expire,
+                    "trusted_expire_hours": raw_trusted,
+                }
+            }
+        )
+        assert policy["expire_hours"] == int(raw_expire)  # type: ignore[arg-type]
+        assert policy["trusted_expire_hours"] == int(raw_trusted)  # type: ignore[arg-type]
+        assert policy["effective_trusted_expire_hours"] == int(raw_trusted)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad_config", [None, "sessions", 12345, ["sessions"]])
+    def test_non_dict_sessions_config_defaults(self, bad_config):
+        policy = _sessions_policy({"sessions": bad_config})
+        assert policy["expire_hours"] == 168
+        assert policy["trusted_expire_hours"] == 720
+        assert policy["trusted_override_enabled"] is True
+
+    def test_bad_extend_thresholds_fail_closed(self):
+        policy = _sessions_policy(
+            {
+                "sessions": {
+                    "expire_hours": 24,
+                    "extend_threshold_hours": float("inf"),
+                    "trusted_extend_threshold_hours": 10**30,
+                }
+            }
+        )
+        assert policy["extend_threshold_hours"] == 24
+        assert policy["trusted_extend_threshold_hours"] == 168
 
 
 class TestDeviceTrustOverview:
