@@ -589,11 +589,11 @@ class Session:
             # two workers, or merged twice) to the first copy, so RESUME
             # never puts one ``s`` on the wire twice.
             sequence = event.get("s")
-            if (
-                isinstance(sequence, bool)
-                or not isinstance(sequence, int)
-                or sequence in seen_sequences
-            ):
+            # ``type(...) is int``, not ``isinstance``: an int subclass
+            # passes ``isinstance`` yet is not the plain int every ``s``
+            # consumer (dispatcher ceiling included) requires, and its
+            # comparisons cannot be trusted. Drop it like bool/float/str.
+            if type(sequence) is not int or sequence in seen_sequences:
                 continue
             size = payload_size(event)
             if size > MAX_REPLAY_EVENT_BYTES:
@@ -649,9 +649,20 @@ class Session:
         snapshot unresumable -- and for the bare ``max()`` folds in merge
         and resume to install or crash on. The heal base is ``0``, so the
         result is at least the newest buffered plain-int frame.
+
+        ``type(...) is int``, not ``isinstance``: an int subclass mark
+        (installed by the add/record folds from a frame's ``s``, or by a
+        hydrated buffer) passes ``isinstance`` yet is not the plain int
+        the resume ceiling requires -- ``resume_session`` seeds
+        ``resume_replay_ceiling`` from this mark and the dispatcher
+        type-is-int guard discards a subclass ceiling, widening replay
+        to frames already delivered live. It also cannot be trusted in
+        comparisons (a subclass may override them). Such marks heal
+        from the newest buffered plain-int frame, like every other
+        malformed mark.
         """
         current = self.sequence
-        if isinstance(current, bool) or not isinstance(current, int):
+        if type(current) is not int:
             current = 0
         buffered_max = 0
         events = self.replay_events
@@ -659,11 +670,7 @@ class Session:
             for event in events:
                 if isinstance(event, dict):
                     event_sequence = event.get("s")
-                    if (
-                        isinstance(event_sequence, int)
-                        and not isinstance(event_sequence, bool)
-                        and event_sequence > buffered_max
-                    ):
+                    if type(event_sequence) is int and event_sequence > buffered_max:
                         buffered_max = event_sequence
         self.sequence = max(current, buffered_max)
 
@@ -734,11 +741,12 @@ class Session:
         # reissues its ``s`` live. Only a plain-int ``s`` can be ordered;
         # malformed frames keep the existing fail-closed read behaviour.
         event_sequence = event.get("s") if isinstance(event, dict) else None
+        # ``type(...) is int`` on both sides: a subclass ``s`` assigned
+        # verbatim here survived every later ``isinstance`` heal and
+        # seeded a subclass ceiling at resume (see ``_raise_...``).
         if (
-            isinstance(event_sequence, int)
-            and not isinstance(event_sequence, bool)
-            and isinstance(self.sequence, int)
-            and not isinstance(self.sequence, bool)
+            type(event_sequence) is int
+            and type(self.sequence) is int
             and event_sequence > self.sequence
         ):
             self.sequence = event_sequence
@@ -786,11 +794,7 @@ class Session:
         # bounded buffer instead -- the same ``0`` fallback the gateway
         # applies when its own bound rejects the wire value -- so the
         # window can only widen to frames the buffer already holds.
-        if (
-            isinstance(after_sequence, bool)
-            or not isinstance(after_sequence, int)
-            or after_sequence < 0
-        ):
+        if type(after_sequence) is not int or after_sequence < 0:
             after_sequence = 0
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
@@ -809,8 +813,7 @@ class Session:
             # dispatcher replay ceiling); drop the frame fail-closed here.
             sequence = event.get("s", 0)
             if (
-                not isinstance(sequence, int)
-                or isinstance(sequence, bool)
+                type(sequence) is not int
                 or sequence <= after_sequence
                 or sequence in seen_sequences
             ):
@@ -1565,11 +1568,7 @@ class SessionManager:
             # moving the replay high-water mark to a value no frame
             # ever carried.
             raw_sequence = payload.get("sequence", 0)
-            if (
-                isinstance(raw_sequence, bool)
-                or not isinstance(raw_sequence, int)
-                or raw_sequence < 0
-            ):
+            if type(raw_sequence) is not int or raw_sequence < 0:
                 return None
             session = Session(
                 session_id=stored_id,
@@ -1590,8 +1589,15 @@ class SessionManager:
             # dispatch and anchoring merge dedupe to a watermark the buffer
             # already passed. Never move the high-water mark backwards:
             # raise it to the newest kept frame's sequence.
+            # Plain-int only: a subclass buffered ``s`` must not reinstall
+            # here the mark construction just healed away.
             buffered_max = max(
-                (event["s"] for event in session.replay_events), default=0
+                (
+                    event["s"]
+                    for event in session.replay_events
+                    if type(event.get("s")) is int
+                ),
+                default=0,
             )
             if buffered_max > session.sequence:
                 session.sequence = buffered_max
@@ -1665,9 +1671,7 @@ class SessionManager:
         existing_sequences = {
             event["s"]
             for event in shared.replay_events
-            if isinstance(event, dict)
-            and isinstance(event.get("s"), int)
-            and not isinstance(event.get("s"), bool)
+            if isinstance(event, dict) and type(event.get("s")) is int
         }
         base_sequence = max(shared.sequence, max(existing_sequences, default=0))
         for event in local.replay_events:
@@ -1675,8 +1679,7 @@ class SessionManager:
                 continue
             event_sequence = event.get("s")
             if (
-                isinstance(event_sequence, int)
-                and not isinstance(event_sequence, bool)
+                type(event_sequence) is int
                 and event_sequence > base_sequence
                 and event_sequence not in existing_sequences
             ):
@@ -1688,7 +1691,7 @@ class SessionManager:
         # the bare ``max`` raised ``TypeError`` for a string mark, or
         # published a bool/float mark a peer decode would reject).
         local_sequence = local.sequence
-        if isinstance(local_sequence, int) and not isinstance(local_sequence, bool):
+        if type(local_sequence) is int:
             shared.sequence = max(shared.sequence, local_sequence)
         # The appended frames above already raised the mark, but frames the
         # shared buffer already carried (folded into ``base_sequence`` as
@@ -2551,11 +2554,7 @@ class SessionManager:
             # ignored; the healed session mark stands. (The RESUME
             # handler already bounds the wire value via
             # ``bounded_resume_sequence``; this guards direct callers.)
-            if (
-                isinstance(sequence, int)
-                and not isinstance(sequence, bool)
-                and sequence >= 0
-            ):
+            if type(sequence) is int and sequence >= 0:
                 session.sequence = max(session.sequence, sequence)
             # Seed the counter/ceiling below from a mark reconciled with
             # the buffer it ships with (see _session_to_payload): a local
@@ -2684,7 +2683,7 @@ class SessionManager:
             # delivered live and must never be reissued.
             session._raise_sequence_to_buffered_max()
             event_sequence = event.get("s")
-            if isinstance(event_sequence, int) and not isinstance(event_sequence, bool):
+            if type(event_sequence) is int:
                 session.sequence = max(session.sequence, event_sequence)
             session.update_activity()
             self._persist_session(session)
