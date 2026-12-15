@@ -299,6 +299,19 @@ class ConnectionHandler:
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.RATE_LIMITED)
 
+        # Re-validate freshness after the cap check: it ran between the
+        # post-verify re-check above and the bind. An auth-only rebind in
+        # that window stays tolerated (create_session records this
+        # attempt's snapshot over it), but a full concurrent bind
+        # (identity/session set) or a disconnect must refuse here --
+        # create_session would otherwise set_identified over the
+        # winner's identity, orphaning its session, or resurrect a
+        # dead socket to READY. The conditional clear is a no-op once
+        # a winner's identity is set, leaving its binding untouched.
+        if not self._is_fresh_unauthenticated(connection):
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
         compress = data.get("compress", False)
         if compress:
             connection.enable_compression()
@@ -454,6 +467,19 @@ class ConnectionHandler:
             # winning attempt's binding and break revoke matching for it.
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
+
+        # Re-validate freshness after the eligibility check (mirrors
+        # IDENTIFY's post-cap-check re-check): it ran between the
+        # post-verify re-check and resume_session. An auth-only rebind
+        # in that window stays tolerated (resume_session records this
+        # attempt's snapshot over it), but a full concurrent bind or a
+        # disconnect must refuse here -- resume_session would otherwise
+        # set_identified over the winner's identity or resurrect a dead
+        # socket. The conditional clear is a no-op once a winner's
+        # identity is set, leaving its binding untouched.
+        if not self._is_fresh_unauthenticated(connection):
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         # Hand resume_session this attempt's snapshot (mirrors
         # can_resume_session above): its defense-in-depth origin check
