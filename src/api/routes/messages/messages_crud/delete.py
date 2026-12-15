@@ -161,7 +161,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
             # MESSAGE_DELETE makes live clients remove the element. Both
             # views must agree, so a MESSAGE_UPDATE tombstone
             # (deleted=true, content blanked) is broadcast IN ADDITION to
-            # MESSAGE_DELETE. Clients tolerate both events.
+            # MESSAGE_DELETE. Clients tolerate both events. Both events
+            # go out through the pair helper below, which resolves the
+            # recipient audience ONCE for the two broadcasts instead of
+            # paying the member/bulk-view resolution twice per delete.
+            tombstone = None
             try:
                 from src.api.routes.messages.helpers import _message_to_response
 
@@ -211,24 +215,14 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                 )
                 tombstone.content = ""
                 tombstone.deleted = True
-
-                await self._broadcast_message_update(
-                    tombstone,
-                    url_cid,
-                    servers_mod,
-                    messaging,
-                    current_user,
-                    conversation_id=cid,
-                    preresolved_server_id=_bcast_server_id,
-                    preresolved_channel_id=_bcast_channel_id,
-                    preresolved_non_server=_bcast_non_server,
-                )
             except Exception as e:
                 logger.debug(
                     f"Tombstone MESSAGE_UPDATE broadcast skipped for {mid}: {e}"
                 )
+                tombstone = None
 
-            await self._broadcast_message_delete(
+            await self._broadcast_message_delete_pair(
+                tombstone,
                 mid,
                 url_cid,
                 cid,

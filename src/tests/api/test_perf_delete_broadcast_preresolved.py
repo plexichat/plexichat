@@ -23,6 +23,15 @@ before -> gate probes only after; a DM delete paid 3x (get_channel +
 channel_exists) before -> 1x after. These tests pin probe counts and
 audiences, not timings. They mirror
 ``test_perf_edit_broadcast_preresolved.py`` for the delete path.
+
+The tombstone UPDATE and the DELETE used to be two separately scheduled
+broadcasts, so even with the channel verdict reused, each task re-ran
+``_resolve_recipients`` with identical arguments: the bulk
+``channels.view`` verdict over the whole roster (or the DM
+participant/block walk) was paid twice per delete. The route now calls
+``_broadcast_message_delete_pair``, which resolves the audience once and
+dispatches both events to it. These tests also pin that single
+resolution (``get_channel_view_user_ids`` called once per delete).
 """
 
 from types import SimpleNamespace
@@ -101,6 +110,7 @@ class _Messaging:
     def __init__(self, conversation_id=777):
         self.conversation_id = conversation_id
         self.delete_calls = []
+        self.participant_calls = []
 
     def get_message(self, user_id, message_id):
         return _Message(self.conversation_id)
@@ -110,6 +120,7 @@ class _Messaging:
         return True
 
     def get_participants(self, actor_id, conversation_id):
+        self.participant_calls.append(int(conversation_id))
         return [SimpleNamespace(user_id=uid) for uid in (2, 9)]
 
 
@@ -128,7 +139,10 @@ class _UnblockedRelationships:
 
 @pytest.fixture
 def captured(monkeypatch):
-    calls = {"update": [], "delete": []}
+    calls = {"pair": [], "update": [], "delete": []}
+
+    async def _capture_pair(self, *args, **kwargs):
+        calls["pair"].append((args, kwargs))
 
     async def _capture_update(self, *args, **kwargs):
         calls["update"].append(kwargs)
@@ -136,6 +150,9 @@ def captured(monkeypatch):
     async def _capture_delete(self, *args, **kwargs):
         calls["delete"].append(kwargs)
 
+    monkeypatch.setattr(
+        broadcast_mod.BroadcastMixin, "_broadcast_message_delete_pair", _capture_pair
+    )
     monkeypatch.setattr(
         broadcast_mod.BroadcastMixin, "_broadcast_message_update", _capture_update
     )
@@ -219,12 +236,16 @@ async def test_direct_delete_hands_verdict_to_both_broadcasts(captured, monkeypa
 
     assert result.success is True
     assert messaging.delete_calls == [(2, 5001)]
-    for key in ("update", "delete"):
-        assert len(captured[key]) == 1
-        assert captured[key][0].get("preresolved_server_id") == 5
-        assert captured[key][0].get("preresolved_channel_id") == 10
-        assert captured[key][0].get("preresolved_non_server") in (None, False)
-    # One get_channel total: the gate's. Both broadcast resolvers reuse
+    # One pair broadcast (replaces the old separate UPDATE+DELETE calls,
+    # whose resolvers are also asserted unused) carrying the gate verdict.
+    assert len(captured["pair"]) == 1
+    assert captured["update"] == []
+    assert captured["delete"] == []
+    _args, kwargs = captured["pair"][0]
+    assert kwargs.get("preresolved_server_id") == 5
+    assert kwargs.get("preresolved_channel_id") == 10
+    assert kwargs.get("preresolved_non_server") in (None, False)
+    # One get_channel total: the gate's. The pair broadcast resolver reuses
     # its verdict instead of re-probing.
     assert servers.get_channel_calls == [10]
     assert servers.channel_exists_calls == []
@@ -241,10 +262,12 @@ async def test_alias_delete_hands_backing_channel_to_both_broadcasts(
     result = await DeleteMixin().delete_message("777", "5001", _Token())
 
     assert result.success is True
-    for key in ("update", "delete"):
-        assert len(captured[key]) == 1
-        assert captured[key][0].get("preresolved_server_id") == 5
-        assert captured[key][0].get("preresolved_channel_id") == 10
+    assert len(captured["pair"]) == 1
+    assert captured["update"] == []
+    assert captured["delete"] == []
+    _args, kwargs = captured["pair"][0]
+    assert kwargs.get("preresolved_server_id") == 5
+    assert kwargs.get("preresolved_channel_id") == 10
     # Gate only: get_channel(alias) miss + channel_exists(alias) miss +
     # reverse + backing grant. Before this, each broadcast resolver added
     # another get_channel(777)+channel_exists(777) pair.
@@ -263,10 +286,12 @@ async def test_dm_delete_hands_non_server_verdict_to_both_broadcasts(
     result = await DeleteMixin().delete_message("555", "5001", _Token())
 
     assert result.success is True
-    for key in ("update", "delete"):
-        assert len(captured[key]) == 1
-        assert captured[key][0].get("preresolved_server_id") in (None, 0)
-        assert captured[key][0].get("preresolved_non_server") is True
+    assert len(captured["pair"]) == 1
+    assert captured["update"] == []
+    assert captured["delete"] == []
+    _args, kwargs = captured["pair"][0]
+    assert kwargs.get("preresolved_server_id") in (None, 0)
+    assert kwargs.get("preresolved_non_server") is True
     # channel_exists ran once (the gate); neither broadcast adds a probe.
     assert servers.channel_exists_calls == [555]
     assert servers.get_channel_calls == [555]
@@ -357,3 +382,110 @@ async def test_delete_broadcast_without_verdict_still_probes(recording_ws, monke
     assert servers.get_channel_calls == [777]
     assert servers.channel_exists_calls == [777]
     assert len(recording_ws.dispatched) == 1
+
+
+# ---------------------------------------------------------------------------
+# Pair broadcast: one delete resolves its audience once, not twice.
+# ---------------------------------------------------------------------------
+
+
+def _tombstone():
+    return SimpleNamespace(
+        model_dump=lambda: {"id": "5001", "content": "to delete", "deleted": True}
+    )
+
+
+def _event_type_names(dispatched):
+    names = []
+    for event, _recipients in dispatched:
+        event_type = getattr(event, "event_type", None)
+        names.append(getattr(event_type, "value", event_type))
+    return names
+
+
+@pytest.mark.asyncio
+async def test_delete_pair_resolves_viewers_once(recording_ws, monkeypatch):
+    monkeypatch.setattr(api, "get_relationships", lambda: _UnblockedRelationships())
+    servers = _Servers()
+    messaging = _Messaging(conversation_id=777)
+
+    mixin = broadcast_mod.BroadcastMixin()
+    await mixin._broadcast_message_delete_pair(
+        _tombstone(),
+        5001,
+        777,
+        777,
+        servers,
+        messaging,
+        SimpleNamespace(user_id=2),
+        preresolved_server_id=5,
+        preresolved_channel_id=10,
+    )
+    await _drain()
+
+    # Exactly one bulk channels.view resolution for both events; before the
+    # pair helper the UPDATE and DELETE tasks each paid one.
+    assert servers.viewer_channel_ids == [10]
+    assert servers.get_channel_calls == []
+    assert servers.channel_exists_calls == []
+    assert _event_type_names(recording_ws.dispatched) == [
+        "MESSAGE_UPDATE",
+        "MESSAGE_DELETE",
+    ]
+    assert [list(r) for _e, r in recording_ws.dispatched] == [[2, 9], [2, 9]]
+
+
+@pytest.mark.asyncio
+async def test_delete_pair_without_tombstone_dispatches_only_delete_once(
+    recording_ws, monkeypatch
+):
+    monkeypatch.setattr(api, "get_relationships", lambda: _UnblockedRelationships())
+    servers = _Servers()
+    messaging = _Messaging(conversation_id=777)
+
+    mixin = broadcast_mod.BroadcastMixin()
+    await mixin._broadcast_message_delete_pair(
+        None,
+        5001,
+        777,
+        777,
+        servers,
+        messaging,
+        SimpleNamespace(user_id=2),
+        preresolved_server_id=5,
+        preresolved_channel_id=10,
+    )
+    await _drain()
+
+    assert servers.viewer_channel_ids == [10]
+    assert _event_type_names(recording_ws.dispatched) == ["MESSAGE_DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_delete_pair_dm_resolves_participants_once(recording_ws, monkeypatch):
+    monkeypatch.setattr(api, "get_relationships", lambda: _UnblockedRelationships())
+    servers = _Servers(alias_info=None)
+    messaging = _Messaging(conversation_id=555)
+
+    mixin = broadcast_mod.BroadcastMixin()
+    await mixin._broadcast_message_delete_pair(
+        _tombstone(),
+        5001,
+        555,
+        555,
+        servers,
+        messaging,
+        SimpleNamespace(user_id=2),
+        preresolved_non_server=True,
+    )
+    await _drain()
+
+    assert messaging.participant_calls == [555]
+    assert servers.get_channel_calls == []
+    assert servers.channel_exists_calls == []
+    assert servers.viewer_channel_ids == []
+    assert _event_type_names(recording_ws.dispatched) == [
+        "MESSAGE_UPDATE",
+        "MESSAGE_DELETE",
+    ]
+    assert [list(r) for _e, r in recording_ws.dispatched] == [[2, 9], [2, 9]]
