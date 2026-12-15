@@ -683,10 +683,10 @@ def get_user_presence(
     presence; other requests are rejected with 404.
     """
     # A bot token's ``user_id`` is its owner, and a self-read returns the
-    # owner's raw presence (``get_visible_presence`` returns the unscrubbed
-    # record to the subject themself, invisible status included). Refuse bot
-    # credentials for that owner-scoped read; bot reads of *other* users stay
-    # viewer-gated below, as before.
+    # owner's raw presence (the visible-presence reader returns the
+    # unscrubbed record to the subject themself, invisible status included).
+    # Refuse bot credentials for that owner-scoped read; bot reads of
+    # *other* users stay viewer-gated below, as before.
     if int(user_id) == int(current_user.user_id):
         require_user_token(current_user)
 
