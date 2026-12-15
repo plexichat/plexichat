@@ -322,8 +322,20 @@ def _cross_worker_revocation_target(
 
     session_ids: List[int] = []
     raw_ids = detail.get("session_ids")
-    if not isinstance(raw_ids, (list, tuple)):
+    if raw_ids is None:
+        # Legacy publishers carried the bound at the top level; the
+        # detail location is authoritative when present.
         raw_ids = event_data.get("session_ids")
+    if raw_ids is not None and not isinstance(raw_ids, (list, tuple)):
+        # Present-but-malformed session list (scalar int/str/float,
+        # bool, dict, ...): the emitter tried to bound the revocation
+        # to specific sessions but the bound cannot be parsed. Fail
+        # closed (no server-side close) rather than widening this into
+        # a user-wide close that also kills the user's still-valid
+        # sessions -- the same rule as a non-empty list with no
+        # canonical entry below. Absent/None (the user-wide emitters)
+        # is not malformed and still falls through to ([uid], []).
+        return None
     if isinstance(raw_ids, (list, tuple)):
         for raw in raw_ids[:_MAX_REMOTE_REVOCATION_SESSIONS]:
             sid = _canonical_decimal_id(raw)
