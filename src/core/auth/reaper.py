@@ -867,82 +867,15 @@ class AccountReaper:
     def _purge_user_memberships(self, user_id: int) -> None:
         """Delete a purged user's server memberships and their role grants.
 
-        ``srv_member_roles`` (child) must go before ``srv_members``
-        (parent). Without a transaction a sibling role grant landing
-        between those two statements survived the parent delete as an
-        orphaned grant row for a deleted member (foreign keys are off on
-        the SQLite purge paths), or aborted the parent delete on
-        FK-enforcing engines after the child delete had already
-        autocommitted -- the same window ``purge_server_recursive`` was
-        fixed for in erasure. Hold both deletes (plus the re-sweep) in
-        one transaction when the DB supports it (nested calls nest as
-        savepoints; doubles without transaction control keep the legacy
-        autocommit path), retry child-then-parent when an interleaved
-        grant makes the parent delete fail, and finish with a sweep
-        keyed on the member-id snapshot taken here so a grant landing
-        between this sweep's own child and parent deletes is caught too.
+        Delegates to ``src.core.erasure.purge_user_memberships`` so the
+        transaction / retry / snapshot re-sweep that closes the
+        sibling-grant window between the child (``srv_member_roles``)
+        and parent (``srv_members``) deletes exists in exactly one place,
+        shared with the self-test cleanup purge.
         """
-        member_ids: list = []
-        try:
-            rows = self._db.fetch_all(
-                "SELECT id FROM srv_members WHERE user_id = ?", (user_id,)
-            )
-        except Exception:
-            rows = None
-        for row in rows or []:
-            try:
-                raw = row["id"] if isinstance(row, dict) else row[0]
-                member_ids.append(int(raw))
-            except Exception:
-                continue
+        from src.core.erasure import purge_user_memberships
 
-        def _delete_roles_then_members() -> None:
-            for attempt in range(3):
-                self._db.execute(
-                    "DELETE FROM srv_member_roles WHERE member_id IN "
-                    "(SELECT id FROM srv_members WHERE user_id = ?)",
-                    (user_id,),
-                )
-                try:
-                    self._db.execute(
-                        "DELETE FROM srv_members WHERE user_id = ?", (user_id,)
-                    )
-                    return
-                except Exception:
-                    if attempt == 2:
-                        raise
-
-        supports_txn = (
-            hasattr(self._db, "begin_transaction")
-            and hasattr(self._db, "commit")
-            and hasattr(self._db, "rollback")
-        )
-        if supports_txn:
-            self._db.begin_transaction()
-        try:
-            _delete_roles_then_members()
-            # Sibling-grant/join sweep: restate the child-before-parent
-            # deletes for a grant (or fresh join) that landed after the
-            # first child delete, then sweep the snapshot member ids --
-            # after the parent rows are gone the user_id subquery above
-            # can no longer resolve them.
-            _delete_roles_then_members()
-            for start in range(0, len(member_ids), 400):
-                chunk = member_ids[start : start + 400]
-                placeholders = ",".join("?" * len(chunk))
-                self._db.execute(
-                    f"DELETE FROM srv_member_roles WHERE member_id IN ({placeholders})",
-                    tuple(chunk),
-                )
-        except Exception:
-            if supports_txn:
-                try:
-                    self._db.rollback()
-                except Exception:
-                    pass
-            raise
-        if supports_txn:
-            self._db.commit()
+        purge_user_memberships(self._db, user_id)
 
     def purge_user(self, user_id: int, username: str):
         """

@@ -385,17 +385,22 @@ class CleanupService:
         except Exception as exc:
             logger.debug("API access token cleanup skipped: %s", exc)
 
-        from src.core.erasure import purge_owned_servers, purge_user_media
+        from src.core.erasure import (
+            purge_owned_servers,
+            purge_user_media,
+            purge_user_memberships,
+        )
 
         purge_owned_servers(db, uid)
         # Uploaded media would otherwise outlive the account it belongs to.
         purge_user_media(db, uid)
 
-        db.execute(
-            "DELETE FROM srv_member_roles WHERE member_id IN (SELECT id FROM srv_members WHERE user_id = ?)",
-            (uid,),
-        )
-        db.execute("DELETE FROM srv_members WHERE user_id = ?", (uid,))
+        # Child (srv_member_roles) before parent (srv_members), in one
+        # transaction with a snapshot re-sweep: a sibling grant landing
+        # between the two deletes must not survive as an orphaned grant
+        # for the deleted membership (foreign keys are off during
+        # cleanup), the same window the reaper's purge was fixed for.
+        purge_user_memberships(db, uid)
         db.execute("DELETE FROM srv_onboarding_progress WHERE user_id = ?", (uid,))
         db.execute("DELETE FROM srv_event_rsvps WHERE user_id = ?", (uid,))
 
