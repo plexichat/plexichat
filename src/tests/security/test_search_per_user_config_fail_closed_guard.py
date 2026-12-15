@@ -22,6 +22,14 @@ the old shape), prove the default is charged for absent/None/empty/
 garbage/string-zero values, prove a valid limit is honoured, prove the
 explicit-int opt-out, prove a raised limiter fault denies, and pin both
 halves of the fix to the committed tree.
+
+Overflow follow-up: finite-but-absurd values (``10**15``, the digit
+string ``"1000000000000000"``) are ``inf`` for every practical purpose at
+the gate -- the shared counter never reaches ``10**15`` -- so the
+per-user enumeration budget was a no-op. Values above
+``_CEILING_RATE_LIMIT_PER_MINUTE`` therefore charge the default too,
+while values at or below the ceiling (including the explicit ``<= 0``
+operator opt-out) are still honoured.
 """
 
 from __future__ import annotations
@@ -36,7 +44,10 @@ import pytest
 from src.core.database.cache import rate_limit as rate_limit_mod
 from src.core.search.exceptions import SearchRateLimitError
 from src.core.search.manager import rate_limiting as rl
-from src.core.search.manager.rate_limiting import RateLimitMixin
+from src.core.search.manager.rate_limiting import (
+    _CEILING_RATE_LIMIT_PER_MINUTE,
+    RateLimitMixin,
+)
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
@@ -44,6 +55,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _TARGET = "src/core/search/manager/rate_limiting.py"
 
 _DEFAULT_MARKER = "_DEFAULT_RATE_LIMIT_PER_MINUTE = 60"
+_CEILING_MARKER = "_CEILING_RATE_LIMIT_PER_MINUTE = 10_000"
 _FAULT_MARKER = "Search rate limiter unavailable"
 
 
@@ -104,6 +116,41 @@ def test_valid_config_is_honoured(monkeypatch, value) -> None:
     calls = _record_charges(monkeypatch)
     _Limiter({"rate_limit_per_minute": value})._check_rate_limit(4242)
     assert calls == [("search:per_user:4242", int(value), 60)]
+
+
+# --- Overflow ceiling -------------------------------------------------------
+# Finite on paper, unbounded in effect at the gate: the shared counter
+# never reaches 10**15, so the enumeration budget never fires.
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        10**15,
+        10**9,
+        "1000000000000000",
+        _CEILING_RATE_LIMIT_PER_MINUTE + 1,
+        _CEILING_RATE_LIMIT_PER_MINUTE * 10,
+    ],
+    ids=["1e15-int", "1e9-int", "str-1e15", "ceiling-plus-1", "ceiling-x10"],
+)
+def test_overflow_rate_limit_charges_default(monkeypatch, value) -> None:
+    calls = _record_charges(monkeypatch)
+    _Limiter({"rate_limit_per_minute": value})._check_rate_limit(4242)
+    assert calls == [("search:per_user:4242", 60, 60)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_CEILING_RATE_LIMIT_PER_MINUTE, str(_CEILING_RATE_LIMIT_PER_MINUTE)],
+    ids=["at-ceiling-int", "at-ceiling-str"],
+)
+def test_rate_limit_at_ceiling_is_still_honoured(monkeypatch, value) -> None:
+    calls = _record_charges(monkeypatch)
+    _Limiter({"rate_limit_per_minute": value})._check_rate_limit(4242)
+    assert calls == [
+        ("search:per_user:4242", _CEILING_RATE_LIMIT_PER_MINUTE, 60)
+    ]
 
 
 @pytest.mark.parametrize("value", [0, -3], ids=["zero", "negative"])
@@ -186,6 +233,16 @@ _PINS: tuple[Pin, ...] = (
             "absent/null/garbage search.rate_limit_per_minute must charge the "
             "60/min default; the old falsy-return silently disabled the "
             "per-user search enumeration budget"
+        ),
+    ),
+    Pin(
+        key="search-per-user-rate-limit-overflow-ceiling",
+        path=_TARGET,
+        marker=_CEILING_MARKER,
+        why=(
+            "finite-but-absurd search.rate_limit_per_minute values (10**15) "
+            "above the ceiling must charge the default 60/min; honoured as "
+            "written they made the per-user enumeration budget a no-op"
         ),
     ),
     Pin(
