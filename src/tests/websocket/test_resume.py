@@ -1097,7 +1097,9 @@ class TestResumeAuthSessionBinding:
         login for a session this presenter verified under a different
         one, and breaking later origin checks for the real presenter.
         The handler passes its snapshot through, so the heal records
-        the verdict this attempt verified under.
+        the verdict this attempt verified under. The socket's own
+        binding must record that same verdict for the same reason:
+        single-session revoke matches on ``connection.auth_session_id``.
         """
         conn1 = Connection(
             websocket=mock_websocket,
@@ -1147,3 +1149,4 @@ class TestResumeAuthSessionBinding:
         assert healed is not None
         assert healed.auth_session_id == "auth-session"
         assert healed.connection_id == conn2.connection_id
+        assert conn2.auth_session_id == "auth-session"

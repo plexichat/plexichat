@@ -311,7 +311,12 @@ class TestIdentifyHandler:
         winner's revoked login would then be admitted, and this
         attempt's own login would not match its session). The handler
         passes its verified snapshot through, so the session origin is
-        the verdict this attempt actually verified under.
+        the verdict this attempt actually verified under. The socket's
+        own binding must record that same verdict: single-session
+        revoke matches on ``connection.auth_session_id``, so leaving
+        the winner's late rebind there would keep this socket open
+        when this attempt's login is revoked and close it when the
+        winner's is.
         """
         verdict = mock_auth_module.verify_token.return_value
         assert verdict.session_id == "auth-session"
@@ -336,6 +341,7 @@ class TestIdentifyHandler:
         created = session_manager.get_session(connection.session_id)
         assert created is not None
         assert created.auth_session_id == "auth-session"
+        assert connection.auth_session_id == "auth-session"
 
     @pytest.mark.asyncio
     async def test_identify_disconnected_during_verify_fails(

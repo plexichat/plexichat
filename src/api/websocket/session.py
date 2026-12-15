@@ -2200,6 +2200,10 @@ class SessionManager:
         # production, so enforce the hard cap on every insertion.
         self._evict_sessions_if_needed()
 
+        if auth_session_id is not _UNSET_AUTH_SESSION:
+            # The socket's own binding must record this attempt's verdict,
+            # not a late rebind: single-session revoke matches on it.
+            connection.auth_session_id = auth_session_id
         connection.set_identified(user_id, session_id, intents)
         return session
 
@@ -2575,6 +2579,10 @@ class SessionManager:
         # Heal the replay buffer too: a stale session can hold frames recorded
         # under privileged intents that the resumed connection no longer has.
         session.prune_replay_events_for_intents(resume_intents)
+        if auth_session_id is not _UNSET_AUTH_SESSION:
+            # Mirror create_session: the socket's own binding records this
+            # attempt's verdict, not a late rebind (revoke matching).
+            connection.auth_session_id = presenter_auth_session_id
         connection.set_identified(session.user_id, session_id, resume_intents)
         connection.sequence = session.sequence
         # Everything already recorded in the replay buffer is at or below this
