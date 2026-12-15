@@ -20,6 +20,13 @@ empty / garbage / bool config charges the default 100, a non-int parsing
 to ``<= 0`` clamps to the default, an explicit int is honoured as written
 (including ``<= 0``, which denies every request fail-closed), and a
 null/garbage ``search`` section falls back to the defaults.
+
+Overflow follow-up: finite-but-absurd values (``10**15``, the digit
+string ``"1000000000000000"``) are ``inf`` for every practical purpose at
+the gate -- ``limit > 10**15`` never fires, so the documented maximum
+page size was a no-op. Values above ``_CEILING_RESULT_LIMIT`` therefore
+charge the default too, while values at or below the ceiling (including
+the explicit ``<= 0`` fail-closed opt-out) are still honoured.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import pytest
 from src.core.search.exceptions import SearchLimitError
 from src.core.search.manager import base as base_mod
 from src.core.search.manager.base import (
+    _CEILING_RESULT_LIMIT,
     SearchManagerBase,
     _fail_safe_result_limit,
 )
@@ -77,6 +85,35 @@ def test_absent_or_garbage_config_charges_default(raw) -> None:
 )
 def test_explicit_values_are_honoured(raw, expected) -> None:
     assert _fail_safe_result_limit(raw) == expected
+
+
+# --- Overflow ceiling -------------------------------------------------------
+# Finite on paper, unbounded in effect at the ``limit > max_limit`` gate:
+# ``limit > 10**15`` never fires for any plausible page size.
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        10**15,
+        10**9,
+        "1000000000000000",
+        _CEILING_RESULT_LIMIT + 1,
+        _CEILING_RESULT_LIMIT * 10,
+    ],
+    ids=["1e15-int", "1e9-int", "str-1e15", "ceiling-plus-1", "ceiling-x10"],
+)
+def test_overflow_result_limit_charges_default(raw) -> None:
+    assert _fail_safe_result_limit(raw) == 100
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [_CEILING_RESULT_LIMIT, str(_CEILING_RESULT_LIMIT)],
+    ids=["at-ceiling-int", "at-ceiling-str"],
+)
+def test_result_limit_at_ceiling_is_still_honoured(raw) -> None:
+    assert _fail_safe_result_limit(raw) == _CEILING_RESULT_LIMIT
 
 
 # --- Enforcement sites ------------------------------------------------------
@@ -155,6 +192,17 @@ def test_explicit_result_limit_is_honoured(host_cls, method):
 
 
 @pytest.mark.parametrize("host_cls,method", _HOSTS, ids=[m for _, m in _HOSTS])
+@pytest.mark.parametrize("raw", [10**15, "1000000000000000"], ids=["int", "str"])
+def test_overflow_result_limit_keeps_default_gate(host_cls, method, raw):
+    """limit=101 must raise against the default 100 on overflow config."""
+    host = host_cls({"result_limit": raw})
+    with pytest.raises(SearchLimitError) as excinfo:
+        getattr(host, method)(1, "needle", limit=101)
+    assert excinfo.value.max_allowed == 100
+    assert excinfo.value.requested == 101
+
+
+@pytest.mark.parametrize("host_cls,method", _HOSTS, ids=[m for _, m in _HOSTS])
 def test_explicit_zero_result_limit_denies_fail_closed(host_cls, method):
     host = host_cls({"result_limit": 0})
     with pytest.raises(SearchLimitError) as excinfo:
@@ -173,7 +221,9 @@ def test_explicit_zero_result_limit_denies_fail_closed(host_cls, method):
 def test_null_or_garbage_section_falls_back_to_defaults(
     monkeypatch, search_cfg
 ) -> None:
-    monkeypatch.setattr(base_mod.config, "get", lambda section, default=None: search_cfg)
+    monkeypatch.setattr(
+        base_mod.config, "get", lambda section, default=None: search_cfg
+    )
     mgr = object.__new__(SearchManagerBase)
     loaded = mgr._load_config()
     assert loaded["result_limit"] == 100
@@ -247,4 +297,31 @@ def test_pin_non_vacuous() -> None:
     present, detail = _evaluate(_PIN, "# synthetic reverted blob\n")
     assert not present
     assert _PIN.key in detail and _PIN.marker in detail
+    assert "COMMITTED SECURITY FIX MARKER MISSING" in detail
+
+
+_OVERFLOW_PIN = Pin(
+    key="search-result-limit-overflow-ceiling",
+    path=_TARGET,
+    marker="_CEILING_RESULT_LIMIT = 10_000",
+    why=(
+        "finite-but-absurd search.result_limit values (10**15) above the "
+        "ceiling must charge the default 100; honoured as written they "
+        "made the limit > max_limit gate a no-op at every entry point"
+    ),
+)
+
+
+def test_overflow_pin_present_in_committed_tree(commit_sha: str) -> None:
+    # NOTE: the pin reads HEAD; it passes once this fix is committed.
+    proc = _git("show", f"{commit_sha}:{_TARGET}")
+    assert proc.returncode == 0, proc.stderr
+    present, detail = _evaluate(_OVERFLOW_PIN, proc.stdout)
+    assert present, detail
+
+
+def test_overflow_pin_non_vacuous() -> None:
+    present, detail = _evaluate(_OVERFLOW_PIN, "# synthetic reverted blob\n")
+    assert not present
+    assert _OVERFLOW_PIN.key in detail and _OVERFLOW_PIN.marker in detail
     assert "COMMITTED SECURITY FIX MARKER MISSING" in detail

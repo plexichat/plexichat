@@ -31,6 +31,16 @@ from ..query import FilterProcessor, QueryParser, RankingEngine
 from ..discovery import DiscoveryManager
 
 _DEFAULT_RESULT_LIMIT = 100
+#: Overflow ceiling for the configurable bound, far above the default
+#: above (and 10x the indexer page cap ``MAX_BACKEND_RESULTS``) but far
+#: below values that are finite yet effectively unbounded: a
+#: ``result_limit`` of ``10**15`` honoured as written made the
+#: ``limit > max_limit`` gate at every search entry point a no-op in
+#: effect (``max_allowed=10**15``), exactly as ``inf`` would have.
+#: Finite values above this ceiling charge the default instead of
+#: being honoured. Mirrors the result-cache overflow ceilings in
+#: ``src/core/search/manager/result_cache.py``.
+_CEILING_RESULT_LIMIT = 10_000
 
 
 def _fail_safe_result_limit(raw: Any) -> int:
@@ -42,13 +52,19 @@ def _fail_safe_result_limit(raw: Any) -> int:
     ``TypeError`` on every search entry point. An explicit int is honoured
     as written -- including ``<= 0``, which denies every request (the
     fail-closed operator opt-out) -- while a non-int that parses to
-    ``<= 0`` clamps to the default. Bools are garbage here.
+    ``<= 0`` clamps to the default. Bools are garbage here. A value
+    above ``_CEILING_RESULT_LIMIT`` (e.g. ``10**15`` or the digit string
+    ``"1000000000000000"``) also charges the default: it is ``inf``
+    for every practical purpose at the gate and no plausible page size
+    approaches it. Values at or below the ceiling are unchanged.
     """
     if type(raw) is int:
-        return raw
+        return _DEFAULT_RESULT_LIMIT if raw > _CEILING_RESULT_LIMIT else raw
     try:
         parsed = int(str(raw))
     except (TypeError, ValueError, OverflowError):
+        return _DEFAULT_RESULT_LIMIT
+    if parsed > _CEILING_RESULT_LIMIT:
         return _DEFAULT_RESULT_LIMIT
     return parsed if parsed > 0 else _DEFAULT_RESULT_LIMIT
 
