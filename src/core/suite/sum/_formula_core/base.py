@@ -38,9 +38,13 @@ class FormulaEvaluatorCoreBase(FormulaEvaluatorProtocol):
         # Cache key includes the formula text: the same coordinates may be
         # evaluated with a different formula when the evaluator is reused
         # (e.g. ``compute_value`` evaluates arbitrary cells, and a cell's
-        # formula may change between reads). Keying on the formula keeps the
-        # memoization sound in every reuse scenario.
-        self._computed: Dict[Tuple[Optional[str], int, int, str], Any] = {}
+        # formula may change between reads). It also includes the entry
+        # depth and dependency count: a result computed near the call-depth
+        # or dependency bound (``#CYCLE!`` / ``#NUM!`` from truncation, not
+        # from the cycle itself) depends on that context, so serving it to
+        # a later evaluation at a different depth or budget offset would
+        # poison that cell's value depending on evaluation order.
+        self._computed: Dict[Tuple[Optional[str], int, int, str, int, int], Any] = {}
 
     # -- Implemented by the behaviour mixins ------------------------------
     def evaluate_cell(
