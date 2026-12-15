@@ -584,9 +584,9 @@ SITE_REGISTRY: dict[tuple[str, str, str], Site] = {
     (
         "src/api/websocket/artifacts.py",
         "cap_snapshot_payload",
-        "json.dumps(payload, ensure_ascii=False)",
+        "json.dumps(payload, ensure_ascii=False, allow_nan=False)",
     ): Site(
-        (("ensure_ascii", "False"),),
+        (("allow_nan", "False"), ("ensure_ascii", "False")),
         "transport",
         "Truncation heuristic, not a storage cap: an oversized snapshot is omitted and the client "
         "fetches over REST; the gateway frame byte cap bounds the transmitted frame independently.",

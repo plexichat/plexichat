@@ -101,7 +101,7 @@ def _require_channel_view(cid: int, user_id: int, servers_mod):
             raise _not_found()
         if backing is None:
             alias_reverse_missed = True
-            return None
+            return
         channel_id = (
             backing.get("id")
             if isinstance(backing, dict)

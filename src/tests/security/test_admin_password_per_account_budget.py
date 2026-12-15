@@ -29,6 +29,10 @@ class _FakeDB:
         self.row = row
 
     def fetch_one(self, sql, params=()):
+        # The live-owner gate in create_session also queries auth_users; this
+        # double only models the admin_users lookup.
+        if "auth_users" in sql:
+            return None
         return self.row if "FROM admin_users" in sql else None
 
     def execute(self, sql, params=()):

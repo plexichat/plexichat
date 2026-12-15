@@ -239,7 +239,12 @@ def _is_miss_allow_branch(node: ast.If, results: set[str]) -> bool:
         return False
     for stmt in node.body:
         text = ast.unparse(stmt).strip()
-        if text in ("return", "return True", "pass") or text.startswith("return True "):
+        if text in (
+            "return",
+            "return None",
+            "return True",
+            "pass",
+        ) or text.startswith("return True "):
             return True
     return False
 
@@ -772,6 +777,20 @@ def gate(servers, conversation_id, user_id):
     backing = resolve(conversation_id)
     if backing is None:
         return  # skip
+    return True
+"""
+    fn = [n for n in ast.walk(_parse(src)) if isinstance(n, ast.FunctionDef)][0]
+    assert len(_reverse_lookup_gates(fn, "src/api/_synthetic.py")) == 1
+
+
+def test_self_test_return_none_miss_branch_is_still_detected():
+    src = """
+def gate(servers, conversation_id, user_id):
+    resolve = getattr(servers, "get_channel_by_conversation", None)
+    backing = resolve(conversation_id)
+    if backing is None:
+        missed = True
+        return None
     return True
 """
     fn = [n for n in ast.walk(_parse(src)) if isinstance(n, ast.FunctionDef)][0]
