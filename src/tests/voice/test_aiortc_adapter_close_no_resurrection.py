@@ -75,6 +75,14 @@ the local description installed on its detached peer connection and the
 offer delivered through the sink for the departed peer. It now revalidates
 the captured peer identity against the live room after each of those
 awaits and reports ``False`` without touching the detached peer.
+
+``apply_remote_offer`` is the answer-building twin of those offer paths:
+it awaited ``setRemoteDescription`` / ``createAnswer`` /
+``setLocalDescription`` with no room-membership revalidation after any of
+them, so a peer torn down while ``createAnswer`` was in flight still got
+a local description installed on its detached peer connection (and the
+answer handed back to the caller). It now revalidates the captured peer
+identity after each await, failing closed as at entry.
 """
 
 import asyncio
@@ -728,5 +736,95 @@ async def test_negotiationneeded_skips_set_local_when_peer_leaves_during_create_
         fake_pc.release_offer()
         await asyncio.wait_for(task, timeout=2)
         assert fake_pc.localDescription is None
+    finally:
+        await adapter.close()
+
+
+class _GatedAnswerFakePeerConnection:
+    """PC double whose ``createAnswer`` completes only when released."""
+
+    def __init__(self, *, gated=True):
+        self.remoteDescription = None
+        self.localDescription = None
+        self.signalingState = "stable"
+        self.closed = False
+        self.create_answer_calls = 0
+        self._answer_gate = asyncio.Event()
+        if not gated:
+            self._answer_gate.set()
+
+    def release_answer(self):
+        self._answer_gate.set()
+
+    async def setRemoteDescription(self, description):
+        self.remoteDescription = description
+        self.signalingState = "have-remote-offer"
+
+    async def createAnswer(self):
+        self.create_answer_calls += 1
+        await self._answer_gate.wait()
+        return SimpleNamespace(sdp="v=0 answer", type="answer")
+
+    async def setLocalDescription(self, description):
+        self.localDescription = description
+
+    async def close(self):
+        self.closed = True
+
+
+_VALID_OFFER_SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\nm=audio 9 RTP/AVP 0\r\n"
+
+
+@pytest.mark.asyncio
+async def test_apply_remote_offer_live_peer_still_returns_answer(monkeypatch):
+    monkeypatch.setattr(
+        "src.core.voice.signaling.sfu.aiortc_adapter.negotiation._rtc_session_description",
+        lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    adapter = AiortcAdapter()
+    pc = _GatedAnswerFakePeerConnection(gated=False)
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
+    try:
+        result = await adapter.apply_remote_offer("voice_1", "user_1", _VALID_OFFER_SDP)
+        assert result == {"sdp": "v=0 answer", "type": "answer"}
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_remote_offer_skips_set_local_when_peer_leaves_during_create_answer(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "src.core.voice.signaling.sfu.aiortc_adapter.negotiation._rtc_session_description",
+        lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    adapter = AiortcAdapter()
+    pc = _GatedAnswerFakePeerConnection(gated=True)
+    peer = AiortcPeer(peer_id="user_1", pc=pc, room_id="voice_1")
+    adapter._rooms["voice_1"] = {"user_1": peer}
+    try:
+        task = asyncio.create_task(
+            adapter.apply_remote_offer("voice_1", "user_1", _VALID_OFFER_SDP)
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if pc.create_answer_calls:
+                break
+        assert pc.create_answer_calls == 1
+
+        # Teardown while ``apply_remote_offer`` is parked inside
+        # createAnswer: releasing the gate must not install a local
+        # description on the detached PC or hand back its answer. The
+        # method checked room membership at entry, but not after the
+        # setRemoteDescription/createAnswer awaits.
+        await adapter.leave_room("voice_1", "user_1")
+        assert "user_1" not in adapter._rooms.get("voice_1", {})
+
+        pc.release_answer()
+        with pytest.raises(SFUConnectionError, match="not in room"):
+            await asyncio.wait_for(task, timeout=2)
+        assert pc.localDescription is None
     finally:
         await adapter.close()
