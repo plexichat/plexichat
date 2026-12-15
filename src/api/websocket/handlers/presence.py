@@ -137,6 +137,21 @@ class _TypingDmParticipantsCache:
                 del self._entries[parts]
                 self._misses += 1
                 return None
+            if not isinstance(value, (list, tuple)) or any(
+                type(item) is not int for item in value
+            ):
+                # A corrupt/coerced payload must not be replayed:
+                # downstream typing fan-out ``int()``-coerces recipients,
+                # so ``[True]`` / ``["042"]`` / ``[42.9]`` would become an
+                # audience verdict for users 1/42 the authoritative
+                # participant rows never attested. ``type(x) is int``
+                # rejects bool along with float/str/dict elements. Drop
+                # the entry and count a miss so the caller reloads (and
+                # reprimes) from ``get_participants``. Mirrors
+                # ``RecipientResolutionCache.get``.
+                del self._entries[parts]
+                self._misses += 1
+                return None
             self._hits += 1
             self._entries.move_to_end(parts)
             return list(value)
