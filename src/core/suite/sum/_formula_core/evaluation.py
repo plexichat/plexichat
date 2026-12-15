@@ -57,7 +57,23 @@ class EvaluationMixin(FormulaEvaluatorCoreBase):
         # served the truncated answer to a later shallow/full-budget
         # evaluation of the same cell (and vice versa), so a reused
         # evaluator's answers depended on the order its cells were asked.
-        cache_key = (sheet, row, column, formula, depth, self._used)
+        # It also carries the ``seen`` ancestor chain: a dependency that
+        # reaches a cell already on that chain answers ``#CYCLE!`` from
+        # the chain alone, and an error-tolerant function (``IFERROR``)
+        # can turn that into a plain value, so the same cell at the same
+        # depth and dependency count under a different chain has a
+        # different correct answer. Omitting the chain let the first
+        # root's cycle-tainted (or cycle-recovered) result poison the
+        # second root's evaluation of the shared cell.
+        cache_key = (
+            sheet,
+            row,
+            column,
+            formula,
+            depth,
+            self._used,
+            frozenset(seen),
+        )
         if cache_key in self._computed:
             return self._computed[cache_key]
         self._used += 1
