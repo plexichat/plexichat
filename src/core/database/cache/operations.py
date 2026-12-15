@@ -7,6 +7,7 @@ Provides cache_get, cache_set, cache_delete, invalidate_pattern functions.
 import json
 import os
 import threading
+from bisect import bisect_left, insort
 from typing import Any, Optional
 
 import utils.logger as logger
@@ -107,6 +108,13 @@ _SHARED_BACKED_MAX_KEYS = 4096
 # keep the full ``_matching_keys`` scan, as do non-identity-normcase
 # platforms (case-folded matching would make raw first segments unsound).
 _shared_backed_prefix_index: dict = {}
+# Sorted names of ``_shared_backed_prefix_index``. A colon-free literal
+# prefix (``prea*``, ``access_token_required*``) unions every bucket it
+# prefixes; in sorted order those names are contiguous, so a bisect +
+# short forward walk enumerates only the matching buckets instead of
+# scanning every namespace name on every such clear (a no-match
+# colon-free clear used to pay that full name scan under the lock).
+_shared_backed_prefix_names_sorted: list = []
 # Mirror index keyed by the LAST ``:``-separated segment. Leading-wildcard
 # patterns (``*:TokenInfo:42``, ``*user:1999``) have no literal first
 # segment, so the prefix index cannot narrow them and they used to scan
@@ -132,7 +140,12 @@ def _shared_backed_suffix(key: Any) -> str:
 def _index_add_shared_backed_locked(key: Any) -> None:
     global _shared_backed_index_total
 
-    bucket = _shared_backed_prefix_index.setdefault(_shared_backed_bucket(key), set())
+    bucket_name = _shared_backed_bucket(key)
+    bucket = _shared_backed_prefix_index.get(bucket_name)
+    if bucket is None:
+        bucket = set()
+        _shared_backed_prefix_index[bucket_name] = bucket
+        insort(_shared_backed_prefix_names_sorted, bucket_name)
     if key not in bucket:
         bucket.add(key)
         _shared_backed_index_total += 1
@@ -149,6 +162,10 @@ def _index_discard_shared_backed_locked(key: Any) -> None:
         _shared_backed_index_total -= 1
         if not bucket:
             del _shared_backed_prefix_index[bucket_name]
+            names = _shared_backed_prefix_names_sorted
+            at = bisect_left(names, bucket_name)
+            if at < len(names) and names[at] == bucket_name:
+                del names[at]
     suffix_name = _shared_backed_suffix(key)
     suffix_bucket = _shared_backed_suffix_index.get(suffix_name)
     if suffix_bucket is not None and key in suffix_bucket:
@@ -161,10 +178,32 @@ def _rebuild_shared_backed_index_locked() -> None:
     global _shared_backed_index_total
 
     _shared_backed_prefix_index.clear()
+    _shared_backed_prefix_names_sorted.clear()
     _shared_backed_suffix_index.clear()
     _shared_backed_index_total = 0
     for key in _shared_backed_keys:
         _index_add_shared_backed_locked(key)
+
+
+def _shared_backed_prefix_buckets(first_segment: str):
+    """Buckets whose namespace name starts with ``first_segment``.
+
+    Matching names are contiguous in the sorted name list, so this walks
+    only them (plus the first non-matching name past the range) instead of
+    scanning every namespace name. Buckets are yielded live; callers must
+    finish consuming before mutating the index (pattern clears do, via the
+    materialised candidate list).
+    """
+    names = _shared_backed_prefix_names_sorted
+    index = bisect_left(names, first_segment)
+    while index < len(names):
+        name = names[index]
+        if not name.startswith(first_segment):
+            break
+        bucket = _shared_backed_prefix_index.get(name)
+        if bucket:
+            yield bucket
+        index += 1
 
 
 def _literal_suffix_last_segment(pattern: str):
@@ -245,7 +284,9 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
     global _shared_backed_index_total
 
     with _shared_backed_lock:
-        if _shared_backed_index_total != len(_shared_backed_keys):
+        if _shared_backed_index_total != len(_shared_backed_keys) or len(
+            _shared_backed_prefix_names_sorted
+        ) != len(_shared_backed_prefix_index):
             _rebuild_shared_backed_index_locked()
         if (
             _IDENTITY_NORMCASE
@@ -266,6 +307,7 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
             # C instead of match-testing and discarding entry by entry.
             _shared_backed_keys.clear()
             _shared_backed_prefix_index.clear()
+            _shared_backed_prefix_names_sorted.clear()
             _shared_backed_suffix_index.clear()
             _shared_backed_index_total = 0
             return
@@ -334,23 +376,22 @@ def _clear_shared_backed_pattern(pattern: str) -> None:
                         if last_segment is None:
                             candidates = [
                                 key
-                                for bucket_name, bucket in _shared_backed_prefix_index.items()
-                                if bucket_name.startswith(first_segment)
+                                for bucket in _shared_backed_prefix_buckets(
+                                    first_segment
+                                )
                                 for key in bucket
                             ]
                         else:
                             suffix_len = len(suffix_bucket) if suffix_bucket else 0
                             prefix_total = 0
                             prefix_buckets = []
-                            for (
-                                bucket_name,
-                                bucket,
-                            ) in _shared_backed_prefix_index.items():
-                                if bucket_name.startswith(first_segment):
-                                    prefix_buckets.append(bucket)
-                                    prefix_total += len(bucket)
-                                    if prefix_total > suffix_len:
-                                        break
+                            for bucket in _shared_backed_prefix_buckets(
+                                first_segment
+                            ):
+                                prefix_buckets.append(bucket)
+                                prefix_total += len(bucket)
+                                if prefix_total > suffix_len:
+                                    break
                             if prefix_total > suffix_len:
                                 candidates = (
                                     list(suffix_bucket) if suffix_bucket else []
