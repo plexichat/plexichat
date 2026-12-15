@@ -236,8 +236,27 @@ def test_invalidation_drops_only_one_viewer(monkeypatch):
     assert any(key[0] == 2 for key in registry._suite_feed_cache)
 
 
+async def _time_cold_and_warm_feed(cu) -> tuple[float, float]:
+    """Time one cold and one warm feed read on the caller's event loop."""
+    started = time.perf_counter()
+    await registry.list_recent_suite_items(limit=5, current_user=cu)
+    cold_ms = (time.perf_counter() - started) * 1000
+
+    started = time.perf_counter()
+    await registry.list_recent_suite_items(limit=5, current_user=cu)
+    warm_ms = (time.perf_counter() - started) * 1000
+    return cold_ms, warm_ms
+
+
 def test_cache_hit_is_faster_than_cold_compute(monkeypatch):
-    """Deterministic timing proof: a deliberately slow backend is skipped."""
+    """Deterministic timing proof: a deliberately slow backend is skipped.
+
+    Both reads run inside ONE event loop. ``asyncio.run`` costs several
+    milliseconds on a loaded runner (loop creation plus teardown) and that
+    fixed cost used to be charged to each sample, so a ~0.1ms hit measured as
+    ~9ms against a 23ms cold read and the check failed on the ratio, not on
+    the cache.
+    """
     artifact_backend, _stash, _summation = _wire_feeds(monkeypatch, [])
 
     def slow_list(filters=None, author_id=None, server_id=None):
@@ -248,12 +267,6 @@ def test_cache_hit_is_faster_than_cold_compute(monkeypatch):
     monkeypatch.setattr(artifact_backend, "list_with_filters", slow_list)
     cu = SimpleNamespace(user_id=99)
 
-    t0 = time.perf_counter()
-    asyncio.run(registry.list_recent_suite_items(limit=5, current_user=cu))
-    cold_ms = (time.perf_counter() - t0) * 1000
-
-    t0 = time.perf_counter()
-    asyncio.run(registry.list_recent_suite_items(limit=5, current_user=cu))
-    warm_ms = (time.perf_counter() - t0) * 1000
+    cold_ms, warm_ms = asyncio.run(_time_cold_and_warm_feed(cu))
 
     assert warm_ms < cold_ms / 4, f"warm={warm_ms:.2f}ms cold={cold_ms:.2f}ms"

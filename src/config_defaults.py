@@ -465,6 +465,21 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             "batch_size": 100,
             "write_time_indexing": True,
             "reindex_page_size": 200,
+            # Connection blocks for the remote search backends, mirroring the
+            # defaults in src/core/search/manager/base.py. They MUST be declared
+            # here: the schema is derived from this tree, and in production an
+            # undeclared block is fatal at startup -- so an existing install that
+            # still carried a search.elasticsearch/meilisearch stanza could no
+            # longer boot after an upgrade, even with backend=sqlite_fts5.
+            "elasticsearch": {
+                "hosts": ["http://localhost:9200"],
+                "index_prefix": "plexichat",
+            },
+            "meilisearch": {
+                "host": "http://localhost:7700",
+                "api_key": None,
+                "index_prefix": "plexichat",
+            },
             "discovery": {
                 "enabled": True,
                 "min_members_for_listing": 10,

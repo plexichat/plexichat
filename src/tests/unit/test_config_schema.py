@@ -40,6 +40,35 @@ def test_validate_allowed_extra_suppresses_unknown():
     assert result.unknown == []
 
 
+def test_validate_allowed_extra_accepts_its_parent_block():
+    """An allowed env leaf may arrive inside a block the defaults do not declare.
+
+    ``search.elasticsearch.hosts`` is env-injectable, so the whole
+    ``search.elasticsearch`` dict must not be reported as unknown.
+    """
+    doc = {
+        "server": {"host": "x", "port": 1},
+        "admin_ui": {},
+        "search": {"elasticsearch": {"hosts": ["http://es:9200"]}},
+    }
+    result = validate(
+        doc, build_schema(DEFAULTS), allowed_extra=["search.elasticsearch.hosts"]
+    )
+    assert result.unknown == []
+
+
+def test_validate_unrelated_parent_block_still_reported():
+    doc = {
+        "server": {"host": "x", "port": 1},
+        "admin_ui": {},
+        "search": {"typo_block": {"hosts": ["http://es:9200"]}},
+    }
+    result = validate(
+        doc, build_schema(DEFAULTS), allowed_extra=["search.elasticsearch.hosts"]
+    )
+    assert "search.typo_block" in result.unknown
+
+
 def test_is_production_from_document(monkeypatch):
     # ``is_production`` reports False inside CI by design, and the test job sets
     # CI/GITLAB_CI; clear them so the document itself is what gets parsed.
