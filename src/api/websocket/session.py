@@ -1120,18 +1120,26 @@ class SessionManager:
             "replay_events": session.replay_events[-session.max_replay_events :],
         }
 
-    def _persist_session(self, session: Session) -> None:
+    def _persist_session(self, session: Session) -> bool:
         """Version-guarded persist of identity/replay state for siblings.
 
         The value is built from a local snapshot; the compare-and-set below is
         what makes publishing it safe across workers. A failed guard leaves
         the shared record untouched -- never fall back to an unconditional SET.
+
+        Returns True when the snapshot was applied, or when there is no
+        shared tier to lose a race against (single-node behaviour, matching
+        ``_delete_shared_session``). Returns False when the shared record
+        was NOT updated (CAS mismatch, refusal, or broker error) so an
+        origin heal in ``resume_session`` can fail closed instead of
+        handing back a session whose shared origin belongs to a sibling
+        winner. Other callers may ignore the result as before.
         """
         if not valkey_available():
-            return
+            return True
         client = get_valkey_client()
         if not client or not hasattr(client, "set_json"):
-            return
+            return True
         # Lazy imports: keep the gateway module import graph unchanged.
         from src.core.database.valkey_client.base import EnhancedJSONEncoder
         from src.core.database.valkey_client.bounded_json import encode_bounded_json
@@ -1146,12 +1154,12 @@ class SessionManager:
             )
         except (TypeError, ValueError) as exc:
             logger.debug(f"Session snapshot serialization failed: {exc}")
-            return
+            return False
         if serialized is None:
             # Same fail-closed size ceiling as ``set_json``: never publish a
             # value the shared tier could not hand back under its own bounds.
             logger.debug("Refusing oversized shared session snapshot")
-            return
+            return False
         key = self._session_key(session.session_id)
         ttl = max(1, int(self._session_timeout_ms / 1000))
         try:
@@ -1160,7 +1168,7 @@ class SessionManager:
             )
         except Exception as exc:
             logger.debug(f"Valkey session persistence failed: {exc}")
-            return
+            return False
         if not applied:
             # The shared record moved on since this snapshot was read. Never
             # fall back to an unconditional SET: that is the lost update this
@@ -1169,8 +1177,9 @@ class SessionManager:
                 "Skipping stale gateway session persistence for %s",
                 session.session_id,
             )
-            return
+            return False
         session.shared_version = version
+        return True
 
     @staticmethod
     def _cas_set_session(
@@ -1541,17 +1550,6 @@ class SessionManager:
                     f"Rejecting shared gateway session {session_id}: "
                     f"invalid or expired creation time"
                 )
-                return None
-            # Re-adjudicate the version guard after the creation check: a
-            # refresh+persist landing on the local snapshot during that
-            # check may have advanced it past this payload (or installed a
-            # newer replacement). Returning this stale decode would let
-            # the hydration/merge path install it over the newer local
-            # object, so fail closed and let a later fetch re-decide.
-            current_local = self._sessions.get(session_id)
-            if current_local is not None and raw_version < getattr(
-                current_local, "shared_version", -1
-            ):
                 return None
             # ``last_activity_epoch`` is peer-written too. ``float()``
             # coercion accepted numeric strings, and NaN/Infinity passed
@@ -2521,6 +2519,7 @@ class SessionManager:
             )
             return None
 
+        healed_origin = False
         with self._lock:
             # Revalidate under the lock before mutating anything: the
             # checks above ran before the cap check, and a concurrent
@@ -2542,6 +2541,10 @@ class SessionManager:
                 old_conn.set_disconnected()
 
             session.connection_id = connection.connection_id
+            healed_origin = (
+                session.auth_session_id is None
+                and presenter_auth_session_id is not None
+            )
             if session.auth_session_id is None:
                 # Heal a legacy/bot-era unbound session to the presenter's
                 # verified binding; persisted below with the snapshot.
@@ -2589,6 +2592,31 @@ class SessionManager:
         # Heal the replay buffer too: a stale session can hold frames recorded
         # under privileged intents that the resumed connection no longer has.
         session.prune_replay_events_for_intents(resume_intents)
+        origin_persisted = False
+        if healed_origin:
+            # Cross-worker counterpart of the under-lock revalidation
+            # above: this worker's lock cannot see a sibling winner that
+            # healed the same unbound session during the cap-check
+            # window, and that winner's heal is already the shared
+            # origin. The version CAS is the only serializer that can
+            # see it, so the heal must be published -- and must WIN --
+            # before this socket is identified or handed the replay
+            # buffer. A lost CAS means the session now belongs to the
+            # winner's login; proceeding would let this presenter own
+            # a session bound to another login. Roll the local heal
+            # back so a later refresh/merge cannot resurrect it as the
+            # origin from this stale copy.
+            origin_persisted = self._persist_session(session)
+            if not origin_persisted:
+                with self._lock:
+                    if (
+                        self._sessions.get(session_id) is session
+                        and session.auth_session_id is not None
+                        and str(session.auth_session_id)
+                        == str(presenter_auth_session_id)
+                    ):
+                        session.auth_session_id = None
+                return None
         if auth_session_id is not _UNSET_AUTH_SESSION:
             # Mirror create_session: the socket's own binding records this
             # attempt's verdict, not a late rebind (revoke matching).
@@ -2616,7 +2644,8 @@ class SessionManager:
             # this resume just issued for the new connection id.
             self._valkey_drop_connection_member(session.user_id, old_conn_id)
 
-        self._persist_session(session)
+        if not origin_persisted:
+            self._persist_session(session)
         return session
 
     def _valkey_drop_connection_member(self, user_id: int, connection_id: str) -> None:

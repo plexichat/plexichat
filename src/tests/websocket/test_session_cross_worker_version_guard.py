@@ -166,6 +166,79 @@ def test_reader_refuses_snapshot_older_than_held_version(monkeypatch):
     assert mgr._load_shared_session("sid") is None
 
 
+def test_cross_worker_heal_loser_refused_when_winner_persists_first(
+    monkeypatch, mock_websocket
+):
+    """A divergent cross-worker heal must not take over the winner's session.
+
+    The under-lock origin revalidation in ``resume_session`` serializes
+    same-worker presenters, but two workers hold separate locks and
+    separate copies of a legacy unbound session. If worker B's presenter
+    (login 222) heals and persists the origin during worker A's
+    cap-check window, A's presenter (login 111) still sees its stale
+    unbound copy under A's lock and would heal it to 111, take over,
+    and replay the buffer -- while the shared origin belongs to 222.
+    The heal's version CAS is the only witness that can see the
+    winner, so a lost CAS must refuse the takeover before the socket
+    is identified, and roll the local heal back.
+    """
+    from src.api.websocket.connection import Connection
+
+    client = _CasClient()
+    mgr_a = _wire(monkeypatch, client)
+    mgr_b = SessionManager()
+    key = mgr_a._session_key("sid")
+    _seed(client, key, 1, [])
+
+    loser_session = mgr_a.get_session("sid")
+    winner_session = mgr_b.get_session("sid")
+    assert loser_session is not None and winner_session is not None
+    assert loser_session.auth_session_id is None
+    assert winner_session.auth_session_id is None
+
+    winner_conn = Connection(
+        websocket=mock_websocket,
+        connection_id="winner-conn",
+        heartbeat_interval_ms=45000,
+    )
+    winner_conn.auth_session_id = 222
+    mgr_b.add_connection(winner_conn)
+    mgr_b.can_user_connect = lambda _user_id: True
+
+    def _winner_resumes_during_loser_cap_check(_user_id):
+        assert (
+            mgr_b.resume_session(winner_conn, "sid", 0, auth_session_id=222)
+            is not None
+        )
+        return True
+
+    loser_conn = Connection(
+        websocket=mock_websocket,
+        connection_id="loser-conn",
+        heartbeat_interval_ms=45000,
+    )
+    loser_conn.auth_session_id = 111
+    mgr_a.add_connection(loser_conn)
+    mgr_a.can_user_connect = _winner_resumes_during_loser_cap_check
+
+    assert mgr_a.resume_session(loser_conn, "sid", 0, auth_session_id=111) is None
+
+    # The loser socket was never identified or bound to the session.
+    assert loser_conn.is_authenticated is False
+    assert loser_conn.user_id is None
+    assert loser_conn.session_id is None
+    # The stale local heal was rolled back, not left as a latent origin
+    # a later refresh/merge could resurrect over the winner's binding.
+    assert loser_session.auth_session_id is None
+    # The winner owns the session, locally and in the shared record.
+    assert winner_conn.is_authenticated is True
+    assert winner_conn.auth_session_id == 222
+    assert winner_session.auth_session_id == 222
+    shared = client.get_json(key)
+    assert shared["v"] == 2
+    assert shared["auth_session_id"] == 222
+
+
 @pytest.mark.parametrize("bad", ["5", True, 2.5, None])
 def test_corrupt_version_fails_closed(monkeypatch, bad):
     client = _CasClient()
