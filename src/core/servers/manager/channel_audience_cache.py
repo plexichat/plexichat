@@ -28,6 +28,9 @@ conservative:
   so one server's roster can never be served for another's.
 * **Copy-safe** -- values are returned by value; a caller mutating the list it
   receives cannot corrupt a later reuse of the cached roster.
+* **Plain-int rosters only** -- a cached or freshly loaded roster whose
+  elements are not all plain ``int`` is a miss / a fail-closed empty
+  audience, never a replayed broadcast verdict for coerced ids.
 
 Only the member list is cached, never the ``channels.view`` decision. The
 per-member permission check still runs on every broadcast, so a role/override
@@ -58,6 +61,26 @@ def _member_list_size(value: Any) -> int:
         return 64
 
 
+def _plain_int_member_list(value: Any) -> Optional[List[int]]:
+    """Return a copy of *value* only when it is a plain-int id list.
+
+    Downstream message fan-out ``int()``-coerces roster ids (and the
+    ``channels.view`` walk binds them as user ids), so a corrupt or coerced
+    element -- ``[True]`` / ``["042"]`` / ``[42.9]`` -- would become a
+    broadcast verdict for users 1/42 the authoritative rows never attested.
+    ``type(x) is int`` rejects bool along with float/str/dict elements.
+    ``None`` means the payload is not a usable roster: a cached entry counts
+    as a miss (recompute from the source), and a coerced source result fails
+    closed with an empty audience. Mirrors the plain-int discipline of
+    ``get_cached_member_user_ids`` / ``get_cached_shared_member_ids``.
+    """
+    if not isinstance(value, (list, tuple)):
+        return None
+    if any(type(item) is not int for item in value):
+        return None
+    return list(value)
+
+
 _channel_audience_cache = BoundedLRU(
     max_entries=CHANNEL_AUDIENCE_MAX_ENTRIES,
     max_bytes=CHANNEL_AUDIENCE_MAX_BYTES,
@@ -84,13 +107,21 @@ def get_cached_channel_members(servers_mod: Any, server_id: Any) -> List[Any]:
 
     cached = _channel_audience_cache.get(key)
     if cached is not None:
-        return list(cached)
+        plain = _plain_int_member_list(cached)
+        if plain is not None:
+            return plain
+        # Corrupt/coerced cached roster: never replay it. Fall through and
+        # recompute from the authoritative source, overwriting the entry.
 
     try:
         members = servers_mod.get_member_user_ids(server_id) or []
     except Exception:
         members = []
-    stored = list(members)
+    plain = _plain_int_member_list(members)
+    # A source result that is not a plain-int roster fails closed exactly
+    # like a failed lookup: cache and return an empty audience instead of
+    # laundering coerced ids into the fan-out (or poisoning later hits).
+    stored = plain if plain is not None else []
     _channel_audience_cache.set(key, stored)
     return list(stored)
 
