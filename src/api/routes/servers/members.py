@@ -359,6 +359,7 @@ def get_server_members(
                 # statuses are unchanged (members may see them anyway).
                 if (
                     status_str == "invisible"
+                    and curr_user_id is not None
                     and user_id == int(curr_user_id)
                     and getattr(current_user, "token_type", "user") != "user"
                 ):

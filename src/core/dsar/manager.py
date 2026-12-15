@@ -5,7 +5,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import utils.config as config
 import utils.logger as logger
 from src.core.auth.tokens import is_expired
 from src.utils.encryption import generate_snowflake_id
@@ -333,8 +332,12 @@ class DSARManager:
         if not _is_genuine_request_owner(request["user_id"], user_id):
             raise PermissionError("Cannot cancel another user's request")
         # Rebind the canonical caller int so audit/return paths below
-        # never carry a raw float/str encoding of the subject.
-        user_id = _canonical_subject_id(user_id)
+        # never carry a raw float/str encoding of the subject. The ownership
+        # check above passed through the same canonicalisation, so this is set.
+        canonical_user_id = _canonical_subject_id(user_id)
+        if canonical_user_id is None:
+            raise PermissionError("Cannot cancel another user's request")
+        user_id = canonical_user_id
 
         if request["status"] in ("ready", "downloaded", "expired", "failed"):
             raise ValueError(f"Cannot cancel request in status: {request['status']}")
@@ -720,6 +723,8 @@ class DSARManager:
         # Bind the canonical subject int downstream (assert above has
         # already rejected a subject with no canonical identity).
         user_id = _canonical_subject_id(request["user_id"])
+        if user_id is None:
+            raise ValueError(f"DSAR request {request_id} has no canonical subject id")
         export_format = request.get("format", "json")
 
         # The claim carries a lease token (same columns as the expiry sweep):

@@ -72,7 +72,9 @@ def test_evaluator_cache_treats_missing_and_empty_named_ranges_alike():
     resolver = _resolver()
     cache = {}
     assert (
-        compute_value("formula", None, "A1", resolver, sheet="1", _evaluator_cache=cache)
+        compute_value(
+            "formula", None, "A1", resolver, sheet="1", _evaluator_cache=cache
+        )
         == 10
     )
     assert (

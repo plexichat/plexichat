@@ -937,7 +937,9 @@ class TestResumeAuthSessionBinding:
         )
         session_manager.add_connection(conn2)
 
-        def _bind_auth_only_and_fail(connection, _session_id, _seq, auth_session_id=None):
+        def _bind_auth_only_and_fail(
+            connection, _session_id, _seq, auth_session_id=None
+        ):
             connection.auth_session_id = "concurrent-auth-session"
             return None
 

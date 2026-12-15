@@ -62,9 +62,7 @@ def _dispatcher(conns):
 
 
 def _close(dispatcher, user_id, auth_session_id):
-    return asyncio.run(
-        dispatcher.close_session_connections(user_id, auth_session_id)
-    )
+    return asyncio.run(dispatcher.close_session_connections(user_id, auth_session_id))
 
 
 def test_string_form_binding_is_closed_by_int_typed_revoke():

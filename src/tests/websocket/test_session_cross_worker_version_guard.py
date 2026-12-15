@@ -207,8 +207,7 @@ def test_cross_worker_heal_loser_refused_when_winner_persists_first(
 
     def _winner_resumes_during_loser_cap_check(_user_id):
         assert (
-            mgr_b.resume_session(winner_conn, "sid", 0, auth_session_id=222)
-            is not None
+            mgr_b.resume_session(winner_conn, "sid", 0, auth_session_id=222) is not None
         )
         return True
 

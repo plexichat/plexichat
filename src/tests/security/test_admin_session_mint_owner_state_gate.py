@@ -66,9 +66,7 @@ def _admin_session_count(db, admin_id):
 
 def test_direct_mint_rejects_locked_username_linked_owner(db, auth_manager):
     uid, admin_id = _make_admin(db, auth_manager, "mint_locked_probe")
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1 WHERE id = ?", (uid,)
-    )
+    db.execute("UPDATE auth_users SET account_locked = 1 WHERE id = ?", (uid,))
     before = _admin_session_count(db, admin_id)
 
     with pytest.raises(AccountLockedError, match="not active"):
@@ -108,9 +106,7 @@ def test_direct_mint_rejects_locked_id_equal_owner(db, auth_manager):
 
 def test_direct_mint_rejects_frozen_owner(db, auth_manager):
     uid, admin_id = _make_admin(db, auth_manager, "mint_frozen_probe")
-    db.execute(
-        "UPDATE auth_users SET deletion_status = 'frozen' WHERE id = ?", (uid,)
-    )
+    db.execute("UPDATE auth_users SET deletion_status = 'frozen' WHERE id = ?", (uid,))
     before = _admin_session_count(db, admin_id)
 
     with pytest.raises(AccountLockedError, match="not active"):

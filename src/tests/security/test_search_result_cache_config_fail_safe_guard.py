@@ -205,7 +205,10 @@ class _Host:
     "config",
     [
         {"result_cache_ttl_seconds": "garbage", "result_cache_max_entries": "garbage"},
-        {"result_cache_ttl_seconds": float("inf"), "result_cache_max_entries": float("inf")},
+        {
+            "result_cache_ttl_seconds": float("inf"),
+            "result_cache_max_entries": float("inf"),
+        },
         {"result_cache_ttl_seconds": float("nan"), "result_cache_max_entries": None},
         {"result_cache_ttl_seconds": None, "result_cache_max_entries": []},
         {"result_cache_ttl_seconds": True, "result_cache_max_entries": False},

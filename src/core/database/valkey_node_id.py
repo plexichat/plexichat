@@ -131,6 +131,8 @@ def refresh_lease(lease: "NodeIdLease") -> str:
         # inviting a slot collision -- and a fractional float (1.5) as "ok".
         # Require an exact 1/0, mirroring NonceStore.consume.
         try:
+            if not isinstance(result, (int, float, str, bytes, bytearray)):
+                raise ValueError(f"unexpected refresh verdict {result!r}")
             if isinstance(result, float) and not result.is_integer():
                 raise ValueError(f"unexpected refresh verdict {result!r}")
             verdict = int(result)

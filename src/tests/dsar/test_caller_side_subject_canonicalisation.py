@@ -153,9 +153,7 @@ def test_count_records_int_like_subject_binds_canonical_int(subject):
 
     assert counts["identity_auth_users"] == 1
     auth_params = [
-        params
-        for query, params, _ in db.calls
-        if "FROM auth_users" in query
+        params for query, params, _ in db.calls if "FROM auth_users" in query
     ]
     assert auth_params == [(1,)]
 
@@ -363,9 +361,7 @@ def _alias_db() -> _ManagerDB:
     return _ManagerDB(connection)
 
 
-@pytest.mark.parametrize(
-    "request_id", [True, False, 1.0, 1.9, "", "١", None, "abc"]
-)
+@pytest.mark.parametrize("request_id", [True, False, 1.0, 1.9, "", "١", None, "abc"])
 def test_manager_request_id_aliasing_rejects_non_canonical_id(request_id):
     db = _alias_db()
     manager = _manager(db)
@@ -381,12 +377,14 @@ def test_manager_request_id_aliasing_rejects_non_canonical_id(request_id):
         manager.cancel_request(request_id, 1)
 
     assert db.calls == []
-    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")[
-        "status"
-    ] == "pending"
-    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 2")[
-        "status"
-    ] == "ready"
+    assert (
+        db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")["status"]
+        == "pending"
+    )
+    assert (
+        db.fetch_one("SELECT status FROM dsar_requests WHERE id = 2")["status"]
+        == "ready"
+    )
 
 
 @pytest.mark.parametrize("request_id", [1, "1", " 1 "])
@@ -411,9 +409,10 @@ def test_admin_decision_rejects_non_canonical_admin_id(admin_id):
         manager.deny_request(1, admin_id, "no")
 
     assert db.calls == []
-    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")[
-        "status"
-    ] == "pending"
+    assert (
+        db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")["status"]
+        == "pending"
+    )
 
 
 @pytest.mark.parametrize("admin_id", [99, "99", " 99 "])
@@ -433,18 +432,18 @@ def test_harvester_claim_rejects_non_canonical_request_id(request_id):
     db = _alias_db()
     harvester = DSARHarvester(db)
 
-    assert (
-        harvester._claim_generation(request_id, 1_700_000_000) is None
-    )
+    assert harvester._claim_generation(request_id, 1_700_000_000) is None
     token, won = harvester._claim_expired_rows([request_id], 1_700_000_000)
     assert won == []
 
-    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")[
-        "status"
-    ] == "pending"
-    assert db.fetch_one("SELECT status FROM dsar_requests WHERE id = 2")[
-        "status"
-    ] == "ready"
+    assert (
+        db.fetch_one("SELECT status FROM dsar_requests WHERE id = 1")["status"]
+        == "pending"
+    )
+    assert (
+        db.fetch_one("SELECT status FROM dsar_requests WHERE id = 2")["status"]
+        == "ready"
+    )
 
 
 def test_voice_collector_bool_subject_matches_no_participant():

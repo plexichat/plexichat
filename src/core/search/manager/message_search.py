@@ -336,10 +336,9 @@ class MessageSearchMixin(SearchManagerBase):
         # Mention needles for the mentions_user parameter are likewise
         # invariant across every row of every page: format them once for
         # the scan instead of per row per page.
-        mention_needles = (
-            (f"<@{mentions_user}>", f"<@!{mentions_user}>")
-            if mentions_user is not None
-            else ()
+        mention_needle = f"<@{mentions_user}>" if mentions_user is not None else ""
+        mention_bang_needle = (
+            f"<@!{mentions_user}>" if mentions_user is not None else ""
         )
         while len(collected) < limit:
             if scanned >= _MAX_SCANNED_ROWS:
@@ -373,9 +372,8 @@ class MessageSearchMixin(SearchManagerBase):
             if has_attachments is not None:
                 filtered = [r for r in filtered if r.has_attachments == has_attachments]
             if mentions_user is not None:
-                # Unpack the once-per-scan needles to locals and bind each
-                # row's content once (walrus), as on the offset path above.
-                mention_needle, mention_bang_needle = mention_needles
+                # Bind each row's content once (walrus) using the needles
+                # formatted once for the scan, as on the offset path above.
                 filtered = [
                     r
                     for r in filtered

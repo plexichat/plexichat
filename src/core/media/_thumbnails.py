@@ -446,6 +446,9 @@ class _ThumbnailsMixin:
         if cached_url is not None:
             return cached_url
 
+        # A cache hit returned above, so this path has a live file row.
+        assert file is not None
+
         existing = self._db.fetch_one(
             "SELECT storage_path FROM media_thumbnails WHERE media_file_id = ? AND size = ?",
             (file_id, size),

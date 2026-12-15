@@ -3170,7 +3170,7 @@ class GatewayDispatcher:
             if callable(get_all):
                 connections = [
                     conn
-                    for conn in get_all()
+                    for conn in cast(Iterable[Any], get_all())
                     if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
                 ]
             else:
@@ -3182,8 +3182,9 @@ class GatewayDispatcher:
                 # and keep the canonical filter on every candidate.
                 connections = []
                 seen_conn_ids = set()
+                session_manager = cast(Any, self._session_manager)
                 for key in (uid, str(uid)):
-                    for conn in self._session_manager.get_user_connections(key):
+                    for conn in session_manager.get_user_connections(key):
                         if id(conn) in seen_conn_ids:
                             continue
                         if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid:

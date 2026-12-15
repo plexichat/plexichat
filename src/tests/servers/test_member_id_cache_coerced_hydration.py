@@ -79,9 +79,7 @@ def _member_call(db):
 
 
 def _shared_call(db):
-    return MemberOpsMixin.get_all_shared_member_ids(
-        SimpleNamespace(_db=db), SUBJECT
-    )
+    return MemberOpsMixin.get_all_shared_member_ids(SimpleNamespace(_db=db), SUBJECT)
 
 
 def _corrupt_member_entry(bad):

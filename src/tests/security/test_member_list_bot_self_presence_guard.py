@@ -105,9 +105,7 @@ class _FakePresence:
                 status = "offline"
             else:
                 status = self.statuses[uid]
-            result[uid] = SimpleNamespace(
-                status=SimpleNamespace(value=status)
-            )
+            result[uid] = SimpleNamespace(status=SimpleNamespace(value=status))
         return result
 
 

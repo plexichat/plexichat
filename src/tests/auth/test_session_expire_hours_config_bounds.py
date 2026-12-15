@@ -92,7 +92,9 @@ def _manager(trusted):
     return manager
 
 
-@pytest.mark.parametrize("bad_hours", [float("inf"), float("-inf"), float("nan"), 10**18, 0, -5, True])
+@pytest.mark.parametrize(
+    "bad_hours", [float("inf"), float("-inf"), float("nan"), 10**18, 0, -5, True]
+)
 def test_session_expire_hours_method_fails_closed(bad_hours):
     manager = _manager(trusted=False)
     assert manager._session_expire_hours(1, 2, {"expire_hours": bad_hours}) == 720

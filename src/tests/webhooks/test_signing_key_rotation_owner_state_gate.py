@@ -72,9 +72,7 @@ def test_rotate_signing_key_still_mints_for_active_creator(webhook_with_token):
     manager = _manager_for(setup["webhooks"])
     before = _keys(setup["db"], setup["webhook"].id)
 
-    new_public = manager.rotate_signing_key(
-        setup["webhook"].id, setup["owner"].id
-    )
+    new_public = manager.rotate_signing_key(setup["webhook"].id, setup["owner"].id)
 
     after = _keys(setup["db"], setup["webhook"].id)
     assert bytes(new_public) == after[0]

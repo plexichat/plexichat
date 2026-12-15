@@ -82,9 +82,7 @@ def test_regenerate_rejects_locked_creator(webhook_with_token):
     before = _token_hash(setup["db"], webhook.id)
 
     with pytest.raises(PermissionDeniedError, match="not permitted"):
-        setup["webhooks"].regenerate_token(
-            user_id=owner.id, webhook_id=webhook.id
-        )
+        setup["webhooks"].regenerate_token(user_id=owner.id, webhook_id=webhook.id)
 
     assert _token_hash(setup["db"], webhook.id) == before
 

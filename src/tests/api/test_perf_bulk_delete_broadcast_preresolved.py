@@ -126,9 +126,7 @@ async def test_direct_bulk_delete_reuses_gate_verdict_for_guild(emitted, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_alias_bulk_delete_keeps_existing_probe_and_scope(
-    emitted, monkeypatch
-):
+async def test_alias_bulk_delete_keeps_existing_probe_and_scope(emitted, monkeypatch):
     servers = _Servers()
     _wire(monkeypatch, servers)
 

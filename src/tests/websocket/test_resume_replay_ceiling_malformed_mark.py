@@ -90,7 +90,17 @@ class TestResumeReplayCeilingMalformedMark:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "malformed_ceiling",
-        ["2", True, 2.0, float("nan"), float("inf"), -1, [2], _IntSubclass(2), _LyingInt(2)],
+        [
+            "2",
+            True,
+            2.0,
+            float("nan"),
+            float("inf"),
+            -1,
+            [2],
+            _IntSubclass(2),
+            _LyingInt(2),
+        ],
     )
     async def test_malformed_ceiling_replays_bounded_buffer(
         self,
