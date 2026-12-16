@@ -12,6 +12,7 @@ import pytest
 
 import src.core.database as db
 import src.core.events.manager as manager_mod
+from src.api.websocket.dispatcher import _cross_worker_revocation_target
 from src.core.events.manager import (
     EventManager,
     _CROSS_WORKER_DATA_BYTE_CEILING,
@@ -136,3 +137,47 @@ def test_truncation_preserves_revocation_target(fake_bus):
     assert body["d"]["action"] == "totp_disabled"
     assert body["d"]["detail"]["revoke"] is True
     assert body["d"]["detail"]["session_ids"] == ["7", "8"]
+
+
+def _publish_oversized_revocation(fake_bus, detail_ids="ABSENT", top_ids="ABSENT"):
+    em = EventManager()
+    em.set_worker_id("worker-a")
+    detail = {"revoke": True, "private_body": "z" * (256 * 1024)}
+    if detail_ids != "ABSENT":
+        detail["session_ids"] = detail_ids
+    data = {"user_id": "42", "action": "session_revoked", "detail": detail}
+    if top_ids != "ABSENT":
+        data["session_ids"] = top_ids
+    em._publish_cross_worker(
+        Event(event_type=EventType.SECURITY_ALERT, data=data), [42]
+    )
+    return json.loads(fake_bus.published[0][1])["d"]
+
+
+@pytest.mark.parametrize(
+    "malformed", [101, "101", 101.9, True, {"id": 101}, "", [101.9, True]]
+)
+def test_truncation_keeps_malformed_scalar_bound_fail_closed(fake_bus, malformed):
+    # A present-but-malformed session bound must survive truncation in a
+    # form the receiver fails closed on. Dropping it would make the wire
+    # payload indistinguishable from a legitimate user-wide revocation
+    # and widen the close to every socket of the user.
+    wire = _publish_oversized_revocation(fake_bus, detail_ids=malformed)
+    assert wire["_truncated"] is True
+    assert "session_ids" in wire["detail"]
+    assert _cross_worker_revocation_target("SECURITY_ALERT", wire) is None
+
+
+def test_truncation_keeps_top_level_malformed_scalar_bound_fail_closed(fake_bus):
+    wire = _publish_oversized_revocation(fake_bus, top_ids=101)
+    assert wire["_truncated"] is True
+    assert "session_ids" in wire
+    assert _cross_worker_revocation_target("SECURITY_ALERT", wire) is None
+
+
+def test_truncation_absent_bound_stays_user_wide(fake_bus):
+    # Legitimate user-wide emitters omit the bound; truncation must not
+    # invent one for them.
+    wire = _publish_oversized_revocation(fake_bus)
+    assert "session_ids" not in wire.get("detail", {})
+    assert _cross_worker_revocation_target("SECURITY_ALERT", wire) == ([42], [])

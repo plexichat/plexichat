@@ -233,88 +233,127 @@ class OTPMixin(SessionMixin, PasswordMixin):
         if not totp_ok:
             return AdminLoginResult(success=False, error="Invalid OTP code")
 
-        now_ms = int(time.time() * 1000)
-        # Single-use claim. The code CAS alone is not the whole credential: the
-        # same accepted window holds three codes, and the secret the code was
-        # verified against can be rotated by a sibling worker between the read
-        # above and this write. Consume the window and re-assert the verified
-        # secret so a stale decision can never claim a new credential.
-        # Re-assert BOTH secret columns of the snapshot (mirroring
-        # begin_otp_setup / regenerate_backup_codes): a legacy row whose
-        # pending secret sits in the plaintext column (encrypted empty)
-        # rotated to a different plaintext secret is not caught by the
-        # encrypted predicate alone. The encrypted predicate stays last so
-        # existing fake-DB doubles keyed on the final parameter keep working.
-        cursor = db.execute(
-            "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
-            "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
-            "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
-            "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
-            "AND COALESCE(totp_secret_encrypted, '') = ?",
-            (
-                code,
-                now_ms,
-                admin_id,
-                plaintext_secret or "",
-                code,
-                _admin_totp_window_floor_ms(now_ms),
-                encrypted_secret or "",
-            ),
+        # SECURITY: the single-use window claim and the enable +
+        # backup-code install below are ONE credential transition
+        # authorized against the verified snapshot read above. They used
+        # to autocommit one by one, so a sibling rotating the secret
+        # between the claim and the enable CAS (the claim still matching
+        # the snapshot) left the refused caller's otp_last_used_code/at
+        # claim persisted on the rotated row. Hold both writes in one
+        # transaction and roll back on any refusal, mirroring
+        # disable_otp. Fall back to legacy autocommit only for DB
+        # doubles/drivers without transaction control.
+        supports_txn = (
+            hasattr(db, "begin_transaction")
+            and hasattr(db, "commit")
+            and hasattr(db, "rollback")
         )
-        if getattr(cursor, "rowcount", 0) != 1:
-            # Another request won the single-use claim with the same verified
-            # code (or the same window): an authenticated replay. Revoke the
-            # derived admin session family just as the explicit reuse branch
-            # does.
-            _revoke_sessions_on_admin_otp_replay(db, admin_id)
-            return AdminLoginResult(
-                success=False, error="Code already used — wait for next code"
-            )
-        from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
+        if supports_txn:
+            db.begin_transaction()
 
-        # Backup codes are single-use: a duplicated code would hash to two
-        # identical digests, and consuming one copy would leave the other
-        # redeemable. Mint distinct codes only (bounded retries fail closed
-        # rather than looping on a broken RNG).
-        backup_codes: list[str] = []
-        _seen_backup_codes: set[str] = set()
-        _backup_code_attempts = 0
-        while len(backup_codes) < 10:
-            _backup_code_attempts += 1
-            if _backup_code_attempts > 1000:
-                return AdminLoginResult(success=False, error="OTP unavailable")
-            _candidate = secrets.token_hex(4).upper()
-            if _candidate in _seen_backup_codes:
-                continue
-            _seen_backup_codes.add(_candidate)
-            backup_codes.append(_candidate)
-        hashed_codes = _hash_backup_codes(backup_codes)
-        # Enabling OTP and installing its recovery codes is ONE credential
-        # transition, bound to the exact secret snapshot verified above: a
-        # concurrent re-enrolment must not be enabled (or have its recovery
-        # codes replaced) by this stale decision. Bind BOTH secret columns
-        # of the verified snapshot (see the claim above): on a legacy
-        # plaintext-secret row, rotating only ``totp_secret`` left the
-        # encrypted predicate (``'' = ''``) satisfied, so this stale caller
-        # enabled OTP and installed its recovery codes over the new pending
-        # secret -- and minted a session. The encrypted predicate stays
-        # last for the same fake-DB compatibility.
-        cursor = db.execute(
-            "UPDATE admin_users SET totp_enabled = 1, must_setup_otp = 0, "
-            "backup_codes = NULL, backup_codes_hash = ? "
-            "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
-            "AND COALESCE(totp_secret_encrypted, '') = ?",
-            (
-                json.dumps(hashed_codes),
-                admin_id,
-                plaintext_secret or "",
-                encrypted_secret or "",
-            ),
-        )
-        if not _conditional_update_consumed(cursor):
-            return AdminLoginResult(
-                success=False, error="OTP setup changed concurrently; retry"
+        def _rollback_setup() -> None:
+            if supports_txn:
+                try:
+                    db.rollback()
+                except Exception:
+                    # Best-effort cleanup only; the transaction mixin
+                    # discards a connection whose rollback failed.
+                    pass
+
+        try:
+            now_ms = int(time.time() * 1000)
+            # Single-use claim. The code CAS alone is not the whole credential: the
+            # same accepted window holds three codes, and the secret the code was
+            # verified against can be rotated by a sibling worker between the read
+            # above and this write. Consume the window and re-assert the verified
+            # secret so a stale decision can never claim a new credential.
+            # Re-assert BOTH secret columns of the snapshot (mirroring
+            # begin_otp_setup / regenerate_backup_codes): a legacy row whose
+            # pending secret sits in the plaintext column (encrypted empty)
+            # rotated to a different plaintext secret is not caught by the
+            # encrypted predicate alone. The encrypted predicate stays last so
+            # existing fake-DB doubles keyed on the final parameter keep working.
+            cursor = db.execute(
+                "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
+                "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                "AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+                "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
+                "AND COALESCE(totp_secret_encrypted, '') = ?",
+                (
+                    code,
+                    now_ms,
+                    admin_id,
+                    plaintext_secret or "",
+                    code,
+                    _admin_totp_window_floor_ms(now_ms),
+                    encrypted_secret or "",
+                ),
             )
+            if getattr(cursor, "rowcount", 0) != 1:
+                # Another request won the single-use claim with the same verified
+                # code (or the same window): an authenticated replay. Roll the
+                # (empty) claim transaction back first, then revoke the derived
+                # admin session family just as the explicit reuse branch does.
+                _rollback_setup()
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
+                return AdminLoginResult(
+                    success=False, error="Code already used — wait for next code"
+                )
+            from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
+
+            # Backup codes are single-use: a duplicated code would hash to two
+            # identical digests, and consuming one copy would leave the other
+            # redeemable. Mint distinct codes only (bounded retries fail closed
+            # rather than looping on a broken RNG).
+            backup_codes: list[str] = []
+            _seen_backup_codes: set[str] = set()
+            _backup_code_attempts = 0
+            while len(backup_codes) < 10:
+                _backup_code_attempts += 1
+                if _backup_code_attempts > 1000:
+                    _rollback_setup()
+                    return AdminLoginResult(success=False, error="OTP unavailable")
+                _candidate = secrets.token_hex(4).upper()
+                if _candidate in _seen_backup_codes:
+                    continue
+                _seen_backup_codes.add(_candidate)
+                backup_codes.append(_candidate)
+            hashed_codes = _hash_backup_codes(backup_codes)
+            # Enabling OTP and installing its recovery codes is ONE credential
+            # transition, bound to the exact secret snapshot verified above: a
+            # concurrent re-enrolment must not be enabled (or have its recovery
+            # codes replaced) by this stale decision. Bind BOTH secret columns
+            # of the verified snapshot (see the claim above): on a legacy
+            # plaintext-secret row, rotating only ``totp_secret`` left the
+            # encrypted predicate (``'' = ''``) satisfied, so this stale caller
+            # enabled OTP and installed its recovery codes over the new pending
+            # secret -- and minted a session. The encrypted predicate stays
+            # last for the same fake-DB compatibility.
+            cursor = db.execute(
+                "UPDATE admin_users SET totp_enabled = 1, must_setup_otp = 0, "
+                "backup_codes = NULL, backup_codes_hash = ? "
+                "WHERE id = ? AND COALESCE(totp_secret, '') = ? "
+                "AND COALESCE(totp_secret_encrypted, '') = ?",
+                (
+                    json.dumps(hashed_codes),
+                    admin_id,
+                    plaintext_secret or "",
+                    encrypted_secret or "",
+                ),
+            )
+            if not _conditional_update_consumed(cursor):
+                # Lost the enable CAS: roll the window claim back with it so
+                # a refused setup leaves no claim persisted on the rotated
+                # row.
+                _rollback_setup()
+                return AdminLoginResult(
+                    success=False, error="OTP setup changed concurrently; retry"
+                )
+            if supports_txn:
+                db.commit()
+        except Exception:
+            _rollback_setup()
+            raise
         _consume_otp_challenge(challenge_token)
 
         requires_password_change = self.check_password_change_required(admin_id)

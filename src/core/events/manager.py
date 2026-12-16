@@ -163,6 +163,29 @@ def _bounded_id_list(values: Any) -> List[str]:
     ]
 
 
+def _bounded_session_ids_for_wire(raw: Any) -> Any:
+    """Wire form of a revocation ``session_ids`` bound under truncation.
+
+    A usable list keeps the bounded-id form. Absent/``None`` and the
+    empty list return ``None``: both are the legitimate user-wide forms
+    the receiver must keep honouring. Any other present value -- a
+    scalar int/str/float/bool/dict, or a non-empty list with no usable
+    entry -- is a bound the receiver fails closed on, so it is kept as
+    a bounded scalar string. Dropping it here would make the truncated
+    payload indistinguishable from a user-wide revocation and widen
+    the sibling workers' close to every socket of the user.
+    """
+    bounded = _bounded_id_list(raw)
+    if bounded:
+        return bounded
+    if raw is None or (isinstance(raw, (list, tuple)) and not raw):
+        return None
+    try:
+        return str(raw)[:_CROSS_WORKER_SUMMARY_VALUE_CHARS]
+    except Exception:
+        return "malformed"
+
+
 def _bounded_cross_worker_data(data: Any) -> Any:
     """Return the payload that is safe to publish on the shared event bus.
 
@@ -200,7 +223,7 @@ def _bounded_cross_worker_data(data: Any) -> Any:
                 summary[key] = str(value)[:_CROSS_WORKER_SUMMARY_VALUE_CHARS]
         # A cross-worker revocation reads its target (and optional session
         # bound) out of ``d``; keep those fields authoritative under truncation.
-        sessions = _bounded_id_list(data.get("session_ids"))
+        sessions = _bounded_session_ids_for_wire(data.get("session_ids"))
         detail = data.get("detail")
         if isinstance(detail, dict):
             kept: Dict[str, Any] = {}
@@ -208,12 +231,12 @@ def _bounded_cross_worker_data(data: Any) -> Any:
                 value = detail.get(key)
                 if isinstance(value, (str, int, bool)):
                     kept[key] = value
-            detail_sessions = _bounded_id_list(detail.get("session_ids"))
-            if detail_sessions:
+            detail_sessions = _bounded_session_ids_for_wire(detail.get("session_ids"))
+            if detail_sessions is not None:
                 kept["session_ids"] = detail_sessions
             if kept:
                 summary["detail"] = kept
-        if sessions:
+        if sessions is not None:
             summary["session_ids"] = sessions
     summary["_truncated"] = True
     # Final guarantee: even pathological keys/ids cannot breach the ceiling.

@@ -3241,14 +3241,41 @@ class GatewayDispatcher:
         never matches.
 
         Uses a non-resumable close code by default and is non-raising, matching
-        :meth:`close_user_connections`. Returns the number closed.
+        :meth:`close_user_connections`. Managers without
+        ``get_all_connections`` are queried under both the int and
+        string-twin owner keys (de-duplicated), mirroring
+        :meth:`close_user_connections`, so the fallback cannot leave a
+        twin-bound socket alive. Returns the number closed.
         """
         uid = _canonical_decimal_id(user_id)
         sid = _canonical_decimal_id(auth_session_id)
         if uid is None or sid is None:
             return 0
         with self._lock:
-            connections = self._session_manager.get_all_connections()
+            get_all = getattr(self._session_manager, "get_all_connections", None)
+            if callable(get_all):
+                connections = list(cast(Iterable[Any], get_all()))
+            else:
+                # Legacy managers without ``get_all_connections`` look the
+                # owner up by exact dict key (the real ``_user_connections``
+                # shape), so a single-form query misses a socket bound
+                # under the other twin. Query both forms and de-duplicate
+                # (an int-coercing manager returns the same socket twice);
+                # the canonical filter below still rejects bool/float
+                # stored identities on both the user and session ids.
+                # Without this fallback the unconditional
+                # ``get_all_connections()`` call raised and the revoked
+                # session's socket survived (callers swallow the error).
+                connections = []
+                seen_conn_ids = set()
+                session_manager = cast(Any, self._session_manager)
+                for key in (uid, str(uid)):
+                    for conn in session_manager.get_user_connections(key):
+                        if id(conn) in seen_conn_ids:
+                            continue
+                        if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid:
+                            seen_conn_ids.add(id(conn))
+                            connections.append(conn)
         targets = [
             conn
             for conn in connections

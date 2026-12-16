@@ -30,9 +30,34 @@ from src.core.dsar import (
     mark_export_downloaded,
 )
 from src.core.dsar.manager import export_expired as dsar_export_expired
+from src.core.dsar.privacy import _canonical_subject_id
+from src.core.dsar.security import MAX_SNOWFLAKE_ID
 from src.core.ratelimit.decorators import custom_rate_limit
 from src.core.ratelimit.models import RateLimitConfig
 from .helpers import require_user_token
+
+
+def _canonical_user_id(user_id) -> int:
+    """Bind the authenticated subject through the canonical DSAR gate.
+
+    The handlers used a bare ``_canonical_user_id(current_user.user_id)`` before handing
+    the id to the DSAR core, whose ``_canonical_subject_id`` gate then saw
+    only the coerced value: ``int(True)`` became user 1, ``int(99.9)``
+    truncated to 99 and ``int("٩٩")`` silently read as 99, so a
+    non-canonical acting-user id was attributed to a different subject
+    instead of failing closed. Canonicalise the authenticated id itself
+    (the same int-like encodings the core subject gate accepts: ``int``,
+    integral ``float``, ASCII digit ``str``) and bind the canonical int
+    everywhere downstream; bool / non-integral / non-ASCII / out-of-range
+    ids are rejected with 400 before any lookup or mutation.
+    """
+    canonical = _canonical_subject_id(user_id)
+    if canonical is None or not 1 <= canonical <= MAX_SNOWFLAKE_ID:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid user ID"}},
+        )
+    return canonical
 
 
 class DataExportMixin:
@@ -114,7 +139,7 @@ class DataExportMixin:
                 detail={"error": {"code": 500, "message": "Auth module not available"}},
             )
 
-        user_id = int(current_user.user_id)
+        user_id = _canonical_user_id(current_user.user_id)
 
         if not self._verify_password(user_id, body.password):
             raise HTTPException(
@@ -160,7 +185,7 @@ class DataExportMixin:
     ) -> DSARRequestListResponse:
         require_user_token(current_user)
         try:
-            user_id = int(current_user.user_id)
+            user_id = _canonical_user_id(current_user.user_id)
             requests = get_user_requests(user_id, limit=limit, offset=offset)
 
             request_responses = []
@@ -198,7 +223,7 @@ class DataExportMixin:
     ) -> DSARRequestResponse:
         require_user_token(current_user)
         try:
-            user_id = int(current_user.user_id)
+            user_id = _canonical_user_id(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
 
             request_data = get_request_status(req_id, user_id)
@@ -242,7 +267,7 @@ class DataExportMixin:
     ) -> SuccessResponse:
         require_user_token(current_user)
         try:
-            user_id = int(current_user.user_id)
+            user_id = _canonical_user_id(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
 
             request_data = get_request_status(req_id, user_id)
@@ -310,7 +335,7 @@ class DataExportMixin:
                 },
             )
         try:
-            user_id = int(current_user.user_id)
+            user_id = _canonical_user_id(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
 
             request_data = get_request_status(req_id, user_id)
