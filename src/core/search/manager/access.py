@@ -57,8 +57,14 @@ def _strict_cached_id_set(value: Any) -> Optional[set]:
     """
     if not isinstance(value, list):
         return None
-    if any(type(item) is not int for item in value):
-        return None
+    # Spell the plain-int check as an explicit loop instead of building a
+    # generator for ``any()`` on every call: this runs once per hit user
+    # while hydrating the servers/friends maps for a user-search page, and
+    # the per-call generator measured slower than the loop at the small
+    # list sizes involved. ``set`` still builds the result in C.
+    for item in value:
+        if type(item) is not int:
+            return None
     return set(value)
 
 

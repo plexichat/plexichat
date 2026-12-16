@@ -8,6 +8,7 @@ Redacts sensitive fields like passwords, TOTP secrets, and encrypted emails.
 from typing import Any, Dict
 
 from ..base import BaseCollector
+from ..privacy import _canonical_subject_id
 
 
 class IdentityCollector(BaseCollector):
@@ -15,6 +16,12 @@ class IdentityCollector(BaseCollector):
 
     def collect(self, user_id: int) -> Dict[str, Any]:
         """Collect identity data."""
+        # Canonicalise before binding: raw True would alias user 1 on
+        # SQLite (DataCollector.collect_all already canonicalises, but a
+        # direct caller of this collector must fail closed too).
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return {}
         try:
             user = self._db.fetch_one(
                 """
@@ -26,7 +33,7 @@ class IdentityCollector(BaseCollector):
                        custom_status_emoji, custom_status_expires_at
                 FROM auth_users WHERE id = ?
                 """,
-                (user_id,),
+                (subject_id,),
             )
             if not user:
                 return {}
@@ -47,5 +54,5 @@ class IdentityCollector(BaseCollector):
         except Exception as e:
             import utils.logger as logger
 
-            logger.error(f"Failed to collect identity for user {user_id}: {e}")
+            logger.error(f"Failed to collect identity for user {subject_id}: {e}")
             return {}
