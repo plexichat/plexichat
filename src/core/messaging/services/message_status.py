@@ -2,6 +2,7 @@
 Message status service - Business logic for delivery/read status.
 """
 
+import functools
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.core.database import cached
@@ -36,6 +37,69 @@ _DONE_DELIVERY_STATUSES = frozenset(
         MessageStatusType.READ.value,
     }
 )
+
+
+def _strict_cached_reader_id_map(value: Any) -> Optional[Dict[int, List[int]]]:
+    """Hydrate a cached reader-id map only when every id is a plain ``int``.
+
+    The ``msg_reader_ids:*`` entry is a peer-writable shared-cache value;
+    the sole legitimate writer stores ``{message_id: [reader_ids]}`` built
+    from authoritative rows with plain-int keys and elements. Returning
+    the stored value verbatim laundered coerced elements into read-receipt
+    verdicts -- below, ``get_user_profiles_bulk`` binds them into its
+    ``IN (...)`` lookup (``True`` -> user 1, ``"042"`` -> 42) and callers
+    keying profiles by ``int(rid)``/``str(rid)`` would display readers who
+    never read the message. ``type(x) is int`` rejects bool (whose type is
+    ``bool``) along with float/str/dict keys and elements. ``None`` means
+    miss: the caller recomputes from the authoritative rows. Mirrors
+    ``_strict_cached_id_list`` for the presence-targets reader.
+    """
+    if not isinstance(value, dict):
+        return None
+    result: Dict[int, List[int]] = {}
+    for mid, reader_ids in value.items():
+        if type(mid) is not int:
+            return None
+        if not isinstance(reader_ids, (list, tuple)):
+            return None
+        if any(type(item) is not int for item in reader_ids):
+            return None
+        result[mid] = list(reader_ids)
+    return result
+
+
+def _strict_cached_reader_id_reader(cached_reader):
+    """Recompute a cached reader-id map instead of hydrating bad types.
+
+    ``@cached`` returns the stored value verbatim, so a peer-written
+    ``{101: [True]}`` / ``{101: ["042"]}`` map reached profile hydration
+    as readers 1/42. Anything that is not a plain-int-keyed map of
+    plain-int lists counts as a miss: drop the entry and re-run the
+    reader, which also re-proves the sender-only ownership gate in its
+    body. ``functools.wraps`` carries the ``invalidate`` attribute
+    through, so existing ``getattr(reader, "invalidate")`` call sites
+    keep working unchanged.
+    """
+    invalidate = getattr(cached_reader, "invalidate", None)
+
+    @functools.wraps(cached_reader)
+    def reader(self, user_id, message_ids):
+        ids = _strict_cached_reader_id_map(cached_reader(self, user_id, message_ids))
+        if ids is not None:
+            return ids
+        if callable(invalidate):
+            invalidate(self, user_id, message_ids)
+        recomputed = _strict_cached_reader_id_map(
+            cached_reader(self, user_id, message_ids)
+        )
+        # The reader body only ever returns plain-int keys/ids from
+        # authoritative rows; if that ever stopped holding, fail closed
+        # with empty reader lists rather than pass coerced ids on.
+        if recomputed is not None:
+            return recomputed
+        return {mid: [] for mid in (message_ids or [])}
+
+    return reader
 
 
 class MessageStatusService(BaseService):
@@ -634,6 +698,7 @@ class MessageStatusService(BaseService):
 
         return self._repo.get_reader_ids(message_id)
 
+    @_strict_cached_reader_id_reader
     @cached(ttl=30, prefix="msg_reader_ids")
     def get_batch_reader_ids(
         self, user_id: SnowflakeID, message_ids: List[SnowflakeID]

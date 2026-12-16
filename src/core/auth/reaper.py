@@ -2,7 +2,6 @@ import os
 import re
 import time
 import threading
-from pathlib import Path
 
 import utils.config as config
 import utils.logger as logger
@@ -75,14 +74,9 @@ def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
             os.path.basename(os.path.realpath(path)),
         ]
         if not os.path.isabs(path):
-            default_local = str(
-                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-            )
-            export_root = (
-                Path(config.get("dsar", {}).get("local_path", default_local))
-                .expanduser()
-                .resolve()
-            )
+            from src.core.dsar.config import resolved_local_export_path
+
+            export_root = resolved_local_export_path()
             candidate_names.append(
                 os.path.basename(os.path.realpath(os.path.join(str(export_root), path)))
             )
@@ -870,6 +864,19 @@ class AccountReaper:
             )
         return unswept
 
+    def _purge_user_memberships(self, user_id: int) -> None:
+        """Delete a purged user's server memberships and their role grants.
+
+        Delegates to ``src.core.erasure.purge_user_memberships`` so the
+        transaction / retry / snapshot re-sweep that closes the
+        sibling-grant window between the child (``srv_member_roles``)
+        and parent (``srv_members``) deletes exists in exactly one place,
+        shared with the self-test cleanup purge.
+        """
+        from src.core.erasure import purge_user_memberships
+
+        purge_user_memberships(self._db, user_id)
+
     def purge_user(self, user_id: int, username: str):
         """
         Performs a full idempotent erasure of a user account.
@@ -1004,11 +1011,7 @@ class AccountReaper:
                 "WHERE u.id = ?)",
                 (user_id,),
             )
-            self._db.execute(
-                "DELETE FROM srv_member_roles WHERE member_id IN (SELECT id FROM srv_members WHERE user_id = ?)",
-                (user_id,),
-            )
-            self._db.execute("DELETE FROM srv_members WHERE user_id = ?", (user_id,))
+            self._purge_user_memberships(user_id)
             self._db.execute(
                 "DELETE FROM srv_onboarding_progress WHERE user_id = ?", (user_id,)
             )

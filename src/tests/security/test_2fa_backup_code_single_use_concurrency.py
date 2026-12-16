@@ -2,7 +2,7 @@
 hashed-at-rest, and uniform errors.
 
 ``TwoFactorMixin.complete_2fa`` burns a backup code with a conditional
-``UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?``
+``UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? AND totp_secret_encrypted = ? AND backup_codes_hash = ?``
 and decides the winner from ``cursor.rowcount``.  Two racers that both read the
 same stored digest list before either writes must yield exactly one session;
 the loser must fail closed with the *same* ``TwoFactorInvalidError("Invalid

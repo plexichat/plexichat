@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Set
 
 from src.core.base import SnowflakeID
 from src.core.database.cache import cached
@@ -29,6 +29,11 @@ from .protocol import ServerProtocol
 #    short TTL.
 _ROSTER_CACHE_PREFIX = "srv_roster"
 _ROSTER_CACHE_TTL = 20
+
+# Bound the ``user_id IN (...)`` fan-out of a bulk membership resolution so
+# every statement stays under the backend bind-variable cap (matching the
+# channel-view bulk resolver's chunk bound).
+_SERVER_MEMBER_BULK_CHUNK_SIZE = 500
 
 
 def _roster_cache_key(
@@ -71,6 +76,64 @@ class MemberOpsMixin(ServerProtocol):
         verdict = row is not None
         prime_is_member(self._db, server_id, user_id, verdict)
         return verdict
+
+    def get_server_member_user_ids(
+        self, user_ids: List[SnowflakeID], server_id: SnowflakeID
+    ) -> Set[int]:
+        """Fresh bulk membership verdict for many users in one server.
+
+        Answers, for a whole candidate set at once, the membership half of
+        ``get_server(server_id, user_id)`` (``_is_member``): the genuine
+        integer user ids among ``user_ids`` that hold a ``srv_members``
+        row for this server. A missing or soft-deleted server yields an
+        empty set, matching ``get_server`` returning ``None`` for every
+        viewer of a deleted guild. Only the candidate ids passed in can
+        appear in the result.
+
+        Deliberately uncached: unlike the roster L0 behind
+        ``get_member_user_ids``, these rows are read live on every call so
+        a fan-out gate that re-checks CURRENT membership can never grant
+        on a TTL-stale roster after a kick/leave. Only a genuine ``int``
+        row value is accepted -- a coercible-but-malformed stored id
+        ("05", 5.9, True) never matches ``_is_member``'s bound-parameter
+        equality and must not be laundered into a grant here either.
+        """
+        result: Set[int] = set()
+        if type(server_id) is not int:
+            return result
+        ids: List[int] = []
+        seen = set()
+        for uid in user_ids or ():
+            if type(uid) is int and uid not in seen:
+                seen.add(uid)
+                ids.append(uid)
+        if not ids:
+            return result
+        server_row = self._db.fetch_one(
+            "SELECT 1 FROM srv_servers WHERE id = ? AND deleted = 0",
+            (server_id,),
+        )
+        if not server_row:
+            return result
+        for start in range(0, len(ids), _SERVER_MEMBER_BULK_CHUNK_SIZE):
+            chunk = ids[start : start + _SERVER_MEMBER_BULK_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = (
+                self._db.fetch_all(
+                    "SELECT user_id FROM srv_members "
+                    f"WHERE server_id = ? AND user_id IN ({placeholders})",
+                    (server_id, *chunk),
+                )
+                or []
+            )
+            for row in rows:
+                try:
+                    uid = row["user_id"]
+                except (KeyError, TypeError, IndexError):
+                    continue
+                if type(uid) is int:
+                    result.add(uid)
+        return result
 
     def get_members(
         self,

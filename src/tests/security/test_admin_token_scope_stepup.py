@@ -234,5 +234,6 @@ class TestRemoveScopeStepUp:
         remove.assert_called_once()
         assert int(remove.call_args.args[0]) == TOKEN_ID
         assert int(remove.call_args.args[1]) == SCOPE_ID
+        assert remove.call_args.args[2] == ADMIN_ID
         assert SECRET not in str(audit.call_args_list)
         assert "confirm_password" not in str(audit.call_args_list)

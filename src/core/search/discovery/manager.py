@@ -19,6 +19,30 @@ from ..exceptions import (
 from .categories import CategoryManager
 from .verification import VerificationManager
 
+_DEFAULT_MIN_MEMBERS_FOR_LISTING = 10
+_DEFAULT_BUMP_COOLDOWN_HOURS = 4
+_DEFAULT_MAX_TAGS = 10
+
+
+def _fail_safe_config_int(raw: Any, default: int) -> int:
+    """Resolve a discovery budget from ``raw`` without silent disable.
+
+    Mirrors the per-user search fail-safe (default-60): an absent / null /
+    empty / garbage value charges the sane ``default`` instead of disabling
+    enforcement (``tags[:None]`` was unbounded, a string cooldown was a
+    huge repeated string, ``False`` zeroed the gate). An explicit int is
+    honoured as written -- including ``<= 0``, the operator opt-out the
+    test config relies on for the bump cooldown -- while a non-int that
+    parses to ``<= 0`` clamps to the default. Bools are garbage here.
+    """
+    if type(raw) is int:
+        return raw
+    try:
+        parsed = int(str(raw))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return parsed if parsed > 0 else default
+
 
 class DiscoveryManager:
     """Manage server discovery listings."""
@@ -33,12 +57,21 @@ class DiscoveryManager:
     def _load_config(self) -> Dict[str, Any]:
         """Load discovery configuration."""
         defaults = {
-            "min_members_for_listing": 10,
-            "bump_cooldown_hours": 4,
-            "max_tags": 10,
+            "min_members_for_listing": _DEFAULT_MIN_MEMBERS_FOR_LISTING,
+            "bump_cooldown_hours": _DEFAULT_BUMP_COOLDOWN_HOURS,
+            "max_tags": _DEFAULT_MAX_TAGS,
         }
 
-        discovery_config = config.get("search", {}).get("discovery", {})
+        # A null/garbage ``search`` or ``search.discovery`` section must not
+        # crash startup or shadow the defaults: fall back to the defaults.
+        # (Null *values* inside the section are resolved fail-safe at each
+        # enforcement site by ``_fail_safe_config_int``.)
+        search_config = config.get("search", {})
+        if not isinstance(search_config, dict):
+            search_config = {}
+        discovery_config = search_config.get("discovery", {})
+        if not isinstance(discovery_config, dict):
+            discovery_config = {}
         return {**defaults, **discovery_config}
 
     def _get_timestamp(self) -> int:
@@ -75,7 +108,15 @@ class DiscoveryManager:
         self._categories.validate_category(category)
 
         member_count = self._get_member_count(server_id)
-        min_members = self._config.get("min_members_for_listing", 10)
+        min_members_raw = self._config.get("min_members_for_listing")
+        min_members = _fail_safe_config_int(
+            min_members_raw, _DEFAULT_MIN_MEMBERS_FOR_LISTING
+        )
+        if type(min_members_raw) is int and min_members_raw <= 0:
+            logger.warning(
+                "Discovery minimum-members gate is DISABLED "
+                "(explicit min_members_for_listing <= 0); this is not recommended."
+            )
 
         if member_count < min_members:
             raise MinimumMembersError(
@@ -88,8 +129,13 @@ class DiscoveryManager:
         now = self._get_timestamp()
 
         if tags:
-            max_tags = self._config.get("max_tags", 10)
-            tags = tags[:max_tags]
+            # ``tags[:None]`` (null config) was unbounded; clamp a negative
+            # explicit int to 0 so it drops tags instead of slicing from
+            # the end and silently keeping most of them.
+            max_tags = _fail_safe_config_int(
+                self._config.get("max_tags"), _DEFAULT_MAX_TAGS
+            )
+            tags = tags[: max(0, max_tags)]
 
         tags_json = json.dumps(tags) if tags else "[]"
 
@@ -420,7 +466,15 @@ class DiscoveryManager:
 
     def _check_bump_cooldown(self, server_id: int) -> int:
         """Check bump cooldown, return remaining time in ms or 0."""
-        cooldown_hours = self._config.get("bump_cooldown_hours", 4)
+        cooldown_raw = self._config.get("bump_cooldown_hours")
+        cooldown_hours = _fail_safe_config_int(
+            cooldown_raw, _DEFAULT_BUMP_COOLDOWN_HOURS
+        )
+        if type(cooldown_raw) is int and cooldown_raw <= 0:
+            logger.warning(
+                "Discovery bump cooldown is DISABLED "
+                "(explicit bump_cooldown_hours <= 0); this is not recommended."
+            )
         cooldown_ms = cooldown_hours * 60 * 60 * 1000
 
         now = self._get_timestamp()

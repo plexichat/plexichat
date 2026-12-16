@@ -111,9 +111,10 @@ def _resolve_recipients(
 
     ``preresolved_server_id`` / ``preresolved_channel_id`` /
     ``preresolved_non_server`` carry a verdict the caller already
-    resolved in the same request (the REST send route and the edit
-    channel-view gate resolve the channel, its conversation alias, or
-    the genuine-DM negative before broadcasting). When supplied, the
+    resolved in the same request (the REST send route, the edit
+    channel-view gate, and the delete channel-view gate resolve the
+    channel, its conversation alias, or the genuine-DM negative before
+    broadcasting). When supplied, the
     ``get_channel`` +
     ``channel_exists`` probes below are skipped entirely: they would
     only re-derive that verdict. Every recipient is still individually
@@ -405,12 +406,19 @@ class BroadcastMixin:
         servers_mod: Any,
         messaging: Any,
         current_user,
+        preresolved_server_id: Optional[int] = None,
+        preresolved_channel_id: Optional[int] = None,
+        preresolved_non_server: bool = False,
     ) -> None:
         """Broadcast MESSAGE_DELETE event via WebSocket (fire and forget).
 
         ``channel_id`` labels the event with the URL channel the client
         addressed; ``conversation_id`` MUST be the deleted message's actual
         conversation and drives participant resolution.
+
+        ``preresolved_*`` carry a gate verdict the caller already resolved
+        in the same request (see ``_resolve_recipients``); with no verdict
+        supplied the resolver's fail-closed probes run exactly as before.
         """
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
@@ -427,6 +435,9 @@ class BroadcastMixin:
                             int(channel_id),
                             int(conversation_id),
                             current_user.user_id,
+                            preresolved_server_id=preresolved_server_id,
+                            preresolved_channel_id=preresolved_channel_id,
+                            preresolved_non_server=preresolved_non_server,
                         )
 
                         if user_ids:
@@ -437,6 +448,87 @@ class BroadcastMixin:
                                 actor_id=getattr(current_user, "user_id", None),
                             )
                             await dispatcher.dispatch_event(event, user_ids)
+                    except Exception as e:
+                        logger.debug(f"Failed to broadcast MESSAGE_DELETE: {e}")
+
+                asyncio.create_task(dispatch_task())
+        except Exception as task_error:
+            logger.debug(f"dispatch task scheduling failed: {task_error}")
+
+    async def _broadcast_message_delete_pair(
+        self,
+        tombstone_response,
+        mid: int,
+        channel_id: int,
+        conversation_id: int,
+        servers_mod: Any,
+        messaging: Any,
+        current_user,
+        preresolved_server_id: Optional[int] = None,
+        preresolved_channel_id: Optional[int] = None,
+        preresolved_non_server: bool = False,
+    ) -> None:
+        """Broadcast a delete's tombstone MESSAGE_UPDATE + MESSAGE_DELETE once.
+
+        A single delete previously scheduled ``_broadcast_message_update``
+        and ``_broadcast_message_delete`` as two background tasks, and each
+        task ran ``_resolve_recipients`` with identical arguments -- so one
+        delete paid the recipient resolution twice (the cached member list,
+        the bulk ``channels.view`` verdict over the whole roster, or the
+        DM participant/block walk). This pair helper resolves the audience
+        exactly once and dispatches both events to it, in the same order
+        (UPDATE tombstone first, then DELETE). ``tombstone_response=None``
+        (tombstone construction failed in the route) dispatches only the
+        DELETE, exactly as the route's separate fallback did. The
+        standalone helpers above are unchanged for other callers.
+        """
+        try:
+            from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
+            from src.core.events import build_message_delete, build_message_update
+
+            if ws_is_setup():
+                dispatcher = get_dispatcher()
+
+                async def dispatch_task():
+                    try:
+                        user_ids, server_id = _resolve_recipients(
+                            servers_mod,
+                            messaging,
+                            int(channel_id),
+                            int(conversation_id),
+                            current_user.user_id,
+                            preresolved_server_id=preresolved_server_id,
+                            preresolved_channel_id=preresolved_channel_id,
+                            preresolved_non_server=preresolved_non_server,
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            f"Failed to resolve recipients for delete pair: {e}"
+                        )
+                        return
+
+                    if not user_ids:
+                        return
+
+                    if tombstone_response is not None:
+                        try:
+                            update_event = build_message_update(
+                                _fanout_safe_message_body(tombstone_response),
+                                channel_id=channel_id,
+                                server_id=server_id,
+                            )
+                            await dispatcher.dispatch_event(update_event, user_ids)
+                        except Exception as e:
+                            logger.debug(f"Failed to broadcast MESSAGE_UPDATE: {e}")
+
+                    try:
+                        delete_event = build_message_delete(
+                            mid,
+                            channel_id,
+                            server_id=server_id,
+                            actor_id=getattr(current_user, "user_id", None),
+                        )
+                        await dispatcher.dispatch_event(delete_event, user_ids)
                     except Exception as e:
                         logger.debug(f"Failed to broadcast MESSAGE_DELETE: {e}")
 

@@ -167,6 +167,28 @@ class ConnectionHandler:
         ):
             connection.auth_session_id = None
 
+    @staticmethod
+    def _attempt_binding_is_current(
+        connection: Connection, attempt_auth_session_id: Any
+    ) -> bool:
+        """Whether the live auth binding is still this attempt's own.
+
+        ``_verify_token`` binds ``auth_session_id`` only into an unset
+        slot, so a concurrent winner that bound only its auth session
+        during this attempt's verify leaves the winner's value in place.
+        Proceeding would then bind this attempt's identity/session to
+        the winner's login (``create_session``/``resume_session`` read
+        ``connection.auth_session_id`` back), and RESUME's eligibility
+        check would adjudicate this attempt against the winner's
+        binding. Two ``None`` values match (bot tokens); a present value
+        on exactly one side does not. Present values compare by string
+        form, mirroring ``_auth_session_binding_matches``.
+        """
+        current = getattr(connection, "auth_session_id", None)
+        if current is None or attempt_auth_session_id is None:
+            return current is None and attempt_auth_session_id is None
+        return str(current) == str(attempt_auth_session_id)
+
     async def handle_identify(
         self,
         connection: Connection,
@@ -234,16 +256,33 @@ class ConnectionHandler:
         )
         if user_id is None:
             return None, None, int(GatewayCloseCode.AUTHENTICATION_FAILED)
-        attempt_auth_session_id = getattr(connection, "auth_session_id", None)
+        # Snapshot this attempt's verified auth session from the token
+        # verdict, not the connection: if a concurrent attempt bound only
+        # ``auth_session_id`` during the verify, ``_verify_token`` leaves
+        # the winner's value in place, and reading it back here would make
+        # a later failure-path clear treat the winner's binding as this
+        # attempt's own and strip it.
+        _verified = verified_token_info.get("value")
+        attempt_auth_session_id = (
+            getattr(_verified, "session_id", None)
+            if _verified is not None
+            else getattr(connection, "auth_session_id", None)
+        )
 
         # Re-check freshness at the binding point: the entry check ran
         # before the awaited verify, and the socket may have been bound
         # by a concurrent dispatch or closed by the heartbeat monitor
         # during that window. Binding now would overwrite the concurrent
         # identity (two sessions, one socket) or resurrect a dead socket
-        # to READY. ``auth_session_id`` alone does not fail this check --
-        # ``_verify_token`` just bound it for this attempt.
-        if not self._is_fresh_unauthenticated(connection):
+        # to READY. A live ``auth_session_id`` that is not this attempt's
+        # own snapshot means a concurrent attempt bound only its auth
+        # session during the verify: ``create_session`` would record
+        # THAT login on this attempt's gateway session, so refuse here
+        # and leave the winner's binding untouched (the conditional
+        # clear below is a no-op in that case).
+        if not self._is_fresh_unauthenticated(connection) or (
+            not self._attempt_binding_is_current(connection, attempt_auth_session_id)
+        ):
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
@@ -254,13 +293,38 @@ class ConnectionHandler:
             logger.warning(
                 f"User {user_id} exceeded max connections; identify rejected"
             )
+            # Do not leave this attempt's just-verified binding recorded
+            # on an unauthenticated socket: a later single-session
+            # revoke must only match sockets that actually authenticated.
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.RATE_LIMITED)
+
+        # Re-validate freshness after the cap check: it ran between the
+        # post-verify re-check above and the bind. An auth-only rebind in
+        # that window stays tolerated (create_session records this
+        # attempt's snapshot over it), but a full concurrent bind
+        # (identity/session set) or a disconnect must refuse here --
+        # create_session would otherwise set_identified over the
+        # winner's identity, orphaning its session, or resurrect a
+        # dead socket to READY. The conditional clear is a no-op once
+        # a winner's identity is set, leaving its binding untouched.
+        if not self._is_fresh_unauthenticated(connection):
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         compress = data.get("compress", False)
         if compress:
             connection.enable_compression()
 
-        session = self._session_manager.create_session(connection, user_id, intents)
+        # Record this attempt's verified snapshot as the gateway session's
+        # originating login, not whatever is live on the connection when
+        # create_session runs: the check above proved them equal at that
+        # instant, but the cap check just consumed is not part of the
+        # binding verdict, and a concurrent winner binding only its auth
+        # session in between must not be recorded as this session's origin.
+        session = self._session_manager.create_session(
+            connection, user_id, intents, auth_session_id=attempt_auth_session_id
+        )
 
         # One bounded, per-IDENTIFY status memo shared by READY enrichment and
         # the online-transition dispatch. Fresh per call: no cross-user/worker
@@ -343,33 +407,54 @@ class ConnectionHandler:
         ip_address = getattr(client, "host", None) if client else None
         headers = getattr(connection.websocket, "headers", None)
         user_agent = headers.get("User-Agent") if headers is not None else None
+        verified_token_info: dict = {}
         user_id = await self._verify_token(
             token,
             ip_address=ip_address,
             user_agent=user_agent,
             is_selftest=connection.is_selftest,
             bind_connection=connection,
+            token_info_out=verified_token_info,
         )
         if user_id is None:
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
-        attempt_auth_session_id = getattr(connection, "auth_session_id", None)
+        # Snapshot this attempt's verified auth session from the token
+        # verdict, not the connection (mirrors IDENTIFY): if a concurrent
+        # attempt bound only ``auth_session_id`` during the verify,
+        # ``_verify_token`` leaves the winner's value in place, and reading
+        # it back here would make the failure-path clears below treat the
+        # winner's binding as this attempt's own and strip it.
+        _verified = verified_token_info.get("value")
+        attempt_auth_session_id = (
+            getattr(_verified, "session_id", None)
+            if _verified is not None
+            else getattr(connection, "auth_session_id", None)
+        )
 
         # Re-check freshness at the binding point (mirrors IDENTIFY):
         # the entry check ran before the awaited verify, and the socket
         # may have been bound concurrently or closed during that window.
         # Resuming now would hijack the target session and rebind a
         # socket that is no longer fresh -- or resurrect a dead one.
-        if not self._is_fresh_unauthenticated(connection):
+        # A live ``auth_session_id`` that is not this attempt's snapshot
+        # is a concurrent winner's auth-only bind: adjudicating (and
+        # resuming) against it would lend this attempt the winner's
+        # login, so refuse and leave the winner's binding untouched.
+        if not self._is_fresh_unauthenticated(connection) or (
+            not self._attempt_binding_is_current(connection, attempt_auth_session_id)
+        ):
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
-        # The verified token's auth-session binding (recorded on the
-        # connection by ``_verify_token``) must match the login that
-        # created this gateway session. Same user under a different auth
-        # session (e.g. the originating device was revoked) is refused;
-        # the client falls back to a fresh IDENTIFY on INVALID_SESSION.
+        # The verified token's auth-session binding must match the login
+        # that created this gateway session. Same user under a different
+        # auth session (e.g. the originating device was revoked) is
+        # refused; the client falls back to a fresh IDENTIFY on
+        # INVALID_SESSION. Adjudicate against this attempt's snapshot,
+        # not the live connection value (now known equal, but the
+        # snapshot is the authoritative verdict for this attempt).
         if not self._session_manager.can_resume_session(
-            session_id, user_id, auth_session_id=connection.auth_session_id
+            session_id, user_id, auth_session_id=attempt_auth_session_id
         ):
             # INVALID_SESSION does not close the socket, so do not leave
             # the just-verified binding recorded on this still-
@@ -383,7 +468,27 @@ class ConnectionHandler:
             self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
             return int(GatewayOpcode.INVALID_SESSION), {"d": False}, None
 
-        session = self._session_manager.resume_session(connection, session_id, seq)
+        # Re-validate freshness after the eligibility check (mirrors
+        # IDENTIFY's post-cap-check re-check): it ran between the
+        # post-verify re-check and resume_session. An auth-only rebind
+        # in that window stays tolerated (resume_session records this
+        # attempt's snapshot over it), but a full concurrent bind or a
+        # disconnect must refuse here -- resume_session would otherwise
+        # set_identified over the winner's identity or resurrect a dead
+        # socket. The conditional clear is a no-op once a winner's
+        # identity is set, leaving its binding untouched.
+        if not self._is_fresh_unauthenticated(connection):
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
+            return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
+
+        # Hand resume_session this attempt's snapshot (mirrors
+        # can_resume_session above): its defense-in-depth origin check
+        # and unbound-session heal must adjudicate against the verified
+        # verdict, not the connection's live value, which a concurrent
+        # winner could have rebound between the checks and this call.
+        session = self._session_manager.resume_session(
+            connection, session_id, seq, auth_session_id=attempt_auth_session_id
+        )
         if not session:
             # Same guard as the can_resume failure above: only clear this
             # attempt's own binding, never a concurrent winner's.
@@ -525,10 +630,17 @@ class ConnectionHandler:
             # The handlers' post-verify re-check refuses the bind with
             # ALREADY_AUTHENTICATED; here we simply must not clobber.
             # A missing ``state`` (bare test doubles) counts as fresh.
+            # ``auth_session_id`` must also still be unset: a concurrent
+            # attempt may have bound only its auth session (its own verify
+            # finished) without identifying yet, so identity being unset
+            # does not mean this attempt owns the binding slot -- writing
+            # here would overwrite the winner's auth session (or, for a
+            # bot token carrying ``None``, clear it outright).
             bind_state = getattr(bind_connection, "state", None)
             still_fresh = (
                 getattr(bind_connection, "user_id", None) is None
                 and getattr(bind_connection, "session_id", None) is None
+                and getattr(bind_connection, "auth_session_id", None) is None
                 and (
                     bind_state is None
                     or bind_state

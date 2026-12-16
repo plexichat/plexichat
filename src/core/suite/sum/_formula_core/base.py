@@ -6,7 +6,7 @@ through ``self``, so no mixin imports another one. The advanced-function half
 of the surface is declared by ``FormulaEvaluatorProtocol``.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from .._formula_protocol import FormulaEvaluatorProtocol
 from .._formula_shared import MAX_DEPENDENCIES, CellResolver
@@ -38,9 +38,26 @@ class FormulaEvaluatorCoreBase(FormulaEvaluatorProtocol):
         # Cache key includes the formula text: the same coordinates may be
         # evaluated with a different formula when the evaluator is reused
         # (e.g. ``compute_value`` evaluates arbitrary cells, and a cell's
-        # formula may change between reads). Keying on the formula keeps the
-        # memoization sound in every reuse scenario.
-        self._computed: Dict[Tuple[Optional[str], int, int, str], Any] = {}
+        # formula may change between reads). It also includes the entry
+        # depth, dependency count, and ``seen`` ancestor chain: a result
+        # computed near the call-depth or dependency bound (``#CYCLE!`` /
+        # ``#NUM!`` from truncation, not from the cycle itself), or under
+        # a chain containing one of its transitive dependencies, depends
+        # on that context, so serving it to a later evaluation at a
+        # different depth, budget offset, or ancestor chain would poison
+        # that cell's value depending on evaluation order.
+        self._computed: Dict[
+            Tuple[
+                Optional[str],
+                int,
+                int,
+                str,
+                int,
+                int,
+                FrozenSet[Tuple[Optional[str], int, int, str]],
+            ],
+            Any,
+        ] = {}
 
     # -- Implemented by the behaviour mixins ------------------------------
     def evaluate_cell(

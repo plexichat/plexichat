@@ -116,10 +116,30 @@ class MediaOpsMixin:
         if track:
             peer.producer_tracks[producer_id] = track
 
-        for other_id, other_peer in self._rooms[room_id].items():
+        # Iterate a snapshot: forwarding awaits renegotiation per peer, and
+        # a peer leaving (or joining) during one of those awaits mutates
+        # the live room dict.
+        for other_id, other_peer in list(self._rooms[room_id].items()):
             if other_id == peer_id:
                 continue
+            if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                break
+            if self._rooms.get(room_id, {}).get(other_id) is not other_peer:
+                # This snapshot target was torn down (``leave_room`` /
+                # ``close_room`` / ``close()``) during an earlier
+                # forwarding await. Skip it rather than adding the track
+                # and renegotiating on its detached peer connection; a
+                # rejoining peer under the same id is picked up by
+                # ``join_room``'s existing-producer forwarding instead.
+                continue
             await self._forward_track_to_peer(track, producer_id, kind, other_peer)
+
+        if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+            # ``leave_room``/``close_room``/adapter ``close()`` tore this
+            # peer down while a forwarding await above was in flight. Fail
+            # closed (as at entry) instead of returning a phantom producer
+            # for the detached peer (whose stored state teardown cleared).
+            raise SFUConnectionError("Peer not in room")
 
         logger.info(
             f"Created producer {producer_id} ({kind.value}) for peer {peer_id}"
@@ -176,6 +196,13 @@ class MediaOpsMixin:
                         f"Could not wire consumer {consumer_id} for producer "
                         f"{producer_id} on peer {peer_id}: {e}"
                     )
+
+        if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+            # ``leave_room``/``close_room``/adapter ``close()`` tore this
+            # peer down while the renegotiation await above was in flight.
+            # Fail closed (as at entry) instead of storing a fresh consumer
+            # on the detached peer.
+            raise SFUConnectionError("Peer not in room")
 
         consumer = SFUConsumer(
             id=consumer_id,

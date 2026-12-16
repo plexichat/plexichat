@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import pytest
 
+import src.core.antispam.detector as detector_mod
 from src.core.auth.exceptions import TwoFactorInvalidError
 from src.core.auth.managers import twofactor as tf
 from src.core.auth.managers.twofactor import TwoFactorMixin
@@ -53,7 +54,9 @@ def _reset(monkeypatch):
     tf.clear_twofa_attempts()
 
 
-@pytest.mark.parametrize("result", [None, "not-a-number"])
+@pytest.mark.parametrize(
+    "result", [None, "not-a-number", 1.5, 0.5, 2.9, float("inf"), float("nan")]
+)
 def test_check_rate_limit_unreadable_result_denies_without_local_write(
     monkeypatch, result
 ) -> None:
@@ -71,7 +74,9 @@ def test_check_rate_limit_unreadable_result_denies_without_local_write(
         assert dict(rl_mod._mem_rate_limits) == {}
 
 
-@pytest.mark.parametrize("result", [None, "not-a-number"])
+@pytest.mark.parametrize(
+    "result", [None, "not-a-number", 1.5, 0.5, 2.9, float("inf"), float("nan")]
+)
 def test_2fa_unreadable_result_denies_without_local_write(monkeypatch, result) -> None:
     client = _GarbageResultClient(result)
     import src.core.database.valkey_client as vc
@@ -84,5 +89,98 @@ def test_2fa_unreadable_result_denies_without_local_write(monkeypatch, result) -
             None, 999, max_attempts=5, window_seconds=60
         )
 
+    assert client.calls == ["eval_lua"]
+    assert tf._TWOFA_ATTEMPTS == {}
+
+
+@pytest.mark.parametrize(
+    "result,expected",
+    [
+        (1.0, (True, 4)),
+        (5.0, (True, 0)),
+        (6.0, (False, 0)),
+        (1, (True, 4)),
+        ("1", (True, 4)),
+    ],
+)
+def test_check_rate_limit_integer_results_unchanged(
+    monkeypatch, result, expected
+) -> None:
+    client = _GarbageResultClient(result)
+    monkeypatch.setattr(rl_mod, "get_client", lambda: client)
+    monkeypatch.setattr(rl_mod, "is_available", lambda: True)
+    assert rl_mod.check_rate_limit("token_verify:203.0.113.7", 5, 60) == expected
+
+
+@pytest.mark.parametrize("result", [1.5, 0.5, 2.9, float("inf"), float("nan")])
+def test_antispam_fractional_counter_denies_without_fallback(
+    monkeypatch, result
+) -> None:
+    client = _GarbageResultClient(result)
+    monkeypatch.setattr(detector_mod, "get_client", lambda: client)
+    monkeypatch.setattr(detector_mod, "is_available", lambda: True)
+    detector_mod.reset_local_windows()
+    counter = detector_mod.AtomicWindowCounter()
+    # limit=1: int(1.5) == 1 previously allowed; fractional must deny.
+    assert counter.record_and_count("dm_rate:1:2", 1000.0, 60, 1) is False
+    assert client.calls == ["eval_lua"]
+    with detector_mod._LOCAL_WINDOWS_LOCK:
+        assert dict(detector_mod._LOCAL_WINDOWS) == {}
+
+
+@pytest.mark.parametrize(
+    "result,limit,expected",
+    [(1.0, 1, True), (2.0, 1, False), (1, 1, True), ("1", 1, True)],
+)
+def test_antispam_integer_counter_verdicts_unchanged(
+    monkeypatch, result, limit, expected
+) -> None:
+    client = _GarbageResultClient(result)
+    monkeypatch.setattr(detector_mod, "get_client", lambda: client)
+    monkeypatch.setattr(detector_mod, "is_available", lambda: True)
+    counter = detector_mod.AtomicWindowCounter()
+    assert counter.record_and_count("dm_rate:1:2", 1000.0, 60, limit) is expected
+
+
+@pytest.mark.parametrize("result", [1.5, 0.5, float("inf"), float("nan")])
+def test_2fa_fractional_counter_denies_without_local_write(monkeypatch, result) -> None:
+    client = _GarbageResultClient(result)
+    import src.core.database.valkey_client as vc
+
+    monkeypatch.setattr(vc, "get_client", lambda: client)
+    monkeypatch.setattr(vc, "is_available", lambda: True)
+
+    # max_attempts=1: int(1.5) == 1 previously allowed; fractional must deny.
+    with pytest.raises(TwoFactorInvalidError):
+        TwoFactorMixin._check_and_record_2fa_attempt(
+            None, 999, max_attempts=1, window_seconds=60
+        )
+
+    assert client.calls == ["eval_lua"]
+    assert tf._TWOFA_ATTEMPTS == {}
+
+
+@pytest.mark.parametrize(
+    "result,max_attempts,denied",
+    [(1.0, 1, False), (2.0, 1, True), (1, 1, False), ("1", 1, False)],
+)
+def test_2fa_integer_counter_verdicts_unchanged(
+    monkeypatch, result, max_attempts, denied
+) -> None:
+    client = _GarbageResultClient(result)
+    import src.core.database.valkey_client as vc
+
+    monkeypatch.setattr(vc, "get_client", lambda: client)
+    monkeypatch.setattr(vc, "is_available", lambda: True)
+
+    if denied:
+        with pytest.raises(TwoFactorInvalidError):
+            TwoFactorMixin._check_and_record_2fa_attempt(
+                None, 999, max_attempts=max_attempts, window_seconds=60
+            )
+    else:
+        TwoFactorMixin._check_and_record_2fa_attempt(
+            None, 999, max_attempts=max_attempts, window_seconds=60
+        )
     assert client.calls == ["eval_lua"]
     assert tf._TWOFA_ATTEMPTS == {}

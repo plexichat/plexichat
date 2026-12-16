@@ -17,8 +17,9 @@ from .export_formats import (
     build_zip_export_parts,
     zip_serialized_size,
 )
-from .config import export_quotas, get_dsar_config
+from .config import export_quotas, get_dsar_config, resolved_local_export_path
 from .privacy import (
+    _canonical_subject_id,
     assert_export_ready,
     assert_export_subject_active,
     ExportSubjectInactiveError,
@@ -37,10 +38,14 @@ def _export_subject_is_active(db, user_id) -> bool:
     so no fresh PII artifact is generated for an account that can no longer
     act.
     """
+    # Canonicalise before binding: raw True aliases user 1 on SQLite.
+    subject_id = _canonical_subject_id(user_id)
+    if subject_id is None:
+        return False
     try:
         row = db.fetch_one(
             "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
-            (user_id,),
+            (subject_id,),
         )
     except Exception as exc:
         logger.warning(
@@ -312,13 +317,8 @@ class DSARHarvester:
         if not storage_path:
             return True
         storage_path = str(storage_path)
-        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
         try:
-            export_root = (
-                Path(config.get("dsar", {}).get("local_path", default_local))
-                .expanduser()
-                .resolve()
-            )
+            export_root = resolved_local_export_path()
             # resolve() + realpath comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
             resolved = safe_join(str(export_root), storage_path)
@@ -383,6 +383,14 @@ class DSARHarvester:
         row count -- an unknown count must never be read as "we won".
         """
         token = f"{now}-{uuid.uuid4().hex}"
+        # Bind only canonical int ids: raw True/1.0 would alias request 1.
+        canonical_ids = []
+        for _id in ids or []:
+            try:
+                canonical_ids.append(validate_export_id(_id, "request id"))
+            except InvalidExportInput:
+                continue
+        ids = canonical_ids
         if not ids:
             return token, []
         placeholders = ",".join("?" for _ in ids)
@@ -405,6 +413,13 @@ class DSARHarvester:
 
     def _finish_expiry_claims(self, ids, token: str) -> None:
         """Flip this node's claimed rows to their terminal 'expired' state."""
+        canonical_ids = []
+        for _id in ids or []:
+            try:
+                canonical_ids.append(validate_export_id(_id, "request id"))
+            except InvalidExportInput:
+                continue
+        ids = canonical_ids
         if not ids:
             return
         for start in range(0, len(ids), 500):
@@ -469,6 +484,10 @@ class DSARHarvester:
         caller must not collect or write anything. The token identifies the
         exact claim the completion writes below are allowed to resolve.
         """
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         token = f"{now}-{uuid.uuid4().hex}"
         cursor = self._db.execute(
             "UPDATE dsar_requests SET status = 'generating', claimed_at = ?, "
@@ -564,12 +583,11 @@ class DSARHarvester:
             if backend != "local":
                 return
 
-            from pathlib import Path
-
-            default_local = str(
-                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-            )
-            base = Path(config.get("dsar", {}).get("local_path", default_local))
+            # Anchor exactly as the local backend writes the exports: a
+            # relative ``dsar.local_path`` belongs under the data base, so
+            # sweeping a bare ``Path(value)`` would scan (and unlink aged
+            # files in) a CWD-relative namesake tree instead.
+            base = resolved_local_export_path()
             if not base.is_dir():
                 return
 
@@ -621,6 +639,25 @@ class DSARHarvester:
         """Process a single DSAR request."""
         request_id = request["id"]
         user_id = request["user_id"]
+        # Canonicalise both row ids before any gate/claim/collect/build:
+        # the gates judge the subject canonically but do not rebind the
+        # caller's locals, so a raw True/1.0/str subject or request id
+        # would otherwise reach the claim UPDATEs, envelope builders
+        # and audit log in its aliased encoding. Fail closed (skip)
+        # when either has no canonical identity.
+        subject_id = _canonical_subject_id(user_id)
+        try:
+            canonical_request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            canonical_request_id = None
+        if subject_id is None or canonical_request_id is None:
+            logger.warning(
+                f"Harvester: skipping request {request_id!r} for subject "
+                f"{user_id!r}: id has no canonical identity"
+            )
+            return
+        user_id = subject_id
+        request_id = canonical_request_id
         export_format = request.get("format", "json")
 
         logger.info(

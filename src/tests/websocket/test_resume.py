@@ -674,6 +674,55 @@ class TestResumeAuthSessionBinding:
             is True
         )
 
+    def test_resume_session_revalidates_origin_under_lock_after_cap_check(
+        self, session_manager, connection, mock_websocket
+    ):
+        """A winner healing an unbound session in the cap window wins.
+
+        ``resume_session`` adjudicates the presenter snapshot against
+        the session origin before the per-user cap check, then takes
+        over/heals the session under the lock. Between that check and
+        the lock, a concurrent winner resuming the same unbound
+        session can heal its origin to the winner's login. Re-reading
+        the origin only to decide ``is None`` at heal time is not
+        enough: this presenter verified under a different login, so
+        adjudicating again under the lock must refuse the takeover
+        instead of letting the presenter own a session now bound to
+        the winner's login (replaying its buffer under that origin).
+        """
+        connection.auth_session_id = None
+        session = session_manager.create_session(
+            connection, user_id=12345, intents=513, auth_session_id=None
+        )
+        assert session.auth_session_id is None
+        # Dead old socket: resume allocates a new counted slot, so the
+        # cap check runs between the origin check and the lock section.
+        session.connection_id = "dead-old-conn"
+
+        intruder = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        intruder.auth_session_id = 111
+        session_manager.add_connection(intruder)
+
+        def _winner_heals_during_cap_check(_user_id):
+            session.auth_session_id = 222
+            return True
+
+        session_manager.can_user_connect = _winner_heals_during_cap_check
+
+        assert (
+            session_manager.resume_session(
+                intruder, session.session_id, 0, auth_session_id=111
+            )
+            is None
+        )
+        assert session.connection_id == "dead-old-conn"
+        assert session.auth_session_id == 222
+        assert intruder.is_authenticated is False
+
     @pytest.mark.asyncio
     async def test_failed_bot_verification_does_not_bind_auth_session(
         self, opcode_handler, session_manager, mock_websocket, mock_auth_module
@@ -793,7 +842,7 @@ class TestResumeAuthSessionBinding:
         )
         session_manager.add_connection(conn2)
 
-        def _bind_and_fail(connection, _session_id, _seq):
+        def _bind_and_fail(connection, _session_id, _seq, auth_session_id=None):
             connection.set_identified(999, "f" * 32, 513)
             connection.auth_session_id = "concurrent-auth-session"
             return None
@@ -888,7 +937,9 @@ class TestResumeAuthSessionBinding:
         )
         session_manager.add_connection(conn2)
 
-        def _bind_auth_only_and_fail(connection, _session_id, _seq):
+        def _bind_auth_only_and_fail(
+            connection, _session_id, _seq, auth_session_id=None
+        ):
             connection.auth_session_id = "concurrent-auth-session"
             return None
 
@@ -906,3 +957,198 @@ class TestResumeAuthSessionBinding:
         assert conn2.user_id is None
         assert conn2.session_id is None
         assert conn2.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_auth_only_bind_during_verify_survives_failed_resume(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+    ):
+        """An auth-only winner bound during verify is neither overwritten
+        nor cleared by the losing RESUME.
+
+        ``_verify_token`` must not overwrite a concurrently bound
+        ``auth_session_id`` when identity is still unset, and the handler
+        must snapshot this attempt's auth session from its own token
+        verdict -- otherwise the value-conditional clear on the
+        ``can_resume_session`` failure would read back (and strip) the
+        winner's binding as if it were this attempt's own. The loser
+        must also not adjudicate or resume against the winner's binding,
+        so the post-verify re-check refuses before ``can_resume_session``
+        is consulted at all.
+        """
+        conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn)
+
+        verdict = mock_auth_module.verify_token.return_value
+        assert verdict.session_id == "auth-session"
+
+        def _bind_auth_only_during_verify(*args, **kwargs):
+            conn.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_auth_only_during_verify
+        session_manager.can_resume_session = lambda *args, **kwargs: False
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": "a" * 32, "seq": 0},
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert conn.user_id is None
+        assert conn.session_id is None
+        assert conn.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_auth_only_bind_during_verify_cannot_borrow_winner_binding_to_resume(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """A losing RESUME must not borrow the winner's auth binding.
+
+        The target session was created under the winner's auth session.
+        This attempt verified under a DIFFERENT auth session of the
+        same user, but the winner bound its auth session on the socket
+        during the verify. Reading ``connection.auth_session_id`` back
+        for ``can_resume_session`` (as the handler used to) would
+        adjudicate the loser against the winner's binding, pass, and
+        resume the session -- resurrecting it for a presenter whose own
+        login was never admitted. The snapshot mismatch must refuse.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        winner_verdict = mock_auth_module.verify_token.return_value
+        winner_verdict.session_id = "concurrent-auth-session"
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+        assert session_id is not None
+        assert conn1.auth_session_id == "concurrent-auth-session"
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+
+        loser_verdict = mock_auth_module.verify_token.return_value
+        loser_verdict.session_id = "auth-session"
+
+        def _bind_winner_during_verify(*args, **kwargs):
+            conn2.auth_session_id = "concurrent-auth-session"
+            return loser_verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_winner_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert conn2.user_id is None
+        assert conn2.session_id is None
+        assert conn2.auth_session_id == "concurrent-auth-session"
+        # The winner's session was not taken over.
+        resumed = session_manager.get_session(session_id)
+        assert resumed is not None
+        assert resumed.connection_id == conn1.connection_id
+
+    @pytest.mark.asyncio
+    async def test_resume_heals_unbound_session_to_attempt_snapshot_not_late_rebind(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """An unbound session heals to THIS attempt's snapshot, not a late rebind.
+
+        The handler adjudicates ``can_resume_session`` against its
+        verified snapshot, but ``resume_session`` used to re-read the
+        live connection binding for both its defense-in-depth origin
+        check and the heal that binds a legacy unbound session to the
+        presenter. A concurrent winner rebinding only
+        ``auth_session_id`` between those checks (here, during the
+        ``can_resume_session`` call) would therefore be healed INTO
+        the session entry as its origin -- borrowing the winner's
+        login for a session this presenter verified under a different
+        one, and breaking later origin checks for the real presenter.
+        The handler passes its snapshot through, so the heal records
+        the verdict this attempt verified under. The socket's own
+        binding must record that same verdict for the same reason:
+        single-session revoke matches on ``connection.auth_session_id``.
+        """
+        conn1 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn1)
+        # An unbound (bot-era/legacy) gateway session: no origin login.
+        mock_auth_module.verify_token.return_value.session_id = None
+        await opcode_handler.handle(
+            conn1, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = conn1.session_id
+        assert session_id is not None
+        created = session_manager.get_session(session_id)
+        assert created is not None
+        assert created.auth_session_id is None
+
+        conn2 = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn2)
+        mock_auth_module.verify_token.return_value.session_id = "auth-session"
+
+        original_can_resume = session_manager.can_resume_session
+
+        def _rebind_winner_after_can_resume(*args, **kwargs):
+            verdict = original_can_resume(*args, **kwargs)
+            conn2.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        session_manager.can_resume_session = _rebind_winner_after_can_resume
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            conn2,
+            GatewayOpcode.RESUME,
+            {"token": "test_token", "session_id": session_id, "seq": 0},
+        )
+
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data is not None
+        assert response_data["t"] == "RESUMED"
+        assert close_code is None
+        healed = session_manager.get_session(session_id)
+        assert healed is not None
+        assert healed.auth_session_id == "auth-session"
+        assert healed.connection_id == conn2.connection_id
+        assert conn2.auth_session_id == "auth-session"

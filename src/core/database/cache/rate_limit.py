@@ -321,13 +321,18 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
     full_key = f"{_COUNTER_KEY_PREFIX}{key}"
 
     try:
-        current = int(
-            client.eval_lua(_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds])
-        )
+        raw_current = client.eval_lua(_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds])
+        # A fractional float must not truncate into an allow verdict:
+        # int(1.5) == 1 would undercount the window (mirrors the lock
+        # _script_applied fractional rejection). Integer-valued floats
+        # (1.0) keep their previous behaviour.
+        if isinstance(raw_current, float) and not raw_current.is_integer():
+            raise ValueError(f"unexpected counter result {raw_current!r}")
+        current = int(raw_current)
         remaining = max(0, limit - current)
         allowed = current <= limit
         return allowed, remaining
-    except (ValkeyOperationError, TypeError, ValueError) as e:
+    except (ValkeyOperationError, TypeError, ValueError, OverflowError) as e:
         # An unreadable script result (TypeError/ValueError from int()) is
         # the same backend fault as a failed EVAL: the atomic script either
         # recorded nothing or its count cannot be trusted, so this path must

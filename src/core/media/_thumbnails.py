@@ -415,9 +415,22 @@ class _ThumbnailsMixin:
     ) -> str | None:
         if not self._image_processor:
             return None
-        file = self.get_file(file_id)
-        if not file or file.media_type != MediaType.IMAGE:
-            return None
+        # Probe the warmed listing before the file row: a cache hit used
+        # to re-run ``get_file`` (a SELECT *) on every call just to
+        # re-verify a file whose listing was already resolved. The hit
+        # needs no file probe -- it is the same entry ``get_thumbnails``
+        # serves without one (peer-node deletes bounded by the listing
+        # TTL, same-node deletes invalidate the entry) -- but it still
+        # runs the rate-limit check below, exactly as before. A miss
+        # keeps the fresh probe, gating the existing-row and generate
+        # paths on a live IMAGE file and leaving the rate-limit check
+        # after it, also exactly as before.
+        cached_url = self._get_cached_thumbnail_url(file_id, size)
+        file = None
+        if cached_url is None:
+            file = self.get_file(file_id)
+            if not file or file.media_type != MediaType.IMAGE:
+                return None
 
         # Rate limit check
         if user_id is not None:
@@ -430,9 +443,11 @@ class _ThumbnailsMixin:
                     f"Please try again in {int(rl_result.retry_after or 1)}s"
                 )
 
-        cached_url = self._get_cached_thumbnail_url(file_id, size)
         if cached_url is not None:
             return cached_url
+
+        # A cache hit returned above, so this path has a live file row.
+        assert file is not None
 
         existing = self._db.fetch_one(
             "SELECT storage_path FROM media_thumbnails WHERE media_file_id = ? AND size = ?",

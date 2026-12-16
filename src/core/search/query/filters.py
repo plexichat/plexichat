@@ -89,7 +89,12 @@ class FilterProcessor:
         # never depends on this (lookup checks the value cache first
         # and re-stamps on every store).
         cap = 2 * getattr(cache, "max_size", 0)
-        if cap and len(expires) > cap:
+        # An explicit ``cache_max_items`` of 0 (or a negative cap) disables
+        # value caching -- every store evicts immediately -- but must not
+        # disable deadline pruning: ``cap`` is then ``<= 0`` and the old
+        # ``if cap`` guard skipped pruning forever, so this side-table
+        # grew without bound on distinct resolved names.
+        if len(expires) > max(cap, 0):
             now = self._clock()
             for stale in [
                 k
@@ -156,9 +161,12 @@ class FilterProcessor:
         # case-folding a result's content is invariant across phrases.
         # Fold each phrase once up front and each content once per result
         # in a single pass, instead of re-lowering surviving contents once
-        # per phrase (the previous per-phrase comprehensions). ``all()``
-        # short-circuits on the first missing phrase, so the kept set and
-        # its order are identical to the sequential filtering.
+        # per phrase (the previous per-phrase comprehensions). The inner
+        # loop breaks on the first missing phrase, so the kept set and
+        # its order are identical to the sequential filtering; spelling
+        # it as an explicit loop avoids building a generator (and calling
+        # ``all()``) for every row, which measured far slower than the
+        # loop on the common one-phrase path.
         if parsed_query.exact_phrases:
             if phrase_lowers is None or len(phrase_lowers) != len(
                 parsed_query.exact_phrases
@@ -171,7 +179,10 @@ class FilterProcessor:
                 content_lower = result.content.lower()
                 if content_lowers is not None:
                     content_lowers[id(result)] = content_lower
-                if all(phrase_lower in content_lower for phrase_lower in phrase_lowers):
+                for phrase_lower in phrase_lowers:
+                    if phrase_lower not in content_lower:
+                        break
+                else:
                     kept.append(result)
             filtered = kept
 
@@ -261,7 +272,21 @@ class FilterProcessor:
             target_user_id = self._resolve_user(value, user_id)
             if target_user_id is None:
                 return lambda r: False
-            return lambda r, uid=target_user_id: self._check_mentions(r, uid)
+            # The mention needles are invariant per predicate: build them
+            # once here (the plan cache then reuses this predicate across
+            # pages) instead of formatting both f-strings and re-entering
+            # ``_check_mentions`` on every row. Bind them as separate
+            # default-arg locals (not a tuple) so a non-matching row --
+            # the common case -- pays neither subscript per row, the
+            # same unpacked shape the manager mention filters use.
+            mention_needle = f"<@{target_user_id}>"
+            mention_bang_needle = f"<@!{target_user_id}>"
+
+            def _mentions(r, needle=mention_needle, bang_needle=mention_bang_needle):
+                content = r.content or ""
+                return needle in content or bang_needle in content
+
+            return _mentions
 
         if filter_type == FilterType.PINNED:
             is_pinned = value.lower() == "true"
@@ -281,7 +306,20 @@ class FilterProcessor:
             return lambda r: r.has_attachments
 
         if value_lower == "link":
-            return lambda r: self._has_link(r.content)
+            # Inline the link needles here (the last structured-filter
+            # predicate still re-entering a helper per row, like
+            # mentions: did before ``_check_mentions`` was inlined): a
+            # non-matching row -- the common case -- pays no
+            # ``self._has_link`` attribute lookup or call frame, and
+            # binds ``r.content`` once. The needles are literals, so
+            # inlining them directly measured faster than binding them
+            # as default-arg locals. ``_has_link`` itself is kept for
+            # direct callers.
+            def _has_link_pred(r):
+                content = r.content or ""
+                return "http://" in content or "https://" in content
+
+            return _has_link_pred
 
         if value_lower == "image":
             return lambda r: "image" in (r.attachment_types or [])

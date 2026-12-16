@@ -59,10 +59,26 @@ class DSARLog:
         chain_keys: Optional[Dict[str, str]] = None,
     ):
         cfg = config.get("dsar.audit_log", {})
-        self.file_path = file_path or cfg.get(
+        raw_path = file_path or cfg.get(
             "file_path",
             str(Path.home() / ".plexichat" / "data" / "dsar_audit_log.jsonl"),
         )
+        # Anchor a relative path to the platform data base -- never the
+        # process CWD -- mirroring ``LocalStorage`` and the transcript-export
+        # ``_storage_parent``. The log, its HMAC key sidecar, and its lock
+        # sidecar all derive from this one value, so a bare relative path
+        # split the hash chain (and minted a per-CWD key) across workers
+        # launched from different directories. ``~`` is expanded and the
+        # result made absolute lexically (``os.path.abspath``, not
+        # ``Path.resolve``) so a symlinked log path still reaches the
+        # ``O_NOFOLLOW`` custody check in ``_open_log_append`` as a symlink
+        # and is refused, mirroring the DeletionLog/AuditChain anchoring.
+        expanded = Path(str(raw_path)).expanduser()
+        if not expanded.is_absolute():
+            from src.runtime_paths import data_base_dir
+
+            expanded = data_base_dir() / expanded
+        self.file_path = os.path.abspath(str(expanded))
         # SECURITY: msvcrt byte-range lock on Windows uses this
         # sidecar file. Two Plexichat processes share it so they
         # cannot both write to the audit log.

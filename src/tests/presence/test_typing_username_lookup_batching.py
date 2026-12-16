@@ -117,3 +117,37 @@ def test_username_cache_is_per_user(monkeypatch):
     }
     assert names[str(USER)] == f"user-{USER}"
     assert names[str(OTHER)] == f"user-{OTHER}"
+
+
+def test_username_cache_prune_is_exact_across_epochs():
+    """The front-of-LRU prune drops exactly the stale-epoch set.
+
+    ``put`` replaces the old whole-LRU scan with front-popping, valid only
+    because stale epochs always form an LRU prefix (``put`` is the sole
+    inserter and prunes before inserting; ``get`` moves only current-epoch
+    keys). Pin that equivalence directly: same-epoch puts retain every
+    entry, ``get`` refreshes within the epoch do not shield entries from
+    rollover, and the first put of a new epoch drops all stale entries.
+    """
+    now = [1000.0]
+    cache = hp._TypingUsernameCache(
+        max_entries=4096, ttl_seconds=10.0, clock=lambda: now[0]
+    )
+
+    for uid in range(50):
+        cache.put(uid, f"user-{uid}")
+    assert cache.stats()["size"] == 50
+    # Refresh a subset inside the epoch (get moves them to the LRU end).
+    for uid in range(25):
+        assert cache.get(uid) == f"user-{uid}"
+    # A same-epoch put must not drop any current-epoch entry.
+    cache.put(999, "user-999")
+    assert cache.stats()["size"] == 51
+
+    # First put of the next epoch drops every stale entry exactly.
+    now[0] = 1010.0
+    cache.put(999, "user-999-new")
+    assert cache.stats()["size"] == 1
+    assert cache.get(999) == "user-999-new"
+    assert cache.get(0) is hp._USERNAME_MISSING
+    assert cache.get(49) is hp._USERNAME_MISSING

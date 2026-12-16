@@ -77,6 +77,28 @@ def verify_webhook_owner_active(db: Any, creator_id: Any) -> None:
         raise InvalidWebhookTokenError("Invalid webhook token")
 
 
+def _require_webhook_mint_owner_active(db: Any, creator_id: Any) -> None:
+    """Gate webhook-token minting on the creator's LIVE account state.
+
+    ``create_webhook`` and ``regenerate_token`` perform the actual token
+    writes, but gated nothing themselves about live owner state: minting
+    for a locked or being-deleted creator handed that dead account a
+    fresh bearer secret that stayed dormant only while the lock held and
+    revived the moment an unlock cleared ``account_locked`` or a deletion
+    was cancelled. Mirror the verifier (``verify_webhook_owner_active``)
+    exactly -- missing, locked, or non-active creator fails closed --
+    but surface the mint contract's ``PermissionDeniedError`` so callers
+    keep mapping it as a permission refusal, not a token-format error.
+    """
+    try:
+        verify_webhook_owner_active(db, creator_id)
+    except InvalidWebhookTokenError as exc:
+        raise PermissionDeniedError(
+            "Webhook token minting is not permitted for this account",
+            "webhooks.manage",
+        ) from exc
+
+
 def load_active_webhook_owner_ids(db: Any, creator_ids: Any) -> set:
     """Bulk counterpart of :func:`verify_webhook_owner_active`.
 
@@ -249,6 +271,13 @@ class WebhookCRUDMixin(WebhookManagerTrait):
                 raise PermissionDeniedError(
                     "Missing permission to manage webhooks", "webhooks.manage"
                 )
+
+            # SECURITY: minting is a credential-minting write, so the
+            # creator's LIVE account state gates it exactly as it gates
+            # the credential in get_webhook_by_token/execute_webhook
+            # (verify_webhook_owner_active). Re-read it under the held
+            # transaction, immediately before the INSERT.
+            _require_webhook_mint_owner_active(self._db, user_id)
 
             cursor = self._db.execute(
                 _ATOMIC_WEBHOOK_INSERT_SQL,
@@ -680,6 +709,19 @@ class WebhookCRUDMixin(WebhookManagerTrait):
                 raise PermissionDeniedError(
                     "Missing permission to manage webhooks", "webhooks.manage"
                 )
+
+            # SECURITY: rotating the token is a credential-minting write,
+            # so live owner state gates it exactly as it gates the minted
+            # credential in the verifier (verify_webhook_owner_active on
+            # the row's creator_id). Gate the creator -- whose state
+            # decides whether the fresh secret can ever verify -- and the
+            # acting user, under the held lock immediately before the
+            # UPDATE. Without this, rotating a locked/deleting creator's
+            # webhook handed that dead account a fresh bearer secret that
+            # revived the moment the lockout lapsed or a deletion was
+            # cancelled.
+            _require_webhook_mint_owner_active(self._db, row["creator_id"])
+            _require_webhook_mint_owner_active(self._db, user_id)
 
             now = self._get_timestamp()
             token_secret = self._generate_token()

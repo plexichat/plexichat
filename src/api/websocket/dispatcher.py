@@ -85,6 +85,12 @@ _BLOCKED_MAP_UNSET = object()
 #: it the gate runs one pairwise ``get_channel`` verdict per recipient.
 _CHANNEL_VIEW_UNSET = object()
 
+#: Fan-out-supplied bulk guild-membership verdict for the channel-less arm
+#: of ``_live_dispatch_authorized``: a ``(servers, server_id,
+#: frozenset_of_member_user_ids)`` tuple resolved once per fan-out. Without
+#: it the gate runs one pairwise ``get_server`` verdict per recipient.
+_SERVER_MEMBER_UNSET = object()
+
 #: Sentinel for ``_live_dispatch_authorized``'s fan-out-supplied frame type:
 #: distinguishes "not supplied, derive from the event" from a supplied
 #: ``None`` (a raw frame with no event type).
@@ -239,6 +245,29 @@ def _coerce_envelope_scope_id(value: Any) -> Optional[int]:
         return None
 
 
+def _canonical_decimal_id(value: Any) -> Optional[int]:
+    """Canonical int form of a genuine int / decimal-string id, else ``None``.
+
+    Accepts the string twin (``"9401"``) because peer-written shared
+    gateway snapshots may carry the auth-session binding in string form
+    (see ``SessionManager._decode_shared_session``) and the RESUME
+    binding matcher already equates the twins. Rejects bools and floats
+    instead of coercing them: ``int(True)`` is 1 and ``int(9401.9)`` is
+    9401, so coercion on either side of an owner comparison can match a
+    *different* owner's identity.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str) and value.isdigit():
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
 def _cross_worker_revocation_target(
     event_type: str, event_data: Any
 ) -> Optional[tuple]:
@@ -281,20 +310,42 @@ def _cross_worker_revocation_target(
     if not is_revocation:
         return None
 
-    uid = _coerce_envelope_scope_id(event_data.get("user_id"))
+    # Canonical owner parsing, mirroring ``close_user_connections`` /
+    # ``close_session_connections`` downstream: int() coercion here would
+    # truncate a float subject (42.9 -> user 42, 101.9 -> session 101) onto
+    # a real owner before the dispatcher's bool/float rejection ever sees
+    # it. Decimal-string twins (the form emitters publish) still parse.
+    uid = _canonical_decimal_id(event_data.get("user_id"))
     if uid is None:
         # Fail safe: without an authoritative subject we must not close anyone.
         return None
 
     session_ids: List[int] = []
     raw_ids = detail.get("session_ids")
-    if not isinstance(raw_ids, (list, tuple)):
+    if raw_ids is None:
+        # Legacy publishers carried the bound at the top level; the
+        # detail location is authoritative when present.
         raw_ids = event_data.get("session_ids")
+    if raw_ids is not None and not isinstance(raw_ids, (list, tuple)):
+        # Present-but-malformed session list (scalar int/str/float,
+        # bool, dict, ...): the emitter tried to bound the revocation
+        # to specific sessions but the bound cannot be parsed. Fail
+        # closed (no server-side close) rather than widening this into
+        # a user-wide close that also kills the user's still-valid
+        # sessions -- the same rule as a non-empty list with no
+        # canonical entry below. Absent/None (the user-wide emitters)
+        # is not malformed and still falls through to ([uid], []).
+        return None
     if isinstance(raw_ids, (list, tuple)):
         for raw in raw_ids[:_MAX_REMOTE_REVOCATION_SESSIONS]:
-            sid = _coerce_envelope_scope_id(raw)
+            sid = _canonical_decimal_id(raw)
             if sid is not None:
                 session_ids.append(sid)
+        if raw_ids and not session_ids:
+            # The emitter enumerated sessions but none is a canonical id:
+            # fail closed (ordinary fan-out, no server-side close) rather
+            # than widening an empty result into a user-wide close.
+            return None
     return [uid], session_ids
 
 
@@ -637,6 +688,79 @@ def _live_fanout_channel_view_set(
     return (servers, server_id, channel_id, allowed)
 
 
+def _live_fanout_server_member_set(
+    connections: List[Any],
+    scope: Any,
+    *,
+    servers: Any,
+    bulk_resolver: Any,
+    get_server: Any,
+) -> Any:
+    """Resolve guild membership for a whole channel-less fan-out in one read.
+
+    The live gate re-checks every recipient of a channel-less guild frame
+    (INVITE_CREATE, GUILD_ROLE_UPDATE, GUILD_BAN_ADD, ...) with a pairwise
+    ``get_server(server_id, user_id)`` verdict -- a membership probe plus a
+    server-row read (with its member/channel/role counts) per socket. The
+    servers manager's fresh-rows bulk resolver
+    (``get_server_member_user_ids``) answers the identical membership
+    verdict for the whole audience with one bounded ``IN`` query per chunk
+    plus one server-liveness read. It is deliberately NOT the memoized
+    roster list: that TTL could let a just-removed member keep receiving
+    the frame inside the staleness window the live gate exists to close.
+
+    Trusted only when the fan-out can prove parity with the pairwise gate:
+    the scope is exactly ``(int server_id, None channel)``, the resolver
+    returns a collection of genuine ``int`` ids, and ONE live
+    ``get_server`` probe for a bulk-allowed recipient returns truthy --
+    proving the server row is live (``deleted = 0``, which the membership
+    rows alone cannot vouch for) and hydrates cleanly for this authority.
+    Any doubt returns ``_SERVER_MEMBER_UNSET`` and the gate keeps its
+    per-recipient pairwise path unchanged (including fail-open on a
+    raising ``get_server``). Invite frames still run their per-recipient
+    ``has_permission`` re-check after this verdict; membership is only
+    the first half of that arm.
+    """
+    if not isinstance(scope, (list, tuple)) or len(scope) != 2:
+        return _SERVER_MEMBER_UNSET
+    server_id = _replay_scope_id(scope[0])
+    channel_id = _replay_scope_id(scope[1])
+    if type(server_id) is not int or channel_id is not None:
+        return _SERVER_MEMBER_UNSET
+    if servers is None or servers is _AUTHZ_UNRESOLVED:
+        return _SERVER_MEMBER_UNSET
+    if not callable(bulk_resolver) or not callable(get_server):
+        return _SERVER_MEMBER_UNSET
+    recipient_ids = {
+        uid
+        for conn in connections
+        if isinstance((uid := getattr(conn, "user_id", None)), int)
+        and not isinstance(uid, bool)
+    }
+    if not recipient_ids:
+        return _SERVER_MEMBER_UNSET
+    try:
+        resolved = bulk_resolver(sorted(recipient_ids), server_id)
+    except Exception as e:
+        logger.debug(f"Live fan-out bulk server-member re-check failed: {e}")
+        return _SERVER_MEMBER_UNSET
+    if not isinstance(resolved, (set, frozenset, list, tuple)):
+        return _SERVER_MEMBER_UNSET
+    if any(type(uid) is not int for uid in resolved):
+        return _SERVER_MEMBER_UNSET
+    allowed = frozenset(resolved) & recipient_ids
+    if not allowed:
+        return _SERVER_MEMBER_UNSET
+    try:
+        probe = get_server(server_id, min(allowed))
+    except Exception as e:
+        logger.debug(f"Live fan-out server-member probe failed: {e}")
+        return _SERVER_MEMBER_UNSET
+    if not probe:
+        return _SERVER_MEMBER_UNSET
+    return (servers, server_id, allowed)
+
+
 def _checker_blocked(
     checker: Any, recipient_id: Optional[int], actor_id: Optional[int]
 ) -> bool:
@@ -703,6 +827,7 @@ class _LiveAuthzBundle:
         "channel_exists",
         "get_channel_view_user_ids",
         "get_channel_by_conversation",
+        "get_server_member_user_ids",
         "relationships",
     )
 
@@ -721,6 +846,7 @@ class _LiveAuthzBundle:
         self.channel_exists: Any = None
         self.get_channel_view_user_ids: Any = None
         self.get_channel_by_conversation: Any = None
+        self.get_server_member_user_ids: Any = None
         # Raw relationships authority (or ``None`` on a resolution miss),
         # retained so the fan-out's pre-gate bulk-block / presence probes
         # consume this one resolution instead of resolving it again.
@@ -762,6 +888,9 @@ def _resolve_live_authz_bundle(scope: Any) -> _LiveAuthzBundle:
         )
         bundle.get_channel_by_conversation = getattr(
             servers, "get_channel_by_conversation", None
+        )
+        bundle.get_server_member_user_ids = getattr(
+            servers, "get_server_member_user_ids", None
         )
     if messaging is not _AUTHZ_UNRESOLVED and messaging:
         bundle.is_participant = getattr(messaging, "is_participant", None)
@@ -1382,6 +1511,15 @@ class GatewayDispatcher:
                 is_server_channel_verdict=authz_bundle.is_server_channel,
                 reverse_channel_lookup=authz_bundle.get_channel_by_conversation,
             )
+        fanout_server_members = _SERVER_MEMBER_UNSET
+        if authz_bundle is not None:
+            fanout_server_members = _live_fanout_server_member_set(
+                connections,
+                live_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_server_member_user_ids,
+                get_server=authz_bundle.get_server,
+            )
         fanout_invite_channel: Any = _INVITE_CHANNEL_UNSET
         if frame_type in _INVITE_PERMISSION_FRAMES and isinstance(event.data, dict):
             _invite = event.data.get("invite")
@@ -1408,6 +1546,7 @@ class GatewayDispatcher:
                 presence_blocked=presence_blocked,
                 blocked_map=fanout_blocked,
                 channel_view_verdict=fanout_channel_view,
+                server_member_verdict=fanout_server_members,
                 authz_bundle=authz_bundle,
                 frame_type=frame_type,
                 invite_channel=fanout_invite_channel,
@@ -1756,6 +1895,15 @@ class GatewayDispatcher:
                 is_server_channel_verdict=authz_bundle.is_server_channel,
                 reverse_channel_lookup=authz_bundle.get_channel_by_conversation,
             )
+        fanout_server_members = _SERVER_MEMBER_UNSET
+        if authz_bundle is not None:
+            fanout_server_members = _live_fanout_server_member_set(
+                connections,
+                live_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_server_member_user_ids,
+                get_server=authz_bundle.get_server,
+            )
 
         tasks = []
         # One structural freeze for the whole fan-out (see dispatch_event).
@@ -1786,6 +1934,7 @@ class GatewayDispatcher:
                 channel_exists_verdict=fanout_channel_exists,
                 blocked_map=fanout_blocked,
                 channel_view_verdict=fanout_channel_view,
+                server_member_verdict=fanout_server_members,
                 authz_bundle=authz_bundle,
                 frame_type=None,
             ):
@@ -1920,6 +2069,26 @@ class GatewayDispatcher:
         # so replaying them would put the identical ``s`` on the wire twice.
         # ``None`` for direct replay callers that never resumed.
         ceiling = getattr(connection, "resume_replay_ceiling", None)
+        # Only a plain non-negative int may bound the window -- every other
+        # consumer of a sequence mark (the client offset in
+        # ``Session.get_replay_events``, the session watermark) requires
+        # exactly that. The ceiling was compared against each frame's ``s``
+        # unchecked: a string/list mark raised ``TypeError`` mid-replay,
+        # ``True`` read as ``1`` and dropped missed frames, ``2.0`` was
+        # coerced to ``2``, ``NaN``/``inf`` silently disabled the bound
+        # (replaying frames already delivered live), and a negative mark
+        # replayed nothing. A malformed ceiling is treated like the
+        # ``None`` no-ceiling case, widening only to the bounded buffer
+        # ``get_replay_events`` already returned.
+        # ``type(...) is int``, not ``isinstance``: an int subclass (an
+        # IntEnum, or a subclass overriding ``__lt__``/``__gt__``) passes
+        # the isinstance guard yet its comparisons cannot be trusted --
+        # a lying subclass silently disabled the bound and replayed
+        # frames already delivered live. Only a plain int (``type`` is
+        # exactly ``int``, which also excludes ``bool``) may bound the
+        # window; every other mark takes the same no-ceiling fallback.
+        if type(ceiling) is not int or ceiling < 0:
+            ceiling = None
 
         count = 0
         # Per-replay memo of scope verdicts. One RESUME replays up to
@@ -1940,11 +2109,15 @@ class GatewayDispatcher:
             # connection; never replay it a second time.
             if ceiling is not None:
                 event_sequence = event_payload.get("s")
-                if (
-                    isinstance(event_sequence, int)
-                    and not isinstance(event_sequence, bool)
-                    and event_sequence > ceiling
-                ):
+                # Only a plain-int ``s`` can be proven at or below the
+                # ceiling. An int subclass passes ``isinstance`` yet its
+                # overridden comparisons can lie a live-delivered frame
+                # back under the mark, and any other type cannot be
+                # ordered against it at all -- withhold fail-closed
+                # rather than replay what cannot be proven in-window.
+                # (``Session.get_replay_events`` already drops malformed
+                # ``s`` on the real path; this guards direct buffers.)
+                if type(event_sequence) is not int or event_sequence > ceiling:
                     continue
             # Strip the private replay-scope marker before it can cross the
             # wire, and re-check the resuming principal's CURRENT access to
@@ -2096,6 +2269,7 @@ class GatewayDispatcher:
         presence_blocked: Any = _PRESENCE_BLOCK_UNSET,
         blocked_map: Any = _BLOCKED_MAP_UNSET,
         channel_view_verdict: Any = _CHANNEL_VIEW_UNSET,
+        server_member_verdict: Any = _SERVER_MEMBER_UNSET,
         authz_bundle: Any = None,
         frame_type: Any = _FRAME_TYPE_UNSET,
         invite_channel: Any = _INVITE_CHANNEL_UNSET,
@@ -2244,16 +2418,38 @@ class GatewayDispatcher:
                 except Exception:
                     return True
                 get_server = getattr(servers, "get_server", None) if servers else None
-            if not callable(get_server):
-                return True
-            try:
-                if not bool(get_server(server_id, user_id)):
+            # Fan-out bulk membership verdict for this arm: one fresh-rows
+            # resolution plus one live get_server probe (see
+            # ``_live_fanout_server_member_set``). Only a verdict resolved
+            # from THIS bundle's authority for THIS server may decide it;
+            # anything else keeps the pairwise call below. A bulk member
+            # still runs the invite permission re-check further down.
+            _bulk_members = None
+            if authz_bundle is not None:
+                _member_verdict = server_member_verdict
+                if (
+                    isinstance(_member_verdict, tuple)
+                    and len(_member_verdict) == 3
+                    and _member_verdict[0] is authz_bundle.servers
+                    and type(_member_verdict[1]) is int
+                    and _member_verdict[1] == server_id
+                    and isinstance(_member_verdict[2], frozenset)
+                ):
+                    _bulk_members = _member_verdict[2]
+            if _bulk_members is not None:
+                if user_id not in _bulk_members:
                     return False
-            except Exception as e:
-                logger.debug(
-                    f"Live dispatch server re-auth failed for user {user_id}: {e}"
-                )
+            elif not callable(get_server):
                 return True
+            else:
+                try:
+                    if not bool(get_server(server_id, user_id)):
+                        return False
+                except Exception as e:
+                    logger.debug(
+                        f"Live dispatch server re-auth failed for user {user_id}: {e}"
+                    )
+                    return True
             # Invite frames carry a live bearer code. Membership alone is not
             # enough: the emit-side audience was permission-filtered, so a
             # member whose invites.create / invites.manage grant was revoked
@@ -2671,6 +2867,22 @@ class GatewayDispatcher:
         # ``dispatch_event``) instead of one authority resolution per socket.
         broadcast_scope = (server_id, None)
         authz_bundle = _resolve_live_authz_bundle(broadcast_scope)
+        # Bulk guild-membership verdict for the whole broadcast in one
+        # fresh-rows read, trusted only after one live get_server probe
+        # (see ``_live_fanout_server_member_set``), exactly as in
+        # ``dispatch_event`` / ``dispatch_raw_to_users``. Without it this
+        # channel-less arm was the last fan-out still paying one pairwise
+        # get_server verdict per socket; any doubt leaves the sentinel in
+        # place and the gate keeps its per-recipient pairwise call.
+        fanout_server_members = _SERVER_MEMBER_UNSET
+        if authz_bundle is not None:
+            fanout_server_members = _live_fanout_server_member_set(
+                connections,
+                broadcast_scope,
+                servers=authz_bundle.servers,
+                bulk_resolver=authz_bundle.get_server_member_user_ids,
+                get_server=authz_bundle.get_server,
+            )
         for conn in connections:
             if not conn.is_authenticated:
                 continue
@@ -2690,6 +2902,7 @@ class GatewayDispatcher:
             if not self._live_dispatch_authorized(
                 getattr(conn, "user_id", None),
                 broadcast_scope,
+                server_member_verdict=fanout_server_members,
                 authz_bundle=authz_bundle,
             ):
                 logger.debug(
@@ -2935,13 +3148,48 @@ class GatewayDispatcher:
         :meth:`close_all_connections`'s drain-before-close handshake and is
         non-raising: one bad socket cannot block revocation of the others.
         Returns the number of connections closed.
+
+        Owner matching is canonical, mirroring
+        :meth:`close_session_connections`: the target and each stored
+        ``user_id`` are compared via ``_canonical_decimal_id``, so a socket
+        bound under the string twin (``"9401"``) is still closed by the
+        int-typed revoke, while a bool/float target or stored identity --
+        which ``int()`` would silently coerce onto user 1 or a truncated
+        id -- never matches. The previous ``int(user_id)`` plus the
+        ``_user_connections`` dict lookup missed the string twin entirely
+        and coerced ``True``/``9401.9`` onto real owners. Managers
+        without ``get_all_connections`` are queried under both the int
+        and string-twin keys (de-duplicated) so the fallback cannot
+        reintroduce that survivor.
         """
-        try:
-            uid = int(user_id)
-        except (TypeError, ValueError, OverflowError):
+        uid = _canonical_decimal_id(user_id)
+        if uid is None:
             return 0
         with self._lock:
-            connections = self._session_manager.get_user_connections(uid)
+            get_all = getattr(self._session_manager, "get_all_connections", None)
+            if callable(get_all):
+                connections = [
+                    conn
+                    for conn in cast(Iterable[Any], get_all())
+                    if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
+                ]
+            else:
+                # Legacy managers without ``get_all_connections`` look the
+                # owner up by exact dict key (the real ``_user_connections``
+                # shape), so an int-only query misses a socket bound under
+                # the string twin. Query both forms, de-duplicate matches
+                # (an int-coercing manager returns the same socket twice),
+                # and keep the canonical filter on every candidate.
+                connections = []
+                seen_conn_ids = set()
+                session_manager = cast(Any, self._session_manager)
+                for key in (uid, str(uid)):
+                    for conn in session_manager.get_user_connections(key):
+                        if id(conn) in seen_conn_ids:
+                            continue
+                        if _canonical_decimal_id(getattr(conn, "user_id", None)) == uid:
+                            seen_conn_ids.add(id(conn))
+                            connections.append(conn)
 
         if not connections:
             return 0
@@ -2984,23 +3232,28 @@ class GatewayDispatcher:
         at IDENTIFY/RESUME; ``session_id`` on the connection is the unrelated
         gateway replay id. Matching is strict (both ids must agree and neither
         may be ``None``) so revoking session X can never close a still-valid
-        session Y's socket, and unbound/bot sockets are never matched.
+        session Y's socket, and unbound/bot sockets are never matched. Both
+        sides are compared in canonical decimal form: a socket whose binding
+        arrived in string form (the string twin the shared-snapshot decoder
+        and the RESUME binding matcher accept) must still be closed by the
+        int-typed revoke, while a bool/float identity -- which ``int()``
+        would silently coerce onto a real owner (1, or a truncated id) --
+        never matches.
 
         Uses a non-resumable close code by default and is non-raising, matching
         :meth:`close_user_connections`. Returns the number closed.
         """
-        try:
-            uid = int(user_id)
-            sid = int(auth_session_id)
-        except (TypeError, ValueError, OverflowError):
+        uid = _canonical_decimal_id(user_id)
+        sid = _canonical_decimal_id(auth_session_id)
+        if uid is None or sid is None:
             return 0
         with self._lock:
             connections = self._session_manager.get_all_connections()
         targets = [
             conn
             for conn in connections
-            if getattr(conn, "auth_session_id", None) == sid
-            and getattr(conn, "user_id", None) == uid
+            if _canonical_decimal_id(getattr(conn, "auth_session_id", None)) == sid
+            and _canonical_decimal_id(getattr(conn, "user_id", None)) == uid
         ]
         if not targets:
             return 0

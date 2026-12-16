@@ -34,6 +34,8 @@ class EvaluationMixin(FormulaEvaluatorCoreBase):
         seen: Optional[set] = None,
         depth: int = 0,
     ) -> Any:
+        # Depth-independent identity for cycle detection: a cell reached
+        # again through its own dependency chain is a cycle at any depth.
         key = (sheet, row, column, formula)
         if depth == 0:
             # Root evaluation starts a fresh dependency budget. Without this
@@ -47,8 +49,33 @@ class EvaluationMixin(FormulaEvaluatorCoreBase):
             seen = set()
         if key in seen:
             return CYCLE_ERROR
-        if key in self._computed:
-            return self._computed[key]
+        # The memo key carries the entry context on top of the identity:
+        # how deep this evaluation already is, and how much of the
+        # dependency budget sibling evaluations have consumed. A cell
+        # evaluated near either bound can come back ``#CYCLE!``/``#NUM!``
+        # purely from truncation; caching that under the bare identity
+        # served the truncated answer to a later shallow/full-budget
+        # evaluation of the same cell (and vice versa), so a reused
+        # evaluator's answers depended on the order its cells were asked.
+        # It also carries the ``seen`` ancestor chain: a dependency that
+        # reaches a cell already on that chain answers ``#CYCLE!`` from
+        # the chain alone, and an error-tolerant function (``IFERROR``)
+        # can turn that into a plain value, so the same cell at the same
+        # depth and dependency count under a different chain has a
+        # different correct answer. Omitting the chain let the first
+        # root's cycle-tainted (or cycle-recovered) result poison the
+        # second root's evaluation of the shared cell.
+        cache_key = (
+            sheet,
+            row,
+            column,
+            formula,
+            depth,
+            self._used,
+            frozenset(seen),
+        )
+        if cache_key in self._computed:
+            return self._computed[cache_key]
         self._used += 1
         if self._used > self._dependencies:
             raise _DependencyBudgetExceeded
@@ -64,7 +91,7 @@ class EvaluationMixin(FormulaEvaluatorCoreBase):
                 value = self._range_matrix(node, sheet, seen, depth)
             else:
                 value = self._eval(node, sheet, seen, depth)
-            self._computed[key] = value
+            self._computed[cache_key] = value
             return value
         except _DependencyBudgetExceeded:
             return NUM_ERROR

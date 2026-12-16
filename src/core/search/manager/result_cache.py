@@ -28,6 +28,7 @@ The cache is process-local and per manager instance; it is not a shared tier.
 from __future__ import annotations
 
 import copy
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -36,6 +37,14 @@ from typing import Any, Dict, Hashable, Iterable, Optional, Tuple
 #: Defaults, overridable per manager via ``_config`` (see ``get_result_cache``).
 DEFAULT_TTL_SECONDS = 2.0
 DEFAULT_MAX_ENTRIES = 128
+#: Overflow ceilings for the configurable bounds, far above the defaults
+#: above (and any plausible burst-collapse window / working set) but far
+#: below values that are finite yet effectively unbounded: a TTL of
+#: ``1e308`` never expires (``elapsed >= 1e308`` is always False, exactly
+#: like ``inf``) and a size cap of ``10**15`` never evicts. Finite values
+#: above these ceilings charge the defaults instead of being honoured.
+CEILING_TTL_SECONDS = 3600.0
+CEILING_MAX_ENTRIES = 4096
 CONFIG_TTL_KEY = "result_cache_ttl_seconds"
 CONFIG_MAX_ENTRIES_KEY = "result_cache_max_entries"
 
@@ -43,6 +52,58 @@ CONFIG_MAX_ENTRIES_KEY = "result_cache_max_entries"
 #: (rather than ``None``) is required because an empty result list is a valid,
 #: cacheable value.
 CACHE_MISS = object()
+
+
+def _fail_safe_ttl_seconds(raw: Any) -> float:
+    """Resolve a result-cache TTL without crashing or disabling expiry.
+
+    Mirrors the search/discovery config fail-safes: an absent / null /
+    garbage / bool value charges the sane default instead of reaching
+    ``float()`` raw -- a garbage string raised ``ValueError`` on every
+    search entry point. ``inf``/``nan`` (YAML ``.inf``/``.nan`` or a
+    numeric string) must also charge the default: ``elapsed >= inf``
+    and ``elapsed >= nan`` are both always False, so a non-finite TTL
+    silently disabled the expiry bound that caps staleness after an
+    index or permission change. A finite value is honoured as written,
+    including ``<= 0`` -- the explicit cache opt-out tests rely on,
+    which disables the cache (the safe direction) -- up to
+    ``CEILING_TTL_SECONDS``. A finite value above the ceiling (e.g.
+    ``1e308`` or ``"1e999"``-scale magnitudes that stay finite) charges
+    the default: it is ``inf`` for every practical purpose and would
+    otherwise serve arbitrarily stale entries.
+    """
+    if raw is None or type(raw) is bool:
+        return DEFAULT_TTL_SECONDS
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_TTL_SECONDS
+    if not math.isfinite(parsed) or parsed > CEILING_TTL_SECONDS:
+        return DEFAULT_TTL_SECONDS
+    return parsed
+
+
+def _fail_safe_max_entries(raw: Any) -> int:
+    """Resolve a result-cache size cap without crashing or disabling it.
+
+    Absent / null / garbage / bool / non-finite values charge the sane
+    default instead of reaching ``int()`` raw -- a garbage string or
+    ``inf`` raised ``ValueError``/``OverflowError`` on every search
+    entry point. A finite value is honoured as written (the caller
+    clamps it to at least 1), up to ``CEILING_MAX_ENTRIES``. A finite
+    value above the ceiling charges the default: a cap of ``10**15``
+    entries never evicts and unbounds the process-local caches'
+    memory exactly as ``inf`` would.
+    """
+    if raw is None or type(raw) is bool:
+        return DEFAULT_MAX_ENTRIES
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_MAX_ENTRIES
+    if not math.isfinite(parsed) or parsed > CEILING_MAX_ENTRIES:
+        return DEFAULT_MAX_ENTRIES
+    return int(parsed)
 
 
 @dataclass
@@ -65,8 +126,8 @@ class SearchResultCache:
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         max_entries: int = DEFAULT_MAX_ENTRIES,
     ):
-        self.ttl_seconds = float(ttl_seconds)
-        self.max_entries = max(1, int(max_entries))
+        self.ttl_seconds = _fail_safe_ttl_seconds(ttl_seconds)
+        self.max_entries = max(1, _fail_safe_max_entries(max_entries))
         self._entries: "OrderedDict[Hashable, _Entry]" = OrderedDict()
         self.hits = 0
         self.misses = 0
@@ -152,13 +213,19 @@ def get_result_cache(
     disable the cache (``ttl_seconds=0``) without reconstructing the manager.
     """
     config = getattr(manager, "_config", {}) or {}
+    if not isinstance(config, dict):
+        # A garbage (non-dict) ``_config`` container must not crash every
+        # search entry point with ``AttributeError`` on ``.get``; fall back
+        # to the module defaults for TTL/size (mirrors the guarded
+        # ``search`` section merge in ``SearchManagerBase._load_config``).
+        config = {}
     if ttl_seconds is None:
         ttl_seconds = config.get(CONFIG_TTL_KEY, DEFAULT_TTL_SECONDS)
     if max_entries is None:
         max_entries = config.get(CONFIG_MAX_ENTRIES_KEY, DEFAULT_MAX_ENTRIES)
 
-    ttl = float(ttl_seconds) if ttl_seconds is not None else DEFAULT_TTL_SECONDS
-    entries = int(max_entries) if max_entries is not None else DEFAULT_MAX_ENTRIES
+    ttl = _fail_safe_ttl_seconds(ttl_seconds)
+    entries = _fail_safe_max_entries(max_entries)
 
     cache = _caches(manager).get(name)
     if cache is None:

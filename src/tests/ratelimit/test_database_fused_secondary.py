@@ -90,11 +90,13 @@ class _SqliteDbAdapter:
     def insert_or_ignore(self, table, columns, values):
         cols = ", ".join(columns)
         placeholders = ", ".join("?" for _ in columns)
-        self._conn.execute(
+        cursor = self._conn.execute(
             f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})",
             tuple(values),
         )
         self._conn.commit()
+        # Mirror the Database protocol: True only when the row landed.
+        return cursor.rowcount > 0
 
     def rollback(self):
         self._conn.rollback()
@@ -291,11 +293,12 @@ class _FileDbAdapter(_SqliteDbAdapter):
     def insert_or_ignore(self, table, columns, values):
         cols = ", ".join(columns)
         placeholders = ", ".join("?" for _ in columns)
-        self._conn().execute(
+        cursor = self._conn().execute(
             f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})",
             tuple(values),
         )
         self._conn().commit()
+        return cursor.rowcount > 0
 
     def rollback(self):
         self._conn().rollback()
@@ -523,40 +526,45 @@ class TestSteadyStateSkipsInsert:
 
     def test_token_bucket_fresh_key_skips_reread(self) -> None:
         # Bucket creation must not re-SELECT the fresh row only to loop
-        # back to the probe: probe (miss) + SELECT (miss) + INSERT +
-        # probe (spend) = 4 statements, and the spend lands exactly once.
+        # back to the probe: probe (miss) + SELECT (miss) + INSERT of
+        # the already-spent balance (insert_or_ignore's bool proves
+        # this call created it, so the spend lands in the INSERT
+        # itself) = 3 statements, and the spend lands exactly once.
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 10, 0.0, 1)
         assert allowed is True and remaining == 9
-        assert adapter.statements == 4
+        assert adapter.statements == 3
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 9.0
 
-        # Fresh key with cost > capacity: the second probe misses and
-        # the diagnosis SELECT computes the denial (5 statements), the
-        # created full bucket untouched.
+        # Fresh key with cost > capacity: insert_or_ignore proved this
+        # call created the full bucket, so the denial is reported from
+        # it without a second probe + diagnosis SELECT (3 statements:
+        # probe + SELECT + INSERT), the created bucket untouched.
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 5, 0.0, 10)
         assert allowed is False and remaining == 5
-        assert adapter.statements == 5
+        assert adapter.statements == 3
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 5.0
 
     def test_fused_fresh_key_skips_reread(self) -> None:
         # Bucket creation must not re-SELECT the fresh row only to CAS
-        # against it: SELECT (miss) + INSERT + CAS UPDATE = 3 statements
-        # for a fresh fused spend, landing exactly once.
+        # against it: SELECT (miss) + INSERT of the already-spent
+        # balance and quota (insert_or_ignore's bool proves this call
+        # created it, so spend+quota land exactly once in the INSERT)
+        # = 2 statements for a fresh fused spend.
         cfg = _config(hourly_limit=100)
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _, applied = self._fused(storage, cfg)
         assert allowed is True and applied is True and remaining == 9
-        assert adapter.statements == 3
+        assert adapter.statements == 2
         state = storage.get_bucket("u:1")
         assert state is not None
         assert state["tokens"] == 9.0 and state["hourly_count"] == 1
@@ -628,3 +636,23 @@ class TestSteadyStateSkipsInsert:
         state = storage.get_bucket("u:1")
         assert state is not None
         assert state["hourly_count"] == 21
+
+    def test_update_bucket_fresh_key_skips_reread(self) -> None:
+        # Bucket creation must not re-SELECT the fresh row only to CAS
+        # against it (mirrors the fused path): SELECT (miss) + INSERT +
+        # CAS UPDATE = 3 statements for a fresh key, mutation lands once.
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.statements = 0
+        adapter.inserts = 0
+
+        def bump(state: Dict[str, Any]) -> None:
+            state["hourly_count"] = int(state.get("hourly_count", 0)) + 1
+
+        storage.update_bucket("u:fresh", bump)
+        assert adapter.inserts == 1
+        assert adapter.statements == 3
+        state = storage.get_bucket("u:fresh")
+        assert state is not None
+        assert state["hourly_count"] == 1
+        assert state["tokens"] == 0.0 and state["last_update"] is not None

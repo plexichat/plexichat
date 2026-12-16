@@ -769,18 +769,73 @@ class MemberCrudMixin:
         # immediately and a purge can never keep a stale "earned" decision.
         member_ids = [row["member_id"] for row in rows or []]
         earned_member_ids: set = set()
+        # Pre-image of every probed member's role rows, keyed by member id:
+        # [(role_row_id, role_id, assigned_at, assigned_by), ...]. The child
+        # delete below necessarily runs before the parent delete (FK order),
+        # so a sibling grant landing *between* those two statements makes
+        # the parent guard spare the membership after its default-role rows
+        # were already removed. Only memberships the parent delete provably
+        # removed may lose those rows, so any spared member gets its missing
+        # pre-image rows restored (see the restore step below).
+        role_row_snapshot: dict = {}
         _BATCH = 500  # stay below SQLite/PostgreSQL bound-parameter limits
         for start in range(0, len(member_ids), _BATCH):
             chunk = member_ids[start : start + _BATCH]
             placeholders = ",".join("?" for _ in chunk)
             earned_rows = self.db.fetch_all(
-                "SELECT DISTINCT mr.member_id FROM srv_member_roles mr "
+                "SELECT mr.member_id AS member_id, mr.role_id AS role_id, "
+                "r.is_default AS is_default, mr.id AS role_row_id, "
+                "mr.assigned_at AS assigned_at, mr.assigned_by AS assigned_by "
+                "FROM srv_member_roles mr "
                 "JOIN srv_roles r ON r.id = mr.role_id "
-                f"WHERE mr.member_id IN ({placeholders}) AND r.is_default = 0",
+                f"WHERE mr.member_id IN ({placeholders})",
                 tuple(chunk),
             )
             for earned_row in earned_rows or []:
-                earned_member_ids.add(int(earned_row["member_id"]))
+                try:
+                    probed_member_id = int(earned_row["member_id"])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                # Earned iff any probed role is non-default. A missing or
+                # unparseable is_default fails safe toward earned (keep the
+                # membership): the delete guards restate the predicate in
+                # SQL regardless, so this only widens the keep set.
+                try:
+                    raw_is_default = earned_row["is_default"]
+                except (KeyError, IndexError, TypeError):
+                    raw_is_default = None
+                try:
+                    is_default = int(raw_is_default)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    is_default = 0
+                if is_default == 0:
+                    earned_member_ids.add(probed_member_id)
+                # Snapshot only rows we could faithfully re-insert; a row
+                # missing its role id cannot be restored and is skipped.
+                try:
+                    snapshot_role_id = int(earned_row["role_id"])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    continue
+                try:
+                    snapshot_row_id = int(earned_row["role_row_id"])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    snapshot_row_id = None
+                try:
+                    snapshot_assigned_at = int(earned_row["assigned_at"])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    snapshot_assigned_at = None
+                try:
+                    snapshot_assigned_by = int(earned_row["assigned_by"])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    snapshot_assigned_by = None
+                role_row_snapshot.setdefault(probed_member_id, []).append(
+                    (
+                        snapshot_row_id,
+                        snapshot_role_id,
+                        snapshot_assigned_at,
+                        snapshot_assigned_by,
+                    )
+                )
 
         # Classify once, in row order: a role other than the server's default
         # makes the membership permanent (the member contributed/participated).
@@ -812,15 +867,35 @@ class MemberCrudMixin:
         # DELETEs therefore restate the snapshot predicates -- the row is
         # still this user's temporary membership and still carries no
         # non-default role -- at delete time, so a sibling grant landing
-        # after the probe spares the membership and its roles outright. The
-        # parent delete REPORTs the ids it actually removed (RETURNING);
-        # only those are audited/reported as revoked below.
+        # after the probe spares the membership and its roles outright. A
+        # grant landing between the child and parent deletes spares the
+        # membership at the parent but after the child already removed its
+        # pre-existing role rows; the restore step below re-inserts those
+        # snapshot rows for exactly the spared memberships. The parent
+        # delete REPORTs the ids it actually removed (RETURNING); only
+        # those are audited/reported as revoked below.
         revoked_ids = [member_id for member_id, _server_id in revoked_entries]
         deleted_member_ids: Optional[set] = None
         # A disconnect can revoke many temporary memberships at once.  Buffer
         # the per-revocation audit writes for the whole operation; the bounded
         # buffer flushes on exit (also on error) so no audit row is lost.
+        #
+        # The earned-flag flips, the guarded child/parent deletes and the
+        # spared-member restore below are ONE logical revocation: hold them
+        # in a single transaction (mirroring kick_member) so a failed chunk
+        # rolls the whole purge back instead of stranding half-revoked
+        # memberships, and so a sibling writer on another connection is
+        # serialized against the guarded deletes. DB doubles without
+        # transaction control keep the legacy autocommit path, where the
+        # statement-level guards and the restore still apply.
         with self.manager._buffered_audit():
+            supports_txn = (
+                hasattr(self.db, "begin_transaction")
+                and hasattr(self.db, "commit")
+                and hasattr(self.db, "rollback")
+            )
+            if supports_txn:
+                self.db.begin_transaction()
             try:
                 for start in range(0, len(earned_ids), _BATCH):
                     chunk = earned_ids[start : start + _BATCH]
@@ -894,6 +969,60 @@ class MemberCrudMixin:
                         # partial accounting and fall back to reporting the
                         # probe-time classification for the whole purge.
                         deleted_member_ids = None
+                # Restore pre-purge role rows for memberships the parent
+                # guard spared. A sibling grant landing after the child
+                # delete but before the parent delete leaves the membership
+                # alive (parent guard) while its default-role rows are
+                # already gone (child delete ran before the grant existed);
+                # re-insert any snapshot rows now missing, leaving the
+                # sibling's own grant untouched. Insert-if-missing keeps
+                # this a no-op when the child delete itself was guarded.
+                if deleted_member_ids is not None:
+                    for spared_member_id, _srv in revoked_entries:
+                        spared_key = int(spared_member_id)
+                        if spared_key in deleted_member_ids:
+                            continue
+                        for (
+                            snap_row_id,
+                            snap_role_id,
+                            snap_assigned_at,
+                            snap_assigned_by,
+                        ) in role_row_snapshot.get(spared_key, []):
+                            try:
+                                self.db.execute(
+                                    "INSERT INTO srv_member_roles "
+                                    "(id, member_id, role_id, assigned_at, assigned_by) "
+                                    "SELECT ?, ?, ?, ?, ? "
+                                    "WHERE NOT EXISTS (SELECT 1 FROM srv_member_roles "
+                                    "WHERE member_id = ? AND role_id = ?)",
+                                    (
+                                        snap_row_id
+                                        if snap_row_id is not None
+                                        else self.manager._generate_id(),
+                                        spared_key,
+                                        snap_role_id,
+                                        snap_assigned_at
+                                        if snap_assigned_at is not None
+                                        else self.manager._get_timestamp(),
+                                        snap_assigned_by,
+                                        spared_key,
+                                        snap_role_id,
+                                    ),
+                                )
+                            except Exception:
+                                # Best effort per row: a role since deleted
+                                # (or a since-removed member) must not fail
+                                # the whole purge or resurrect anything.
+                                continue
+                if supports_txn:
+                    self.db.commit()
+            except Exception:
+                if supports_txn:
+                    try:
+                        self.db.rollback()
+                    except Exception:
+                        pass
+                raise
             finally:
                 # Fail closed: retire every revoked member's cached channel
                 # verdicts even if a batched write failed part-way, so a role

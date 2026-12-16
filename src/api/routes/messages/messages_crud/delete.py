@@ -97,7 +97,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
             # Participation only proves server membership, not the right to
             # view this channel. Enforce the live per-channel view gate before
             # any mutation, exactly as the GET-by-id route does.
-            _require_channel_view(url_cid, current_user.user_id, api.get_servers())
+            _delete_verdict = _require_channel_view(
+                url_cid, current_user.user_id, api.get_servers()
+            )
+            if not isinstance(_delete_verdict, dict):
+                _delete_verdict = None
 
             cid = int(getattr(msg, "conversation_id"))
 
@@ -132,12 +136,36 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
 
             servers_mod = api.get_servers()
 
+            # Hand the gate's already-resolved verdict to both broadcasts
+            # (mirroring the edit route) so their resolvers skip duplicate
+            # get_channel/channel_exists probes. Scalars only: the
+            # broadcasts run as background tasks. An unproven verdict (None)
+            # keeps the resolvers' fail-closed probes.
+            _bcast_server_id = None
+            _bcast_channel_id = None
+            _bcast_non_server = False
+            if _delete_verdict is not None:
+                try:
+                    if _delete_verdict.get("server_id"):
+                        _bcast_server_id = int(_delete_verdict["server_id"])
+                    if _delete_verdict.get("channel_id"):
+                        _bcast_channel_id = int(_delete_verdict["channel_id"])
+                    _bcast_non_server = bool(_delete_verdict.get("non_server"))
+                except (TypeError, ValueError):
+                    _bcast_server_id = None
+                    _bcast_channel_id = None
+                    _bcast_non_server = False
+
             # Contract alignment (parity #3): the repository soft-delete
             # keeps a tombstone row that REFETCHES will render, while
             # MESSAGE_DELETE makes live clients remove the element. Both
             # views must agree, so a MESSAGE_UPDATE tombstone
             # (deleted=true, content blanked) is broadcast IN ADDITION to
-            # MESSAGE_DELETE. Clients tolerate both events.
+            # MESSAGE_DELETE. Clients tolerate both events. Both events
+            # go out through the pair helper below, which resolves the
+            # recipient audience ONCE for the two broadcasts instead of
+            # paying the member/bulk-view resolution twice per delete.
+            tombstone = None
             try:
                 from src.api.routes.messages.helpers import _message_to_response
 
@@ -187,27 +215,23 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                 )
                 tombstone.content = ""
                 tombstone.deleted = True
-
-                await self._broadcast_message_update(
-                    tombstone,
-                    url_cid,
-                    servers_mod,
-                    messaging,
-                    current_user,
-                    conversation_id=cid,
-                )
             except Exception as e:
                 logger.debug(
                     f"Tombstone MESSAGE_UPDATE broadcast skipped for {mid}: {e}"
                 )
+                tombstone = None
 
-            await self._broadcast_message_delete(
+            await self._broadcast_message_delete_pair(
+                tombstone,
                 mid,
                 url_cid,
                 cid,
                 servers_mod,
                 messaging,
                 current_user,
+                preresolved_server_id=_bcast_server_id,
+                preresolved_channel_id=_bcast_channel_id,
+                preresolved_non_server=_bcast_non_server,
             )
 
             return SuccessResponse(success=True, message=None)
@@ -317,7 +341,29 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
             # only server membership, not channels.view on a private channel.
             # The id range check above runs first so a malformed id is a 400
             # instead of a 404 that discloses whether the channel exists.
-            _require_channel_view(cid, current_user.user_id, api.get_servers())
+            _bulk_verdict = _require_channel_view(
+                cid, current_user.user_id, api.get_servers()
+            )
+            if not isinstance(_bulk_verdict, dict):
+                _bulk_verdict = None
+            # Scalars only, resolved before the mutation below: a conclusive
+            # DIRECT grant on the addressed channel already proved its
+            # server_id in this request, so the MESSAGE_DELETE_BULK emit
+            # reuses it instead of re-probing get_channel(cid). Alias,
+            # genuine-DM and unproven verdicts keep the probe below exactly
+            # as before (guild_id derivation and downstream scope unchanged).
+            _bulk_guild_id = None
+            _bulk_verdict_resolved = False
+            if _bulk_verdict is not None and not _bulk_verdict.get("non_server"):
+                try:
+                    if int(_bulk_verdict.get("channel_id") or 0) == int(cid) and (
+                        _bulk_verdict.get("server_id")
+                    ):
+                        _bulk_guild_id = int(_bulk_verdict["server_id"])
+                        _bulk_verdict_resolved = True
+                except (TypeError, ValueError):
+                    _bulk_guild_id = None
+                    _bulk_verdict_resolved = False
 
             deleted = messaging.delete_messages_bulk(
                 current_user.user_id, cid, message_ids
@@ -327,8 +373,8 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                 from src.core.events.gateway_emit import emit_message_delete_bulk
 
                 servers_mod = api.get_servers()
-                guild_id = None
-                if servers_mod:
+                guild_id = _bulk_guild_id if _bulk_verdict_resolved else None
+                if not _bulk_verdict_resolved and servers_mod:
                     try:
                         channel = servers_mod.get_channel(cid, current_user.user_id)
                         guild_id = getattr(channel, "server_id", None)

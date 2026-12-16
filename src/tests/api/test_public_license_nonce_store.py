@@ -126,6 +126,59 @@ def test_consume_uses_valkey_result_when_available(monkeypatch) -> None:
     assert store.consume("nonce-b") is False
 
 
+@pytest.mark.parametrize("verdict", [1, "1", b"1", True])
+def test_consume_exact_one_verdicts(monkeypatch, verdict) -> None:
+    """Only an exact 1 proves the nonce existed and was consumed."""
+    import src.core.database.valkey_client as vc
+
+    class Scripted:
+        def eval_lua(self, *args, **kwargs):
+            return verdict
+
+    monkeypatch.setattr(vc, "get_client", lambda: Scripted())
+    monkeypatch.setattr(vc, "is_available", lambda: True)
+    assert NonceStore().consume("nonce") is True
+
+
+@pytest.mark.parametrize("verdict", [0, "0", b"0", False])
+def test_consume_exact_zero_verdicts(monkeypatch, verdict) -> None:
+    """An exact 0 proves the nonce was unknown or already consumed."""
+    import src.core.database.valkey_client as vc
+
+    class Scripted:
+        def eval_lua(self, *args, **kwargs):
+            return verdict
+
+    monkeypatch.setattr(vc, "get_client", lambda: Scripted())
+    monkeypatch.setattr(vc, "is_available", lambda: True)
+    assert NonceStore().consume("nonce") is False
+
+
+@pytest.mark.parametrize(
+    "verdict", [2, -1, "2", "-1", 1.5, None, "garbage", b"garbage", []]
+)
+def test_consume_malformed_verdict_fails_closed(monkeypatch, verdict) -> None:
+    """A malformed consume verdict must fail closed (503), never read as owned.
+
+    ``_CONSUME_LUA`` returns only integer 1/0. The old ``bool(int(result))``
+    read any nonzero garbage (2, -1, "2") as a successful consume, so a
+    malformed/unreadable verdict could validate a nonce the script never
+    consumed. Mirrors the lock/lease exact-``int == 1`` fixes.
+    """
+    import src.core.database.valkey_client as vc
+
+    class Scripted:
+        def eval_lua(self, *args, **kwargs):
+            return verdict
+
+    monkeypatch.setattr(vc, "get_client", lambda: Scripted())
+    monkeypatch.setattr(vc, "is_available", lambda: True)
+    store = NonceStore()
+    with pytest.raises(HTTPException) as exc_info:
+        store.consume("nonce")
+    assert exc_info.value.status_code == 503
+
+
 def test_len_counts_valkey_backend(monkeypatch) -> None:
     """``len()`` must reflect the active backend, not the empty fallback."""
     import src.core.database.valkey_client as vc

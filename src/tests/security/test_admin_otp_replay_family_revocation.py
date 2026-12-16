@@ -45,6 +45,10 @@ class _ReplayDB:
         self.revocations = []
 
     def fetch_one(self, sql, params=None):
+        # This double models an install with no linked auth_users row, so the
+        # live-owner gate in create_session finds nothing to block on.
+        if "auth_users" in sql:
+            return None
         return dict(self.row)
 
     def execute(self, sql, params=None):
@@ -158,6 +162,10 @@ class _BackupCodeDB:
         self.revocations = []
 
     def fetch_one(self, sql, params=None):
+        # This double models an install with no linked auth_users row, so the
+        # live-owner gate in create_session finds nothing to block on.
+        if "auth_users" in sql:
+            return None
         return dict(self.row)
 
     def execute(self, sql, params=None):

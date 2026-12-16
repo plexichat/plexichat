@@ -5,7 +5,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import utils.config as config
 import utils.logger as logger
 from src.core.auth.tokens import is_expired
 from src.utils.encryption import generate_snowflake_id
@@ -14,7 +13,12 @@ from src.core.security.hardening import (
     bounded_int,
     safe_join,
 )
-from .config import auto_approve_after_hours, export_quotas, get_dsar_config
+from .config import (
+    auto_approve_after_hours,
+    export_quotas,
+    get_dsar_config,
+    resolved_local_export_path,
+)
 from .privacy import (
     _canonical_subject_id,
     assert_export_ready,
@@ -138,6 +142,14 @@ class DSARManager:
         """
         Create a new DSAR export request.
         """
+        # Canonicalise before binding: raw True would insert user 1 on
+        # SQLite, and a float/str encoding only matches by affinity.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            raise ValueError(
+                f"DSAR subject id={user_id!r} is not a valid subject identifier"
+            )
+        user_id = subject_id
         allowed_formats = {"json", "zip"}
         if format not in allowed_formats:
             raise ValueError(
@@ -195,6 +207,12 @@ class DSARManager:
         """
         Admin approves a DSAR request.
         """
+        # Validate both caller ids before binding (same gate as
+        # generate_manual): raw True/1.0 would alias request/admin 1 on
+        # SQLite, and an empty/non-canonical admin id must fail closed
+        # rather than be stored as the approving caller.
+        request_id = validate_export_id(request_id, "request id")
+        admin_id = validate_export_id(admin_id, "admin id")
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -241,6 +259,10 @@ class DSARManager:
         """
         Admin denies a DSAR request.
         """
+        # Validate both caller ids before binding (see approve_request):
+        # raw True/1.0 aliases request/admin 1, empty fails closed.
+        request_id = validate_export_id(request_id, "request id")
+        admin_id = validate_export_id(admin_id, "admin id")
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -294,6 +316,10 @@ class DSARManager:
         """
         User cancels their own DSAR request.
         """
+        # Validate the request id before binding: raw True/1.0 would
+        # alias request 1 even though the caller-subject check below is
+        # canonical. Int-like string ids bind as canonical int.
+        request_id = validate_export_id(request_id, "request id")
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -305,6 +331,13 @@ class DSARManager:
         # Only a genuine int from the authoritative row may attest ownership.
         if not _is_genuine_request_owner(request["user_id"], user_id):
             raise PermissionError("Cannot cancel another user's request")
+        # Rebind the canonical caller int so audit/return paths below
+        # never carry a raw float/str encoding of the subject. The ownership
+        # check above passed through the same canonicalisation, so this is set.
+        canonical_user_id = _canonical_subject_id(user_id)
+        if canonical_user_id is None:
+            raise PermissionError("Cannot cancel another user's request")
+        user_id = canonical_user_id
 
         if request["status"] in ("ready", "downloaded", "expired", "failed"):
             raise ValueError(f"Cannot cancel request in status: {request['status']}")
@@ -358,6 +391,11 @@ class DSARManager:
         ``limit=None`` preserves the historical unbounded read for
         internal callers.
         """
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return []
+        user_id = subject_id
         # Validate before any DB read. SQLite reads a negative LIMIT as
         # *unlimited*, so route through bounded_int instead of trusting
         # raw values. ``None`` keeps the internal unbounded read.
@@ -393,6 +431,16 @@ class DSARManager:
         self, request_id: int, user_id: int
     ) -> Optional[Dict[str, Any]]:
         """Get a specific DSAR request status (user can only see their own)."""
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return None
+        user_id = subject_id
+        # Same gate for the request id: raw True/1.0 aliases request 1.
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ? AND user_id = ?",
             (request_id, user_id),
@@ -415,13 +463,8 @@ class DSARManager:
         if not storage_path:
             return False
         storage_path = str(storage_path)
-        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
         try:
-            export_root = (
-                Path(config.get("dsar", {}).get("local_path", default_local))
-                .expanduser()
-                .resolve()
-            )
+            export_root = resolved_local_export_path()
             # realpath/resolve comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
             resolved = safe_join(str(export_root), storage_path)
@@ -466,6 +509,15 @@ class DSARManager:
         Get storage path, backend, and checksum for download.
         User can only access their own requests.
         """
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return None
+        user_id = subject_id
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ? AND user_id = ?",
             (request_id, user_id),
@@ -528,17 +580,8 @@ class DSARManager:
         # a bare exists resolves against the process CWD, reporting live
         # in-store exports missing and crediting stray CWD namesakes.
         if backend == "local":
-            default_local = str(
-                Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-            )
             try:
-                export_root = (
-                    Path(
-                        (config.get("dsar", {}) or {}).get("local_path", default_local)
-                    )
-                    .expanduser()
-                    .resolve()
-                )
+                export_root = resolved_local_export_path()
                 resolved_path = safe_join(
                     str(export_root), str(request["storage_path"])
                 )
@@ -569,6 +612,15 @@ class DSARManager:
         Idempotent: only flips a 'ready' row, leaving 'downloaded' rows
         untouched.
         """
+        # Canonicalise before binding: raw True aliases user 1 on SQLite.
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            return
+        user_id = subject_id
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return
         self._db.execute(
             "UPDATE dsar_requests SET status = 'downloaded' WHERE id = ? "
             "AND user_id = ? AND status = 'ready'",
@@ -629,6 +681,9 @@ class DSARManager:
         # core callers get the same id validation and row binding.
         req_id = validate_export_id(request_id, "request id")
         acting_admin = validate_export_id(admin_id, "admin id")
+        # Bind the validated int below, never the raw caller encoding:
+        # a string request id must not reach the UPDATEs/builders raw.
+        request_id = req_id
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (req_id,)
         )
@@ -665,7 +720,11 @@ class DSARManager:
         from .collector import DataCollector
         from .export_formats import ExportFormatGenerator
 
-        user_id = request["user_id"]
+        # Bind the canonical subject int downstream (assert above has
+        # already rejected a subject with no canonical identity).
+        user_id = _canonical_subject_id(request["user_id"])
+        if user_id is None:
+            raise ValueError(f"DSAR request {request_id} has no canonical subject id")
         export_format = request.get("format", "json")
 
         # The claim carries a lease token (same columns as the expiry sweep):
@@ -862,6 +921,10 @@ class DSARManager:
 
     def _get_request_by_id(self, request_id: int) -> Optional[Dict[str, Any]]:
         """Get a request by ID."""
+        try:
+            request_id = validate_export_id(request_id, "request id")
+        except InvalidExportInput:
+            return None
         request = self._db.fetch_one(
             "SELECT * FROM dsar_requests WHERE id = ?", (request_id,)
         )
@@ -972,14 +1035,7 @@ class DSARManager:
         try:
             path = str(storage_path)
             if os.path.isabs(path) and os.path.exists(path):
-                default_local = str(
-                    Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-                )
-                export_root = (
-                    Path(config.get("dsar", {}).get("local_path", default_local))
-                    .expanduser()
-                    .resolve()
-                )
+                export_root = resolved_local_export_path()
                 try:
                     confined_path = safe_join(str(export_root), path)
                 except (HardeningViolation, OSError, ValueError):
@@ -1034,8 +1090,8 @@ class DSARManager:
         # An audit-write failure must never stop the actual scrub.
         try:
             self._get_audit_log().log_deletion_event(
-                int(request.get("user_id") or 0),
-                int(request.get("id") or 0),
+                _canonical_subject_id(request.get("user_id")) or 0,
+                _canonical_subject_id(request.get("id")) or 0,
                 str(storage_backend or "local"),
                 str(storage_path),
                 removed,

@@ -224,7 +224,7 @@ def _validate_message_in_channel(reactions, mid: int, cid: int) -> int:
     return int(real_channel_id)
 
 
-def _require_channel_view(reactions, user_id: int, mid: int, action: str) -> None:
+def _require_channel_view(reactions, user_id: int, mid: int, action: str):
     """Fail closed when the actor cannot VIEW the message's channel.
 
     The core manager gates reaction writes on participation (server membership)
@@ -235,6 +235,15 @@ def _require_channel_view(reactions, user_id: int, mid: int, action: str) -> Non
     membership-agnostically so a revoked viewer is denied even though they
     remain a server member. DMs have no server channel row and are left to the
     manager's own participant gate.
+
+    Returns the proved backing-channel verdict as a scalar dict
+    (``server_id`` / ``channel_id``) ONLY when this gate conclusively proved
+    ``messages.read`` on a backing server channel in this request. Callers
+    (the add route's timeout check) reuse that server scope instead of
+    re-probing ``get_channel`` for the same channel, mirroring the message
+    edit route. DM/group, unwired-stub and unextractable verdicts return
+    ``None`` and callers keep their existing probes exactly as before. Every
+    denial raises exactly as before.
     """
     servers_mod = api.get_servers()
     if not servers_mod:
@@ -293,6 +302,27 @@ def _require_channel_view(reactions, user_id: int, mid: int, action: str) -> Non
                 }
             },
         )
+
+    if srv_channel:
+        # Scalars only: the add route's timeout check needs the proved
+        # server scope, not the channel row. Extraction is defensive: any
+        # shape that does not cleanly yield both ids returns None so the
+        # caller keeps its fail-closed probe.
+        try:
+            if isinstance(srv_channel, dict):
+                verdict_server_id = srv_channel.get("server_id")
+                verdict_channel_id = srv_channel.get("id")
+            else:
+                verdict_server_id = getattr(srv_channel, "server_id", None)
+                verdict_channel_id = getattr(srv_channel, "id", None)
+            if verdict_server_id and verdict_channel_id:
+                return {
+                    "server_id": verdict_server_id,
+                    "channel_id": verdict_channel_id,
+                }
+        except Exception:
+            return None
+    return None
 
 
 async def _dispatch_reaction_event(
@@ -459,16 +489,39 @@ async def add_reaction(
         # broken servers module denies rather than skipping the gate; the
         # removal/clear paths already route through it. DMs have no server
         # channel row and are left to the manager's own participant gate.
-        _require_channel_view(reactions, current_user.user_id, mid, "react to")
+        _gate_verdict = _require_channel_view(
+            reactions, current_user.user_id, mid, "react to"
+        )
+        if not isinstance(_gate_verdict, dict):
+            _gate_verdict = None
 
-        # Check for server timeout
+        # Check for server timeout. When the gate conclusively proved
+        # messages.read on the backing channel matching the validated real
+        # channel, its server_id scalar is reused and the duplicate
+        # get_channel(real_cid) probe is skipped, mirroring the edit route.
+        # DM/group, unproven and backing-mismatch verdicts keep the probe
+        # below exactly as before, so the timeout derivation is unchanged.
         servers_mod = api.get_servers()
         if servers_mod:
             try:
-                channel = servers_mod.get_channel(real_cid, current_user.user_id)
-                if channel:
-                    server_id = getattr(channel, "server_id", None)
-                    if server_id and hasattr(servers_mod, "is_timed_out"):
+                server_id = None
+                _verdict_matched = False
+                if _gate_verdict is not None:
+                    try:
+                        if int(_gate_verdict.get("channel_id") or 0) == int(
+                            real_cid
+                        ) and _gate_verdict.get("server_id"):
+                            server_id = _gate_verdict["server_id"]
+                            _verdict_matched = True
+                    except (TypeError, ValueError):
+                        server_id = None
+                        _verdict_matched = False
+                if not _verdict_matched:
+                    channel = servers_mod.get_channel(real_cid, current_user.user_id)
+                    if channel:
+                        server_id = getattr(channel, "server_id", None)
+                if server_id:
+                    if hasattr(servers_mod, "is_timed_out"):
                         if servers_mod.is_timed_out(current_user.user_id, server_id):
                             raise HTTPException(
                                 status_code=403,

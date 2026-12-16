@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -43,6 +44,39 @@ def config_sha256(doc: Any) -> str:
     """Stable sha256 of a config document (sorted keys, compact JSON)."""
     encoded = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _reject_nonfinite_constant(token: str) -> float:
+    # ``json`` routes the non-standard Infinity/-Infinity/NaN literals here.
+    raise ValueError(f"non-finite constant in snapshot payload: {token}")
+
+
+def _finite_float(token: str) -> float:
+    # A numeric token such as ``1e999`` otherwise parses to float infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number in snapshot payload: {token}")
+    return value
+
+
+def _contains_lone_surrogate(value: Any) -> bool:
+    # A JSON ``\ud800`` escape decodes to a lone-surrogate str that no UTF-8
+    # encoding can represent. Walk iteratively so a deeply nested doc cannot
+    # turn the check itself into a RecursionError escape.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
 
 
 def _sign(version: int, sha: str, sign_key: str) -> str:
@@ -91,26 +125,76 @@ def fetch_snapshot(
             # tampered payload, not a crash -- decode inside the fail-closed
             # handler below (UnicodeDecodeError is a ValueError).
             raw = raw.decode("utf-8")
-        payload = json.loads(raw)
-        version = int(payload["version"])
-        sha = str(payload["sha"])
-        doc = payload["doc"]
-        signature = payload.get("signature")
-    except (ValueError, KeyError, TypeError):
-        return None
-    if config_sha256(doc) != sha:
-        return None
-    if sign_key:
-        # SECURITY: fail closed on a malformed signature instead of raising.
-        # The signature comes from the stored (potentially tampered) payload:
-        # ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII str
-        # operands and on non-str operands, so a non-ASCII or non-string
-        # signature must be rejected here rather than escape past the
-        # fail-closed contract above. Compare UTF-8 encodings.
-        if not isinstance(signature, str) or not signature:
+        # SECURITY: reject non-finite numbers anywhere in the payload --
+        # ``1e999``/``Infinity``/``NaN`` inside ``doc`` otherwise parse to
+        # float inf/nan, canonicalise via ``config_sha256`` (allow_nan), and
+        # are applied as the merged config instead of failing closed.
+        payload = json.loads(
+            raw,
+            parse_constant=_reject_nonfinite_constant,
+            parse_float=_finite_float,
+        )
+        if not isinstance(payload, dict):
             return None
-        if not hmac.compare_digest(
-            signature.encode("utf-8"), _sign(version, sha, sign_key).encode("utf-8")
+        # SECURITY: require a plain int version (INCR starts at 1). The old
+        # ``int()`` coercion accepted bool/float/str forms -- truncating
+        # e.g. 1.9 to 1 -- and a signed payload's version representation
+        # could be tampered (1 -> true/1.0/"1") while still verifying,
+        # because the signature is computed over the coerced int.
+        raw_version = payload["version"]
+        if type(raw_version) is not int or raw_version < 1:
+            return None
+        version = raw_version
+        # SECURITY: require a plain-str sha (never ``str()``-coerce a
+        # number/list/dict into the field the signature is computed over),
+        # a dict doc, and a ``str``/``None`` signature. The old ``str(sha)``
+        # coercion and the unsigned path's unchecked signature let a
+        # tampered payload return a ``Snapshot`` violating its
+        # ``sha: str`` / ``signature: Optional[str]`` contract.
+        raw_sha = payload["sha"]
+        if not isinstance(raw_sha, str):
+            return None
+        sha = raw_sha
+        doc = payload["doc"]
+        if not isinstance(doc, dict):
+            return None
+        signature = payload.get("signature")
+        if signature is not None and not isinstance(signature, str):
+            return None
+        # SECURITY: reject lone surrogates in the doc (keys or values, at
+        # any depth) and in sha/signature. ``config_sha256`` escapes them
+        # via ``ensure_ascii``, so a surrogate-bearing doc's sha -- and,
+        # for a formerly published doc, its signature -- still matched and
+        # the surrogates were applied as merged config, where no UTF-8
+        # downstream encoding can represent them. A legitimate config
+        # document never contains a lone surrogate.
+        if (
+            _contains_lone_surrogate(doc)
+            or _contains_lone_surrogate(sha)
+            or (signature is not None and _contains_lone_surrogate(signature))
         ):
             return None
+        if config_sha256(doc) != sha:
+            return None
+        if sign_key:
+            # SECURITY: fail closed on a malformed signature instead of
+            # raising. The signature comes from the stored (potentially
+            # tampered) payload: ``hmac.compare_digest`` raises ``TypeError``
+            # on non-ASCII str operands and on non-str operands, so a
+            # non-ASCII or non-string signature must be rejected here rather
+            # than escape past the fail-closed contract above. Compare UTF-8
+            # encodings -- inside this try, because a JSON ``\ud800`` escape
+            # yields a lone-surrogate str whose ``.encode("utf-8")`` raises
+            # ``UnicodeEncodeError`` (a ValueError) instead of comparing.
+            if not isinstance(signature, str) or not signature:
+                return None
+            if not hmac.compare_digest(
+                signature.encode("utf-8"),
+                _sign(version, sha, sign_key).encode("utf-8"),
+            ):
+                return None
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        # ``OverflowError``: ``int()`` on a JSON number that overflowed to
+        # float infinity (``1e999`` / ``Infinity``) raises it, not ValueError.
+        return None
     return Snapshot(version=version, sha=sha, doc=doc, signature=signature)

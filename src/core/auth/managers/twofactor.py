@@ -290,15 +290,21 @@ class TwoFactorMixin(AuthManagerProtocol):
                 # server in the same operation that creates the counter, so
                 # there is no no-TTL window for a crash/failed round trip to
                 # exploit. The returned count is still authoritative.
-                current = int(
-                    client.eval_lua(
-                        _2FA_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds]
-                    )
+                raw_current = client.eval_lua(
+                    _2FA_INCR_EXPIRE_SCRIPT, [full_key], [window_seconds]
                 )
+                # A fractional float must not truncate into an allow
+                # verdict: int(1.5) == 1 would undercount the attempt
+                # window (mirrors the rate-limit/antispam fractional
+                # rejection). Integer-valued floats (1.0) are unchanged;
+                # inf/nan are non-integer here and fail closed below.
+                if isinstance(raw_current, float) and not raw_current.is_integer():
+                    raise ValueError(f"unexpected counter result {raw_current!r}")
+                current = int(raw_current)
                 if current > max_attempts:
                     raise TwoFactorInvalidError("Too many attempts; try again later")
                 return
-            except (ValkeyOperationError, TypeError, ValueError):
+            except (ValkeyOperationError, TypeError, ValueError, OverflowError):
                 # An unreadable script result (TypeError/ValueError from
                 # int()) is the same backend fault as a failed EVAL: deny
                 # here and never fall through to the process-local LRU
@@ -591,6 +597,14 @@ class TwoFactorMixin(AuthManagerProtocol):
             # slot: a duplicated digest (e.g. minted before generation
             # deduplication, or by a legacy writer) would otherwise survive
             # in the list and let the same single-use code be redeemed again.
+            # Bind the burn to the verified ``totp_secret_encrypted``
+            # snapshot too (mirroring the admin verify/disable backup burns):
+            # a sibling rotating the TOTP secret between the user-row read
+            # above and this write must not leave a stale caller burning a
+            # backup code of the rotated credential and minting a session
+            # over the new second factor. The backup-blob predicate stays
+            # last so existing fake-DB doubles keyed on the final parameter
+            # keep working.
             matched_hash = backup_hashes[index]
             remaining_hashes = [
                 entry
@@ -598,10 +612,12 @@ class TwoFactorMixin(AuthManagerProtocol):
                 if entry_index != index and entry != matched_hash
             ]
             cursor = self._db.execute(
-                "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? AND backup_codes_hash = ?",
+                "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ? "
+                "AND totp_secret_encrypted = ? AND backup_codes_hash = ?",
                 (
                     json.dumps(remaining_hashes),
                     user_id,
+                    user_row["totp_secret_encrypted"],
                     user_row["backup_codes_hash"],
                 ),
             )
@@ -625,9 +641,19 @@ class TwoFactorMixin(AuthManagerProtocol):
 
         # Atomic single-use consumption: the conditional update prevents two
         # concurrent requests from both completing with the same code.
+        # Bind the claim to the verified ``totp_secret_encrypted`` snapshot
+        # too (mirroring the backup burn above and the admin OTP claims): on
+        # the TOTP branch there is no ``auth_users`` write to carry the CAS,
+        # so a sibling rotating the TOTP secret between the user-row read
+        # above and this claim used to leave it satisfied and let a stale
+        # caller mint a session over the new second factor. The EXISTS
+        # predicate makes the claim lose fail-closed in that case.
         cursor = self._db.execute(
-            "UPDATE auth_2fa_challenges SET used = 1, attempts = 0 WHERE id = ? AND used = 0",
-            (row["id"],),
+            "UPDATE auth_2fa_challenges SET used = 1, attempts = 0 "
+            "WHERE id = ? AND used = 0 "
+            "AND EXISTS (SELECT 1 FROM auth_users WHERE id = ? "
+            "AND totp_secret_encrypted = ?)",
+            (row["id"], user_id, user_row["totp_secret_encrypted"]),
         )
         if not _conditional_update_consumed(cursor):
             # Another request won the single-use claim with the same verified
@@ -1072,7 +1098,8 @@ class TwoFactorMixin(AuthManagerProtocol):
 
     def regenerate_backup_codes(self, user_id: int, password: str) -> List[str]:
         user = self._db.fetch_one(
-            "SELECT password_hash, totp_enabled FROM auth_users WHERE id = ?",
+            "SELECT password_hash, totp_enabled, totp_secret_encrypted "
+            "FROM auth_users WHERE id = ?",
             (user_id,),
         )
         if not user:
@@ -1084,19 +1111,28 @@ class TwoFactorMixin(AuthManagerProtocol):
         codes = totp_module.generate_backup_codes()
         # SECURITY: CAS the regeneration against the exact credential snapshot
         # verified above. The SELECT and the password check operate on a
-        # snapshot of ``password_hash`` and ``totp_enabled``; a sibling worker
-        # that rotates the password (or disables 2FA) between that read and this
-        # write would otherwise let a caller holding the OLD password mint a
-        # fresh set of backup codes on the account's CURRENT credentials.
-        # Re-stating both verified values in the WHERE makes the authorization
-        # atomic with the write: zero matched rows (or a driver that cannot
-        # report a row count) means the snapshot went stale, so deny.
+        # snapshot of ``password_hash``, ``totp_enabled`` and
+        # ``totp_secret_encrypted``; a sibling worker that rotates the password
+        # (or disables 2FA, or disables and re-confirms a NEW TOTP secret --
+        # ``totp_enabled`` is 1 again and the password is unchanged) between
+        # that read and this write would otherwise let a caller holding the OLD
+        # password mint a fresh set of backup codes on the account's CURRENT
+        # credentials, disclosing them over the new second factor. Re-stating
+        # the verified values in the WHERE makes the authorization atomic with
+        # the write: zero matched rows (or a driver that cannot report a row
+        # count) means the snapshot went stale, so deny. The plain
+        # ``totp_secret_encrypted = ?`` predicate (mirroring disable_2fa and
+        # the backup burn) also fails closed when the snapshot secret is
+        # missing/NULL. The password predicate stays last so existing fake-DB
+        # doubles keyed on the final parameter keep working.
         cursor = self._db.execute(
             "UPDATE auth_users SET backup_codes_hash = ? "
-            "WHERE id = ? AND totp_enabled = 1 AND password_hash = ?",
+            "WHERE id = ? AND totp_enabled = 1 AND totp_secret_encrypted = ? "
+            "AND password_hash = ?",
             (
                 json.dumps(totp_module.hash_backup_codes(codes)),
                 user_id,
+                user.get("totp_secret_encrypted"),
                 user["password_hash"],
             ),
         )

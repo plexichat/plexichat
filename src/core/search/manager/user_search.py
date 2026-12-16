@@ -1,6 +1,6 @@
 from typing import List, Optional, Set
 
-from .base import SearchManagerBase
+from .base import SearchManagerBase, _fail_safe_result_limit
 from .message_search import validate_search_query
 from .result_cache import CACHE_MISS, clear_result_caches, get_result_cache, make_key
 from ..exceptions import SearchLimitError
@@ -214,7 +214,7 @@ class UserSearchMixin(SearchManagerBase):
         limit: int = 25,
         offset: int = 0,
     ) -> List[UserSearchResult]:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",
@@ -311,7 +311,7 @@ class UserSearchMixin(SearchManagerBase):
         limit: int = 25,
         cursor: Optional[str] = None,
     ) -> UserSearchResultPage:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",

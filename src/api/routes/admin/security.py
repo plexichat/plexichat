@@ -846,7 +846,7 @@ async def remove_access_token_scope(
     _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
-    success = auth.remove_api_access_token_scope(token_id, scope_id)
+    success = auth.remove_api_access_token_scope(token_id, scope_id, admin_id)
     if not success:
         raise HTTPException(
             status_code=404,

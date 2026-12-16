@@ -139,6 +139,12 @@ ALLOWED_NONDELEGATED_WRITES: dict[str, str] = {
         "Server default @everyone role auto-assigned on join; the role id comes "
         "from the is_default flag, not a permission-payload grantability check."
     ),
+    "src/core/servers/handlers/members/crud.py::MemberCrudMixin.purge_temporary_members": (
+        "Restore step of the temporary-invite purge: re-inserts only the "
+        "pre-image srv_member_roles rows read at the start of this purge for "
+        "members spared by a concurrent grant. No caller-supplied role "
+        "payload, no grantability decision."
+    ),
     "src/core/servers/manager/server_ops.py::ServerOpsMixin.create_server": (
         "Bootstrap: the owner receives the @everyone role created moments earlier "
         "in the same function; no delegation decision."

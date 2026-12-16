@@ -115,6 +115,54 @@ def test_download_rejects_symlink_alias_to_other_exports_artifact(export_env):
     assert _svc().get_export_file_path(eid, "42") is None
 
 
+def test_relative_storage_dir_anchors_to_data_base_not_cwd(tmp_path, monkeypatch):
+    """A relative ``transcript_export.storage_dir`` must not anchor to the CWD.
+
+    ``_storage_parent`` returned a bare ``Path(configured)``: generation
+    persisted CWD-relative artifact paths and the download/cleanup
+    confinement resolved the store root against whatever CWD the serving
+    worker happened to run from, so a live in-store export was reported
+    missing (and a CWD namesake could satisfy confinement) whenever the
+    configured path was relative. Mirror the DSAR ``LocalStorage``
+    anchoring: relative values belong under the platform data base.
+    """
+    data_base = tmp_path / "data"
+    store = data_base / "transcript_exports"
+    session = store / "gen_relative"
+    session.mkdir(parents=True)
+    eid = "export_" + "R" * 43
+    artifact = session / f"{eid}.json"
+    artifact.write_text("[]")
+
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    decoy_session = cwd / "transcript_exports" / "gen_relative"
+    decoy_session.mkdir(parents=True)
+    (decoy_session / f"{eid}.json").write_text("decoy")
+
+    def fake_get(key, default=None):
+        if key == "transcript_export":
+            return {
+                "storage_dir": "transcript_exports",
+                "temporary_storage_hours": 24,
+                "rate_limit": {"requests_per_hour": 1000},
+            }
+        return default if default is not None else {}
+
+    monkeypatch.setattr(config_mod, "get", fake_get)
+    monkeypatch.setenv("PLEXICHAT_DATA_DIR", str(data_base))
+    monkeypatch.chdir(cwd)
+    TranscriptExportService._exports.clear()
+    TranscriptExportService._hydrated = True
+    try:
+        assert TranscriptExportService._storage_parent() == store.resolve()
+        _ready(eid, artifact)
+        assert _svc().get_export_file_path(eid, "42") == str(artifact.resolve())
+    finally:
+        TranscriptExportService._exports.clear()
+        TranscriptExportService._hydrated = False
+
+
 def test_download_still_serves_in_store_export(export_env):
     session = export_env / "gen_sec117"
     session.mkdir()

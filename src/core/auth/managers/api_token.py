@@ -10,7 +10,7 @@ from src.core.bounded_lru import BoundedLRU
 from src.core.database import cached, invalidate_pattern
 
 from ..models import AccessToken, AuditEventType
-from ..exceptions import UserNotFoundError
+from ..exceptions import PermissionDeniedError, UserNotFoundError
 from ..tokens import is_expired, MAX_TOKEN_LENGTH
 
 
@@ -364,13 +364,25 @@ class ApiTokenMixin(AuthManagerProtocol):
     def update_api_access_token(
         self,
         token_id: int,
-        updated_by: Optional[int],
+        updated_by: int,
         name: Optional[str] = None,
         description: Optional[str] = None,
         expires_at: Optional[int] = None,
         clear_expiry: bool = False,
         scope_mode: Optional[str] = None,
     ) -> Optional[AccessToken]:
+        # SECURITY: updating can clear expiry (reviving an expired bearer
+        # forever) or set scope_mode="none" (disabling IP enforcement), so
+        # the acting administrator is mandatory and fail-closed, mirroring
+        # rotate/unrevoke. ``updated_by`` used to be ``Optional`` and was
+        # only written to the audit detail, so an absent actor weakened the
+        # credential policy anyway. Require a genuine ``int`` actor
+        # (``type()`` also rejects ``bool`` and coercible ``str``/``float``
+        # ids) before any read or write.
+        if type(updated_by) is not int:
+            raise PermissionDeniedError(
+                "API access token update requires an authenticated administrator"
+            )
         # Fetch full row upfront so we can construct the result from memory
         # instead of doing a second SELECT after the UPDATE.
         row = self._db.fetch_one(
@@ -492,9 +504,20 @@ class ApiTokenMixin(AuthManagerProtocol):
                 logger.debug(f"api token revoke audit failed: {exc}")
         return claimed
 
-    def unrevoke_api_access_token(
-        self, token_id: int, unrevoked_by: Optional[int]
-    ) -> bool:
+    def unrevoke_api_access_token(self, token_id: int, unrevoked_by: int) -> bool:
+        # SECURITY: unrevoking resurrects the exact bearer secret a prior
+        # revocation disabled (often precisely because it leaked), so the
+        # acting administrator is mandatory and fail-closed, mirroring
+        # rotate_api_access_token. ``unrevoked_by`` used to be ``Optional``
+        # and an absent actor cleared ``revoked`` anyway, so any core
+        # caller could revive any revoked permanent credential with no
+        # authenticated admin attached. Require a genuine ``int`` actor
+        # (``type()`` also rejects ``bool`` and coercible ``str``/``float``
+        # ids) before any write.
+        if type(unrevoked_by) is not int:
+            raise PermissionDeniedError(
+                "API access token unrevoke requires an authenticated administrator"
+            )
         cursor = self._db.execute(
             "UPDATE auth_api_access_tokens SET revoked = 0, revoked_at = NULL, revoked_by = NULL WHERE id = ? AND revoked = 1",
             (token_id,),
@@ -528,9 +551,25 @@ class ApiTokenMixin(AuthManagerProtocol):
     def rotate_api_access_token(
         self,
         token_id: int,
-        rotated_by: Optional[int],
+        rotated_by: int,
         token_value: Optional[str] = None,
     ) -> Optional[AccessToken]:
+        # SECURITY: rotation revokes the old permanent credential and mints
+        # a fresh bearer secret, so the acting administrator is mandatory
+        # and fail-closed. ``rotated_by`` used to be ``Optional`` and an
+        # absent/``None`` actor sailed through every downstream helper
+        # (revoke/create accept ``None`` for system tokens), so any core
+        # caller could rotate any API access token with no authenticated
+        # admin attached to the transition -- the same fail-open shape the
+        # webhook signing-key rotation fix closed. Require a genuine
+        # ``int`` actor (``type()`` also rejects ``bool``, an ``int``
+        # subclass, and coercible ``str``/``float`` ids) before any read
+        # or write, mirroring the genuine-owner gates on the bot/app
+        # credential rotators.
+        if type(rotated_by) is not int:
+            raise PermissionDeniedError(
+                "API access token rotation requires an authenticated administrator"
+            )
         existing = self._db.fetch_one(
             "SELECT * FROM auth_api_access_tokens WHERE id = ? AND revoked = 0",
             (token_id,),
@@ -632,8 +671,20 @@ class ApiTokenMixin(AuthManagerProtocol):
         token_id: int,
         scope_type: str,
         value: str,
-        created_by: Optional[int],
+        created_by: int,
     ) -> Dict[str, Any]:
+        # SECURITY: adding a scope widens where the bearer secret may be
+        # used from (adding a broad CIDR to an enforce-mode token), so the
+        # acting administrator is mandatory and fail-closed, mirroring
+        # rotate/unrevoke. ``created_by`` used to be ``Optional`` and was
+        # only stored on the scope row, so an absent actor widened the
+        # credential policy anyway. Require a genuine ``int`` actor
+        # (``type()`` also rejects ``bool`` and coercible ``str``/``float``
+        # ids) before any read or write.
+        if type(created_by) is not int:
+            raise PermissionDeniedError(
+                "API access token scope change requires an authenticated administrator"
+            )
         normalized_type, normalized_value = self._normalize_access_token_scope(
             scope_type, value
         )
@@ -667,7 +718,23 @@ class ApiTokenMixin(AuthManagerProtocol):
         _invalidate_api_token_verify_cache()
         return dict(row)
 
-    def remove_api_access_token_scope(self, token_id: int, scope_id: int) -> bool:
+    def remove_api_access_token_scope(
+        self, token_id: int, scope_id: int, removed_by: int
+    ) -> bool:
+        # SECURITY: removing the last scope rule on an enforce-mode token
+        # leaves it scopeless, and the verifier only denies on scope
+        # mismatch when scopes exist -- so this DELETE alone disables IP
+        # enforcement exactly like ``scope_mode="none"`` on update. This
+        # helper previously took no actor at all, so any core caller could
+        # strip a token's scopes with no authenticated administrator
+        # attached (the route step-up alone was the only gate). Require a
+        # genuine ``int`` actor (``type()`` also rejects ``bool`` and
+        # coercible ``str``/``float`` ids) before any write, mirroring
+        # update/add-scope.
+        if type(removed_by) is not int:
+            raise PermissionDeniedError(
+                "API access token scope change requires an authenticated administrator"
+            )
         cursor = self._db.execute(
             "DELETE FROM auth_api_access_token_scopes WHERE id = ? AND token_id = ?",
             (scope_id, token_id),

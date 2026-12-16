@@ -286,7 +286,7 @@ class SignatureMixin(WebhookManagerTrait):
     def rotate_signing_key(
         self,
         webhook_id: SnowflakeID,
-        user_id: Optional[SnowflakeID] = None,
+        user_id: SnowflakeID,
     ) -> bytes:
         """Replace a webhook's Ed25519 signing keypair atomically.
 
@@ -300,13 +300,19 @@ class SignatureMixin(WebhookManagerTrait):
         signature fails verification as soon as this method returns.
         """
         row = self._db.fetch_one(
-            "SELECT server_id, channel_id FROM webhook_webhooks WHERE id = ?",
+            "SELECT server_id, channel_id, creator_id FROM webhook_webhooks WHERE id = ?",
             (webhook_id,),
         )
         if not row:
             raise WebhookNotFoundError("Webhook not found")
 
-        if user_id is not None and not self._check_manage_webhooks_permission(
+        # SECURITY: the acting user is mandatory and fail-closed. This
+        # helper used to default ``user_id=None`` and skip the permission
+        # check entirely for an omitted actor, so any core caller could
+        # rotate any webhook's signing key with no ``webhooks.manage``
+        # grant at all. An explicit ``None`` is denied the same way (a
+        # caller ignoring the type annotation must not re-open the bypass).
+        if user_id is None or not self._check_manage_webhooks_permission(
             user_id, row["server_id"], row["channel_id"]
         ):
             raise PermissionDeniedError(
@@ -335,12 +341,28 @@ class SignatureMixin(WebhookManagerTrait):
             # Re-derive the verdict from authoritative permission state
             # under the held lock, at the same server scope as the early
             # gate, and fail closed.
-            if user_id is not None and not self._check_manage_webhooks_permission(
+            if user_id is None or not self._check_manage_webhooks_permission(
                 user_id, row["server_id"], row["channel_id"]
             ):
                 raise PermissionDeniedError(
                     "Missing permission to manage webhooks", "webhooks.manage"
                 )
+            # SECURITY: rotating the signing key is a credential-minting
+            # write, so live owner state gates it exactly as it gates the
+            # minted key's uses (verify_payload / sign_payload feed the
+            # delivery and execution paths that re-check the creator via
+            # verify_webhook_owner_active). Gate the creator -- whose state
+            # decides whether the fresh key can ever be relied on -- and the
+            # acting user, under the held lock immediately before the
+            # UPDATE, mirroring regenerate_token. Without this, rotating a
+            # locked/deleting creator's webhook handed that dead account a
+            # fresh signing secret that revived the moment the lockout
+            # lapsed or a deletion was cancelled. Lazy import: crud imports
+            # this module's lock helper lazily too, so keep the cycle lazy.
+            from .crud import _require_webhook_mint_owner_active
+
+            _require_webhook_mint_owner_active(self._db, row["creator_id"])
+            _require_webhook_mint_owner_active(self._db, user_id)
             self._db.execute(
                 """UPDATE webhook_webhooks
                    SET signing_key_public = ?, signing_key_private_encrypted = ?,

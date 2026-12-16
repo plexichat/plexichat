@@ -2,7 +2,7 @@ from typing import List, Optional
 
 from src.core.security.hardening import HardeningViolation, reject_control_characters
 
-from .base import SearchManagerBase
+from .base import SearchManagerBase, _fail_safe_result_limit
 from .result_cache import CACHE_MISS, clear_result_caches, get_result_cache, make_key
 from ..exceptions import InvalidQuerySyntaxError, SearchLimitError
 from ..models import MessageSearchResult, MessageSearchResultPage
@@ -98,7 +98,7 @@ class MessageSearchMixin(SearchManagerBase):
         limit: int = 25,
         offset: int = 0,
     ) -> List[MessageSearchResult]:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",
@@ -174,11 +174,21 @@ class MessageSearchMixin(SearchManagerBase):
             results = [r for r in results if r.has_attachments == has_attachments]
 
         if mentions_user is not None:
+            # Mention needles are invariant across rows: format them once
+            # instead of per row in the comprehension below. Unpack them to
+            # locals and bind each row's content once (walrus) so a
+            # non-matching row -- the common case -- pays neither a second
+            # tuple index nor a second ``r.content or ""`` evaluation, the
+            # same single-bind shape the structured-filter predicate uses.
+            mention_needle, mention_bang_needle = (
+                f"<@{mentions_user}>",
+                f"<@!{mentions_user}>",
+            )
             results = [
                 r
                 for r in results
-                if f"<@{mentions_user}>" in (r.content or "")
-                or f"<@!{mentions_user}>" in (r.content or "")
+                if mention_needle in (content := r.content or "")
+                or mention_bang_needle in content
             ]
 
         # Fold each quoted phrase once for the whole request and thread the
@@ -232,7 +242,7 @@ class MessageSearchMixin(SearchManagerBase):
         limit: int = 25,
         cursor: Optional[str] = None,
     ) -> MessageSearchResultPage:
-        max_limit = self._config.get("result_limit", 100)
+        max_limit = _fail_safe_result_limit(self._config.get("result_limit"))
         if limit > max_limit:
             raise SearchLimitError(
                 f"Limit exceeds maximum of {max_limit}",
@@ -323,6 +333,13 @@ class MessageSearchMixin(SearchManagerBase):
         # outlive a rename or leak across users, and within one scan it
         # also keeps every page on the same resolution.
         filter_plan_cache: dict = {}
+        # Mention needles for the mentions_user parameter are likewise
+        # invariant across every row of every page: format them once for
+        # the scan instead of per row per page.
+        mention_needle = f"<@{mentions_user}>" if mentions_user is not None else ""
+        mention_bang_needle = (
+            f"<@!{mentions_user}>" if mentions_user is not None else ""
+        )
         while len(collected) < limit:
             if scanned >= _MAX_SCANNED_ROWS:
                 # Scan budget exhausted before filling this page: stop
@@ -355,11 +372,13 @@ class MessageSearchMixin(SearchManagerBase):
             if has_attachments is not None:
                 filtered = [r for r in filtered if r.has_attachments == has_attachments]
             if mentions_user is not None:
+                # Bind each row's content once (walrus) using the needles
+                # formatted once for the scan, as on the offset path above.
                 filtered = [
                     r
                     for r in filtered
-                    if f"<@{mentions_user}>" in (r.content or "")
-                    or f"<@!{mentions_user}>" in (r.content or "")
+                    if mention_needle in (content := r.content or "")
+                    or mention_bang_needle in content
                 ]
 
             filtered = self._filter_processor.apply_filters(

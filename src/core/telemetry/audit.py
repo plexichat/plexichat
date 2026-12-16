@@ -100,6 +100,27 @@ def _default_audit_path() -> str:
     return str(Path.home() / ".plexichat" / "data" / "admin_audit_chain.jsonl")
 
 
+def _anchor_audit_path(raw: Any) -> Path:
+    """Anchor an audit-chain path to the data base -- never the CWD.
+
+    Mirrors the DeletionLog/DSARLog anchoring: ``~`` is expanded and a
+    relative value is joined to ``data_base_dir()`` so the log, its head
+    commitment, its lock sidecar and its HMAC key sidecar (all derived
+    from this one value) name the same files in every worker, instead of
+    splitting the chain (and minting a per-CWD key) across workers
+    launched from different directories. The result is made absolute
+    lexically (``os.path.abspath``, not ``Path.resolve``) so a symlinked
+    log path still reaches the ``O_NOFOLLOW``/``lstat`` custody checks
+    below as a symlink and is refused.
+    """
+    expanded = Path(str(raw)).expanduser()
+    if not expanded.is_absolute():
+        from src.runtime_paths import data_base_dir
+
+        expanded = data_base_dir() / expanded
+    return Path(os.path.abspath(str(expanded)))
+
+
 def _clean_text(value: Any, field: str, maximum: int, required: bool = False) -> str:
     """Validate a short metadata field; control characters are never accepted."""
     if value is None:
@@ -158,9 +179,13 @@ class AuditChain:
         chain_key_id: Optional[str] = None,
         chain_keys: Optional[Dict[str, str]] = None,
     ) -> None:
-        self.path = Path(path) if path is not None else Path(_default_audit_path())
+        self.path = _anchor_audit_path(
+            path if path is not None else _default_audit_path()
+        )
         self.head_path = (
-            Path(head_path) if head_path is not None else self.path.with_suffix(".head")
+            _anchor_audit_path(head_path)
+            if head_path is not None
+            else self.path.with_suffix(".head")
         )
         self.durable = bool(durable)
         self._thread_lock = threading.RLock()

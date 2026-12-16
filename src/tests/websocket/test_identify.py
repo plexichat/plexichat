@@ -249,6 +249,101 @@ class TestIdentifyHandler:
         assert connection.auth_session_id == "concurrent-auth-session"
 
     @pytest.mark.asyncio
+    async def test_identify_auth_only_bind_during_verify_keeps_its_auth_session(
+        self,
+        opcode_handler,
+        connection,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """An auth-only concurrent bind survives a losing verify's bind.
+
+        The identity-based bind guard alone misses this case: a
+        concurrent attempt whose verify already bound only
+        ``auth_session_id`` has not set ``user_id``/``session_id`` yet,
+        so this attempt's ``_verify_token`` would pass the freshness
+        check and overwrite the winner's binding with its own --
+        corrupting revoke matching for the winner's socket. The loser
+        must also not proceed to IDENTIFY under the winner's binding,
+        or it would record the winner's login on its own gateway
+        session. The post-verify re-check therefore refuses when the
+        live binding is not this attempt's snapshot.
+        """
+        verdict = mock_auth_module.verify_token.return_value
+        assert verdict.session_id == "auth-session"
+
+        def _bind_auth_only_during_verify(*args, **kwargs):
+            connection.auth_session_id = "concurrent-auth-session"
+            return verdict
+
+        mock_auth_module.verify_token.side_effect = _bind_auth_only_during_verify
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert connection.user_id is None
+        assert connection.session_id is None
+        assert connection.auth_session_id == "concurrent-auth-session"
+
+    @pytest.mark.asyncio
+    async def test_identify_session_origin_is_attempt_snapshot_not_late_rebind(
+        self,
+        opcode_handler,
+        session_manager,
+        connection,
+        mock_auth_module,
+        sample_identify_payload,
+    ):
+        """The created session records THIS attempt's verified snapshot.
+
+        The post-verify check proves the live binding equals this
+        attempt's snapshot at that instant, but the per-user cap check
+        runs between that check and ``create_session``. If a concurrent
+        winner rebinds only ``auth_session_id`` during that window,
+        recording the live value would tie this attempt's gateway
+        session to the winner's login (a later RESUME under the
+        winner's revoked login would then be admitted, and this
+        attempt's own login would not match its session). The handler
+        passes its verified snapshot through, so the session origin is
+        the verdict this attempt actually verified under. The socket's
+        own binding must record that same verdict: single-session
+        revoke matches on ``connection.auth_session_id``, so leaving
+        the winner's late rebind there would keep this socket open
+        when this attempt's login is revoked and close it when the
+        winner's is.
+        """
+        verdict = mock_auth_module.verify_token.return_value
+        assert verdict.session_id == "auth-session"
+
+        original_can_connect = session_manager.can_user_connect
+
+        def _rebind_winner_during_cap_check(user_id):
+            connection.auth_session_id = "concurrent-auth-session"
+            return original_can_connect(user_id)
+
+        session_manager.can_user_connect = _rebind_winner_during_cap_check
+
+        response_op, response_data, close_code = await opcode_handler.handle(
+            connection,
+            GatewayOpcode.IDENTIFY,
+            sample_identify_payload,
+        )
+
+        assert response_op == GatewayOpcode.DISPATCH
+        assert close_code is None
+        assert connection.session_id is not None
+        created = session_manager.get_session(connection.session_id)
+        assert created is not None
+        assert created.auth_session_id == "auth-session"
+        assert connection.auth_session_id == "auth-session"
+
+    @pytest.mark.asyncio
     async def test_identify_disconnected_during_verify_fails(
         self,
         opcode_handler,

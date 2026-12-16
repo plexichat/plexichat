@@ -118,11 +118,13 @@ class _CountedBackend:
         finally:
             cursor.close()
 
-    def insert_or_ignore(self, table: str, columns: list, values: tuple) -> None:
+    def insert_or_ignore(self, table: str, columns: list, values: tuple) -> bool:
         self.statements.append(f"INSERT OR IGNORE INTO {table}")
         cursor = self._conn.cursor()
         try:
             cursor.execute(self._insert_or_ignore_sql(table, columns), values)
+            # Mirror the Database protocol: True only when the row landed.
+            return cursor.rowcount > 0
         finally:
             cursor.close()
 

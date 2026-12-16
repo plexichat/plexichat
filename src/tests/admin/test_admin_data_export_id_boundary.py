@@ -184,3 +184,122 @@ async def test_approve_passes_canonical_id_through(probe):
 async def test_deny_passes_canonical_id_through(probe):
     await routes.deny_data_export(object(), "123", _deny_body())
     assert probe.deny_calls == [123]
+
+
+# ---------------------------------------------------------------------------
+# runtime: the acting admin id must bind through the canonical gate too
+# ---------------------------------------------------------------------------
+
+# The approve/deny/generate handlers handed ``require_admin_permission``'s
+# return value to the DSAR core through a bare ``int()``, which ran BEFORE
+# the core's ``validate_export_id`` gate: ``int(True)`` aliased admin 1,
+# ``int(99.9)`` truncated to 99, ``int("٩٩")`` read as 99 and an empty id
+# raised a bare ValueError -- a non-canonical acting admin was attributed
+# to a different admin instead of failing closed, while the raw value
+# still reached ``log_admin_mutation``.
+BAD_ADMIN_IDS = [True, False, 99.0, 99.9, "", "٩٩", None, 0, "0", -1, str(2**63)]
+
+
+class _AdminProbe:
+    holder = {"admin_id": 7}
+
+    def __init__(self):
+        self.approve_calls = []
+        self.deny_calls = []
+        self.generate_calls = []
+        self.audit_calls = []
+
+    def approve(self, request_id, admin_id):
+        self.approve_calls.append((request_id, admin_id))
+        return {}
+
+    def deny(self, request_id, admin_id, reason):
+        self.deny_calls.append((request_id, admin_id))
+        return {}
+
+    def generate(self, request_id, admin_id):
+        self.generate_calls.append((request_id, admin_id))
+        return {"id": request_id, "user_id": 5, "status": "ready"}
+
+
+@pytest.fixture
+def admin_probe(monkeypatch):
+    p = _AdminProbe()
+    p.holder = {"admin_id": 7}
+    monkeypatch.setattr(routes, "check_host_restriction", lambda request: None)
+    monkeypatch.setattr(
+        routes,
+        "require_admin_permission",
+        lambda request, permission: p.holder["admin_id"],
+    )
+    monkeypatch.setattr(routes, "approve_request", p.approve)
+    monkeypatch.setattr(routes, "deny_request", p.deny)
+    monkeypatch.setattr(routes, "generate_manual", p.generate)
+    monkeypatch.setattr(
+        routes,
+        "log_admin_mutation",
+        lambda request, admin_id, action, target_type, target_id, details=None: (
+            p.audit_calls.append((admin_id, action, target_id))
+        ),
+    )
+    return p
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_admin", BAD_ADMIN_IDS, ids=repr)
+async def test_approve_rejects_noncanonical_admin_id_before_mutation(
+    admin_probe, bad_admin
+):
+    admin_probe.holder["admin_id"] = bad_admin
+    with pytest.raises(HTTPException) as exc:
+        await routes.approve_data_export(object(), "123")
+    assert exc.value.status_code == 400
+    assert admin_probe.approve_calls == []
+    assert admin_probe.audit_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_admin", BAD_ADMIN_IDS, ids=repr)
+async def test_deny_rejects_noncanonical_admin_id_before_mutation(
+    admin_probe, bad_admin
+):
+    admin_probe.holder["admin_id"] = bad_admin
+    with pytest.raises(HTTPException) as exc:
+        await routes.deny_data_export(object(), "123", _deny_body())
+    assert exc.value.status_code == 400
+    assert admin_probe.deny_calls == []
+    assert admin_probe.audit_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_admin", BAD_ADMIN_IDS, ids=repr)
+async def test_generate_rejects_noncanonical_admin_id_before_mutation(
+    admin_probe, bad_admin
+):
+    admin_probe.holder["admin_id"] = bad_admin
+    with pytest.raises(HTTPException) as exc:
+        await routes.generate_data_export(object(), "123")
+    assert exc.value.status_code == 400
+    assert admin_probe.generate_calls == []
+    assert admin_probe.audit_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin_id", [99, "99"])
+async def test_approve_binds_canonical_admin_int(admin_probe, admin_id):
+    admin_probe.holder["admin_id"] = admin_id
+    await routes.approve_data_export(object(), "123")
+    assert admin_probe.approve_calls == [(123, 99)]
+    assert type(admin_probe.approve_calls[0][1]) is int
+    assert admin_probe.audit_calls == [(99, "data_export.approve", 123)]
+    assert type(admin_probe.audit_calls[0][0]) is int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin_id", [99, "99"])
+async def test_generate_binds_canonical_admin_int(admin_probe, admin_id):
+    admin_probe.holder["admin_id"] = admin_id
+    await routes.generate_data_export(object(), "123")
+    assert admin_probe.generate_calls == [(123, 99)]
+    assert type(admin_probe.generate_calls[0][1]) is int
+    assert admin_probe.audit_calls == [(99, "data_export.generate", 123)]

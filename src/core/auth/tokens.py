@@ -304,7 +304,7 @@ def get_api_access_token(token_id: int) -> Optional[AccessToken]:
 
 def update_api_access_token(
     token_id: int,
-    updated_by: Optional[int],
+    updated_by: int,
     name: Optional[str] = None,
     description: Optional[str] = None,
     expires_at: Optional[int] = None,
@@ -332,7 +332,7 @@ def revoke_api_access_token(token_id: int, revoked_by: Optional[int]) -> bool:
     )
 
 
-def unrevoke_api_access_token(token_id: int, unrevoked_by: Optional[int]) -> bool:
+def unrevoke_api_access_token(token_id: int, unrevoked_by: int) -> bool:
     return (
         _get_auth_manager()
         .get_instance()
@@ -342,7 +342,7 @@ def unrevoke_api_access_token(token_id: int, unrevoked_by: Optional[int]) -> boo
 
 def rotate_api_access_token(
     token_id: int,
-    rotated_by: Optional[int],
+    rotated_by: int,
     token_value: Optional[str] = None,
 ) -> Optional[AccessToken]:
     return (
@@ -356,7 +356,7 @@ def add_api_access_token_scope(
     token_id: int,
     scope_type: str,
     value: str,
-    created_by: Optional[int],
+    created_by: int,
 ) -> Dict[str, Any]:
     return (
         _get_auth_manager()
@@ -365,11 +365,13 @@ def add_api_access_token_scope(
     )
 
 
-def remove_api_access_token_scope(token_id: int, scope_id: int) -> bool:
+def remove_api_access_token_scope(
+    token_id: int, scope_id: int, removed_by: int
+) -> bool:
     return (
         _get_auth_manager()
         .get_instance()
-        .remove_api_access_token_scope(token_id, scope_id)
+        .remove_api_access_token_scope(token_id, scope_id, removed_by)
     )
 
 

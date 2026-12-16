@@ -45,6 +45,37 @@ def test_cap_snapshot_non_dict_fails_closed():
     assert snapshot == {}
 
 
+def test_cap_snapshot_nonfinite_fails_closed():
+    """NaN/Infinity anywhere in the payload is omitted, never passed through.
+
+    The size check used to dump with the default ``allow_nan=True``, so a
+    non-finite float (from a Python-constructed payload) passed the cap and
+    was then emitted by the send path as the invalid-JSON tokens
+    ``NaN``/``Infinity``. It must fail closed like an oversized payload.
+    """
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        for payload in ({"a": bad}, {"a": [1, {"b": bad}]}):
+            snapshot, truncated = cap_snapshot_payload(payload)
+            assert truncated is True
+            assert snapshot == {}
+
+
+def test_cap_snapshot_deep_nesting_fails_closed():
+    """A pathologically deep payload is omitted, never a RecursionError.
+
+    The C encoder raises ``RecursionError`` on extreme dict nesting; that
+    used to escape ``cap_snapshot_payload`` (only ``TypeError``/``ValueError``
+    were caught) into the subscribe handler. Built iteratively so the test
+    setup itself does not recurse.
+    """
+    payload: dict = {"leaf": 1}
+    for _ in range(50000):
+        payload = {"a": payload}
+    snapshot, truncated = cap_snapshot_payload(payload)
+    assert truncated is True
+    assert snapshot == {}
+
+
 def test_send_sync_marks_truncated_frame():
     conn = _connection()
     sent = asyncio.run(

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.core.auth.exceptions import PermissionDeniedError
 from src.core.auth.managers.api_token import ApiTokenMixin
 
 pytestmark = [pytest.mark.security, pytest.mark.unit, pytest.mark.auth]
@@ -115,7 +116,111 @@ class _RotationManager(ApiTokenMixin):
 
 
 def _rotate(db):
-    return _RotationManager(db).rotate_api_access_token(11, None)
+    return _RotationManager(db).rotate_api_access_token(11, 7)
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_rotate_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``rotated_by`` was Optional and an absent actor rotated
+    # the credential anyway (revoke/create accept None for system tokens).
+    # An absent or non-genuine actor must be denied before any write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).rotate_api_access_token(11, actor)
+
+    assert db.writes == []
+    assert db.committed is False and db.rolled_back is False
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_unrevoke_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``unrevoked_by`` was Optional and an absent actor
+    # resurrected the revoked bearer secret anyway. Unrevoke is the
+    # credential-lifecycle sibling of rotation (it restores the exact
+    # secret a revocation disabled), so an absent or non-genuine actor
+    # must be denied before any write, exactly as rotate now requires.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).unrevoke_api_access_token(11, actor)
+
+    assert db.writes == []
+
+
+def test_unrevoke_with_genuine_admin_actor_still_works(monkeypatch):
+    db = _GapDB()
+    monkeypatch.setattr(
+        "src.core.auth.managers.api_token.invalidate_pattern", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "src.core.auth.managers.api_token._invalidate_api_token_verify_cache",
+        lambda: None,
+    )
+
+    assert _RotationManager(db).unrevoke_api_access_token(11, 7) is True
+    assert len(db.writes) == 1
+    assert db.writes[0][0].startswith("UPDATE auth_api_access_tokens SET revoked = 0")
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_update_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``updated_by`` was Optional and only reached the audit
+    # detail, so an absent actor could clear expiry / set scope_mode="none"
+    # (weakening the credential or reviving it permanently) with no
+    # authenticated admin attached. Deny before any read or write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).update_api_access_token(
+            11, actor, clear_expiry=True, scope_mode="none"
+        )
+
+    assert db.writes == []
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_add_scope_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``created_by`` was Optional and only stored on the scope
+    # row, so an absent actor could widen an enforce-mode token's IP
+    # allow-list with no authenticated admin attached. Exercise the real
+    # mixin method (the rotation double overrides it) and deny before
+    # any read or write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        ApiTokenMixin.add_api_access_token_scope(
+            _RotationManager(db), 11, "cidr", "198.51.100.0/24", actor
+        )
+
+    assert db.writes == []
+
+
+@pytest.mark.parametrize("actor", [None, True, "7", 7.0])
+def test_remove_scope_without_genuine_admin_actor_fails_closed(actor):
+    # Regression: ``remove_api_access_token_scope`` took no actor at all,
+    # so any core caller could delete the last scope rule on an
+    # enforce-mode token -- leaving it scopeless and disabling IP
+    # enforcement exactly like ``scope_mode="none"`` -- with no
+    # authenticated admin attached. Deny before any write.
+    db = _GapDB()
+
+    with pytest.raises(PermissionDeniedError):
+        _RotationManager(db).remove_api_access_token_scope(11, 22, actor)
+
+    assert db.writes == []
+
+
+def test_remove_scope_with_genuine_admin_actor_still_works(monkeypatch):
+    db = _GapDB()
+    monkeypatch.setattr(
+        "src.core.auth.managers.api_token._invalidate_api_token_verify_cache",
+        lambda: None,
+    )
+
+    assert _RotationManager(db).remove_api_access_token_scope(11, 22, 7) is True
+    assert len(db.writes) == 1
+    assert db.writes[0][0].startswith("DELETE FROM auth_api_access_token_scopes")
 
 
 def test_new_token_scopes_and_old_revoke_share_one_transaction():

@@ -112,3 +112,78 @@ def test_legitimate_custom_ttl_is_preserved(db):
     state = manager.create_state(provider=PROVIDER, redirect_uri=REDIRECT)
     assert state is not None
     assert state.expires_at - state.created_at == 60_000
+
+
+# --- Out-of-range (but validly typed) values ---------------------------------
+#
+# The tests above pin malformed *types*. A huge int is well-typed, yet it
+# reached ``secrets.token_urlsafe`` (``OverflowError`` at 10**30, unbounded
+# allocation below that), ``now + ttl * 1000`` (bigint / year-2100 overflow),
+# and the guarded INSERT's cap parameter; a negative cap silently read as
+# "unlimited". Each reader now range-checks and fails closed to its default.
+
+_OUT_OF_RANGE_TTLS = [0, -1, -600, 3601, 10**9, 10**18, 10**30, 1e308]
+
+
+@pytest.mark.parametrize("bad_ttl", _OUT_OF_RANGE_TTLS)
+def test_out_of_range_config_ttl_falls_back_to_default(db, bad_ttl):
+    manager = OAuthStateManager(db, {"state_ttl_seconds": bad_ttl})
+    state = manager.create_state(provider=PROVIDER, redirect_uri=REDIRECT)
+    assert state is not None and state.state_token
+    assert state.expires_at - state.created_at == 600_000
+
+
+@pytest.mark.parametrize("bad_ttl", _OUT_OF_RANGE_TTLS)
+def test_out_of_range_ttl_argument_falls_back_to_default(db, bad_ttl):
+    manager = OAuthStateManager(db)
+    state = manager.create_state(
+        provider=PROVIDER, redirect_uri=REDIRECT, ttl_seconds=bad_ttl
+    )
+    assert state is not None and state.state_token
+    assert state.expires_at - state.created_at == 600_000
+
+
+def test_ttl_at_ceiling_is_preserved(db):
+    """Control: the largest legitimate TTL is still honoured."""
+    manager = OAuthStateManager(db, {"state_ttl_seconds": 3600})
+    state = manager.create_state(provider=PROVIDER, redirect_uri=REDIRECT)
+    assert state is not None
+    assert state.expires_at - state.created_at == 3_600_000
+
+
+def test_oversized_token_byte_counts_are_clamped(db):
+    """A huge byte count must not reach ``token_urlsafe`` unbounded."""
+    import base64
+
+    def _raw_len(token):
+        return len(base64.urlsafe_b64decode((token + "=" * (-len(token) % 4)).encode()))
+
+    manager = OAuthStateManager(
+        db,
+        {"state_token_bytes": 10**30, "nonce_token_bytes": 10**12},
+    )
+    state = manager.create_state(
+        provider=PROVIDER, redirect_uri=REDIRECT, include_nonce=True
+    )
+    assert state is not None and state.state_token and state.nonce_value
+    # Clamped to the 64-byte ceiling: still >= the 128-bit floor, never absurd.
+    assert _raw_len(state.state_token) == 64
+    assert _raw_len(state.nonce_value) == 64
+    _assert_round_trip(manager)
+
+
+@pytest.mark.parametrize("bad_cap", [-1, -600, 10**9, 10**18, 10**30])
+def test_out_of_range_max_states_per_ip_fails_closed_to_default_cap(db, bad_cap):
+    """Negative/huge caps resolve to the default 10, never ``unlimited``."""
+    manager = OAuthStateManager(db, {"max_states_per_ip": bad_cap})
+    ip = "203.0.113.7"
+    for _ in range(10):
+        created = manager.create_state(
+            provider=PROVIDER, redirect_uri=REDIRECT, ip_address=ip
+        )
+        assert created is not None
+    # The 11th pending state for this IP is refused: the cap is 10, not off.
+    refused = manager.create_state(
+        provider=PROVIDER, redirect_uri=REDIRECT, ip_address=ip
+    )
+    assert refused is None

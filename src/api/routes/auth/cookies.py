@@ -52,6 +52,36 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# Fallback session lifetime used when no explicit expiry is known. Kept at
+# the historical 720h default so junk config resolves exactly as before.
+_DEFAULT_EXPIRE_HOURS = 720
+# One year: far above the shipped 168h/720h defaults, far below any value
+# that could overflow a cookie Max-Age or masquerade as a permanent session.
+_MAX_EXPIRE_HOURS = 8760
+# Epoch-ms ceiling (year 2100), mirroring MAX_EXPIRY_MS in core.auth.tokens:
+# an explicit session expiry past this is malformed auth context, not a
+# lifetime to advertise.
+_MAX_EXPIRY_MS = 4_102_444_800_000
+
+
+def _bounded_expire_hours(value: object) -> int:
+    """Resolve ``expire_hours`` only inside ``[1, _MAX_EXPIRE_HOURS]``.
+
+    Fail closed to the default for malformed values (bool/None/junk/
+    non-finite -- ``int(float("inf"))`` raises ``OverflowError``, which the
+    old ``(TypeError, ValueError)`` catch missed) and for validly typed but
+    out-of-range values alike, mirroring
+    ``OAuthStateManager._config_int_in_range`` for the OAuth state TTL.
+    """
+    if isinstance(value, bool) or value is None:
+        return _DEFAULT_EXPIRE_HOURS
+    try:
+        resolved = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return _DEFAULT_EXPIRE_HOURS
+    return resolved if 1 <= resolved <= _MAX_EXPIRE_HOURS else _DEFAULT_EXPIRE_HOURS
+
+
 def session_cookie_max_age(expires_at_ms: Optional[int] = None) -> int:
     """Cookie lifetime in seconds.
 
@@ -64,17 +94,22 @@ def session_cookie_max_age(expires_at_ms: Optional[int] = None) -> int:
     """
     if expires_at_ms is not None:
         try:
-            return max(1, (int(expires_at_ms) - _now_ms()) // 1000)
+            resolved_ms = int(expires_at_ms)
         except (TypeError, ValueError, OverflowError):
             # An explicit but malformed/foreign expiry is untrusted auth
             # context: fail closed with a near-immediate expiry rather than
             # silently advertising the (much longer) configured default.
             return 1
-    expire_hours = _sessions_config().get("expire_hours", 720)
-    try:
-        return max(1, int(expire_hours)) * 3600
-    except (TypeError, ValueError):
-        return 720 * 3600
+        if resolved_ms > _MAX_EXPIRY_MS:
+            # Absurd far-future expiry (past the year-2100 ceiling the token
+            # parsers use): same malformed-context handling, never an
+            # unbounded Max-Age.
+            return 1
+        return max(1, (resolved_ms - _now_ms()) // 1000)
+    expire_hours = _bounded_expire_hours(
+        _sessions_config().get("expire_hours", _DEFAULT_EXPIRE_HOURS)
+    )
+    return expire_hours * 3600
 
 
 def session_expiry_seconds(session: Optional[object]) -> int:

@@ -33,7 +33,38 @@ class SessionMixin:
 
     def create_session(self, admin_id: int, expires_hours: int = 8) -> str:
         """Create admin session."""
+        from src.core.auth.exceptions import AccountLockedError
         from src.utils.encryption import generate_snowflake_id
+
+        # SECURITY: this helper performs the actual INSERT INTO
+        # admin_sessions, so it is the last line of defence for live owner
+        # state. ``validate_session`` below already refuses a session whose
+        # linked ``auth_users`` row is locked or being deleted, and no
+        # login path that calls this helper re-checks that state before
+        # minting, but the helper itself minted a fresh bearer for a
+        # locked/frozen administrator -- a credential that only stayed
+        # dormant while the lock held and revived the moment an unlock
+        # cleared the flag or a deletion was cancelled, inside its TTL.
+        # Mirror the verifier's gate exactly: resolve the owner by BOTH
+        # mappings (id equality and the admin_users username link) and
+        # fail closed on an explicit lock flag or non-active deletion
+        # status. A legitimately absent ``auth_users`` row (bootstrap/test
+        # installs) keeps the verifier's historical behaviour and still
+        # mints. DB doubles without ``fetch_one`` keep their historical
+        # result, as the other mint gates treat them.
+        fetch_one = getattr(self._db, "fetch_one", None)
+        if fetch_one is not None:
+            blocked_row = fetch_one(
+                "SELECT 1 AS blocked FROM auth_users u WHERE ("
+                "u.id = ? "
+                "OR u.username = (SELECT username FROM admin_users WHERE id = ?)"
+                ") AND (COALESCE(u.account_locked, 0) = 1 "
+                "OR LOWER(COALESCE(u.deletion_status, 'active')) "
+                "NOT IN ('active', 'none', '')) LIMIT 1",
+                (admin_id, admin_id),
+            )
+            if blocked_row:
+                raise AccountLockedError("Account is not active")
 
         token = secrets.token_urlsafe(32)
         token_hash = _hash_admin_token(token)

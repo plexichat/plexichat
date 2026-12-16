@@ -120,7 +120,33 @@ def refresh_lease(lease: "NodeIdLease") -> str:
         except Exception as exc:
             logger.warning("Could not refresh Snowflake node-id lease: %s", exc)
             return "error"
-        return "ok" if result else "lost"
+        # The script returns integer 1 (refreshed) / 0 (lost). Only an exact
+        # 1 proves ownership: truthiness read a "0"/b"0"/garbage result --
+        # all truthy -- as "ok", so a stolen lease was re-armed forever and
+        # two workers emitted snowflakes under one node id. An unreadable
+        # result proves neither, so it is a retriable "error" like a failed
+        # EVAL, never "ok". That includes readable-but-impossible verdicts:
+        # ``int(result) == 1`` alone read a nonzero garbage verdict (2, -1,
+        # "2") as "lost" -- dropping a lease that may still be ours and
+        # inviting a slot collision -- and a fractional float (1.5) as "ok".
+        # Require an exact 1/0, mirroring NonceStore.consume.
+        try:
+            if not isinstance(result, (int, float, str, bytes, bytearray)):
+                raise ValueError(f"unexpected refresh verdict {result!r}")
+            if isinstance(result, float) and not result.is_integer():
+                raise ValueError(f"unexpected refresh verdict {result!r}")
+            verdict = int(result)
+            if verdict not in (0, 1):
+                raise ValueError(f"unexpected refresh verdict {result!r}")
+            return "ok" if verdict == 1 else "lost"
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.warning(
+                "Could not refresh Snowflake node-id lease: unreadable "
+                "script result %r (%s)",
+                result,
+                exc,
+            )
+            return "error"
 
     try:
         if client.get(lease.key) != lease.token:

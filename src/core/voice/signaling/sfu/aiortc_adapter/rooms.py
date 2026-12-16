@@ -167,6 +167,11 @@ class RoomsMixin:
                 return
             try:
                 offer = await pc.createOffer()
+                if self._rooms.get(room_id, {}).get(peer_id) is not peer:
+                    # Torn down while createOffer was in flight: do not
+                    # install a local description on the detached peer
+                    # connection.
+                    return
                 await pc.setLocalDescription(offer)
             except Exception as e:
                 logger.warning(f"Negotiation failed for peer {peer_id}: {e}")

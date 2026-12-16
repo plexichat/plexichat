@@ -4,6 +4,14 @@ from .base import SearchManagerBase
 from ..exceptions import SearchRateLimitError
 
 _DEFAULT_RATE_LIMIT_PER_MINUTE = 60
+#: Overflow ceiling for the configurable budget, far above the default
+#: above but far below values that are finite yet effectively unbounded:
+#: a ``rate_limit_per_minute`` of ``10**15`` honoured as written made the
+#: per-user budget a no-op in effect (the counter never reaches the
+#: limit), exactly as ``inf`` would have. Finite values above this
+#: ceiling charge the default instead of being honoured. Mirrors the
+#: ``_CEILING_RESULT_LIMIT`` overflow ceiling in ``.base``.
+_CEILING_RATE_LIMIT_PER_MINUTE = 10_000
 
 
 class RateLimitMixin(SearchManagerBase):
@@ -15,17 +23,28 @@ class RateLimitMixin(SearchManagerBase):
         # return`` treated every falsy config value as "unlimited search",
         # so a YAML null overriding the merged default reopened unlimited
         # directory / email enumeration with no log line. An explicit int
-        # <= 0 remains an operator opt-out, but it is logged loudly.
+        # <= 0 remains an operator opt-out, but it is logged loudly. A
+        # finite-but-absurd value above ``_CEILING_RATE_LIMIT_PER_MINUTE``
+        # (e.g. ``10**15`` or the digit string ``"1000000000000000"``)
+        # also charges the default: honoured as written it is ``inf``
+        # for every practical purpose at the gate and the enumeration
+        # budget would never fire.
         rate_limit_raw = self._config.get("rate_limit_per_minute")
         rate_limit: int
         explicitly_disabled = False
         if type(rate_limit_raw) is int:
-            rate_limit = rate_limit_raw
+            rate_limit = (
+                _DEFAULT_RATE_LIMIT_PER_MINUTE
+                if rate_limit_raw > _CEILING_RATE_LIMIT_PER_MINUTE
+                else rate_limit_raw
+            )
             explicitly_disabled = rate_limit <= 0
         else:
             try:
                 rate_limit = int(str(rate_limit_raw))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                rate_limit = _DEFAULT_RATE_LIMIT_PER_MINUTE
+            if rate_limit > _CEILING_RATE_LIMIT_PER_MINUTE:
                 rate_limit = _DEFAULT_RATE_LIMIT_PER_MINUTE
         if explicitly_disabled:
             logger.warning(

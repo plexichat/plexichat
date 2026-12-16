@@ -589,11 +589,11 @@ class Session:
             # two workers, or merged twice) to the first copy, so RESUME
             # never puts one ``s`` on the wire twice.
             sequence = event.get("s")
-            if (
-                isinstance(sequence, bool)
-                or not isinstance(sequence, int)
-                or sequence in seen_sequences
-            ):
+            # ``type(...) is int``, not ``isinstance``: an int subclass
+            # passes ``isinstance`` yet is not the plain int every ``s``
+            # consumer (dispatcher ceiling included) requires, and its
+            # comparisons cannot be trusted. Drop it like bool/float/str.
+            if type(sequence) is not int or sequence in seen_sequences:
                 continue
             size = payload_size(event)
             if size > MAX_REPLAY_EVENT_BYTES:
@@ -649,9 +649,20 @@ class Session:
         snapshot unresumable -- and for the bare ``max()`` folds in merge
         and resume to install or crash on. The heal base is ``0``, so the
         result is at least the newest buffered plain-int frame.
+
+        ``type(...) is int``, not ``isinstance``: an int subclass mark
+        (installed by the add/record folds from a frame's ``s``, or by a
+        hydrated buffer) passes ``isinstance`` yet is not the plain int
+        the resume ceiling requires -- ``resume_session`` seeds
+        ``resume_replay_ceiling`` from this mark and the dispatcher
+        type-is-int guard discards a subclass ceiling, widening replay
+        to frames already delivered live. It also cannot be trusted in
+        comparisons (a subclass may override them). Such marks heal
+        from the newest buffered plain-int frame, like every other
+        malformed mark.
         """
         current = self.sequence
-        if isinstance(current, bool) or not isinstance(current, int):
+        if type(current) is not int:
             current = 0
         buffered_max = 0
         events = self.replay_events
@@ -659,11 +670,7 @@ class Session:
             for event in events:
                 if isinstance(event, dict):
                     event_sequence = event.get("s")
-                    if (
-                        isinstance(event_sequence, int)
-                        and not isinstance(event_sequence, bool)
-                        and event_sequence > buffered_max
-                    ):
+                    if type(event_sequence) is int and event_sequence > buffered_max:
                         buffered_max = event_sequence
         self.sequence = max(current, buffered_max)
 
@@ -734,11 +741,12 @@ class Session:
         # reissues its ``s`` live. Only a plain-int ``s`` can be ordered;
         # malformed frames keep the existing fail-closed read behaviour.
         event_sequence = event.get("s") if isinstance(event, dict) else None
+        # ``type(...) is int`` on both sides: a subclass ``s`` assigned
+        # verbatim here survived every later ``isinstance`` heal and
+        # seeded a subclass ceiling at resume (see ``_raise_...``).
         if (
-            isinstance(event_sequence, int)
-            and not isinstance(event_sequence, bool)
-            and isinstance(self.sequence, int)
-            and not isinstance(self.sequence, bool)
+            type(event_sequence) is int
+            and type(self.sequence) is int
             and event_sequence > self.sequence
         ):
             self.sequence = event_sequence
@@ -786,11 +794,7 @@ class Session:
         # bounded buffer instead -- the same ``0`` fallback the gateway
         # applies when its own bound rejects the wire value -- so the
         # window can only widen to frames the buffer already holds.
-        if (
-            isinstance(after_sequence, bool)
-            or not isinstance(after_sequence, int)
-            or after_sequence < 0
-        ):
+        if type(after_sequence) is not int or after_sequence < 0:
             after_sequence = 0
         sizes = self._replay_sizes_current()
         result: List[Dict[str, Any]] = []
@@ -809,8 +813,7 @@ class Session:
             # dispatcher replay ceiling); drop the frame fail-closed here.
             sequence = event.get("s", 0)
             if (
-                not isinstance(sequence, int)
-                or isinstance(sequence, bool)
+                type(sequence) is not int
                 or sequence <= after_sequence
                 or sequence in seen_sequences
             ):
@@ -1117,18 +1120,26 @@ class SessionManager:
             "replay_events": session.replay_events[-session.max_replay_events :],
         }
 
-    def _persist_session(self, session: Session) -> None:
+    def _persist_session(self, session: Session) -> bool:
         """Version-guarded persist of identity/replay state for siblings.
 
         The value is built from a local snapshot; the compare-and-set below is
         what makes publishing it safe across workers. A failed guard leaves
         the shared record untouched -- never fall back to an unconditional SET.
+
+        Returns True when the snapshot was applied, or when there is no
+        shared tier to lose a race against (single-node behaviour, matching
+        ``_delete_shared_session``). Returns False when the shared record
+        was NOT updated (CAS mismatch, refusal, or broker error) so an
+        origin heal in ``resume_session`` can fail closed instead of
+        handing back a session whose shared origin belongs to a sibling
+        winner. Other callers may ignore the result as before.
         """
         if not valkey_available():
-            return
+            return True
         client = get_valkey_client()
         if not client or not hasattr(client, "set_json"):
-            return
+            return True
         # Lazy imports: keep the gateway module import graph unchanged.
         from src.core.database.valkey_client.base import EnhancedJSONEncoder
         from src.core.database.valkey_client.bounded_json import encode_bounded_json
@@ -1143,12 +1154,12 @@ class SessionManager:
             )
         except (TypeError, ValueError) as exc:
             logger.debug(f"Session snapshot serialization failed: {exc}")
-            return
+            return False
         if serialized is None:
             # Same fail-closed size ceiling as ``set_json``: never publish a
             # value the shared tier could not hand back under its own bounds.
             logger.debug("Refusing oversized shared session snapshot")
-            return
+            return False
         key = self._session_key(session.session_id)
         ttl = max(1, int(self._session_timeout_ms / 1000))
         try:
@@ -1157,7 +1168,7 @@ class SessionManager:
             )
         except Exception as exc:
             logger.debug(f"Valkey session persistence failed: {exc}")
-            return
+            return False
         if not applied:
             # The shared record moved on since this snapshot was read. Never
             # fall back to an unconditional SET: that is the lost update this
@@ -1166,8 +1177,9 @@ class SessionManager:
                 "Skipping stale gateway session persistence for %s",
                 session.session_id,
             )
-            return
+            return False
         session.shared_version = version
+        return True
 
     @staticmethod
     def _cas_set_session(
@@ -1207,7 +1219,13 @@ class SessionManager:
                     return False
         return bool(client.set_json(key, payload, ttl=ttl))
 
-    def _delete_shared_session(self, session_id: str) -> bool:
+    def _delete_shared_session(
+        self,
+        session_id: str,
+        *,
+        _expected_session: Optional[Session] = None,
+        _expected_version: Optional[int] = None,
+    ) -> bool:
         """Drop a session's shared record only while it is still ours.
 
         Returns ``True`` only when the shared record is gone (or there was
@@ -1225,6 +1243,22 @@ class SessionManager:
         write between them. A mismatch (or an unreadable peer value) fails
         closed. Clients without a script surface keep the legacy unconditional
         delete for single-node/test doubles.
+
+        When ``_expected_session`` is given (the exact snapshot object the
+        caller revalidated before deciding to delete), the delete is bound
+        to that object: if the local map now holds a different object under
+        the id, fail closed without touching the broker, and take the CAS
+        version from the expected snapshot rather than re-reading whichever
+        object happens to be registered when this runs.
+
+        Callers that revalidated under ``_lock`` should also pass
+        ``_expected_version`` -- the snapshot's ``shared_version`` captured
+        at that revalidation. Identity alone does not pin the version: a
+        refresh landing on the SAME object between the revalidation and
+        this delete bumps ``shared_version`` (and the peer record) in
+        place, so re-reading it here would match the refreshed record and
+        delete a live session the caller had just ruled stale. A pinned
+        version mismatches the refreshed peer record and fails closed.
         """
         if not valkey_available():
             return True
@@ -1236,7 +1270,20 @@ class SessionManager:
         # the lock: dict.get is atomic and callers drop local ownership only
         # after this method returns True. A locally absent session has no
         # snapshot to own (-1), so it cannot delete a versioned peer record.
-        expected = getattr(self._sessions.get(session_id), "shared_version", -1)
+        # With an expected snapshot, identity is checked against the map
+        # first, so a replacement registered between the caller's
+        # revalidation and this delete is never deleted on its say-so.
+        current = self._sessions.get(session_id)
+        if _expected_session is not None and current is not _expected_session:
+            return False
+        if _expected_version is not None:
+            expected = _expected_version
+        else:
+            expected = getattr(
+                _expected_session if _expected_session is not None else current,
+                "shared_version",
+                -1,
+            )
         try:
             expected = int(expected)
         except (TypeError, ValueError):
@@ -1346,7 +1393,13 @@ class SessionManager:
             with self._lock:
                 if not _still_evictable(sid, sess, stale_target):
                     continue
-            if not self._delete_shared_session(sid):
+                # Pin the CAS version at revalidation: a refresh+persist on
+                # this same object before the delete below must mismatch,
+                # not be re-read as the expected version.
+                expected_version = sess.shared_version
+            if not self._delete_shared_session(
+                sid, _expected_session=sess, _expected_version=expected_version
+            ):
                 continue
             dropped.append((sid, sess, stale_target))
         evicted = 0
@@ -1498,6 +1551,17 @@ class SessionManager:
                     f"invalid or expired creation time"
                 )
                 return None
+            # Re-adjudicate the version guard after the creation check: a
+            # refresh+persist landing on the local snapshot during that
+            # check may have advanced it past this payload (or installed a
+            # newer replacement). Returning this stale decode would let
+            # the hydration/merge path install it over the newer local
+            # object, so fail closed and let a later fetch re-decide.
+            current_local = self._sessions.get(session_id)
+            if current_local is not None and raw_version < getattr(
+                current_local, "shared_version", -1
+            ):
+                return None
             # ``last_activity_epoch`` is peer-written too. ``float()``
             # coercion accepted numeric strings, and NaN/Infinity passed
             # the inactivity check below (``now - nan > timeout`` and
@@ -1524,11 +1588,7 @@ class SessionManager:
             # moving the replay high-water mark to a value no frame
             # ever carried.
             raw_sequence = payload.get("sequence", 0)
-            if (
-                isinstance(raw_sequence, bool)
-                or not isinstance(raw_sequence, int)
-                or raw_sequence < 0
-            ):
+            if type(raw_sequence) is not int or raw_sequence < 0:
                 return None
             session = Session(
                 session_id=stored_id,
@@ -1549,8 +1609,15 @@ class SessionManager:
             # dispatch and anchoring merge dedupe to a watermark the buffer
             # already passed. Never move the high-water mark backwards:
             # raise it to the newest kept frame's sequence.
+            # Plain-int only: a subclass buffered ``s`` must not reinstall
+            # here the mark construction just healed away.
             buffered_max = max(
-                (event["s"] for event in session.replay_events), default=0
+                (
+                    event["s"]
+                    for event in session.replay_events
+                    if type(event.get("s")) is int
+                ),
+                default=0,
             )
             if buffered_max > session.sequence:
                 session.sequence = buffered_max
@@ -1624,9 +1691,7 @@ class SessionManager:
         existing_sequences = {
             event["s"]
             for event in shared.replay_events
-            if isinstance(event, dict)
-            and isinstance(event.get("s"), int)
-            and not isinstance(event.get("s"), bool)
+            if isinstance(event, dict) and type(event.get("s")) is int
         }
         base_sequence = max(shared.sequence, max(existing_sequences, default=0))
         for event in local.replay_events:
@@ -1634,8 +1699,7 @@ class SessionManager:
                 continue
             event_sequence = event.get("s")
             if (
-                isinstance(event_sequence, int)
-                and not isinstance(event_sequence, bool)
+                type(event_sequence) is int
                 and event_sequence > base_sequence
                 and event_sequence not in existing_sequences
             ):
@@ -1647,7 +1711,7 @@ class SessionManager:
         # the bare ``max`` raised ``TypeError`` for a string mark, or
         # published a bool/float mark a peer decode would reject).
         local_sequence = local.sequence
-        if isinstance(local_sequence, int) and not isinstance(local_sequence, bool):
+        if type(local_sequence) is int:
             shared.sequence = max(shared.sequence, local_sequence)
         # The appended frames above already raised the mark, but frames the
         # shared buffer already carried (folded into ``base_sequence`` as
@@ -2107,6 +2171,7 @@ class SessionManager:
         connection: Connection,
         user_id: int,
         intents: int,
+        auth_session_id: Any = _UNSET_AUTH_SESSION,
     ) -> Session:
         """
         Create a new session for a connection.
@@ -2115,6 +2180,16 @@ class SessionManager:
             connection: Connection to create session for
             user_id: User ID
             intents: Gateway intents
+            auth_session_id: Verified auth-session binding snapshot for
+                this attempt (see ``can_resume_session``). When supplied
+                (the IDENTIFY handler always does), the gateway session
+                is tied to the originating login from this verdict, not
+                to whatever value happens to be live on the connection
+                when this runs -- a concurrent winner that bound only
+                its auth session during the cap check must not be
+                recorded as this session's origin. The sentinel default
+                preserves the legacy read-the-connection behaviour for
+                direct/internal callers that have no verdict snapshot.
 
         Returns:
             Created session
@@ -2125,11 +2200,15 @@ class SessionManager:
             user_id=user_id,
             intents=intents,
             connection_id=connection.connection_id,
-            # IDENTIFY verified the token (and bound ``auth_session_id`` on
-            # the connection) before calling this, so the gateway session
-            # is tied to the originating login from birth. RESUME later
-            # refuses presenters bound to a different auth session.
-            auth_session_id=getattr(connection, "auth_session_id", None),
+            # IDENTIFY verified the token before calling this, so the
+            # gateway session is tied to the originating login from
+            # birth. RESUME later refuses presenters bound to a
+            # different auth session.
+            auth_session_id=(
+                getattr(connection, "auth_session_id", None)
+                if auth_session_id is _UNSET_AUTH_SESSION
+                else auth_session_id
+            ),
         )
 
         with self._lock:
@@ -2144,6 +2223,10 @@ class SessionManager:
         # production, so enforce the hard cap on every insertion.
         self._evict_sessions_if_needed()
 
+        if auth_session_id is not _UNSET_AUTH_SESSION:
+            # The socket's own binding must record this attempt's verdict,
+            # not a late rebind: single-session revoke matches on it.
+            connection.auth_session_id = auth_session_id
         connection.set_identified(user_id, session_id, intents)
         return session
 
@@ -2170,17 +2253,47 @@ class SessionManager:
             self._evict_sessions_if_needed()
         return shared
 
-    def remove_session(self, session_id: str) -> Optional[Session]:
+    def remove_session(
+        self,
+        session_id: str,
+        *,
+        _expected_session: Optional[Session] = None,
+        _expected_version: Optional[int] = None,
+    ) -> Optional[Session]:
         """Remove a local and shared session.
 
         The authoritative cross-worker record is deleted BEFORE local
         ownership is dropped. A failed delete leaves the local entry intact,
         so a still-live Valkey record cannot resurrect a session that this
         worker just reported as removed.
+
+        When ``_expected_session`` is given (the exact snapshot object the
+        caller validated as dead), identity is revalidated before the
+        shared delete and again before the local pop: a replacement or
+        rehydrated object registered under the same id between validation
+        and either step is spared, instead of being deleted/popped on the
+        old snapshot's say-so. ``_expected_version`` pins the CAS version
+        captured at validation (see ``_delete_shared_session``) so a
+        refresh+persist on the same object in between also spares it.
+        Legacy callers passing only an id keep the unconditional behaviour.
         """
-        if not self._delete_shared_session(session_id):
+        if (
+            _expected_session is not None
+            and self._sessions.get(session_id) is not _expected_session
+        ):
+            return None
+        if not self._delete_shared_session(
+            session_id,
+            _expected_session=_expected_session,
+            _expected_version=_expected_version,
+        ):
             return None
         with self._lock:
+            if (
+                _expected_session is not None
+                and self._sessions.get(session_id) is not _expected_session
+            ):
+                return None
             session = self._sessions.pop(session_id, None)
         return session
 
@@ -2222,13 +2335,50 @@ class SessionManager:
         # on every resume/dispatch, so a session created long ago (possibly
         # before a privilege/ban/membership change) would otherwise stay
         # resumable forever. Revalidate the persisted creation time too.
+        # Pin the CAS version from the fetched snapshot BEFORE the
+        # creation check: a refresh+persist on this same object landing
+        # during (or after) that check must mismatch the removal below,
+        # not be re-read as the expected version at the call site.
+        expected_version = session.shared_version
         if not self._session_creation_valid(session.created_at_epoch):
-            self.remove_session(session_id)
+            # Bind the removal to the exact snapshot validated above: a
+            # replacement registered under the same id in between must not
+            # be deleted/popped on this snapshot's say-so.
+            with self._lock:
+                still_invalid = self._sessions.get(
+                    session_id
+                ) is session and not self._session_creation_valid(
+                    session.created_at_epoch
+                )
+            if still_invalid:
+                self.remove_session(
+                    session_id,
+                    _expected_session=session,
+                    _expected_version=expected_version,
+                )
             return False
 
         timeout_seconds = self._session_timeout_ms / 1000
         if time.time() - session.last_activity_epoch > timeout_seconds:
-            self.remove_session(session_id)
+            # Revalidate identity and idleness under the lock right before
+            # the shared delete: a record_event/resume refresh landing
+            # between the fetch above and here spares the session, exactly
+            # as the stale sweeps revalidate their snapshots.
+            with self._lock:
+                still_expired = (
+                    self._sessions.get(session_id) is session
+                    and time.time() - session.last_activity_epoch > timeout_seconds
+                )
+                # Pin the version under the same lock: a refresh+persist on
+                # this object after the unlock must not be re-read as the
+                # expected CAS version by the delete below.
+                expected_version = session.shared_version
+            if still_expired:
+                self.remove_session(
+                    session_id,
+                    _expected_session=session,
+                    _expected_version=expected_version,
+                )
             return False
 
         return True
@@ -2283,6 +2433,7 @@ class SessionManager:
         connection: Connection,
         session_id: str,
         sequence: int,
+        auth_session_id: Any = _UNSET_AUTH_SESSION,
     ) -> Optional[Session]:
         """
         Resume an existing session.
@@ -2291,10 +2442,26 @@ class SessionManager:
             connection: New connection
             session_id: Session ID to resume
             sequence: Last sequence number received
+            auth_session_id: Verified auth-session binding snapshot for
+                this attempt (see ``can_resume_session``). When supplied
+                (the RESUME handler always does), both the defense-in-
+                depth origin check and the unbound-session heal below
+                adjudicate against this verdict rather than the value
+                live on the connection at call time, so a concurrent
+                winner that bound only its auth session after the
+                handler's check cannot lend this presenter its login
+                (or be healed into an unbound session entry) here. The
+                sentinel default preserves the legacy read-the-
+                connection behaviour for direct/internal callers.
 
         Returns:
             Resumed session or None
         """
+        presenter_auth_session_id = (
+            getattr(connection, "auth_session_id", None)
+            if auth_session_id is _UNSET_AUTH_SESSION
+            else auth_session_id
+        )
         session = self.get_session(session_id, refresh=True)
         if not session:
             return None
@@ -2302,8 +2469,25 @@ class SessionManager:
         # Defense in depth: direct callers may skip ``can_resume_session``.
         # Never resume a session whose persisted creation time is past the
         # absolute lifetime, even if its activity timestamp is still fresh.
+        # Pin the CAS version from the fetched snapshot BEFORE the
+        # creation check, as in can_resume_session: a refresh+persist on
+        # this same object landing during (or after) that check must
+        # mismatch the removal below, not be re-read as the expected
+        # version at the call site.
+        expected_version = session.shared_version
         if not self._session_creation_valid(session.created_at_epoch):
-            self.remove_session(session_id)
+            with self._lock:
+                still_invalid = self._sessions.get(
+                    session_id
+                ) is session and not self._session_creation_valid(
+                    session.created_at_epoch
+                )
+            if still_invalid:
+                self.remove_session(
+                    session_id,
+                    _expected_session=session,
+                    _expected_version=expected_version,
+                )
             return None
 
         # Same defense in depth for the auth-session binding: a connection
@@ -2313,7 +2497,7 @@ class SessionManager:
         # successful resume below heals an unbound session to the
         # presenter's binding so later resumes are checked strictly.
         if not _auth_session_binding_matches(
-            session.auth_session_id, getattr(connection, "auth_session_id", None)
+            session.auth_session_id, presenter_auth_session_id
         ):
             return None
 
@@ -2346,17 +2530,36 @@ class SessionManager:
             )
             return None
 
+        healed_origin = False
         with self._lock:
+            # Revalidate under the lock before mutating anything: the
+            # checks above ran before the cap check, and a concurrent
+            # winner resuming this same (still unbound at check time)
+            # session in that window heals its origin to the winner's
+            # login -- or a refresh installs a replacement object.
+            # Proceeding on the stale verdict would let this presenter
+            # own a session bound to another login; the heal below
+            # (``is None``) alone does not refuse that takeover.
+            if self._sessions.get(session_id) is not session:
+                return None
+            if not _auth_session_binding_matches(
+                session.auth_session_id, presenter_auth_session_id
+            ):
+                return None
             old_conn_id = session.connection_id
             if old_conn_id and old_conn_id in self._connections:
                 old_conn = self._connections[old_conn_id]
                 old_conn.set_disconnected()
 
             session.connection_id = connection.connection_id
+            healed_origin = (
+                session.auth_session_id is None
+                and presenter_auth_session_id is not None
+            )
             if session.auth_session_id is None:
                 # Heal a legacy/bot-era unbound session to the presenter's
                 # verified binding; persisted below with the snapshot.
-                session.auth_session_id = getattr(connection, "auth_session_id", None)
+                session.auth_session_id = presenter_auth_session_id
             # The client may have received fewer events than this worker has
             # persisted. Never move the session sequence backwards during a
             # cross-worker resume; the next dispatch must remain monotonic.
@@ -2376,11 +2579,7 @@ class SessionManager:
             # ignored; the healed session mark stands. (The RESUME
             # handler already bounds the wire value via
             # ``bounded_resume_sequence``; this guards direct callers.)
-            if (
-                isinstance(sequence, int)
-                and not isinstance(sequence, bool)
-                and sequence >= 0
-            ):
+            if type(sequence) is int and sequence >= 0:
                 session.sequence = max(session.sequence, sequence)
             # Seed the counter/ceiling below from a mark reconciled with
             # the buffer it ships with (see _session_to_payload): a local
@@ -2404,6 +2603,35 @@ class SessionManager:
         # Heal the replay buffer too: a stale session can hold frames recorded
         # under privileged intents that the resumed connection no longer has.
         session.prune_replay_events_for_intents(resume_intents)
+        origin_persisted = False
+        if healed_origin:
+            # Cross-worker counterpart of the under-lock revalidation
+            # above: this worker's lock cannot see a sibling winner that
+            # healed the same unbound session during the cap-check
+            # window, and that winner's heal is already the shared
+            # origin. The version CAS is the only serializer that can
+            # see it, so the heal must be published -- and must WIN --
+            # before this socket is identified or handed the replay
+            # buffer. A lost CAS means the session now belongs to the
+            # winner's login; proceeding would let this presenter own
+            # a session bound to another login. Roll the local heal
+            # back so a later refresh/merge cannot resurrect it as the
+            # origin from this stale copy.
+            origin_persisted = self._persist_session(session)
+            if not origin_persisted:
+                with self._lock:
+                    if (
+                        self._sessions.get(session_id) is session
+                        and session.auth_session_id is not None
+                        and str(session.auth_session_id)
+                        == str(presenter_auth_session_id)
+                    ):
+                        session.auth_session_id = None
+                return None
+        if auth_session_id is not _UNSET_AUTH_SESSION:
+            # Mirror create_session: the socket's own binding records this
+            # attempt's verdict, not a late rebind (revoke matching).
+            connection.auth_session_id = presenter_auth_session_id
         connection.set_identified(session.user_id, session_id, resume_intents)
         connection.sequence = session.sequence
         # Everything already recorded in the replay buffer is at or below this
@@ -2427,7 +2655,8 @@ class SessionManager:
             # this resume just issued for the new connection id.
             self._valkey_drop_connection_member(session.user_id, old_conn_id)
 
-        self._persist_session(session)
+        if not origin_persisted:
+            self._persist_session(session)
         return session
 
     def _valkey_drop_connection_member(self, user_id: int, connection_id: str) -> None:
@@ -2505,7 +2734,7 @@ class SessionManager:
             # delivered live and must never be reissued.
             session._raise_sequence_to_buffered_max()
             event_sequence = event.get("s")
-            if isinstance(event_sequence, int) and not isinstance(event_sequence, bool):
+            if type(event_sequence) is int:
                 session.sequence = max(session.sequence, event_sequence)
             session.update_activity()
             self._persist_session(session)
@@ -2609,7 +2838,15 @@ class SessionManager:
             with self._lock:
                 if not _still_stale(session_id, session, time.monotonic()):
                     continue
-            if not self._delete_shared_session(session_id):
+                # Pin the CAS version at revalidation (see the eviction
+                # loop): a refresh+persist on this same object before the
+                # delete must fail the CAS closed, not supply its version.
+                expected_version = session.shared_version
+            if not self._delete_shared_session(
+                session_id,
+                _expected_session=session,
+                _expected_version=expected_version,
+            ):
                 continue
             with self._lock:
                 if not _still_stale(session_id, session, time.monotonic()):

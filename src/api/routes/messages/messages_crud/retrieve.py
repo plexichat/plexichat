@@ -35,7 +35,7 @@ def _not_found() -> HTTPException:
     )
 
 
-def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
+def _require_channel_view(cid: int, user_id: int, servers_mod):
     """Fail closed when ``cid`` is a server channel the caller cannot view.
 
     ``get_message`` (and the message-bound channel check) only prove
@@ -46,6 +46,18 @@ def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
     its attachments and viewer-bound signed URLs. The canonical ``get_channel``
     accessor enforces both membership and ``channels.view``; a channel that
     exists but cannot be resolved is indistinguishable from a missing message.
+
+    Returns the verdict resolved here as a dict (``channel`` / ``server_id`` /
+    ``channel_id`` / ``non_server`` / ``direct``) ONLY when this gate proved
+    it conclusively: a live grant on the addressed channel (``direct``), a
+    live grant on the backing channel behind a conversation-id alias, or a
+    genuine DM/group (reverse lookup missed AND ``channel_exists`` refuted
+    the addressed id). Callers (the delete route's tombstone
+    ``MESSAGE_UPDATE`` / ``MESSAGE_DELETE`` broadcasts) hand the scalars to
+    the broadcast resolver so it does not re-probe ``get_channel`` /
+    ``channel_exists`` for the same verdict, mirroring the edit route.
+    When the proof is incomplete returns ``None`` and callers keep the
+    resolver's fail-closed probes. Every denial raises exactly as before.
     """
     if not servers_mod:
         # The backing-channel/alias lookup cannot be evaluated without the
@@ -60,7 +72,9 @@ def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
     channel_exists = getattr(servers_mod, "channel_exists", None)
     reverse = getattr(servers_mod, "get_channel_by_conversation", None)
 
-    def _require_alias_backing_channel() -> None:
+    alias_reverse_missed = False
+
+    def _require_alias_backing_channel():
         """Gate a server channel's linked conversation-id URL alias.
 
         Message routes accept either a channel id or the channel's linked
@@ -71,16 +85,22 @@ def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
         backing channel before a read/delete is allowed. Fail closed on any
         broken lookup; a genuine DM/group has no backing channel and is left
         to the messaging layer's participation check.
+
+        Returns a conclusive backing-channel verdict when the live grant on
+        the backing channel was actually proved here, else ``None`` (proven
+        by the closure flag below only for the reverse-miss case).
         """
+        nonlocal alias_reverse_missed
         if not callable(reverse):
             # Legacy/stub stores without the reverse lookup cannot be checked
             # for the alias; the addressed-id gate above is all we can do.
-            return
+            return None
         try:
             backing = reverse(cid)
         except Exception:
             raise _not_found()
         if backing is None:
+            alias_reverse_missed = True
             return
         channel_id = (
             backing.get("id")
@@ -94,16 +114,31 @@ def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
         except (TypeError, ValueError):
             raise _not_found()
         if channel_id == cid:
-            return  # addressed-id gate already checked this exact channel
+            return None  # addressed-id gate already checked this exact channel
         if not callable(get_channel):
             raise _not_found()
         try:
-            if get_channel(channel_id, user_id) is None:
-                raise _not_found()
+            channel = get_channel(channel_id, user_id)
         except HTTPException:
             raise
         except Exception:
             raise _not_found()
+        if channel is None:
+            raise _not_found()
+        backing_server_id = (
+            backing.get("server_id")
+            if isinstance(backing, dict)
+            else getattr(backing, "server_id", None)
+        )
+        return {
+            "channel": channel,
+            "server_id": backing_server_id
+            if backing_server_id is not None
+            else getattr(channel, "server_id", None),
+            "channel_id": channel_id,
+            "non_server": False,
+            "direct": False,
+        }
 
     def _is_server_channel() -> bool:
         if callable(channel_exists):
@@ -122,16 +157,51 @@ def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
     if not callable(get_channel):
         if _is_server_channel():
             raise _not_found()
-        _require_alias_backing_channel()
-        return
+        verdict = _require_alias_backing_channel()
+        if verdict is not None:
+            return verdict
+        if alias_reverse_missed and callable(channel_exists):
+            # Reverse missed and channel_exists (the probe _is_server_channel
+            # just consulted) refuted this id: conclusive DM/group negative.
+            # Reaching here means it returned False without raising.
+            return {
+                "channel": None,
+                "server_id": None,
+                "channel_id": None,
+                "non_server": True,
+                "direct": False,
+            }
+        return None
     try:
-        if get_channel(cid, user_id) is not None:
-            return
+        channel = get_channel(cid, user_id)
     except Exception:
         raise _not_found()
+    if channel is not None:
+        try:
+            return {
+                "channel": channel,
+                "server_id": getattr(channel, "server_id", None),
+                "channel_id": int(cid),
+                "non_server": False,
+                "direct": True,
+            }
+        except (TypeError, ValueError):
+            return None
     if _is_server_channel():
         raise _not_found()
-    _require_alias_backing_channel()
+    verdict = _require_alias_backing_channel()
+    if verdict is not None:
+        return verdict
+    if alias_reverse_missed and callable(channel_exists):
+        # See the no-get_channel branch above.
+        return {
+            "channel": None,
+            "server_id": None,
+            "channel_id": None,
+            "non_server": True,
+            "direct": False,
+        }
+    return None
 
 
 class RetrieveMixin(MessagesCRUDBase):
