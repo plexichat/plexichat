@@ -1063,6 +1063,7 @@
     "src/tests/dsar/test_harvester_downloaded_expiry_sweep.py": 1,
     "src/tests/dsar/test_harvester_generation_row_cap.py": 0,
     "src/tests/dsar/test_harvester_orphan_single_stat.py": 0,
+    "src/tests/dsar/test_identity_collector_subject_canonicalisation.py": 1,
     "src/tests/dsar/test_listing_limit_clamp.py": 0,
     "src/tests/dsar/test_manager.py": 1,
     "src/tests/dsar/test_perf_za271_pii_scrub_field_hoist.py": 0,
