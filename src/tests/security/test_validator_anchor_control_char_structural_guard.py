@@ -761,7 +761,10 @@ def _assert_validator(site: ValidatorSite, source: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _sweep(commit: str, exceptions: tuple[ValidatorSite, ...]) -> list[LooseFinding]:
+@lru_cache(maxsize=None)
+def _sweep_cached(
+    commit: str, exceptions: tuple[ValidatorSite, ...]
+) -> tuple[LooseFinding, ...]:
     reader = _make_blob_reader(commit)
     findings: list[LooseFinding] = []
     for path in _production_files(commit):
@@ -775,7 +778,12 @@ def _sweep(commit: str, exceptions: tuple[ValidatorSite, ...]) -> list[LooseFind
                 tree, path=path, source=source, exceptions=exceptions
             )
         )
-    return findings
+    return tuple(findings)
+
+
+def _sweep(commit: str, exceptions: tuple[ValidatorSite, ...]) -> list[LooseFinding]:
+    """Return a fresh list; the committed-tree sweep is cached per arguments."""
+    return list(_sweep_cached(commit, exceptions))
 
 
 # ---------------------------------------------------------------------------
