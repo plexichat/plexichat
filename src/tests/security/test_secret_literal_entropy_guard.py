@@ -39,6 +39,7 @@ import hashlib
 import math
 import re
 import subprocess
+import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -536,8 +537,22 @@ def tracked_files(root: Path) -> list[str]:
     return [rel for rel in result.stdout.splitlines() if _wanted(rel)]
 
 
-def scan_tracked_tree(root: Path) -> list[Finding]:
-    return scan_files(root, tracked_files(root))
+def scan_tracked_tree(
+    root: Path, allowlist: tuple[tuple[str, str], ...] = ALLOWLIST
+) -> list[Finding]:
+    """Scan tracked files that are not waived outright by *allowlist*.
+
+    Skipping allowlisted paths before reading and parsing is equivalent to
+    scanning them and dropping every finding in ``filter_findings``: this
+    guard's allowlist globs carry no per-kind restriction. It avoids parsing
+    the whole test tree on every run, which used to dominate the guard.
+    """
+    rels = [
+        rel
+        for rel in tracked_files(root)
+        if not any(fnmatch.fnmatchcase(rel, glob) for glob, _ in allowlist)
+    ]
+    return scan_files(root, rels)
 
 
 def filter_findings(
@@ -565,6 +580,35 @@ def _tree_files(root: Path) -> list[str]:
 def test_tracked_src_tree_has_no_unallowlisted_secret_literals() -> None:
     leftover = filter_findings(scan_tracked_tree(REPO))
     assert leftover == [], [f.to_dict() for f in leftover]
+
+
+def test_scan_tracked_tree_skips_allowlisted_paths_before_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prefiltering must not hide a secret outside allowlisted paths.
+
+    The real-tree guard pre-skips allowlisted files for speed; this pins the
+    same verdict as filter-after-scan: waived files are ignored, any fresh
+    production file still surfaces.
+    """
+    secret = "dBJf8sK2mQ9xL4pR7vT1wY6zA3cN5hE"
+    waived = tmp_path / "src/tests/fixtures/fake_creds.py"
+    live = tmp_path / "src/app/config.py"
+    waived.parent.mkdir(parents=True)
+    live.parent.mkdir(parents=True)
+    waived.write_text(f'API_KEY = "{secret}"\n', encoding="utf-8")
+    live.write_text(f'API_KEY = "{secret}"\n', encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "tracked_files",
+        lambda _root: [
+            "src/tests/fixtures/fake_creds.py",
+            "src/app/config.py",
+        ],
+    )
+    findings = scan_tracked_tree(tmp_path)
+    assert {f.path for f in findings} == {"src/app/config.py"}
 
 
 def test_synthetic_high_entropy_secret_is_flagged(tmp_path: Path) -> None:

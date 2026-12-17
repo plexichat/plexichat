@@ -542,7 +542,10 @@ def _raw_ip_key_candidates(
     return found
 
 
-def _sweep(commit: str, exceptions: tuple[RawIpException, ...]) -> list[RawKeyFinding]:
+@lru_cache(maxsize=None)
+def _sweep_cached(
+    commit: str, exceptions: tuple[RawIpException, ...]
+) -> tuple[RawKeyFinding, ...]:
     reader = _make_blob_reader(commit)
     findings: list[RawKeyFinding] = []
     for path in _production_files(commit):
@@ -552,7 +555,12 @@ def _sweep(commit: str, exceptions: tuple[RawIpException, ...]) -> list[RawKeyFi
         except SyntaxError as exc:
             raise AssertionError(f"cannot parse committed {path}: {exc}") from exc
         findings.extend(_raw_ip_key_candidates(tree, path=path, exceptions=exceptions))
-    return findings
+    return tuple(findings)
+
+
+def _sweep(commit: str, exceptions: tuple[RawIpException, ...]) -> list[RawKeyFinding]:
+    """Return a fresh list; the committed-tree sweep is cached per arguments."""
+    return list(_sweep_cached(commit, exceptions))
 
 
 # ---------------------------------------------------------------------------

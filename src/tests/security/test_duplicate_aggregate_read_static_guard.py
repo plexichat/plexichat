@@ -141,9 +141,7 @@ def _read_from_sql(sql: str, owner: str) -> AggregateRead | None:
     )
 
 
-def extract_reads(source: str) -> dict[str, list[AggregateRead]]:
-    """Map each function name to the aggregate reads in its own source."""
-    tree = ast.parse(source)
+def _extract_reads_from_tree(tree: ast.AST) -> dict[str, list[AggregateRead]]:
     reads: dict[str, list[AggregateRead]] = {}
 
     module_reads = [
@@ -164,6 +162,11 @@ def extract_reads(source: str) -> dict[str, list[AggregateRead]]:
             if func_reads:
                 reads[node.name] = func_reads
     return reads
+
+
+def extract_reads(source: str) -> dict[str, list[AggregateRead]]:
+    """Map each function name to the aggregate reads in its own source."""
+    return _extract_reads_from_tree(ast.parse(source))
 
 
 def _same_aggregate_subject(a: AggregateRead, b: AggregateRead) -> bool:
@@ -197,13 +200,17 @@ def find_duplicate_reads(reads: list[AggregateRead]) -> list[DuplicateRead]:
     return duplicates
 
 
-def scan_source(source: str) -> dict[str, list[DuplicateRead]]:
-    """Return {function: duplicates} for every function with a duplicate read."""
+def _scan_tree(tree: ast.AST) -> dict[str, list[DuplicateRead]]:
     return {
         owner: dups
-        for owner, reads in extract_reads(source).items()
+        for owner, reads in _extract_reads_from_tree(tree).items()
         if (dups := find_duplicate_reads(reads))
     }
+
+
+def scan_source(source: str) -> dict[str, list[DuplicateRead]]:
+    """Return {function: duplicates} for every function with a duplicate read."""
+    return _scan_tree(ast.parse(source))
 
 
 # --- Real-source helpers --------------------------------------------------
@@ -413,13 +420,14 @@ def _unclassified_duplicates(rel_path: str, source: str) -> list[DuplicateRead]:
     Shared by the whole-tree backstop and its self-test so the self-test proves
     non-vacuity with the real detector/classifier, not a mock.
     """
+    tree = ast.parse(source)
     functions = {
         node.name: node
-        for node in ast.walk(ast.parse(source))
+        for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     unclassified: list[DuplicateRead] = []
-    for pairs in scan_source(source).values():
+    for pairs in _scan_tree(tree).values():
         for pair in pairs:
             key = (rel_path, pair.owner, pair.first.key)
             if (
