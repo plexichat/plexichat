@@ -3832,6 +3832,7 @@
     "src/tests/webhooks/test_webhook_retry_removed_server_reauth.py": 0,
     "src/tests/webhooks/test_webhook_update_authority_recheck_toctou.py": 0,
     "src/tests/webhooks/test_webhook_write_denial_audit.py": 1,
+    "src/tests/websocket/test_add_replay_event_malformed_mark_heal.py": 1,
     "src/tests/websocket/test_artifact_ack.py": 0,
     "src/tests/websocket/test_artifact_capability_verdict_bounded_work.py": 1,
     "src/tests/websocket/test_artifact_dm_owner_strict_int.py": 1,
