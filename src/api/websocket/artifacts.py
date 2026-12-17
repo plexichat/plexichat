@@ -190,6 +190,38 @@ _artifact_subscription_registry = ArtifactSubscriptionRegistry()
 # ops replay still delivers recent deltas, so no history is lost.
 _MAX_SNAPSHOT_PAYLOAD_BYTES = 256 * 1024
 
+# Maximum container nesting accepted in a snapshot payload. Mirrors the
+# request-body ceiling in ``src/api/json_depth_guard.py`` (64, far above any
+# real artifact document): the C JSON encoder tolerates far deeper nesting
+# than the recursive Python walkers downstream (``stringify_snowflake_ids``
+# in the send path), so relying on the encoder's ``RecursionError`` alone
+# let a deep list/tuple payload through the cap and then blew up the send.
+_MAX_SNAPSHOT_PAYLOAD_DEPTH = 64
+
+
+def _snapshot_payload_too_deep(payload: Dict[str, object]) -> bool:
+    """Iteratively report whether *payload* nests beyond the depth cap.
+
+    Only called after ``json.dumps`` has succeeded, so the structure is
+    acyclic; the seen-map still guards shared (DAG-shaped) subtrees built
+    in Python from being re-walked exponentially.
+    """
+    seen: Dict[int, int] = {}
+    stack: list[tuple[object, int]] = [(payload, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, (dict, list, tuple)):
+            continue
+        if depth > _MAX_SNAPSHOT_PAYLOAD_DEPTH:
+            return True
+        node_id = id(node)
+        if seen.get(node_id, depth + 1) <= depth:
+            continue
+        seen[node_id] = depth
+        children = node.values() if isinstance(node, dict) else node
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
 
 def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
     """Return ``(snapshot, truncated)`` for a late-join sync frame.
@@ -215,6 +247,13 @@ def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
     except (TypeError, ValueError, RecursionError):
         return {}, True
     if size > _MAX_SNAPSHOT_PAYLOAD_BYTES:
+        return {}, True
+    # SECURITY: the encoder check above is not a depth bound -- CPython's C
+    # encoder walks list/tuple nesting far past the Python recursion the
+    # send path's ``stringify_snowflake_ids`` uses, so a deep-but-small
+    # payload passed the cap and raised ``RecursionError`` there instead of
+    # being omitted/flagged. Reject over-deep payloads explicitly.
+    if _snapshot_payload_too_deep(payload):
         return {}, True
     return payload, False
 
@@ -513,25 +552,34 @@ async def send_artifact_sync(
         )
         return False
 
-    payload = {
-        "op": int(GatewayOpcode.ARTIFACT_SYNC),
-        # The caller-provided ``snapshot`` body and replay ``ops`` carry ids
-        # (whiteboard element ids, op ``actor_id``/``block_id``); this path
-        # bypasses the dispatcher backstop, so stringify them here.
-        "d": stringify_snowflake_ids(
-            {
-                # String ids: see note in relay_artifact_op about 2^53.
-                "artifact_id": str(artifact_id),
-                "snapshot": snapshot,
-                "ops": ops or [],
-                # L36: True when the payload was omitted because it exceeded
-                # the snapshot cap; the client must fetch the body over REST.
-                "snapshot_truncated": bool(snapshot_truncated),
-                "rev": rev if rev is not None else 0,
-            }
-        ),
-    }
     try:
+        # SECURITY: build the frame (incl. the recursive
+        # ``stringify_snowflake_ids`` walk) inside the fail-closed try. A
+        # snapshot handed to this sender without going through
+        # ``cap_snapshot_payload`` can still be pathologically deep
+        # (``RecursionError`` in the Python walker, which the C encoder
+        # tolerates) or carry a >4300-digit int in an id field
+        # (``ValueError`` from ``str()``); both used to escape past the
+        # documented ``False``-on-failure contract instead of failing
+        # closed here.
+        payload = {
+            "op": int(GatewayOpcode.ARTIFACT_SYNC),
+            # The caller-provided ``snapshot`` body and replay ``ops`` carry ids
+            # (whiteboard element ids, op ``actor_id``/``block_id``); this path
+            # bypasses the dispatcher backstop, so stringify them here.
+            "d": stringify_snowflake_ids(
+                {
+                    # String ids: see note in relay_artifact_op about 2^53.
+                    "artifact_id": str(artifact_id),
+                    "snapshot": snapshot,
+                    "ops": ops or [],
+                    # L36: True when the payload was omitted because it exceeded
+                    # the snapshot cap; the client must fetch the body over REST.
+                    "snapshot_truncated": bool(snapshot_truncated),
+                    "rev": rev if rev is not None else 0,
+                }
+            ),
+        }
         return await connection.send_json(payload)
     except Exception as e:  # pragma: no cover - defensive
         logger.debug(f"Failed to send ARTIFACT_SYNC to {connection.connection_id}: {e}")
