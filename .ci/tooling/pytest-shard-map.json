@@ -4013,7 +4013,6 @@
     "src/tests/websocket/test_voice_speaking_audience_batch.py": 1,
     "src/tests/websocket/test_voice_speaking_inbound_flood_guard.py": 0,
     "src/tests/websocket/test_voice_speaking_relay.py": 1,
-    "src/tests/websocket/test_zz_probe_tmp.py": 0,
     "src/utils/common_utils/tests/config/test_config.py": 0,
     "src/utils/common_utils/tests/integration/test_error_handling.py": 1,
     "src/utils/common_utils/tests/licensing/test_api.py": 0,
