@@ -18,6 +18,14 @@ absent/null/empty/garbage config charges the sane default, an explicit
 int ``<= 0`` remains a logged operator opt-out (the test config relies
 on ``bump_cooldown_hours: 0``), and a null/garbage ``search.discovery``
 section falls back to the defaults instead of crashing startup.
+
+Overflow follow-up: finite-but-absurd values (``10**15``, the digit
+string ``"1000000000000000"``) are ``inf`` for every practical purpose
+at the gate -- ``tags[:10**15]`` keeps every tag, a ``10**15``-hour
+cooldown never expires, a ``10**15`` member gate can never be met --
+so values above the per-budget ceilings charge the defaults too,
+while values at or below the ceiling (including the explicit ``<= 0``
+operator opt-out) are still honoured.
 """
 
 from __future__ import annotations
@@ -31,6 +39,9 @@ import pytest
 
 from src.core.search.discovery import manager as dm_mod
 from src.core.search.discovery.manager import (
+    _CEILING_BUMP_COOLDOWN_HOURS,
+    _CEILING_MAX_TAGS,
+    _CEILING_MIN_MEMBERS_FOR_LISTING,
     DiscoveryManager,
     _fail_safe_config_int,
 )
@@ -76,6 +87,41 @@ def test_absent_or_garbage_config_charges_default(raw) -> None:
 )
 def test_explicit_values_are_honoured(raw, expected) -> None:
     assert _fail_safe_config_int(raw, 10) == expected
+
+
+# --- Overflow ceiling -------------------------------------------------------
+# Finite on paper, unbounded in effect at the gate: a 10**15 tag cap never
+# truncates, a 10**15-hour cooldown never lapses, a 10**15-member gate
+# can never be met.
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [10**15, 10**9, "1000000000000000", 10_001],
+    ids=["1e15-int", "1e9-int", "str-1e15", "ceiling-plus-1"],
+)
+def test_overflow_config_charges_default(raw) -> None:
+    assert _fail_safe_config_int(raw, 10) == 10
+
+
+@pytest.mark.parametrize(
+    "raw,ceiling",
+    [
+        (_CEILING_MAX_TAGS, _CEILING_MAX_TAGS),
+        (str(_CEILING_MAX_TAGS), _CEILING_MAX_TAGS),
+        (_CEILING_BUMP_COOLDOWN_HOURS, _CEILING_BUMP_COOLDOWN_HOURS),
+        (_CEILING_MIN_MEMBERS_FOR_LISTING, _CEILING_MIN_MEMBERS_FOR_LISTING),
+    ],
+    ids=[
+        "max-tags-at-ceiling",
+        "max-tags-at-ceiling-str",
+        "cooldown-at-ceiling",
+        "min-members-at-ceiling",
+    ],
+)
+def test_config_at_ceiling_is_still_honoured(raw, ceiling) -> None:
+    assert _fail_safe_config_int(raw, 10, ceiling=ceiling) == ceiling
+    assert _fail_safe_config_int(ceiling + 1, 10, ceiling=ceiling) == 10
 
 
 # --- Bare-manager hosts -----------------------------------------------------

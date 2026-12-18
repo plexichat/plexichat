@@ -336,3 +336,50 @@ def test_decode_creation_check_splice_spares_newer_local(monkeypatch):
     assert sess.shared_version == 5
     assert json.loads(client.store[key])["v"] == 5
     assert client.delete_calls == 0
+
+
+def test_merge_install_spares_local_refreshed_during_merge(monkeypatch):
+    # _merge_shared_session adjudicated the shared payload at decode time,
+    # then did unbounded merge work (folding local frames via
+    # add_replay_event) before unconditionally installing the merged
+    # snapshot over the local map entry. A refresh+persist landing on the
+    # local object during that work advanced it past the shared payload,
+    # yet the stale merged snapshot was still installed in its place,
+    # silently dropping the newer local object from the map. Re-adjudicate
+    # the version at install time under the lock and spare the newer
+    # local object; a later fetch re-decides against the advanced record.
+    client = _VersionedDeleteClient()
+    mgr = _wire(monkeypatch, client)
+    key = mgr._session_key("sid")
+    sess = Session(session_id="sid", user_id=7, shared_version=3, sequence=1)
+    sess.add_replay_event({"s": 9, "t": "LOCAL"})
+    mgr._sessions["sid"] = sess
+    now = time.time()
+    client.store[key] = json.dumps(
+        {
+            "session_id": "sid",
+            "user_id": 7,
+            "v": 4,
+            "sequence": 1,
+            "intents": 1,
+            "created_at_epoch": now,
+            "last_activity_epoch": now,
+            "replay_events": [],
+        }
+    )
+
+    real_add = Session.add_replay_event
+
+    def splicing_add(self, event):
+        result = real_add(self, event)
+        if self is not sess:
+            _refresh_and_persist(client, key, sess, 5)
+        return result
+
+    monkeypatch.setattr(Session, "add_replay_event", splicing_add)
+
+    assert mgr.get_session("sid", refresh=True) is sess
+    assert mgr._sessions.get("sid") is sess
+    assert sess.shared_version == 5
+    assert json.loads(client.store[key])["v"] == 5
+    assert client.delete_calls == 0
