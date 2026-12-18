@@ -60,7 +60,7 @@ warning). On macOS and Windows the historic home-based layout is unchanged.
 ## Documentation
 
 Configuration, authentication, API routes, and gateway details live in the
-[docs](docs/index.md).
+[docs](docs/index.md). Supported providers are `google`, `github`, `microsoft`, and `gitlab`.
 
 ## Licensing
 
