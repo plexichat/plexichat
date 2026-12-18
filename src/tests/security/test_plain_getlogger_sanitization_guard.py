@@ -639,14 +639,18 @@ def _evaluate_module(
     path: str,
     registry: dict[tuple[str, str], DocumentedLogger],
     safe_hits: set[tuple[str, str, str]],
+    *,
+    tree: ast.AST | None = None,
 ) -> tuple[list[PlainLogger], list[UnsafeLogCall]]:
     """Return (plain module loggers, offenders) for one source blob.
 
     The registry and safe-hit set are injectable so self-tests can exercise the
     filtered/static/proxy branches with synthetic modules without touching the
-    real committed tree.
+    real committed tree. Callers that already parsed the committed blob pass
+    its AST to avoid parsing the same module twice.
     """
-    tree = ast.parse(source)
+    if tree is None:
+        tree = ast.parse(source)
     plain = _plain_loggers(tree, path)
     offenders: list[UnsafeLogCall] = []
     for finding in _unsafe_calls(tree, path, {p.var for p in plain}):
@@ -664,24 +668,50 @@ def _evaluate_module(
     return plain, offenders
 
 
-def _sweep(
+@lru_cache(maxsize=8)
+def _sweep_cached(
     commit: str,
-    registry: dict[tuple[str, str], DocumentedLogger],
-    safe_hits: set[tuple[str, str, str]],
-) -> tuple[list[PlainLogger], list[UnsafeLogCall]]:
+    registry_sig: tuple[tuple[tuple[str, str], str, tuple[str, ...]], ...],
+    safe_sig: tuple[tuple[str, str, str], ...],
+) -> tuple[tuple[PlainLogger, ...], tuple[UnsafeLogCall, ...]]:
+    registry = {
+        key: DocumentedLogger(key[0], key[1], status, "", evidence)
+        for key, status, evidence in registry_sig
+    }
+    safe_hits = set(safe_sig)
     reader = _make_blob_reader(commit)
     loggers: list[PlainLogger] = []
     offenders: list[UnsafeLogCall] = []
     for path in _production_files(commit):
         source = reader(path)
         try:
-            ast.parse(source)
+            tree = ast.parse(source)
         except SyntaxError as exc:
             raise AssertionError(f"cannot parse committed {path}: {exc}") from exc
-        found, bad = _evaluate_module(source, path, registry, safe_hits)
+        found, bad = _evaluate_module(source, path, registry, safe_hits, tree=tree)
         loggers.extend(found)
         offenders.extend(bad)
-    return loggers, offenders
+    return tuple(loggers), tuple(offenders)
+
+
+def _sweep(
+    commit: str,
+    registry: dict[tuple[str, str], DocumentedLogger],
+    safe_hits: set[tuple[str, str, str]],
+) -> tuple[list[PlainLogger], list[UnsafeLogCall]]:
+    """Return fresh lists; identical committed-tree sweeps share one result."""
+    registry_sig = tuple(
+        sorted(
+            (
+                (key, record.status, tuple(record.evidence))
+                for key, record in registry.items()
+            ),
+            key=lambda item: item[0],
+        )
+    )
+    safe_sig = tuple(sorted(safe_hits))
+    loggers, offenders = _sweep_cached(commit, registry_sig, safe_sig)
+    return list(loggers), list(offenders)
 
 
 REGISTRY: dict[tuple[str, str], DocumentedLogger] = {

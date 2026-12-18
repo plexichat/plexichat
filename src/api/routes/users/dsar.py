@@ -40,7 +40,7 @@ from .helpers import require_user_token
 def _canonical_user_id(user_id) -> int:
     """Bind the authenticated subject through the canonical DSAR gate.
 
-    The handlers used a bare ``_canonical_user_id(current_user.user_id)`` before handing
+    The handlers used a bare ``int(current_user.user_id)`` before handing
     the id to the DSAR core, whose ``_canonical_subject_id`` gate then saw
     only the coerced value: ``int(True)`` became user 1, ``int(99.9)``
     truncated to 99 and ``int("٩٩")`` silently read as 99, so a

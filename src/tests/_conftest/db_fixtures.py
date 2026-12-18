@@ -91,6 +91,27 @@ def _isolate_global_config(_global_singleton_guard):
                 _config_loader.config_path = snapshot_path
             _config_loader._invalidate_cache()
 
+        # A test or skipped PostgreSQL fixture can leave the process-wide
+        # ``Database`` singleton bound to PostgreSQL (or to a stubbed
+        # engine). The next sqlite test must never inherit that engine: a
+        # shuffled run where a postgres test happened to precede an API test
+        # made ``db.connect()`` try localhost:5432 and fail the suite. Reset
+        # only non-sqlite instances so the common sqlite path keeps reusing
+        # its singleton and stays fast.
+        try:
+            from src.core.database.core import Database
+
+            inst = Database._instance
+            if inst is not None:
+                engine_name = type(getattr(inst, "engine", None)).__name__
+                if (
+                    getattr(inst, "type", None) != "sqlite"
+                    or engine_name != "SqliteEngine"
+                ):
+                    Database.reset()
+        except Exception:
+            pass
+
 
 @pytest.fixture(autouse=True)
 def _isolate_decorator_cache():
@@ -627,7 +648,10 @@ def db(setup_config, migrated_db_template):
     # This fixture can only re-point a *sqlite* engine, so force a rebuild
     # whenever the singleton is bound to anything else. This is rare (only
     # postgres fixtures trigger it), so the per-test cost is negligible.
-    if getattr(db, "type", "sqlite") != "sqlite":
+    if (
+        getattr(db, "type", "sqlite") != "sqlite"
+        or type(getattr(db, "engine", None)).__name__ != "SqliteEngine"
+    ):
         Database.reset()
         db = Database()
     if db.engine is not None:

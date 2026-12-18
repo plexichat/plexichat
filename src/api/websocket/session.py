@@ -713,6 +713,19 @@ class Session:
         # content-level changes are re-validated on every resume read below.
         if len(self._replay_size_cache) != len(self.replay_events):
             self._rebuild_replay_size_cache()
+        # Heal a malformed mark already installed on the session (assigned
+        # outside the validated folds) before anything reads or folds it:
+        # the raise below only ever *raised* a plain-int mark, so an int
+        # subclass (or bool/str/float) mark survived this primitive
+        # verbatim -- and could sit below a plain frame just buffered
+        # under a lying-low subclass -- breaking the high-water invariant
+        # this method documents. Every sibling fold (construction, merge,
+        # persist, resume, record) re-bases such a mark on the newest
+        # buffered plain-int ``s`` via ``_raise_...``; do the same here.
+        # The scan runs only on the malformed path, never the hot one,
+        # and healing at entry also covers the oversized-drop return.
+        if type(self.sequence) is not int:
+            self._raise_sequence_to_buffered_max()
         # Never queue an oversized frame for later replay: a single huge
         # event would be re-sent to every resuming connection. Use the shared
         # size helper so the guard matches hydration and every other boundary.

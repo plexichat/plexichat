@@ -689,7 +689,10 @@ def _all_controlled_calls(tree: ast.AST, *, path: str) -> set[tuple[str, str]]:
     return found
 
 
-def _sweep(commit: str, exceptions: tuple[FetchException, ...]) -> list[FetchFinding]:
+@lru_cache(maxsize=None)
+def _sweep_cached(
+    commit: str, exceptions: tuple[FetchException, ...]
+) -> tuple[FetchFinding, ...]:
     reader = _make_blob_reader(commit)
     findings: list[FetchFinding] = []
     for path in _production_files(commit):
@@ -699,16 +702,27 @@ def _sweep(commit: str, exceptions: tuple[FetchException, ...]) -> list[FetchFin
         except SyntaxError as exc:
             raise AssertionError(f"cannot parse committed {path}: {exc}") from exc
         findings.extend(_controlled_fetch_calls(tree, path=path, exceptions=exceptions))
-    return findings
+    return tuple(findings)
 
 
-def _sweep_all(commit: str) -> set[tuple[str, str]]:
+def _sweep(commit: str, exceptions: tuple[FetchException, ...]) -> list[FetchFinding]:
+    """Return a fresh list; the committed-tree sweep is cached per arguments."""
+    return list(_sweep_cached(commit, exceptions))
+
+
+@lru_cache(maxsize=None)
+def _sweep_all_cached(commit: str) -> frozenset[tuple[str, str]]:
     reader = _make_blob_reader(commit)
     found: set[tuple[str, str]] = set()
     for path in _production_files(commit):
         tree = ast.parse(reader(path))
         found |= _all_controlled_calls(tree, path=path)
-    return found
+    return frozenset(found)
+
+
+def _sweep_all(commit: str) -> set[tuple[str, str]]:
+    """Return a fresh set; the committed-tree sweep is cached per commit."""
+    return set(_sweep_all_cached(commit))
 
 
 # ---------------------------------------------------------------------------
