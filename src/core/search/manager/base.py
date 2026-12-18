@@ -186,6 +186,11 @@ class SearchManagerBase(BaseManager):
 
         if backend == "elasticsearch":
             es_config = self._config.get("elasticsearch", {})
+            if not isinstance(es_config, dict):
+                # A garbage (non-dict) section must not crash construction
+                # with ``AttributeError`` on ``.get``; charge the defaults
+                # (mirrors the guarded ``search`` section merge above).
+                es_config = {}
             try:
                 return ElasticsearchIndexer(
                     hosts=es_config.get("hosts", ["http://localhost:9200"]),
@@ -200,6 +205,11 @@ class SearchManagerBase(BaseManager):
 
         if backend == "meilisearch":
             ms_config = self._config.get("meilisearch", {})
+            if not isinstance(ms_config, dict):
+                # A garbage (non-dict) section must not crash construction
+                # with ``AttributeError`` on ``.get``; charge the defaults
+                # (mirrors the guarded ``search`` section merge above).
+                ms_config = {}
             try:
                 return MeilisearchIndexer(
                     host=ms_config.get("host", "http://localhost:7700"),

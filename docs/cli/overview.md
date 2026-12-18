@@ -174,7 +174,7 @@ changes.
 
 ```bash
 python main.py version
-# Plexichat Server 1.0.0a249
+# Plexichat Server 1.0.0a250
 ```
 
 Prints `Plexichat Server <VERSION>`, where `VERSION` is defined in

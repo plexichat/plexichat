@@ -1749,6 +1749,19 @@ class SessionManager:
             shared.last_activity_epoch, local.last_activity_epoch
         )
         with self._lock:
+            current = self._sessions.get(shared.session_id)
+            if current is not None:
+                current_version = getattr(current, "shared_version", None)
+                # Re-adjudicate at install time: a refresh+persist can land on
+                # the local object while the merge above folds frames (unbounded
+                # replay work). Spare that newer local object instead of replacing
+                # it with the stale merged snapshot; a later fetch re-decides
+                # against the advanced shared record.
+                if (
+                    type(current_version) is int
+                    and current_version > shared.shared_version
+                ):
+                    return current
             self._sessions[shared.session_id] = shared
         return shared
 

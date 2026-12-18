@@ -22,9 +22,25 @@ from .verification import VerificationManager
 _DEFAULT_MIN_MEMBERS_FOR_LISTING = 10
 _DEFAULT_BUMP_COOLDOWN_HOURS = 4
 _DEFAULT_MAX_TAGS = 10
+#: Overflow ceilings for the discovery budgets, each far above its default
+#: above but far below values that are finite yet effectively unbounded:
+#: a ``max_tags`` of ``10**15`` honoured as written made the tag cap a
+#: no-op in effect (``tags[:10**15]`` keeps every tag), exactly as ``inf``
+#: would have, and a ``bump_cooldown_hours`` of ``10**15`` made bumping
+#: permanently impossible. Finite values above the relevant ceiling
+#: charge the default instead of being honoured. Mirrors the
+#: ``_CEILING_RATE_LIMIT_PER_MINUTE`` / ``_CEILING_RESULT_LIMIT`` overflow
+#: ceilings in the search manager.
+_CEILING_MIN_MEMBERS_FOR_LISTING = 10_000
+_CEILING_BUMP_COOLDOWN_HOURS = 8_760
+_CEILING_MAX_TAGS = 100
+#: Fallback ceiling when a caller does not name one.
+_CEILING_CONFIG_INT = 10_000
 
 
-def _fail_safe_config_int(raw: Any, default: int) -> int:
+def _fail_safe_config_int(
+    raw: Any, default: int, ceiling: int = _CEILING_CONFIG_INT
+) -> int:
     """Resolve a discovery budget from ``raw`` without silent disable.
 
     Mirrors the per-user search fail-safe (default-60): an absent / null /
@@ -33,13 +49,18 @@ def _fail_safe_config_int(raw: Any, default: int) -> int:
     huge repeated string, ``False`` zeroed the gate). An explicit int is
     honoured as written -- including ``<= 0``, the operator opt-out the
     test config relies on for the bump cooldown -- while a non-int that
-    parses to ``<= 0`` clamps to the default. Bools are garbage here.
+    parses to ``<= 0`` clamps to the default. Bools are garbage here. A
+    finite value above ``ceiling`` (e.g. ``10**15`` or the digit string
+    ``"1000000000000000"``) also charges the default: it is ``inf`` for
+    every practical purpose at the gate.
     """
     if type(raw) is int:
-        return raw
+        return default if raw > ceiling else raw
     try:
         parsed = int(str(raw))
     except (TypeError, ValueError, OverflowError):
+        return default
+    if parsed > ceiling:
         return default
     return parsed if parsed > 0 else default
 
@@ -110,7 +131,9 @@ class DiscoveryManager:
         member_count = self._get_member_count(server_id)
         min_members_raw = self._config.get("min_members_for_listing")
         min_members = _fail_safe_config_int(
-            min_members_raw, _DEFAULT_MIN_MEMBERS_FOR_LISTING
+            min_members_raw,
+            _DEFAULT_MIN_MEMBERS_FOR_LISTING,
+            ceiling=_CEILING_MIN_MEMBERS_FOR_LISTING,
         )
         if type(min_members_raw) is int and min_members_raw <= 0:
             logger.warning(
@@ -133,7 +156,9 @@ class DiscoveryManager:
             # explicit int to 0 so it drops tags instead of slicing from
             # the end and silently keeping most of them.
             max_tags = _fail_safe_config_int(
-                self._config.get("max_tags"), _DEFAULT_MAX_TAGS
+                self._config.get("max_tags"),
+                _DEFAULT_MAX_TAGS,
+                ceiling=_CEILING_MAX_TAGS,
             )
             tags = tags[: max(0, max_tags)]
 
@@ -468,7 +493,9 @@ class DiscoveryManager:
         """Check bump cooldown, return remaining time in ms or 0."""
         cooldown_raw = self._config.get("bump_cooldown_hours")
         cooldown_hours = _fail_safe_config_int(
-            cooldown_raw, _DEFAULT_BUMP_COOLDOWN_HOURS
+            cooldown_raw,
+            _DEFAULT_BUMP_COOLDOWN_HOURS,
+            ceiling=_CEILING_BUMP_COOLDOWN_HOURS,
         )
         if type(cooldown_raw) is int and cooldown_raw <= 0:
             logger.warning(

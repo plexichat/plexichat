@@ -196,7 +196,18 @@ def make_key(version: str, authz_scope: Iterable[Hashable], **params: Any) -> Tu
 
 def _caches(manager: Any) -> Dict[str, SearchResultCache]:
     """Return this manager's private cache registry (created on first use)."""
-    return manager.__dict__.setdefault("_search_result_caches", {})
+    namespace = getattr(manager, "__dict__", None)
+    registry = (
+        namespace.get("_search_result_caches") if isinstance(namespace, dict) else None
+    )
+    if not isinstance(registry, dict):
+        # A garbage (non-dict) registry container must not crash every
+        # search entry point on ``.get``/item assignment; charge a fresh
+        # empty registry (mirrors the guarded ``_config`` container above).
+        registry = {}
+        if isinstance(namespace, dict):
+            namespace["_search_result_caches"] = registry
+    return registry
 
 
 def get_result_cache(
