@@ -574,6 +574,57 @@ class DatabaseStorage(RateLimitStorage):
             now = time.time()
             expires_at = now + ttl
 
+            if float(cost) > float(capacity):
+                # Impossible spend: the clamped balance can never reach
+                # ``cost`` (it is at most capacity), so the probe below
+                # is a guaranteed zero-row miss on every row state. Try
+                # the creating INSERT first instead: its protocol bool
+                # proves a fresh key, and the untouched full bucket it
+                # lands is the exact denial -- 1 statement, no probe and
+                # no diagnosis SELECT. An ignored insert means the row
+                # already exists: one SELECT then computes the same
+                # steady denial the slow path reports below
+                # (INSERT+SELECT = the probe+SELECT it replaces), so the
+                # steady-denied count is unchanged. A NULL clock falls
+                # through to the probe loop, which normalizes it.
+                cap = float(capacity)
+                created = self._db.insert_or_ignore(
+                    "ratelimit_buckets",
+                    ["key", "tokens", "last_update", "expires_at"],
+                    (key, cap, float(now), float(expires_at)),
+                )
+                if created is True:
+                    if refill_rate > 0:
+                        reset_after = max(0.0, (float(cost) - cap) / refill_rate)
+                    else:
+                        reset_after = float(ttl)
+                    return False, int(cap), reset_after
+                existing = self._db.fetch_one(
+                    "SELECT tokens, last_update FROM ratelimit_buckets WHERE key = ?",
+                    (key,),
+                )
+                if not existing:
+                    continue
+                if existing["last_update"] is not None:
+                    try:
+                        stored = float(existing["tokens"])
+                    except (TypeError, ValueError):
+                        stored = cap
+                    try:
+                        last_update = float(existing["last_update"])
+                    except (TypeError, ValueError):
+                        last_update = now
+                    refilled = min(
+                        cap,
+                        stored + max(0.0, now - last_update) * refill_rate,
+                    )
+                    if refill_rate > 0:
+                        reset_after = max(0.0, (float(cost) - refilled) / refill_rate)
+                    else:
+                        reset_after = float(ttl)
+                    return False, int(refilled), reset_after
+                # NULL clock: fall through to the probe loop below.
+
             # ATOMIC REFILL+SPEND probe FIRST, in ONE statement: the
             # accrual is recomputed from the row's CURRENT
             # tokens/last_update inside SQL (clamped at capacity, zero
