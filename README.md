@@ -5,7 +5,34 @@
 [![tag](https://img.shields.io/gitlab/v/tag/plexichat%2Fplexichat?gitlab_url=https://gitlab.plexichat.com)](https://gitlab.plexichat.com/plexichat/plexichat/-/tags)
 [![license](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue)](https://gitlab.plexichat.com/plexichat/plexichat/-/blob/master/LICENSE)
 
-Plexichat is a real-time messaging platform with a REST API and WebSocket gateway.
+Plexichat is a self-hosted real-time messaging platform. You run the server
+yourself and connect to it with the Plexichat web client or your own client
+through the REST API and WebSocket gateway.
+
+The server provides:
+
+* **Servers, channels, and direct messages** — text and voice channels,
+  threads, replies, reactions, pins, message search, and per-channel read
+  state.
+* **Roles and permissions** — server roles, channel overrides, invites,
+  bans, audit logs, and AutoMod rules.
+* **Voice, video, and screen share** — WebRTC media through the SFU
+  gateway, with listening and speaking indicators.
+* **Accounts and security** — email registration, OAuth login, two-factor
+  authentication, passkeys, trusted devices, per-session duration controls,
+  and end-to-end encryption support.
+* **Bots and integrations** — bot and application accounts, webhooks, and
+  slash commands.
+* **PlexiSuite** — collaborative artifacts and apps such as PlexiSum
+  workbooks, PlexiStash storage, PlexiScribe documents, PlexiScript, and
+  PlexiBoard.
+* **Media** — file and avatar uploads, image previews, video metadata, and
+  optional malware scanning.
+
+The server is written in Python with FastAPI and an asynchronous
+architecture. It stores data in SQLite for small installs or PostgreSQL for
+production, and uses Valkey for cache, presence, and cross-worker events.
+The web client lives in the separate `plexichat-client` repository.
 
 ## Deploy quickly
 
@@ -55,25 +82,33 @@ On Linux, runtime data lives under `$XDG_DATA_HOME/plexichat` (fallback
 (fallback `~/.config/plexichat`), and logs under
 `$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`).
 Existing installs with `~/.plexichat` keep that layout (with a one-time
-warning). On macOS and Windows the historic home-based layout is unchanged.
+warning). On macOS and Windows the home-based layout is unchanged (see
+`src/runtime_paths.py`).
 
 ## Documentation
 
 Configuration, authentication, API routes, and gateway details live in the
-[docs](docs/index.md). Supported providers are `google`, `github`, `microsoft`, and `gitlab`.
+[docs](docs/index.md). For example:
 
-## Licensing
+* [Getting started](docs/getting-started.md) — install, configure, and run.
+* [Configuration](docs/configuration.md) and [default config](docs/default-config.md).
+* [Deployment](docs/deployment/index.md) and [Docker](docs/deployment/docker/index.md).
+* [API reference](docs/api/index.md) and [WebSocket gateway](docs/websocket/index.md).
+* [Security](docs/security.md) and [rate limits](docs/rate-limits.md).
 
-Plexichat requires a license for commercial use. Without one, premium features are disabled.
-Contact `sales@plexichat.com` or visit `https://plexichat.com`.
+Supported providers are `google`, `github`, `microsoft`, and `gitlab`.
 
 ## Project structure
 
 ```
 plexichat/
 +-- main.py                 # Entry point
-+-- requirements/base.in    # Direct deps (source of truth)
-+-- requirements/base.txt   # Pinned hashes (generated)
++-- requirements/           # Dependency locks and their inputs
+|   +-- base.in             # Direct runtime deps (source of truth)
+|   +-- base.txt            # Pinned runtime hashes (generated with uv)
+|   +-- dev.in              # Test and developer tooling
+|   +-- dev.txt             # Pinned dev hashes (generated with uv)
+|   +-- uv.lock             # uv lock for the requirements inputs
 +-- config/                 # Default config templates
 +-- docs/                   # Narrative docs (portal at /docs/api)
 +-- src/
@@ -107,13 +142,18 @@ pytest src/tests -m "slow"          # Timing-sensitive suites
 pytest src/tests -m "postgres"      # Requires Postgres
 ```
 
-Client chat-runtime tests (run from the `plexichat-client` repo root, not this repo):
+Client chat-runtime tests run from the `plexichat-client` repo root, not this repo:
 
 ```bash
 node --test tests/unit/channel-ratchet.test.mjs tests/unit/websocket-dedup.dom.test.mjs
 ```
 
 For details, see `src/tests/README.md` and `docs/README.md`.
+
+## Licensing
+
+Plexichat requires a license for commercial use. Without one, premium features are disabled.
+Contact `sales@plexichat.com` or visit `https://plexichat.com`.
 
 ## Version
 

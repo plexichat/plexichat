@@ -40,7 +40,7 @@ Set the two required image tags (the values below show the format; use a release
 
 ```bash
 BACKEND_VERSION=1.0.0a250
-CLIENT_VERSION=1.0.0a147
+CLIENT_VERSION=1.0.0a154
 ```
 
 The deploy scripts generate `config/docker-config.yaml` and `docker/runtime/client-config.js` for you. If you run from a clone, create these before starting: the backend mounts `./config` at `/app/config` **writable** and rewrites `docker-config.yaml` on every start (it applies environment overrides and generates `media.signing_key` on first boot). Point `docker/runtime/client-config.js` at your public HTTPS origin rather than the template's `http://localhost:8000` `serverUrl`; the client image only injects this file at runtime, so no client rebuild is needed.
@@ -50,7 +50,7 @@ The deploy scripts generate `config/docker-config.yaml` and `docker/runtime/clie
 Start the stack with one backend on a fresh install:
 
 ```bash
-BACKEND_VERSION=1.0.0a250 CLIENT_VERSION=1.0.0a147 docker compose up -d
+BACKEND_VERSION=1.0.0a250 CLIENT_VERSION=1.0.0a154 docker compose up -d
 ```
 
 A fresh install must be bootstrapped with a single backend: the first start writes `config/docker-config.yaml` and generates `media.signing_key`. Starting several replicas against an uninitialized config races that one-time write and can leave replicas with different signing keys, which breaks signed media URLs. Scale out only after this first boot succeeded.
@@ -86,7 +86,7 @@ Set `PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS=1` in `.env` to disable the disk write;
 
 Generate every secret independently (`openssl rand -base64 32`) and keep `.env` in a secret manager rather than in Git. The Compose file fails fast when `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, or `BACKUP_RESTIC_PASSWORD` is empty or unset.
 
-The first-party `backend`, `client`, and `backup` images use `${BACKEND_VERSION:?...}` and `${CLIENT_VERSION:?...}`; there is no floating default. Third-party images are pinned to concrete tags **and** SHA256 digests (PostgreSQL 18, Valkey 9.1.1, RustFS 1.0.0, ClamAV 1.5.4, and the optional search/moderation images), recorded in `docker/image-digests.lock.json`. Verify a deployment before promoting it:
+The Plexichat `backend`, `client`, and `backup` images use `${BACKEND_VERSION:?...}` and `${CLIENT_VERSION:?...}`; there is no floating default. Third-party images are pinned to concrete tags **and** SHA256 digests (PostgreSQL 18, Valkey 9.1.1, RustFS 1.0.0, ClamAV 1.5.4, and the optional search/moderation images), recorded in `docker/image-digests.lock.json`. Verify a deployment before promoting it:
 
 ```bash
 make verify-supply-chain
