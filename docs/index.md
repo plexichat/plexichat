@@ -1,6 +1,8 @@
 # Plexichat backend documentation
 
-Plexichat is a real-time messaging platform built around a REST API and a WebSocket gateway. This portal is the narrative documentation for the backend: installation, configuration, deployment, API route-group guides, gateway guides, and reference material. For exact request and response schemas, use the generated OpenAPI documentation.
+Plexichat is a self-hosted real-time messaging platform. It gives you servers, channels, direct messages, voice and video calls, file uploads, roles and permissions, bots, and the PlexiSuite apps. The backend exposes a REST API under `/api/v1` and a WebSocket gateway at `/gateway` so the web client and custom clients can connect to it.
+
+This portal is the narrative documentation for the backend: installation, configuration, deployment, API route-group guides, gateway guides, and reference material. For exact request and response schemas, use the generated OpenAPI documentation.
 
 Current server version: **1.0.0a250** — see [Versioning and updates](deployment/versioning.md) for the release scheme.
 

@@ -1,5 +1,10 @@
 # Plexichat documentation
 
+Plexichat is a self-hosted real-time messaging platform. The server provides
+servers, channels, direct messages, voice and video, media uploads, roles and
+permissions, bots, and the PlexiSuite apps through a REST API and a WebSocket
+gateway.
+
 This directory contains the narrative and operational documentation for the
 Plexichat backend. The in-app documentation server mounts this tree at
 `/docs/api` by default; the path is configurable through `docs.path`
