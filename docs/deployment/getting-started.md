@@ -67,7 +67,7 @@ The Compose file uses `${VAR:?...}` for these, so startup fails immediately rath
 
 ```bash
 export BACKEND_VERSION=1.0.0a250
-export CLIENT_VERSION=1.0.0a147
+export CLIENT_VERSION=1.0.0a154
 docker compose up -d
 ```
 

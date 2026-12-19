@@ -4,7 +4,7 @@ This page states what Plexichat needs in order to run, and shows *where each num
 
 ## Reference stack (what Compose actually pins)
 
-A default `docker compose up` (no optional profiles) is the reference production stack. Third-party images are pinned to concrete tags **and** digests in `docker/docker-compose.yml`; the two first-party runtime images require you to supply explicit release tags.
+A default `docker compose up` (no optional profiles) is the reference production stack. Third-party images are pinned to concrete tags **and** digests in `docker/docker-compose.yml`; the Plexichat server and client images require explicit release tags.
 
 | Service | Image pin in `docker/docker-compose.yml` | Role |
 |---|---|---|

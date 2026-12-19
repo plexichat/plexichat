@@ -11,6 +11,7 @@ admission under concurrency (no lost spend, no doubled quota).
 
 import sqlite3
 import threading
+import time
 from typing import Any, Dict
 
 import pytest
@@ -501,8 +502,8 @@ class TestSteadyStateSkipsInsert:
     def test_token_bucket_cost_above_capacity_denied(self) -> None:
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
-        # Fresh key + cost > capacity: probe misses, row is created,
-        # denial reports the untouched full bucket.
+        # Fresh key + cost > capacity: the creating insert lands the
+        # full bucket, denial reports it untouched.
         allowed, remaining, _ = storage.eval_token_bucket("u:1", 5, 0.0, 10)
         assert allowed is False and remaining == 5
         state = storage.get_bucket("u:1")
@@ -539,18 +540,55 @@ class TestSteadyStateSkipsInsert:
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 9.0
 
-        # Fresh key with cost > capacity: insert_or_ignore proved this
-        # call created the full bucket, so the denial is reported from
-        # it without a second probe + diagnosis SELECT (3 statements:
-        # probe + SELECT + INSERT), the created bucket untouched.
+        # Fresh key with cost > capacity: the clamped balance can never
+        # reach cost, so the guaranteed-miss probe is skipped and the
+        # creating INSERT first -- its protocol bool proves this call
+        # created the full bucket, so the untouched bucket is the exact
+        # denial in 1 statement. The steady cost > capacity denial that
+        # follows stays at probe+SELECT's old count (ignored INSERT +
+        # SELECT = 2) and still writes nothing.
         adapter = _CountingAdapter()
         storage = DatabaseStorage(adapter)
         adapter.statements = 0
         allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 5, 0.0, 10)
         assert allowed is False and remaining == 5
-        assert adapter.statements == 3
+        assert adapter.statements == 1
         state = storage.get_bucket("u:fresh")
         assert state is not None and state["tokens"] == 5.0
+
+        adapter.statements = 0
+        allowed, remaining, _ = storage.eval_token_bucket("u:fresh", 5, 0.0, 10)
+        assert allowed is False and remaining == 5
+        assert adapter.statements == 2
+        state = storage.get_bucket("u:fresh")
+        assert state is not None and state["tokens"] == 5.0
+
+    def test_token_bucket_steady_impossible_with_refill(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.execute(
+            "INSERT INTO ratelimit_buckets (key, tokens, last_update, expires_at)"
+            " VALUES (?, ?, ?, ?)",
+            ("k", 1.0, time.time() - 2, time.time() + 9999),
+        )
+        adapter.statements = 0
+        allowed, remaining, reset = storage.eval_token_bucket("k", 5, 1.0, 10)
+        assert allowed is False and remaining == 3
+        assert reset == pytest.approx(7.0, abs=0.1)
+        assert adapter.statements == 2
+
+    def test_token_bucket_null_clock_impossible_denies_and_normalises(self) -> None:
+        adapter = _CountingAdapter()
+        storage = DatabaseStorage(adapter)
+        adapter.execute(
+            "INSERT INTO ratelimit_buckets (key, tokens, last_update, expires_at)"
+            " VALUES (?, ?, NULL, ?)",
+            ("k2", 3.0, time.time() + 9999),
+        )
+        allowed, remaining, _ = storage.eval_token_bucket("k2", 5, 0.0, 10)
+        assert allowed is False and remaining == 3
+        row = storage.get_bucket("k2")
+        assert row is not None and row["last_update"] is not None
 
     def test_fused_fresh_key_skips_reread(self) -> None:
         # Bucket creation must not re-SELECT the fresh row only to CAS

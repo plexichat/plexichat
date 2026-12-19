@@ -110,12 +110,28 @@ class TypingAudienceCache:
         with self._lock:
             cached = self._entries.get(key, _MISSING)
             if cached is not _MISSING:
+                if not isinstance(cached, (list, tuple)) or any(
+                    type(uid) is not int for uid in cached
+                ):
+                    # A corrupt/coerced payload must not be replayed (even
+                    # partially): filtering it here would count a hit and
+                    # serve a stale partial audience instead of recomputing,
+                    # a dict/scalar entry would replay keys or raise, and
+                    # downstream fan-out ``int()``-coerces recipients so
+                    # ``[True]`` / ``["042"]`` / ``[42.9]`` would become a
+                    # viewer verdict for users 1/42 the authoritative
+                    # ``channels.view`` sweep never attested. ``type(x) is
+                    # int`` rejects bool along with float/str elements. Drop
+                    # the entry (and its scope indexes) and count a miss so
+                    # the caller reloads and reprimes. Mirrors
+                    # ``RecipientResolutionCache.get`` and
+                    # ``_TypingDmParticipantsCache.get``.
+                    self._remove_entry_locked(key)
+                    self._misses += 1
+                    return None
                 self._hits += 1
                 self._entries.move_to_end(key)
-                # Defence in depth: a value written before the type guard in
-                # ``put`` was added must never launder a non-int viewer into a
-                # genuine principal on a warm read.
-                return [uid for uid in cached if type(uid) is int]  # type: ignore[union-attr]
+                return list(cached)
             self._misses += 1
             return None
 

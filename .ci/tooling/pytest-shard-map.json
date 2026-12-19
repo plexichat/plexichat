@@ -776,6 +776,7 @@
     "src/tests/auth/test_session_revoke_current_clears_cookie.py": 1,
     "src/tests/auth/test_session_revoke_id_in_bounds.py": 0,
     "src/tests/auth/test_session_rotation_owner_state_gate.py": 0,
+    "src/tests/auth/test_session_verifier_non_dict_config_blocks.py": 0,
     "src/tests/auth/test_session_verify_cache_expiry_hardening.py": 1,
     "src/tests/auth/test_session_verify_device_trust_coalesce.py": 0,
     "src/tests/auth/test_sessions.py": 1,

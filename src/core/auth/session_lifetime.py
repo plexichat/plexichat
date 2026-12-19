@@ -8,7 +8,7 @@ indefinitely. This module supplies the single, clock-explicit predicate used
 by every session-consuming path to cap the total lifetime from ``created_at``.
 """
 
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 #: Fallback session lifetime when ``expire_hours`` is absent or malformed.
 #: Kept at the historical 720h default the session-cookie fallback uses.
@@ -88,6 +88,22 @@ def bounded_token_verify_rate_limit(value: Any) -> Optional[int]:
         value, minimum=1, maximum=TOKEN_VERIFY_RATE_LIMIT_MAX
     )
     return TOKEN_VERIFY_RATE_LIMIT_DEFAULT if resolved is None else resolved
+
+
+def dict_config_block(config: Any, key: str) -> Dict[str, Any]:
+    """A config sub-block resolved fail-closed to ``{}`` when malformed.
+
+    Callers re-reading a block with ``config.get(key, {}).get(...)`` on
+    every verification crash with ``AttributeError`` when either the
+    config itself or the block is not a dict (``None``/str/list), even
+    though the values inside are already bounded separately. A non-dict
+    config or block resolves to the empty dict -- i.e. the documented
+    defaults for every key read from it -- instead of raising.
+    """
+    if not isinstance(config, dict):
+        return {}
+    block = config.get(key, {})
+    return block if isinstance(block, dict) else {}
 
 
 def resolve_session_expire_hours(sessions_config: Any, trusted: bool = False) -> int:
