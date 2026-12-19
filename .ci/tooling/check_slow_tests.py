@@ -186,6 +186,10 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         15.0,
         "second AST sweep of the production tree in the same module: 8.79s idle, 26.00s at 5.7x load (#2691)",
     ),
+    "src.tests.security.test_client_error_message_disclosure_ratchet::test_no_undocumented_dynamic_error_message_in_routes": (
+        7.0,
+        "route scan measured 10.54s at a 1.87 load factor (#3328), about 5.6s idle",
+    ),
     "src.tests.unit.test_sec100_ci_guard::test_real_tree_has_no_unallowlisted_findings": (
         55.0,
         "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879), 51.89s at a 2.83 load factor where both shards sweep the same tree (#2918), 36.23s at 2.81 (#2935)",
