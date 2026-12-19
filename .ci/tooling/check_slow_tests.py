@@ -187,28 +187,32 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "second AST sweep of the production tree in the same module: 8.79s idle, 26.00s at 5.7x load (#2691)",
     ),
     "src.tests.suite.test_sum_xlsx_export_import_cap_symmetry::test_export_refuses_to_emit_an_unimportable_xlsx": (
-        8.0,
-        "xlsx export measured 7.77s at a 1.46 load factor (#3330), about 5.3s idle",
+        10.0,
+        "xlsx export measured 7.77s at a 1.46 load factor (#3330), 7.68s at 1.79 (#3333), about 4.3s idle",
     ),
     "src.tests.security.test_ratelimit_bot_principal_gate_static_guard::test_no_ungated_user_id_keyed_manual_limiter_in_routes": (
-        8.0,
-        "route scan measured 7.15s at a 1.39 load factor (#3330), about 5.1s idle",
+        9.0,
+        "route scan measured 7.15s at a 1.39 load factor (#3330), 7.23s at 1.79 (#3333), about 4.0s idle",
     ),
     "src.tests.security.test_client_error_message_disclosure_ratchet::test_no_undocumented_dynamic_error_message_in_routes": (
-        7.0,
-        "route scan measured 10.54s at a 1.87 load factor (#3328), about 5.6s idle",
+        16.0,
+        "route scan measured 10.54s at a 1.87 load factor (#3328), 12.59s at 1.79 (#3333), about 7.0s idle",
+    ),
+    "src.tests.api.test_public_route_authorization::test_every_public_route_has_a_declared_expectation": (
+        10.0,
+        "route scan measured 9.23s at a 1.79 load factor (#3333), about 5.2s idle",
     ),
     "src.tests.unit.test_sec100_ci_guard::test_real_tree_has_no_unallowlisted_findings": (
-        55.0,
+        61.0,
         "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879), 51.89s at a 2.83 load factor where both shards sweep the same tree (#2918), 36.23s at 2.81 (#2935)",
     ),
     # Same shape: a full AST sweep of src that runs while the other shard runs
     # its own sweeps. 4.93s idle, 13.71s in #2879 at a 2.42 load factor, where
     # the flat 5s budget allowed 12.1s.
     "src.tests.security.test_cookie_issuance_attributes_committed_tree_guard::test_no_production_cookie_issuer_sets_domain": (
-        25.0,
+        35.0,
         "cookie-issuer sweep of src: 4.93s idle, 13.71s at 2.42x load (#2879), "
-        "21.11s at a 2.81 load factor (#2935)",
+        "21.11s at a 2.81 load factor (#2935), 28.72s at 1.79 (#3333)",
     ),
     "src.tests.security.test_token_audience_binding_structural_guard::test_registry_covers_every_committed_candidate": (
         15.0,
@@ -297,10 +301,10 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "(#2060), 14.4s at 3x oversubscription, 18.69s at a 2.81 load factor (#2935)",
     ),
     "src.tests.security.test_audit_failopen::test_real_repository_has_no_facade_probe_grants": (
-        25.0,
+        32.0,
         "sweeps every module under src for facade probes: 1.25s idle, 5.06s at -n 4 "
         "on the runner (#2060), 8.2s at 3x oversubscription, 19.20s at a 2.81 load "
-        "factor (#2935)",
+        "factor (#2935), 26.37s at 1.79 (#3333)",
     ),
     "src.tests.security.test_audit_failopen::test_real_repository_routes_all_authenticate_and_authorize": (
         10.0,
