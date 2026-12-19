@@ -31,6 +31,7 @@ from ...session_lifetime import (
     bounded_extend_threshold_hours,
     bounded_session_hours_or_none,
     bounded_token_verify_rate_limit,
+    dict_config_block,
     resolve_session_expire_hours,
 )
 
@@ -157,7 +158,7 @@ class LifecycleMixin(AuthManagerProtocol):
             ):
                 raise AccountLockedError("Account is scheduled for deletion")
         sid = self._generate_id()
-        sessions_config = self._config.get("sessions", {})
+        sessions_config = dict_config_block(self._config, "sessions")
         expire_hours = self._session_expire_hours(user_id, device_id, sessions_config)
         expires = now + (expire_hours * 3600 * 1000)
         token, token_hash = create_session_token(sid)
@@ -291,9 +292,7 @@ class LifecycleMixin(AuthManagerProtocol):
     ) -> TokenInfo:
         if is_malformed_token_input(token):
             raise TokenInvalidError("Invalid token")
-        security_cfg = (
-            self._config.get("security", {}) if isinstance(self._config, dict) else {}
-        )
+        security_cfg = dict_config_block(self._config, "security")
         # Bound the guess-budget re-read like the session TTLs below: a bare
         # int() let junk/non-finite values crash every verify and huge
         # values mint an unbounded budget (rejected only downstream).
@@ -340,8 +339,10 @@ class LifecycleMixin(AuthManagerProtocol):
                 isinstance(token, str) and token.startswith("wst.")
             )
             or bool(
-                self._config.get("security", {}).get("token_binding", False)
-                or self._config.get("security", {}).get("token_verify_rate_limit")
+                dict_config_block(self._config, "security").get("token_binding", False)
+                or dict_config_block(self._config, "security").get(
+                    "token_verify_rate_limit"
+                )
             )
         ),
     )
@@ -386,12 +387,12 @@ class LifecycleMixin(AuthManagerProtocol):
             raise TokenExpiredError("Expired")
         if absolute_session_expired(
             row.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            dict_config_block(self._config, "sessions").get("absolute_timeout_hours"),
             self._get_timestamp(),
         ):
             raise TokenExpiredError("Session lifetime exceeded")
 
-        if self._config.get("security", {}).get("token_binding", False):
+        if dict_config_block(self._config, "security").get("token_binding", False):
             if not ip_address:
                 raise TokenInvalidError("IP Binding Required")
 
@@ -425,7 +426,7 @@ class LifecycleMixin(AuthManagerProtocol):
 
         last_activity = row.get("last_activity", 0)
         should_update = (now - last_activity) > 60000
-        sessions_config = self._config.get("sessions", {})
+        sessions_config = dict_config_block(self._config, "sessions")
         if sessions_config.get("extend_on_activity", True):
             # Bound the base threshold like the trusted overrides below: a
             # raw re-read let a string/junk value crash verification in the
@@ -720,7 +721,7 @@ class LifecycleMixin(AuthManagerProtocol):
         # ticket for its legitimate holder.
         if absolute_session_expired(
             srow.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            dict_config_block(self._config, "sessions").get("absolute_timeout_hours"),
             self._get_timestamp(),
         ):
             raise TokenInvalidError("Ticket session lifetime exceeded")
@@ -763,7 +764,7 @@ class LifecycleMixin(AuthManagerProtocol):
         # canonicalizing only this side would not match stored raw indexes.
         # Fail closed on missing or corrupt binding material, matching
         # _verify_session_token.
-        if self._config.get("security", {}).get("token_binding", False):
+        if dict_config_block(self._config, "security").get("token_binding", False):
             if not ip_address:
                 raise TokenInvalidError("IP Binding Required")
             stored_ip_index = srow.get("ip_index")
@@ -873,7 +874,7 @@ class LifecycleMixin(AuthManagerProtocol):
         Missing/corrupt binding material fails closed just as it does in the
         live verifier -- never silently skip the comparison when binding is on.
         """
-        if not self._config.get("security", {}).get("token_binding", False):
+        if not dict_config_block(self._config, "security").get("token_binding", False):
             return True
         if not ip_address:
             return False
@@ -971,7 +972,7 @@ class LifecycleMixin(AuthManagerProtocol):
         # be able to mint fresh credentials forever.
         if absolute_session_expired(
             row.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            dict_config_block(self._config, "sessions").get("absolute_timeout_hours"),
             self._get_timestamp(),
         ):
             return None
@@ -1002,7 +1003,7 @@ class LifecycleMixin(AuthManagerProtocol):
         # resolving the bare ``expire_hours`` here silently shortened a (say)
         # 30-day trusted session back to the untrusted default on every
         # refresh, so the trusted duration could never be reached.
-        sessions_config = self._config.get("sessions", {})
+        sessions_config = dict_config_block(self._config, "sessions")
         expire_hours = self._session_expire_hours(
             row["user_id"], row.get("device_id"), sessions_config
         )
@@ -1069,7 +1070,9 @@ class LifecycleMixin(AuthManagerProtocol):
                 # availability DoS refresh_session was hardened against. Fail
                 # closed before the revoke on a mismatch OR missing/corrupt
                 # binding material, matching _verify_session_token.
-                if self._config.get("security", {}).get("token_binding", False):
+                if dict_config_block(self._config, "security").get(
+                    "token_binding", False
+                ):
                     if not ip_address:
                         return False
                     stored_ip_index = row.get("ip_index")

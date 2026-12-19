@@ -25,6 +25,7 @@ from ...session_lifetime import (
     bounded_extend_threshold_hours,
     bounded_session_hours_or_none,
     bounded_token_verify_rate_limit,
+    dict_config_block,
     resolve_session_expire_hours,
 )
 
@@ -82,9 +83,7 @@ class VerificationMixin(AuthManagerProtocol):
         # Fail closed on missing/malformed auth context before any lookup.
         if is_malformed_token_input(token):
             raise TokenInvalidError("Invalid token")
-        security_cfg = (
-            self._config.get("security", {}) if isinstance(self._config, dict) else {}
-        )
+        security_cfg = dict_config_block(self._config, "security")
         # Bound the guess-budget re-read like the session TTLs below: a bare
         # int() let junk/non-finite values crash every verify and huge
         # values mint an unbounded budget (rejected only downstream).
@@ -193,17 +192,24 @@ class VerificationMixin(AuthManagerProtocol):
             logger.warning(f"Attempted use of token for frozen user {row['user_id']}")
             raise TokenInvalidError("Account is scheduled for deletion")
 
+        # Resolve the config blocks once, fail-closed: a non-dict
+        # ``sessions``/``security`` block (or a non-dict config) used to
+        # raise AttributeError here on every verify via ``.get(...)`` on
+        # the raw block, before the bounded TTL/threshold helpers below
+        # could apply their defaults.
+        sessions_config = dict_config_block(self._config, "sessions")
+        security_config = dict_config_block(self._config, "security")
         now = self._get_timestamp()
         if is_expired(row["expires_at"], now):
             raise TokenExpiredError("Expired")
         if absolute_session_expired(
             row.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            sessions_config.get("absolute_timeout_hours"),
             now,
         ):
             raise TokenExpiredError("Session lifetime exceeded")
 
-        if self._config.get("security", {}).get("token_binding", False):
+        if security_config.get("token_binding", False):
             if not ip_address:
                 raise TokenInvalidError("IP Binding Required")
 
@@ -238,7 +244,7 @@ class VerificationMixin(AuthManagerProtocol):
 
         last_activity = row.get("last_activity", 0)
         should_update = (now - last_activity) > 60000
-        sessions_config = self._config.get("sessions", {})
+        sessions_config = dict_config_block(self._config, "sessions")
         if sessions_config.get("extend_on_activity", True):
             # Bound the base threshold like the trusted overrides below: a
             # raw re-read let a string/junk value crash verification in the
