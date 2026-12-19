@@ -32,6 +32,9 @@ from src.core.search.manager.result_cache import (
     DEFAULT_TTL_SECONDS,
     get_result_cache,
 )
+from src.core.search.manager import base as base_mod
+from src.core.search.manager.base import SearchManagerBase
+from src.core.search.manager.result_cache import clear_result_caches
 from src.core.search.query import filters as filters_mod
 from src.core.search.query.filters import FilterProcessor
 
@@ -124,3 +127,101 @@ def test_positive_cap_still_stores_deadlines(monkeypatch) -> None:
     )
     assert processor._user_cache["alice"] == 42
     assert "alice" in processor._user_cache_expires
+
+
+# --- get_result_cache: non-dict cache registry container --------------------
+
+
+@pytest.mark.parametrize(
+    "raw_registry",
+    ["garbage", 123, ["probe"]],
+    ids=["str", "int", "list"],
+)
+def test_non_dict_result_cache_registry_is_recharged(raw_registry) -> None:
+    host = _Host({})
+    host._search_result_caches = raw_registry
+    cache = get_result_cache(host, "probe")
+    cache.put("k", [1])
+    assert cache.get("k") == [1]
+    assert get_result_cache(host, "probe") is cache
+    clear_result_caches(host)
+    assert len(cache) == 0
+
+
+# --- SearchManagerBase: non-dict indexer sections ---------------------------
+
+
+class _FakeDB:
+    type = "sqlite"
+
+
+def _bare_manager(config):
+    manager = SearchManagerBase.__new__(SearchManagerBase)
+    manager._db = _FakeDB()
+    manager._config = config
+    return manager
+
+
+@pytest.mark.parametrize(
+    "raw_section", ["garbage", 123, ["hosts"]], ids=["str", "int", "list"]
+)
+def test_non_dict_elasticsearch_section_charges_defaults(
+    monkeypatch, raw_section
+) -> None:
+    captured = {}
+    monkeypatch.setattr(
+        base_mod, "ElasticsearchIndexer", lambda **kw: captured.update(kw) or "ES"
+    )
+    manager = _bare_manager(
+        {
+            "backend": "elasticsearch",
+            "elasticsearch": raw_section,
+            "batch_size": 100,
+            "result_limit": 100,
+        }
+    )
+    assert manager._create_indexer() == "ES"
+    assert captured["hosts"] == ["http://localhost:9200"]
+    assert captured["index_prefix"] == "plexichat"
+
+
+@pytest.mark.parametrize(
+    "raw_section", ["garbage", 123, ["host"]], ids=["str", "int", "list"]
+)
+def test_non_dict_meilisearch_section_charges_defaults(
+    monkeypatch, raw_section
+) -> None:
+    captured = {}
+    monkeypatch.setattr(
+        base_mod, "MeilisearchIndexer", lambda **kw: captured.update(kw) or "MS"
+    )
+    manager = _bare_manager(
+        {
+            "backend": "meilisearch",
+            "meilisearch": raw_section,
+            "batch_size": 100,
+            "result_limit": 100,
+        }
+    )
+    assert manager._create_indexer() == "MS"
+    assert captured["host"] == "http://localhost:7700"
+    assert captured["api_key"] is None
+    assert captured["index_prefix"] == "plexichat"
+
+
+def test_dict_indexer_sections_still_honoured(monkeypatch) -> None:
+    captured = {}
+    monkeypatch.setattr(
+        base_mod, "ElasticsearchIndexer", lambda **kw: captured.update(kw) or "ES"
+    )
+    manager = _bare_manager(
+        {
+            "backend": "elasticsearch",
+            "elasticsearch": {"hosts": ["http://es:9200"], "index_prefix": "acme"},
+            "batch_size": 100,
+            "result_limit": 100,
+        }
+    )
+    assert manager._create_indexer() == "ES"
+    assert captured["hosts"] == ["http://es:9200"]
+    assert captured["index_prefix"] == "acme"
