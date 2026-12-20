@@ -2839,7 +2839,14 @@ class SessionManager:
             # dispatch path. A plain-int frame still advances the mark
             # even when ``add_replay_event`` dropped it oversized: it was
             # delivered live and must never be reissued.
-            session._raise_sequence_to_buffered_max()
+            # ``add_replay_event`` already healed a malformed mark at entry
+            # (its own guard runs before the size check), so the mark is a
+            # plain int here and the scan below would only re-walk the whole
+            # buffer per event. Keep the heal as a cheap conditional: it is
+            # a no-op today, and still protects the bare ``max`` if the
+            # primitive's contract ever changes.
+            if type(session.sequence) is not int:
+                session._raise_sequence_to_buffered_max()
             event_sequence = event.get("s")
             if type(event_sequence) is int:
                 session.sequence = max(session.sequence, event_sequence)
