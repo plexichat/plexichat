@@ -756,6 +756,14 @@ def register_attachment_route(app: FastAPI) -> None:
                 if if_none_match and (
                     if_none_match == etag or if_none_match == etag.replace('"', "")
                 ):
+                    # A 304 carries no body, so nothing downstream consumes --
+                    # and therefore closes -- the storage stream opened above.
+                    # Release it here or every revalidation strands one handle
+                    # (an fd locally, a GET response body on S3).
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
                     return Response(status_code=304)
 
                 is_seekable = is_seekable_stream(stream)
