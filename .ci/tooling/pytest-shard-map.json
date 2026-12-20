@@ -1017,6 +1017,7 @@
     "src/tests/database/test_srv_invites_live_count_index_plan.py": 1,
     "src/tests/database/test_statement_cache.py": 1,
     "src/tests/database/test_transaction_cleanup_bounds.py": 1,
+    "src/tests/database/test_transaction_savepoint_failure.py": 1,
     "src/tests/database/test_user_servers_cache_invalidation.py": 0,
     "src/tests/database/test_user_session_invalidation_fail_closed.py": 1,
     "src/tests/database/test_user_sessions_index_bounded.py": 1,
