@@ -22,6 +22,7 @@ import pytest
 import utils.config as config
 import src.core.database.engines.pool as pool_module
 from src.core.database.core import Database
+from src.core.database.core.connection import DatabaseConnectionMixin
 from src.core.database.core.transactions import DatabaseTransactionMixin
 from src.core.database.engines.pool import MAX_POOL_SIZE, ConnectionPool
 from src.core.security.hardening import HardeningViolation
@@ -411,3 +412,110 @@ class TestRealDatabaseCleanup:
             thread.join(5)
             db.close()
             Database.reset()
+
+
+class _CloseFakeConn:
+    """PostgreSQL-shaped connection whose rollback can fail on demand."""
+
+    def __init__(self, in_transaction=False, rollback_error=None):
+        self.closed = False
+        self.in_transaction = in_transaction
+        self.rollback_error = rollback_error
+        self.rollbacks = 0
+
+    def rollback(self):
+        self.rollbacks += 1
+        if self.rollback_error is not None:
+            raise self.rollback_error
+        self.in_transaction = False
+
+    def execute(self, sql, *args, **kwargs):
+        return self
+
+
+class _CloseFakeEngine:
+    def __init__(self):
+        self.returned = []
+
+    def close_connection(self, conn, pool, params):
+        self.returned.append((conn, dict(params or {})))
+
+
+class _CloseMonitor:
+    def __init__(self):
+        self.removed = []
+
+    def get_connection_metadata(self, conn_id):
+        return {"created_at": time.time()}
+
+    def remove_connection_metadata(self, conn_id):
+        self.removed.append(conn_id)
+
+
+class _CloseHarness(DatabaseConnectionMixin):
+    """Exercise ``close()`` without a PostgreSQL server or thread locals."""
+
+    type = "postgres"
+
+    def __init__(self, conn):
+        self._local = SimpleNamespace(
+            connection=conn,
+            in_transaction=False,
+            transaction_depth=0,
+            correlation_id=None,
+            last_insert_rowid=None,
+        )
+        self.engine = _CloseFakeEngine()
+        self._pool = object()
+        self.monitor = _CloseMonitor()
+        self._max_connection_age_seconds = 0
+        self._max_idle_time = 0
+        self._enable_validation = False
+
+    @property
+    def transaction_depth(self):
+        return self._local.transaction_depth
+
+    @transaction_depth.setter
+    def transaction_depth(self, value):
+        self._local.transaction_depth = value
+
+    @property
+    def in_transaction(self):
+        return self._local.in_transaction
+
+    @in_transaction.setter
+    def in_transaction(self, value):
+        self._local.in_transaction = value
+
+
+class TestCloseNeverPoolsDirtyConnection:
+    """``close()`` must never hand a still-open transaction to the pool."""
+
+    def test_failed_rollback_force_closes_instead_of_returning_to_pool(self):
+        conn = _CloseFakeConn(
+            in_transaction=True, rollback_error=RuntimeError("rollback boom")
+        )
+        db = _CloseHarness(conn)
+        db._local.in_transaction = True
+        db._local.transaction_depth = 1
+
+        db.close()
+
+        # The transaction state is unknown after a failed rollback, so the
+        # connection is discarded rather than pooled for the next borrower.
+        assert db.engine.returned == [(conn, {"close": True})]
+        assert conn.in_transaction is True
+        assert db._local.connection is None
+
+    def test_close_resets_raw_begin_transaction_without_layer_markers(self):
+        # A raw BEGIN through execute() opens a server-side transaction but
+        # leaves transaction_depth/in_transaction at 0.
+        conn = _CloseFakeConn(in_transaction=True)
+        db = _CloseHarness(conn)
+
+        db.close()
+
+        assert conn.rollbacks == 1
+        assert conn.in_transaction is False
+        assert db.engine.returned == [(conn, {"close": False})]

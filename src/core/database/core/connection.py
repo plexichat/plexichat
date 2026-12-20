@@ -395,9 +395,9 @@ class DatabaseConnectionMixin:
         self.engine.close_connection(conn, pool, params)
 
     def close(self: _DatabaseConnectionProtocol, force: bool = False) -> None:
-        # NOTE: ``force`` is effectively deprecated — PostgreSQL computes its
-        # own force-close from connection age, and SQLite always releases the
-        # thread-local connection now (see the sqlite branch below). It is
+        # NOTE: ``force`` is effectively deprecated — PostgreSQL force-closes
+        # on connection age or a failed rollback, and SQLite always releases
+        # the thread-local connection now (see the sqlite branch below). It is
         # kept for API compatibility with existing callers.
         conn = None
         if hasattr(self._local, "connection"):
@@ -410,13 +410,22 @@ class DatabaseConnectionMixin:
             if self.type == "postgres":
                 is_closed = getattr(conn, "closed", 0) != 0
 
+            rollback_failed = False
             if not is_closed and (
-                getattr(self._local, "in_transaction", False)
+                self.type == "postgres"
+                or getattr(self._local, "in_transaction", False)
                 or getattr(self._local, "transaction_depth", 0) > 0
             ):
+                # PostgreSQL is reset unconditionally before it goes back to
+                # the pool: a raw BEGIN run through execute() opens a
+                # server-side transaction without setting the Database-layer
+                # markers, and the next borrower could inherit (and commit)
+                # its uncommitted work. pg8000's rollback() is a no-op when
+                # no transaction is open, so the healthy path is free.
                 try:
                     conn.rollback()
                 except Exception as rollback_error:
+                    rollback_failed = True
                     logger.debug(f"connection rollback failed: {rollback_error}")
 
             if self.type == "sqlite" and not is_closed:
@@ -428,7 +437,11 @@ class DatabaseConnectionMixin:
                     )
 
             if self.type == "postgres":
-                force_close = False
+                # A failed rollback leaves the connection's transaction state
+                # unknown: returning it to the pool would let the next
+                # borrower inherit (and possibly commit) the previous
+                # transaction's work. Force-close it instead.
+                force_close = rollback_failed
                 metadata = self.monitor.get_connection_metadata(conn_id)
                 if metadata and self._max_connection_age_seconds > 0:
                     age = time.time() - metadata.get("created_at", 0)
