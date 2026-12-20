@@ -836,11 +836,19 @@ class LinkPreviewService:
             if parsed.query:
                 request_url += f"?{parsed.query}"
 
-            host_header = current_hostname
+            # RFC 7230 requires an IPv6 literal in the Host header to be
+            # bracketed whether or not a port follows. Bracketing only on the
+            # non-default-port branch emitted a bare ``2606:4700::1111`` for
+            # ``https://[2606:4700::1111]/`` -- an ambiguous authority the
+            # origin cannot route (and which some parsers split at the first
+            # colon). The pinned request URL already brackets the connect IP;
+            # keep the Host header consistent with it and with the other
+            # pinned transports (``pinned_request_target``, media proxy).
+            host_header = bracket_ip_literal(current_hostname)
             if (parsed.scheme == "http" and port != 80) or (
                 parsed.scheme == "https" and port != 443
             ):
-                host_header = f"{bracket_ip_literal(current_hostname)}:{port}"
+                host_header = f"{host_header}:{port}"
 
             headers = {
                 "User-Agent": self._config["user_agent"],
