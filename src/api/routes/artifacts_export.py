@@ -477,8 +477,18 @@ def _pdf_wrap(text: str, size: float, max_width: float) -> Iterator[str]:
     hard-split, so no line can run off the page. Yields lazily: the caller
     draws each line as it arrives, so the whole document is never held as a
     list of wrapped strings.
+
+    The hard split measures one character at a time with cached advances.
+    Re-measuring ever-longer prefixes of the remaining token instead made the
+    cost grow with the token length for every cut, i.e. cubic in the token
+    length overall: a crafted multi-megabyte unbroken token could burn CPU for
+    hours before the assembly budget ever saw a line to charge.
     """
     from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    # Helvetica is a non-kerned core font, so its string width is exactly the
+    # sum of the per-character advances; caching them keeps the split linear.
+    char_widths: Dict[str, float] = {}
 
     for paragraph in (text or "").split("\n"):
         current = ""
@@ -490,13 +500,28 @@ def _pdf_wrap(text: str, size: float, max_width: float) -> Iterator[str]:
             if current:
                 yield current
                 current = ""
-            while stringWidth(word, _PDF_FONT, size) > max_width and len(word) > 1:
-                cut = len(word)
-                while cut > 1 and stringWidth(word[:cut], _PDF_FONT, size) > max_width:
-                    cut -= 1
-                yield word[:cut]
-                word = word[cut:]
-            current = word
+            start = 0
+            length = len(word)
+            while start < length:
+                width = 0.0
+                end = start
+                while end < length:
+                    char = word[end]
+                    advance = char_widths.get(char)
+                    if advance is None:
+                        advance = stringWidth(char, _PDF_FONT, size)
+                        char_widths[char] = advance
+                    if end > start and width + advance > max_width:
+                        break
+                    width += advance
+                    end += 1
+                if end >= length:
+                    # The remainder fits: let the paragraph's common tail
+                    # line carry it, exactly like a word that never split.
+                    break
+                yield word[start:end]
+                start = end
+            current = word[start:]
         yield current
 
 
