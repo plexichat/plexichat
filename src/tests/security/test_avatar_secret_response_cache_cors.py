@@ -74,6 +74,10 @@ def _assert_secret_body_is_not_public(monkeypatch, handler, path, cache) -> None
     monkeypatch.setattr(av_routes.api, "get_avatars", _fake_avatars)
     monkeypatch.setattr(av_routes, "is_serve_safe", lambda *_a, **_k: True)
     cache.clear()
+    # The resolved-payload caches short-circuit the manager lookup: a warm
+    # entry from another test for the same id would serve different bytes.
+    av_routes._user_payload_cache.clear()
+    av_routes._icon_payload_cache.clear()
 
     response = asyncio.run(handler(1, _request(path)))
 

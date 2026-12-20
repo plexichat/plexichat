@@ -58,6 +58,7 @@ def _cold_caches():
         av_routes._avatar_absent_cache,
         av_routes._icon_checksum_cache,
         av_routes._icon_absent_cache,
+        av_routes._user_payload_cache,
         av_routes._icon_payload_cache,
         av_routes._user_initials_cache,
         av_routes._server_initials_cache,
