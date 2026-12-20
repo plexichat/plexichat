@@ -68,14 +68,20 @@ class AtomicRefreshValkey:
     def eval_lua(self, script, keys=None, args=None):
         self.eval_calls.append((script, list(keys or []), list(args or [])))
         key = keys[0]
-        owner_arg, deadline_arg, ttl_arg = args
+        owner_arg, deadline_arg, ttl_arg, ceiling_arg = args
         stored = self.hashes.get(key, {})
         if not stored.get("worker") or stored.get("worker") != str(owner_arg):
             return 0
         deadline = str(deadline_arg)
         existing = stored.get("expires_at")
         try:
-            if existing is not None and int(existing) > int(deadline):
+            # Extend-only inside the plausibility horizon, exactly like the
+            # production script: an out-of-range stamp is not preserved.
+            if (
+                existing is not None
+                and int(existing) > int(deadline)
+                and int(existing) <= int(ceiling_arg)
+            ):
                 deadline = str(existing)
         except (TypeError, ValueError):
             pass
@@ -164,3 +170,24 @@ def test_missing_owner_fails_closed_on_script_path(monkeypatch):
     assert int(fake.hashes[KEY]["expires_at"]) == t0
     assert fake.hset_calls == []
     assert fake.expire_calls == []
+
+
+def test_refresh_replaces_out_of_range_stored_stamp(monkeypatch):
+    """A corrupt far-future stamp must be healed, not preserved forever.
+
+    The script is extend-only, so an unbounded peer-written high-water would
+    survive every heartbeat; the due-check would also never consider it due
+    and the info hash TTL would stop being re-armed.
+    """
+    fake = AtomicRefreshValkey()
+    sm = _manager(monkeypatch, fake)
+    t0 = 500_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    fake.hashes[KEY] = {"worker": "node-B", "expires_at": str(t0 + 10**15)}
+
+    sm._valkey_refresh_connection_lease(5, "conn-atomic")
+
+    assert int(fake.hashes[KEY]["expires_at"]) == (
+        t0 + session_module.CONNECTION_LEASE_TTL_S * 1000
+    )
+    assert fake.expire_calls == [(KEY, 3600)]

@@ -148,18 +148,17 @@ def test_lagging_worker_cannot_shorten_shared_lease(monkeypatch):
     key = session_module.connection_info_key("conn-hw")
     t0 = 40_000
 
-    # node-A (ahead) registers, then a heartbeat pushes the shared deadline
-    # out to t0 + 2*TTL + TTL.
+    # node-A (ahead) registered this socket; the stamp is one TTL ahead of
+    # our wall clock. That is inside the bounded lease horizon, so it is a
+    # plausible peer stamp we must preserve.
     monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
     sm._valkey_register_connection(5, "conn-hw")
-    monkeypatch.setattr(session_module, "_now_ms", lambda: t0 + 2 * ttl)
-    sm._valkey_refresh_connection_lease(5, "conn-hw")
     high_water = int(fake.hashes[key]["expires_at"])
-    assert high_water == t0 + 3 * ttl
+    assert high_water == t0 + ttl
 
-    # node-B's clock is far behind the high-water stamp. A heartbeat refresh
+    # node-B's clock lags the high-water stamp by 10s. A heartbeat refresh
     # at that lagging `now` must leave the shared deadline untouched.
-    monkeypatch.setattr(session_module, "_now_ms", lambda: t0 - 5 * ttl)
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0 - 10_000)
     sm._valkey_refresh_connection_lease(5, "conn-hw")
     assert int(fake.hashes[key]["expires_at"]) == high_water
 
@@ -167,3 +166,57 @@ def test_lagging_worker_cannot_shorten_shared_lease(monkeypatch):
     # either.
     sm._valkey_register_connection(5, "conn-hw")
     assert int(fake.hashes[key]["expires_at"]) == high_water
+
+
+def test_out_of_range_peer_lease_cannot_pin_ghost_member(monkeypatch):
+    """A corrupt far-future lease must not keep a dead member counted.
+
+    ``expires_at`` is peer-written. Trusting a value beyond any plausible
+    deadline as proof of life pins the ghost in ``gateway:connections:<uid>``
+    forever: it consumes the per-user connection quota and suppresses the
+    offline transition on every sibling.
+    """
+    fake = FakeValkey(worker_id="node-B")
+    sm = _manager(monkeypatch, fake)
+    t0 = 50_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    sm._valkey_register_connection(42, "conn-poisoned")
+    key = session_module.connection_info_key("conn-poisoned")
+    fake.hashes[key]["expires_at"] = str(t0 + 10**15)
+
+    later = t0 + session_module.CONNECTION_LEASE_MAX_AHEAD_MS + 1
+    monkeypatch.setattr(session_module, "_now_ms", lambda: later)
+    assert sm.get_user_connection_count(42) == 0
+    assert fake.sets.get(session_module.connection_registry_key(42), set()) == set()
+
+
+def test_registration_replaces_out_of_range_peer_lease(monkeypatch):
+    """Registering a connection heals a corrupt high-water stamp."""
+    fake = FakeValkey(worker_id="node-B")
+    sm = _manager(monkeypatch, fake)
+    t0 = 60_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    key = session_module.connection_info_key("conn-heal")
+    fake.hashes[key] = {"expires_at": str(t0 + 10**15)}
+
+    sm._valkey_register_connection(7, "conn-heal")
+
+    assert int(fake.hashes[key]["expires_at"]) == (
+        t0 + session_module.CONNECTION_LEASE_TTL_S * 1000
+    )
+
+
+def test_heartbeat_replaces_out_of_range_peer_lease(monkeypatch):
+    """A heartbeat must not skip the rewrite (and TTL re-arm) forever."""
+    fake = FakeValkey(worker_id="node-B")
+    sm = _manager(monkeypatch, fake)
+    t0 = 70_000
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    key = session_module.connection_info_key("conn-heal-hb")
+    fake.hashes[key] = {"worker": "node-B", "expires_at": str(t0 + 10**15)}
+
+    sm._valkey_refresh_connection_lease(5, "conn-heal-hb")
+
+    assert int(fake.hashes[key]["expires_at"]) == (
+        t0 + session_module.CONNECTION_LEASE_TTL_S * 1000
+    )

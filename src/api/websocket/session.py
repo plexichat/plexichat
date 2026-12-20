@@ -146,19 +146,25 @@ return 1
 #: the stale worker then extended the SUCCESSOR's lease (rewriting its
 #: deadline and re-arming the hash TTL), keeping a lease alive that its new
 #: owner alone should control. Here the token comparison, the extend-only
-#: deadline (never below the stored high-water stamp passed in ARGV[2]),
-#: the HSET and the EXPIRE run atomically: a mismatched or missing token
-#: mutates nothing. KEYS[1] carries the ``{conn}`` hash tag like the rest
-#: of the family, so Redis Cluster accepts the script.
+#: deadline (never below a plausible stored high-water stamp; ARGV[2] is our
+#: candidate and ARGV[4] the plausibility ceiling), the HSET and the EXPIRE
+#: run atomically: a mismatched or missing token mutates nothing. KEYS[1]
+#: carries the ``{conn}`` hash tag like the rest of the family, so Redis
+#: Cluster accepts the script.
 _REFRESH_CONNECTION_LEASE_LUA = """
 local owner = redis.call('HGET', KEYS[1], 'worker')
 if not owner or owner ~= ARGV[1] then
     return 0
 end
 local deadline = ARGV[2]
-local existing = redis.call('HGET', KEYS[1], 'expires_at')
-if existing and (tonumber(existing) or 0) > (tonumber(deadline) or 0) then
-    deadline = existing
+local ceiling = tonumber(ARGV[4])
+local existing_raw = redis.call('HGET', KEYS[1], 'expires_at')
+local existing = tonumber(existing_raw)
+-- Extend-only, but only inside the plausible horizon: a peer-written stamp
+-- beyond ARGV[4] is corrupt (see CONNECTION_LEASE_MAX_AHEAD_MS) and must be
+-- replaced by our bounded deadline instead of being resurrected forever.
+if existing and existing > (tonumber(deadline) or 0) and (ceiling == nil or existing <= ceiling) then
+    deadline = existing_raw
 end
 redis.call('HSET', KEYS[1], 'expires_at', deadline)
 redis.call('EXPIRE', KEYS[1], ARGV[3])
@@ -245,6 +251,31 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _bounded_lease_deadline_ms(raw: Any, now: int) -> Optional[int]:
+    """Return a peer-written lease deadline only when it is plausibly live.
+
+    ``conn:<id>:info.expires_at`` is written by every worker that registers,
+    heartbeats or RESUMEs the socket, so it is untrusted here. A healthy
+    writer stores its own ``now + CONNECTION_LEASE_TTL_S``; with the bounded
+    cross-worker clock skew that is at most ``CONNECTION_LEASE_MAX_AHEAD_MS``
+    ahead of our clock. Anything further out is corrupt, not proof of life:
+    trusting it would keep a dead worker's registry member counted --
+    consuming the per-user connection quota and suppressing the offline
+    transition -- and the heartbeat due-check would never consider it due,
+    so the info hash TTL would never be re-armed either. Expired and
+    non-integer stamps are not proof of life either.
+    """
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if value <= now or value - now > CONNECTION_LEASE_MAX_AHEAD_MS:
+        return None
+    return value
+
+
 def _connection_lease_deadline_ms(client: Any, info_key: str, now: int) -> int:
     """Derive a shared connection-lease deadline from the stored high-water stamp.
 
@@ -257,16 +288,16 @@ def _connection_lease_deadline_ms(client: Any, info_key: str, now: int) -> int:
     crashed worker's ghost, so siblings SREM it and suppress the online/offline
     transition. Use the greatest known deadline instead: the lease can only
     ever be extended, never reset backwards.
+
+    Only a deadline a healthy peer could have written counts as known
+    (``_bounded_lease_deadline_ms``): an out-of-range stamp is corrupt and is
+    replaced by our own candidate instead of being propagated forever.
     """
     candidate = now + CONNECTION_LEASE_TTL_S * 1000
     try:
-        raw = client.hget(info_key, "expires_at")
-        if raw is not None:
-            existing = int(raw)
-            if existing > candidate:
-                return existing
-    except (TypeError, ValueError):
-        pass
+        existing = _bounded_lease_deadline_ms(client.hget(info_key, "expires_at"), now)
+        if existing is not None and existing > candidate:
+            return existing
     except Exception:
         # An unreadable stamp must not block a lease refresh; keep our own
         # candidate (the prior fail-open behaviour).
@@ -435,6 +466,16 @@ MAX_SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000  # 7 days
 #: Small tolerance for wall-clock skew between workers: a persisted creation
 #: time slightly in the future is fine, a wildly future-dated one fails closed.
 MAX_SESSION_CREATION_SKEW_MS = 60 * 1000
+
+#: Upper bound on a peer-written connection-lease deadline. A healthy worker
+#: stores at most its own ``now + CONNECTION_LEASE_TTL_S``, and its clock may
+#: lead ours by the skew tolerance above. A stamp beyond this horizon cannot be
+#: proof of life (see ``_bounded_lease_deadline_ms``): trusting it would pin a
+#: dead worker's registry member -- defeating ghost eviction and the per-user
+#: connection quota -- and stop heartbeats from re-arming the info hash TTL.
+CONNECTION_LEASE_MAX_AHEAD_MS = (
+    CONNECTION_LEASE_TTL_S * 1000 + MAX_SESSION_CREATION_SKEW_MS
+)
 
 #: Sentinel for "no auth-session expectation was supplied" to
 #: ``can_resume_session``. Distinct from ``None``, which is a real
@@ -1949,15 +1990,15 @@ class SessionManager:
             # than half a TTL away. Those frames need no write at all --
             # only the deadline read below -- instead of an unconditional
             # HSET+EXPIRE rewrite of a deadline siblings cannot act on yet.
-            # A missing/unreadable deadline cannot prove freshness, so it
-            # is treated as due and falls through to the owner guard.
+            # A missing/unreadable/out-of-range deadline cannot prove
+            # freshness, so it is treated as due and falls through to the
+            # owner guard (the script likewise refuses to preserve an
+            # out-of-range stamp).
             existing_deadline: Optional[int] = None
             try:
-                raw_deadline = client.hget(info_key, "expires_at")
-                if raw_deadline is not None:
-                    existing_deadline = int(raw_deadline)
-            except (TypeError, ValueError):
-                existing_deadline = None
+                existing_deadline = _bounded_lease_deadline_ms(
+                    client.hget(info_key, "expires_at"), now
+                )
             except Exception:
                 existing_deadline = None
             if existing_deadline is not None and existing_deadline - now > ttl_ms // 2:
@@ -1984,7 +2025,12 @@ class SessionManager:
                 result = eval_lua(
                     _REFRESH_CONNECTION_LEASE_LUA,
                     [info_key],
-                    [self._worker_id, str(deadline), 3600],
+                    [
+                        self._worker_id,
+                        str(deadline),
+                        3600,
+                        str(now + CONNECTION_LEASE_MAX_AHEAD_MS),
+                    ],
                 )
                 try:
                     applied = int(cast(Any, result)) == 1
@@ -2048,15 +2094,13 @@ class SessionManager:
                     # Clients differ on whether hash keys are bytes or str.
                     raw_expiry = info.get("expires_at") or info.get(b"expires_at")
                     raw_owner = info.get("worker") or info.get(b"worker")
-                    if raw_expiry is not None:
-                        expires_at = int(raw_expiry)
+                    expires_at = _bounded_lease_deadline_ms(raw_expiry, now)
+                    if expires_at is not None:
                         # A member must still be owned by the worker named in
                         # its key; a mismatch is a stale resume/registry entry.
                         owner_ok = raw_owner is None or str(raw_owner) == worker
-                        if expires_at > now and owner_ok:
+                        if owner_ok:
                             orphan = False
-                except (TypeError, ValueError):
-                    orphan = True
                 except Exception as e:
                     logger.debug(f"Valkey orphan connection check failed: {e}")
                     # Fail closed: an unreadable lease is not proof of life.
@@ -2476,10 +2520,9 @@ class SessionManager:
         raw_owner = info.get("worker") or info.get(b"worker")
         if raw_expiry is None or raw_owner is None:
             return False
-        try:
-            if int(raw_expiry) <= _now_ms():
-                return False
-        except (TypeError, ValueError):
+        if _bounded_lease_deadline_ms(raw_expiry, _now_ms()) is None:
+            # Expired, unreadable or out-of-range: not shared proof of life,
+            # so the caller keeps the conservative cap check.
             return False
         owner = raw_owner
         if isinstance(owner, bytes):
