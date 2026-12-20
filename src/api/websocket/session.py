@@ -1591,7 +1591,17 @@ class SessionManager:
             last_epoch = float(raw_last_epoch)
             if not math.isfinite(last_epoch):
                 return None
-            if time.time() - last_epoch > self._session_timeout_ms / 1000:
+            now = time.time()
+            # A far-future finite stamp is the twin of the NaN/Infinity case
+            # above: ``now - last_epoch`` stays negative, so the inactivity
+            # check never fires and the snapshot is booked resumable until
+            # the absolute lifetime cap. The stamp is written by whichever
+            # worker refreshed activity last, so tolerate the same bounded
+            # cross-worker clock skew the creation-time check tolerates and
+            # fail closed on anything beyond it.
+            if last_epoch - now > MAX_SESSION_CREATION_SKEW_MS / 1000:
+                return None
+            if now - last_epoch > self._session_timeout_ms / 1000:
                 return None
             # ``Session.__post_init__`` enforces the count, per-event byte and
             # total-byte limits on ``replay_events`` here: this is the only
