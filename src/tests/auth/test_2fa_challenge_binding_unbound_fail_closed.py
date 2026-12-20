@@ -97,3 +97,31 @@ def test_bound_challenge_rejected_from_other_context(auth_manager):
         auth_manager.complete_2fa(
             challenge.token, totp.now(), ip_address=OTHER_IP, user_agent=UA
         )
+
+
+def test_bound_challenge_rejected_when_presented_ip_missing(auth_manager):
+    """The binding is symmetric: a stored IP index cannot be skipped.
+
+    Omitting the IP used to bypass the comparison entirely (the check was
+    guarded on ``if ip_address is not None``), so a challenge minted with an
+    IP binding could be completed without ever proving that context.
+    """
+    user, totp = _make_2fa_user(auth_manager, "binding_ip_absent")
+    challenge = _challenge(auth_manager, user.id, IP, UA)
+
+    with pytest.raises(TokenInvalidError):
+        auth_manager.complete_2fa(
+            challenge.token, totp.now(), ip_address=None, user_agent=UA
+        )
+
+
+def test_bound_challenge_rejected_when_presented_ua_missing(auth_manager):
+    """Same for the User-Agent: the header is caller-controlled, so its
+    absence must not disable a binding that was recorded at mint time."""
+    user, totp = _make_2fa_user(auth_manager, "binding_ua_absent")
+    challenge = _challenge(auth_manager, user.id, IP, UA)
+
+    with pytest.raises(TokenInvalidError):
+        auth_manager.complete_2fa(
+            challenge.token, totp.now(), ip_address=IP, user_agent=None
+        )

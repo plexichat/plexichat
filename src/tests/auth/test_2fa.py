@@ -167,7 +167,14 @@ class TestTwoFactorAuth:
                 ip_address="1.2.3.4",
                 user_agent="PlexichatTest/1.0",
             )
-        final = auth_manager.complete_2fa(result.challenge_token, totp.now())
+        # Present the same client context at completion: a challenge minted
+        # with IP/UA binding must not be completable while omitting it.
+        final = auth_manager.complete_2fa(
+            result.challenge_token,
+            totp.now(),
+            ip_address="1.2.3.4",
+            user_agent="PlexichatTest/1.0",
+        )
 
         assert final.status == AuthStatus.SUCCESS
         assert final.session is not None

@@ -477,12 +477,19 @@ class TwoFactorMixin(AuthManagerProtocol):
         # context, a legacy row, or a failed index write) skip the binding
         # entirely: a stolen challenge token could then be completed from ANY
         # address, silently disabling the binding. That is the same fail-open
-        # fixed for session tokens in _verify_session_token. When the caller
-        # presents context but no usable stored index exists, fail closed.
-        if ip_address is not None:
+        # fixed for session tokens in _verify_session_token.
+        # The binding is symmetric: guarding only on the *presented* context
+        # left the mirror gap -- a challenge that HAS a stored index could be
+        # completed while simply omitting that header (the User-Agent is
+        # caller-controlled, and the IP can be unavailable on some
+        # transports), which skipped the comparison just as silently. When
+        # either side exists, both must be present and match; anything else
+        # fails closed.
+        stored_ip_index = row.get("ip_index")
+        has_stored_ip = isinstance(stored_ip_index, str) and bool(stored_ip_index)
+        if has_stored_ip or ip_address is not None:
             try:
-                stored_ip_index = row.get("ip_index")
-                if not isinstance(stored_ip_index, str) or not stored_ip_index:
+                if not has_stored_ip or ip_address is None:
                     raise TokenInvalidError("Client context mismatch")
                 presented_ip_index = self.crypto.blind_index(ip_address, "ip_address")
                 if not hmac.compare_digest(
@@ -495,10 +502,11 @@ class TwoFactorMixin(AuthManagerProtocol):
             except Exception:
                 logger.warning("2FA IP binding check failed", exc_info=True)
                 raise TokenInvalidError("Client context mismatch")
-        if user_agent is not None:
+        stored_ua_index = row.get("ua_index")
+        has_stored_ua = isinstance(stored_ua_index, str) and bool(stored_ua_index)
+        if has_stored_ua or user_agent is not None:
             try:
-                stored_ua_index = row.get("ua_index")
-                if not isinstance(stored_ua_index, str) or not stored_ua_index:
+                if not has_stored_ua or user_agent is None:
                     raise TokenInvalidError("Client context mismatch")
                 presented_ua_index = self._ua_index(user_agent)
                 if not isinstance(presented_ua_index, str) or not presented_ua_index:
