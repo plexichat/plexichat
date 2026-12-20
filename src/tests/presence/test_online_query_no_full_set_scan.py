@@ -76,12 +76,22 @@ class FakeDB:
     def fetch_all(self, sql, params=()):
         if "pres_presence" not in sql:
             return []
-        cutoff = int(params[-1])
-        wanted = {int(value) for value in params[:-1]}
+        # The lease predicate is ``last_seen >= cutoff`` plus, once the
+        # plausibility ceiling exists, ``last_seen <= ceiling``.
+        if "last_seen <= ?" in sql:
+            cutoff, ceiling = int(params[-2]), int(params[-1])
+            wanted = {int(value) for value in params[:-2]}
+        else:
+            cutoff, ceiling = int(params[-1]), None
+            wanted = {int(value) for value in params[:-1]}
         result = []
         for uid in wanted:
             status, last_seen = self.rows.get(uid, (None, -1))
-            if status in ("online", "idle", "dnd") and last_seen >= cutoff:
+            if (
+                status in ("online", "idle", "dnd")
+                and last_seen >= cutoff
+                and (ceiling is None or last_seen <= ceiling)
+            ):
                 result.append({"user_id": uid})
         return result
 

@@ -223,3 +223,94 @@ def test_merge_dedupes_local_frames_already_in_shared_snapshot(monkeypatch):
     by_sequence = {event["s"]: event["t"] for event in events}
     assert by_sequence[4] == "SIBLING"
     assert by_sequence[5] == "LOCAL-NEW"
+
+
+def _count_shared_decodes(monkeypatch):
+    """Record every bounded decode of a shared session snapshot."""
+    calls = []
+    original = session_mod.decode_shared_session
+
+    def counting(raw):
+        calls.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(session_mod, "decode_shared_session", counting)
+    return calls
+
+
+def _count_shared_gets(client):
+    """Record every raw GET issued for a shared session snapshot."""
+    gets = []
+    original = client.get
+
+    def counting(key):
+        gets.append(key)
+        return original(key)
+
+    client.get = counting
+    return gets
+
+
+def test_resume_decodes_shared_snapshot_once_when_unchanged(monkeypatch):
+    """The RESUME freshness barrier re-reads but must not re-decode.
+
+    ``can_resume_session`` refreshes the shared snapshot and
+    ``resume_session`` refreshes again right before mutating (the barrier
+    that catches a sibling write in between). When nothing changed, the
+    second read used to pay for a full ``json.loads`` plus the bounded
+    shape walk of the entire snapshot only to discard the result. Identical
+    raw bytes prove the record did not advance, so the decode is skipped
+    while the GET (and therefore the barrier) stays.
+    """
+    client = _CasClient()
+    mgr = _wire(monkeypatch, client)
+    _seed(client, mgr, version=1, sequence=1, events=[{"s": 1, "t": "BASE"}])
+    decodes = _count_shared_decodes(monkeypatch)
+    gets = _count_shared_gets(client)
+
+    conn = _connection(mgr)
+    mgr.add_connection(conn)
+    assert mgr.can_resume_session(SID, USER) is True
+    resumed = mgr.resume_session(conn, SID, 1)
+
+    assert resumed is not None
+    assert len(gets) == 2, gets
+    assert len(decodes) == 1, decodes
+
+    # The CAS write recorded the digest of the snapshot it published, so the
+    # next refresh of those same bytes is decode-free too.
+    assert mgr.get_session(SID, refresh=True) is resumed
+    assert len(decodes) == 1, decodes
+    assert len(gets) == 3, gets
+
+
+def test_resume_decodes_advanced_shared_snapshot_and_merges(monkeypatch):
+    """A sibling write between the two refreshes is still decoded and merged.
+
+    The digest shortcut only skips a decode when the raw snapshot is
+    byte-identical; an advanced record must take the normal decode + merge
+    path or its replay frames would be lost.
+    """
+    client = _CasClient()
+    mgr = _wire(monkeypatch, client)
+    _seed(client, mgr, version=1, sequence=1, events=[{"s": 1, "t": "BASE"}])
+    conn = _connection(mgr)
+    mgr.add_connection(conn)
+    assert mgr.can_resume_session(SID, USER) is True
+
+    decodes = _count_shared_decodes(monkeypatch)
+    # A sibling resumes and publishes v2 between the eligibility check and
+    # the resume.
+    _seed(
+        client,
+        mgr,
+        version=2,
+        sequence=2,
+        events=[{"s": 1, "t": "BASE"}, {"s": 2, "t": "SIBLING"}],
+    )
+
+    resumed = mgr.resume_session(conn, SID, 1)
+
+    assert resumed is not None
+    assert len(decodes) == 1, decodes
+    assert [event.get("t") for event in mgr.get_replay_events(SID, 1)] == ["SIBLING"]

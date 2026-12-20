@@ -138,6 +138,48 @@ class _CountingMedia:
         return self._real.check_file_access(*args, **kwargs)
 
 
+class _CloseTrackingStream:
+    """Seekable stream wrapper that records whether the route closed it."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.closed = False
+
+    def read(self, n=-1):
+        return self._inner.read(n)
+
+    def seek(self, *args):
+        return self._inner.seek(*args)
+
+    def tell(self):
+        return self._inner.tell()
+
+    def seekable(self):
+        return self._inner.seekable()
+
+    def close(self):
+        self.closed = True
+        return self._inner.close()
+
+
+class _CloseTrackingMedia:
+    """Delegating proxy that exposes the storage stream handed to the route."""
+
+    def __init__(self, real):
+        self._real = real
+        self.stream = None
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def get_file_stream_optimized(self, *args, **kwargs):
+        stream, size, content_type = self._real.get_file_stream_optimized(
+            *args, **kwargs
+        )
+        self.stream = _CloseTrackingStream(stream)
+        return self.stream, size, content_type
+
+
 def _prepare_attachment(auth_manager, db):
     # Upload through the manager the serving route uses, not the standalone
     # ``media_manager`` fixture: both snapshot ``media.local_path`` when they
@@ -253,6 +295,47 @@ def test_attachment_range_on_warm_hit_is_bounded(
     assert resp.headers["content-range"] == f"bytes 0-7/{len(payload)}"
     assert resp.headers["x-content-type-options"] == "nosniff"
     assert asyncio.run(_collect(resp.body_iterator)) == [payload[:8]]
+
+
+def test_attachment_conditional_range_304_releases_the_storage_stream(
+    attachment_media_dir, test_client, db, auth_manager
+):
+    """A matching If-None-Match wins over Range but must not leak the handle.
+
+    The route opens the storage stream before it evaluates the validator. A
+    304 carries no body, so nothing downstream consumes (and therefore
+    closes) that stream: returning early used to strand one open handle per
+    revalidation -- an fd locally, a GET response body on S3. Range clients
+    send If-None-Match together with Range when resuming a download, so this
+    path is the range path with a validator.
+    """
+    stored, _payload, signed_url, _ = _prepare_attachment(auth_manager, db)
+    endpoint = _attachment_endpoint(test_client.app)
+
+    first = _call(endpoint, stored, signed_url)
+    asyncio.run(_collect(first.body_iterator))
+    etag = first.headers["etag"]
+
+    tracking = _CloseTrackingMedia(api.get_media())
+    # Force a real storage stream: a warm body cache would hand the route a
+    # BytesIO and hide the handle this test is about.
+    media_serving._media_body_cache.clear()
+    parts = urlsplit(signed_url)
+    req = _request(
+        query=parts.query.encode(),
+        path=parts.path,
+        headers=[
+            (b"host", b"testserver"),
+            (b"range", b"bytes=0-7"),
+            (b"if-none-match", etag.encode()),
+        ],
+    )
+    with patch.object(api, "get_media", return_value=tracking):
+        resp = asyncio.run(endpoint(stored, req))
+
+    assert resp.status_code == 304
+    assert tracking.stream is not None
+    assert tracking.stream.closed is True
 
 
 @pytest.mark.parametrize(

@@ -551,13 +551,22 @@ def register_attachment_route(app: FastAPI) -> None:
                     )
 
                 try:
-                    # SECURITY: Use hardened utility to extract client IP from trusted proxies.
-                    from src.utils.net import get_client_ip
+                    # The signed-URL block above already resolved this exact
+                    # token through ``get_token_info``, which reuses the auth
+                    # middleware's verdict for this request. Re-verifying a
+                    # resolved credential re-ran the malformed/binding checks
+                    # and charged the token-verify rate-limit bucket a second
+                    # time. Only an unresolved token needs the verification
+                    # (and its admin-session fallback) here.
+                    if token_info is None:
+                        # SECURITY: Use hardened utility to extract client IP from trusted proxies.
+                        from src.utils.net import get_client_ip
 
-                    client_ip = get_client_ip(request)
-
-                    user_agent = request.headers.get("User-Agent")
-                    token_info = auth.verify_token(token, client_ip, user_agent)
+                        token_info = auth.verify_token(
+                            token,
+                            get_client_ip(request),
+                            request.headers.get("User-Agent"),
+                        )
                     if not token_info:
                         raise ValueError("Invalid user token")
                 except Exception as e:
@@ -705,12 +714,19 @@ def register_attachment_route(app: FastAPI) -> None:
                         row["content_type"],
                         row["storage_backend"],
                     )
-                    # Materialise only small, seekable sources: this bounds
-                    # memory and preserves range semantics for push streams.
+                    # Materialise only small, seekable sources for full-body
+                    # responses: this bounds memory and preserves range
+                    # semantics for push streams. A Range request is served
+                    # straight from the seekable stream by
+                    # ``iter_bounded_chunks`` (seek to the window, read only
+                    # that window), so reading the whole file into memory
+                    # first turned an 8-byte range into a full-file read.
                     # The original handle is closed as soon as its bytes are
                     # captured so no file descriptor is leaked.
-                    if size <= _MEDIA_BODY_MAX_FILE_BYTES and is_seekable_stream(
-                        stream
+                    if (
+                        size <= _MEDIA_BODY_MAX_FILE_BYTES
+                        and not request.headers.get("Range")
+                        and is_seekable_stream(stream)
                     ):
                         try:
                             stream.seek(0)
@@ -740,6 +756,14 @@ def register_attachment_route(app: FastAPI) -> None:
                 if if_none_match and (
                     if_none_match == etag or if_none_match == etag.replace('"', "")
                 ):
+                    # A 304 carries no body, so nothing downstream consumes --
+                    # and therefore closes -- the storage stream opened above.
+                    # Release it here or every revalidation strands one handle
+                    # (an fd locally, a GET response body on S3).
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
                     return Response(status_code=304)
 
                 is_seekable = is_seekable_stream(stream)

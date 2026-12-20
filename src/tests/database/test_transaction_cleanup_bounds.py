@@ -13,12 +13,16 @@ the real single-connection-pool leak that motivated the fix.
 """
 
 import sqlite3
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import utils.config as config
+import src.core.database.engines.pool as pool_module
 from src.core.database.core import Database
+from src.core.database.core.connection import DatabaseConnectionMixin
 from src.core.database.core.transactions import DatabaseTransactionMixin
 from src.core.database.engines.pool import MAX_POOL_SIZE, ConnectionPool
 from src.core.security.hardening import HardeningViolation
@@ -233,6 +237,62 @@ class TestBounds:
             pool.close()
 
 
+class _ExitHarness:
+    """Duck-typed ``self`` for ``Database.__exit__`` without a live database."""
+
+    def __init__(self, commit_error=None, rollback_error=None):
+        self.commit_error = commit_error
+        self.rollback_error = rollback_error
+        self.committed = 0
+        self.rolled_back = 0
+        self.closed = 0
+
+    def commit(self):
+        self.committed += 1
+        if self.commit_error is not None:
+            raise self.commit_error
+
+    def rollback(self):
+        self.rolled_back += 1
+        if self.rollback_error is not None:
+            raise self.rollback_error
+
+    def close(self):
+        self.closed += 1
+
+
+class TestContextManagerExit:
+    """``Database.__exit__`` must close and must not mask the body error."""
+
+    def test_exit_after_success_commits_and_closes(self):
+        harness = _ExitHarness()
+
+        assert Database.__exit__(harness, None, None, None) is False
+
+        assert harness.committed == 1
+        assert harness.rolled_back == 0
+        assert harness.closed == 1
+
+    def test_exit_rollback_failure_does_not_mask_body_error(self):
+        harness = _ExitHarness(rollback_error=RuntimeError("rollback boom"))
+
+        # A failing cleanup rollback must not replace the body exception: the
+        # with-statement re-raises the body error after __exit__ returns False.
+        result = Database.__exit__(harness, ValueError, ValueError("body boom"), None)
+
+        assert result is False
+        assert harness.rolled_back == 1
+        assert harness.closed == 1
+
+    def test_exit_commit_failure_still_closes(self):
+        harness = _ExitHarness(commit_error=RuntimeError("commit boom"))
+
+        with pytest.raises(RuntimeError, match="commit boom"):
+            Database.__exit__(harness, None, None, None)
+
+        assert harness.closed == 1
+
+
 class TestRealDatabaseCleanup:
     def test_failed_commit_releases_single_connection_pool(self, tmp_path):
         """A real single-connection pool must not be pinned by a commit error."""
@@ -277,3 +337,200 @@ class TestRealDatabaseCleanup:
                 pass
             db.close()
             Database.reset()
+
+    def test_lost_transaction_connection_fails_loudly_not_autocommit(
+        self, tmp_path, monkeypatch
+    ):
+        """A transaction whose pooled connection is reclaimed must not silently
+        continue in autocommit.
+
+        The idle reaper may reclaim a checked-out connection once a live
+        owner's transaction has been idle past
+        ``IN_TRANSACTION_ALIVE_GRACE_SECONDS`` (the documented last-resort
+        window). The owner's next statement used to transparently reconnect:
+        ``connect()`` reset ``transaction_depth`` to 0, so the rest of the
+        "transaction" ran in autocommit - committing partial work with no
+        error - and the final ``commit()`` was a silent no-op.
+        """
+        Database.reset()
+        config.setup(
+            config_path=str(tmp_path / "config.yaml"),
+            default_config={
+                "database": {
+                    "type": "sqlite",
+                    "path": str(tmp_path / "lost.db"),
+                    "connection_pool": {
+                        "min_connections": 1,
+                        "max_connections": 1,
+                        "idle_reclaim_seconds": 0.05,
+                        "connect_timeout": 2,
+                    },
+                }
+            },
+        )
+        Database.reset()
+        monkeypatch.setattr(pool_module, "IN_TRANSACTION_ALIVE_GRACE_SECONDS", 0.05)
+        db = Database()
+        db.connect()
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        in_transaction = threading.Event()
+        resume = threading.Event()
+        outcome = {}
+
+        def worker():
+            db.begin_transaction()
+            db.execute("INSERT INTO t (v) VALUES ('x')")
+            in_transaction.set()
+            resume.wait(5)
+            try:
+                db.execute("INSERT INTO t (v) VALUES ('y')")
+                db.commit()
+                outcome["result"] = "ok"
+            except RuntimeError as exc:
+                outcome["result"] = str(exc)
+            except BaseException as exc:  # pragma: no cover - asserted below
+                outcome["result"] = f"{type(exc).__name__}: {exc}"
+
+        thread = threading.Thread(target=worker, daemon=True)
+        try:
+            thread.start()
+            assert in_transaction.wait(5)
+            time.sleep(0.15)  # idle past both the reclaim threshold and grace
+            assert db._pool.reap_idle() == 1
+            resume.set()
+            thread.join(5)
+            assert not thread.is_alive()
+            # Loud abort, not a successful-looking partial autocommit.
+            assert outcome["result"] != "ok", outcome
+            assert "transaction" in outcome["result"].lower(), outcome
+            assert db.transaction_depth == 0
+            assert db.in_transaction is False
+            rows = [row["v"] for row in db.fetch_all("SELECT v FROM t ORDER BY id")]
+            assert rows == []  # 'x' rolled back; 'y' was never committed
+        finally:
+            resume.set()
+            thread.join(5)
+            db.close()
+            Database.reset()
+
+
+class _CloseFakeConn:
+    """PostgreSQL-shaped connection whose rollback can fail on demand."""
+
+    def __init__(self, in_transaction=False, rollback_error=None):
+        self.closed = False
+        self.in_transaction = in_transaction
+        self.rollback_error = rollback_error
+        self.rollbacks = 0
+
+    def rollback(self):
+        self.rollbacks += 1
+        if self.rollback_error is not None:
+            raise self.rollback_error
+        self.in_transaction = False
+
+    def execute(self, sql, *args, **kwargs):
+        return self
+
+
+class _CloseFakeEngine:
+    def __init__(self):
+        self.returned = []
+
+    def close_connection(self, conn, pool, params):
+        self.returned.append((conn, dict(params or {})))
+
+
+class _CloseMonitor:
+    def __init__(self):
+        self.removed = []
+
+    def get_connection_metadata(self, conn_id):
+        return {"created_at": time.time()}
+
+    def remove_connection_metadata(self, conn_id):
+        self.removed.append(conn_id)
+
+
+class _CloseHarness(DatabaseConnectionMixin):
+    """Exercise ``close()`` without a PostgreSQL server or thread locals."""
+
+    type = "postgres"
+
+    def __init__(self, conn):
+        self._local = SimpleNamespace(
+            connection=conn,
+            in_transaction=False,
+            transaction_depth=0,
+            correlation_id=None,
+            last_insert_rowid=None,
+        )
+        self.engine = _CloseFakeEngine()
+        self._pool = object()
+        self.monitor = _CloseMonitor()
+        self._max_connection_age_seconds = 0
+        self._max_idle_time = 0
+        self._enable_validation = False
+
+    @property
+    def transaction_depth(self):
+        return self._local.transaction_depth
+
+    @transaction_depth.setter
+    def transaction_depth(self, value):
+        self._local.transaction_depth = value
+
+    @property
+    def in_transaction(self):
+        return self._local.in_transaction
+
+    @in_transaction.setter
+    def in_transaction(self, value):
+        self._local.in_transaction = value
+
+
+class TestCloseNeverPoolsDirtyConnection:
+    """``close()`` must never hand a still-open transaction to the pool."""
+
+    def test_failed_rollback_force_closes_instead_of_returning_to_pool(self):
+        conn = _CloseFakeConn(
+            in_transaction=True, rollback_error=RuntimeError("rollback boom")
+        )
+        db = _CloseHarness(conn)
+        db._local.in_transaction = True
+        db._local.transaction_depth = 1
+
+        db.close()
+
+        # The transaction state is unknown after a failed rollback, so the
+        # connection is discarded rather than pooled for the next borrower.
+        assert db.engine.returned == [(conn, {"close": True})]
+        assert conn.in_transaction is True
+        assert db._local.connection is None
+
+    def test_close_resets_raw_begin_transaction_without_layer_markers(self):
+        # A raw BEGIN through execute() opens a server-side transaction but
+        # leaves transaction_depth/in_transaction at 0.
+        conn = _CloseFakeConn(in_transaction=True)
+        db = _CloseHarness(conn)
+
+        db.close()
+
+        assert conn.rollbacks == 1
+        assert conn.in_transaction is False
+        assert db.engine.returned == [(conn, {"close": False})]
+
+    def test_already_closed_connection_is_discarded_not_pooled(self):
+        # pg8000 tears its socket down on a network/protocol error, so the
+        # connection can be closed while still in thread-local storage. The
+        # pool has no liveness check on checkout: pooling the dead handle
+        # hands the next borrower a connection whose first statement fails.
+        conn = _CloseFakeConn()
+        conn.closed = True
+        db = _CloseHarness(conn)
+
+        db.close()
+
+        assert conn.rollbacks == 0
+        assert db.engine.returned == [(conn, {"close": True})]
+        assert db._local.connection is None

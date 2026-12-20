@@ -234,9 +234,6 @@ class DatabaseConnectionMixin:
                 self._touch_pool(conn, in_transaction=bool(self.in_transaction))
                 return conn
             else:
-                logger.warning(
-                    f"Thread-local connection {conn_id} invalid, reconnecting"
-                )
                 try:
                     self.engine.close_connection(conn, self._pool, {"close": True})
                 except Exception as close_error:
@@ -246,6 +243,24 @@ class DatabaseConnectionMixin:
                 self._local.connection = None
                 self._local.last_valid_check = 0
                 self._local.last_validation = 0
+                if _in_open_transaction:
+                    # The connection backing this thread's open transaction is
+                    # gone: the idle reaper reclaimed it past its grace window,
+                    # the pool was closed, or the socket broke. Reconnecting
+                    # below would silently reset ``transaction_depth`` and run
+                    # the rest of the "transaction" in autocommit -- committing
+                    # part of the work with no error while the final
+                    # commit()/rollback() becomes a no-op. Clear the markers and
+                    # fail loudly so the caller knows the transaction was lost.
+                    self.transaction_depth = 0
+                    self.in_transaction = False
+                    raise RuntimeError(
+                        "database connection for the open transaction was lost; "
+                        "the transaction was aborted"
+                    )
+                logger.warning(
+                    f"Thread-local connection {conn_id} invalid, reconnecting"
+                )
 
         if not auto_connect:
             raise ConnectionError("Database not connected. Call connect() first.")
@@ -380,9 +395,9 @@ class DatabaseConnectionMixin:
         self.engine.close_connection(conn, pool, params)
 
     def close(self: _DatabaseConnectionProtocol, force: bool = False) -> None:
-        # NOTE: ``force`` is effectively deprecated — PostgreSQL computes its
-        # own force-close from connection age, and SQLite always releases the
-        # thread-local connection now (see the sqlite branch below). It is
+        # NOTE: ``force`` is effectively deprecated — PostgreSQL force-closes
+        # on connection age or a failed rollback, and SQLite always releases
+        # the thread-local connection now (see the sqlite branch below). It is
         # kept for API compatibility with existing callers.
         conn = None
         if hasattr(self._local, "connection"):
@@ -395,13 +410,22 @@ class DatabaseConnectionMixin:
             if self.type == "postgres":
                 is_closed = getattr(conn, "closed", 0) != 0
 
+            rollback_failed = False
             if not is_closed and (
-                getattr(self._local, "in_transaction", False)
+                self.type == "postgres"
+                or getattr(self._local, "in_transaction", False)
                 or getattr(self._local, "transaction_depth", 0) > 0
             ):
+                # PostgreSQL is reset unconditionally before it goes back to
+                # the pool: a raw BEGIN run through execute() opens a
+                # server-side transaction without setting the Database-layer
+                # markers, and the next borrower could inherit (and commit)
+                # its uncommitted work. pg8000's rollback() is a no-op when
+                # no transaction is open, so the healthy path is free.
                 try:
                     conn.rollback()
                 except Exception as rollback_error:
+                    rollback_failed = True
                     logger.debug(f"connection rollback failed: {rollback_error}")
 
             if self.type == "sqlite" and not is_closed:
@@ -413,7 +437,14 @@ class DatabaseConnectionMixin:
                     )
 
             if self.type == "postgres":
-                force_close = False
+                # A failed rollback leaves the connection's transaction state
+                # unknown, and an already-closed connection is a dead handle
+                # (pg8000 tears its socket down on a network/protocol error).
+                # Returning either to the pool would let the next borrower
+                # inherit the previous borrower's state or a dead socket, and
+                # the pool has no liveness check on checkout. Force-close
+                # instead.
+                force_close = rollback_failed or is_closed
                 metadata = self.monitor.get_connection_metadata(conn_id)
                 if metadata and self._max_connection_age_seconds > 0:
                     age = time.time() - metadata.get("created_at", 0)

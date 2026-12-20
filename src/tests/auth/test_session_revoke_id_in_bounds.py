@@ -150,3 +150,41 @@ def test_revoke_all_duplicate_ids_do_not_inflate_binds(monkeypatch):
     assert len(updates) == 1
     assert len(updates[0]) <= CHUNK + 1
     assert revoked == len(ids)
+
+
+def test_revoke_all_drops_verify_namespace_once(monkeypatch):
+    """A bulk session update drops the verify namespace once, not per row.
+
+    ``revoke_sessions_bulk`` rewrites N session rows in chunks. Each write
+    retires cached verification verdicts, but the namespace flush is shared
+    work: repeating it per row/chunk is a redundant SCAN+DEL over the whole
+    keyspace with no extra revocation coverage. Count the drops across one
+    multi-chunk revoke and keep it at exactly one.
+    """
+    drops = []
+    monkeypatch.setattr(
+        lifecycle_mod, "invalidate_pattern", lambda pattern: drops.append(pattern)
+    )
+    monkeypatch.setattr(
+        lifecycle_mod, "close_session_gateway_connections", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "src.core.events.gateway_emit.emit_security_alert", lambda *a, **k: None
+    )
+
+    ids = list(range(1, N_SESSIONS + 1))
+    assert _Mgr(_RecordingDB(ids)).revoke_sessions_bulk(USER_ID, ids) == N_SESSIONS
+    assert drops == ["token_verify:*"], (
+        f"expected one verify-namespace drop per bulk revoke, got {len(drops)}"
+    )
+
+
+def test_revoke_all_noop_drops_nothing(monkeypatch):
+    """No revoked row means nothing was invalidated -- and nothing re-cached."""
+    drops = []
+    monkeypatch.setattr(
+        lifecycle_mod, "invalidate_pattern", lambda pattern: drops.append(pattern)
+    )
+
+    assert _Mgr(_RecordingDB([])).revoke_sessions_bulk(USER_ID, []) == 0
+    assert drops == []

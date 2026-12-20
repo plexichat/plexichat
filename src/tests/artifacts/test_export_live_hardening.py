@@ -138,3 +138,22 @@ def test_live_export_enforces_text_budget_before_rendering(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 413
+
+
+def test_live_odt_export_bounds_the_in_memory_document(monkeypatch):
+    """ODT assembly must fail closed on its own uncompressed size.
+
+    Every line of text becomes one ``<text:p>`` paragraph, so a newline-heavy
+    payload renders far more XML than it carries text while the DEFLATE'd ODT
+    stays tiny -- the compressed byte budget can never see that amplification.
+    With the budget lowered, the live route must reject (413) while the member
+    is assembled instead of building the whole document in memory first.
+    """
+    monkeypatch.setattr(export_security, "MAX_EXPORT_BYTES", 100_000)
+    artifact = _Artifact()
+    artifact.payload = {"content": "\n" * 10_000}
+    _patch(monkeypatch, artifact=artifact)
+
+    with pytest.raises(HTTPException) as exc:
+        _call(export_format="odt")
+    assert exc.value.status_code == 413

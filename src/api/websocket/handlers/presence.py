@@ -942,11 +942,13 @@ class PresenceHandler:
             # frame, and a changed status always takes the real write path.
             if self._status_memo.matches(uid, status_enum.value):
                 status_presence = None
+                presence_changed = False
             else:
                 status_presence = await run_in_threadpool(
                     self._presence.set_status, uid, status_enum
                 )
                 self._status_memo.put(uid, status_enum.value)
+                presence_changed = True
 
             if activity:
                 activity_name = activity.get("name", "").strip()
@@ -989,6 +991,7 @@ class PresenceHandler:
                         emoji,
                         custom_status_expires_at,
                     )
+                    presence_changed = True
                     broadcast_custom = text if broadcast_status != "offline" else None
                     broadcast_emoji = emoji if broadcast_status != "offline" else None
                     broadcast_expires = (
@@ -998,6 +1001,7 @@ class PresenceHandler:
                     )
                 else:
                     await run_in_threadpool(self._presence.clear_custom_status, uid)
+                    presence_changed = True
             else:
                 try:
                     # set_status returned a freshly rehydrated presence; reuse
@@ -1022,6 +1026,26 @@ class PresenceHandler:
                         )
                 except Exception:
                     logger.debug(f"Failed to read persisted presence for {uid}")
+
+            if presence_changed:
+                # The single-user REST presence read memoizes its scrubbed
+                # body under ``presence_read_api:*`` for a few seconds, and the
+                # REST mutation route drops that namespace on every write.
+                # This gateway frame is the normal client path for switching
+                # to ``invisible``: without the same invalidation a viewer who
+                # polled just before the switch keeps receiving the
+                # pre-invisible status and custom status until the TTL lapses
+                # -- exactly the state invisible mode must hide.
+                try:
+                    from src.api.routes.presence import (
+                        _invalidate_presence_read_cache,
+                    )
+
+                    _invalidate_presence_read_cache()
+                except Exception as cache_error:
+                    logger.debug(
+                        f"Presence read-cache invalidation failed: {cache_error}"
+                    )
 
             await self._dispatch_presence_to_friends(
                 uid,

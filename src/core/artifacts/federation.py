@@ -57,6 +57,17 @@ from src.core.webhooks.url_safety import redact_url
 FEDERATION_OP_PATH = "/api/v1/federation/artifact-op"
 FEDERATION_EVENT_PATH = "/api/v1/federation/artifact-event"
 
+# The response body of a federation delivery is never used: only the status
+# code decides whether the op/event was accepted. A plain ``client.post()``
+# makes httpx read -- and content-decode -- the whole body before returning, so
+# a hostile or compromised peer could answer with an endless body or a
+# gzip/br/zstd bomb and exhaust the delivering worker's memory even though the
+# request timeout bounds each socket read. Real clients are driven through
+# ``stream()`` instead and at most this many raw (still-encoded) bytes are
+# drained: enough to release an ordinary keep-alive response, far too little to
+# buffer a bomb. Anything larger is left unread and the connection is closed.
+MAX_FEDERATION_RESPONSE_DRAIN_BYTES = 64 * 1024
+
 
 # Signature of the injectable external transport callback.
 #
@@ -368,6 +379,55 @@ class HttpFederationTransport:
                 path,
             )
 
+    @staticmethod
+    def _post_bounded(
+        client: Any,
+        request_url: str,
+        body: bytes,
+        headers: Dict[str, str],
+        extensions: Dict[str, Any],
+        timeout: float,
+    ) -> int:
+        """Issue one POST and return only the status code.
+
+        The body is never materialised: streaming clients are driven through
+        ``stream()`` and at most :data:`MAX_FEDERATION_RESPONSE_DRAIN_BYTES` raw
+        bytes are read. The raw stream is used deliberately so the content
+        decoder never runs on a peer-chosen gzip/br/zstd bomb. Minimal test
+        doubles that expose only ``post`` keep the buffered call shape.
+        """
+        stream: Any = getattr(client, "stream", None)
+        if not callable(stream):
+            response = client.post(
+                request_url,
+                content=body,
+                headers=headers,
+                extensions=extensions,
+                timeout=timeout,
+            )
+            return int(response.status_code)
+
+        stream_call: Any = stream
+        with stream_call(
+            "POST",
+            request_url,
+            content=body,
+            headers=headers,
+            extensions=extensions,
+            timeout=timeout,
+        ) as response:
+            drained = 0
+            try:
+                for chunk in response.iter_raw():
+                    drained += len(chunk)
+                    if drained > MAX_FEDERATION_RESPONSE_DRAIN_BYTES:
+                        break
+            except Exception:
+                # A broken drain must not mask the status already received;
+                # the context manager closes the response anyway.
+                logger.debug("Could not drain federation response body", exc_info=True)
+            return int(response.status_code)
+
     def _post_with_retry(
         self,
         remote_url: str,
@@ -424,22 +484,23 @@ class HttpFederationTransport:
                 # never vetted — and automatic redirects could reconnect to
                 # another unvetted authority. Stay on the pinned address.
                 client = self._get_http_client(hostname)
-                response = client.post(
+                status_code = self._post_bounded(
+                    client,
                     request_url,
-                    content=body,
-                    headers=headers,
-                    extensions=extensions,
-                    timeout=self._timeout,
+                    body,
+                    headers,
+                    extensions,
+                    self._timeout,
                 )
                 # A peer that answers 4xx/5xx did not receive the op either.
                 # This loop used to return on *any* response, so a rejection
                 # was reported as delivery and the retries never fired.
-                if 200 <= response.status_code < 300:
+                if 200 <= status_code < 300:
                     return
                 logger.warning(
                     "FederationArtifactBridge: %s answered %s for %s",
                     redact_url(remote_url),
-                    response.status_code,
+                    status_code,
                     path,
                 )
             except Exception as e:  # pragma: no cover - network failure

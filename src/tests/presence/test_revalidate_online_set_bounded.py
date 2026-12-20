@@ -48,12 +48,22 @@ class FakeDB:
         if "pres_presence" not in sql:
             return []
         self.fetch_all_calls += 1
-        cutoff = int(params[-1])
-        wanted = {int(value) for value in params[:-1]}
+        # The lease predicate is ``last_seen >= cutoff`` plus, once the
+        # plausibility ceiling exists, ``last_seen <= ceiling``.
+        if "last_seen <= ?" in sql:
+            cutoff, ceiling = int(params[-2]), int(params[-1])
+            wanted = {int(value) for value in params[:-2]}
+        else:
+            cutoff, ceiling = int(params[-1]), None
+            wanted = {int(value) for value in params[:-1]}
         result = []
         for uid in wanted:
             status, last_seen = self.rows.get(uid, (None, -1))
-            if status in ("online", "idle", "dnd") and last_seen >= cutoff:
+            if (
+                status in ("online", "idle", "dnd")
+                and last_seen >= cutoff
+                and (ceiling is None or last_seen <= ceiling)
+            ):
                 result.append({"user_id": uid})
         return result
 
@@ -117,3 +127,26 @@ def test_live_members_survive_revalidation(monkeypatch):
 
     assert fake.srem_calls == [(SET_KEY, ("2",))]
     assert fake.sets[SET_KEY] == {"1"}
+
+
+def test_far_future_lease_is_not_proof_of_life(monkeypatch):
+    """A peer stamp beyond the bounded skew horizon is pruned, not trusted.
+
+    The whole-set TTL is refreshed by any live member, so a far-future
+    ``last_seen`` (corrupt peer clock/write) would otherwise keep a ghost in
+    the shared online index forever: the cutoff comparison stays true until
+    the clock catches up.
+    """
+    fake = FakeValkey({"1", "2"})
+    now = 120_000
+    pm = _harness(
+        monkeypatch,
+        fake,
+        [now],
+        {1: ("online", now + 10**12), 2: ("online", now - 1_000)},
+    )
+
+    pm._revalidate_online_users_set()
+
+    assert fake.srem_calls == [(SET_KEY, ("1",))]
+    assert fake.sets[SET_KEY] == {"2"}

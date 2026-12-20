@@ -344,9 +344,18 @@ class Database(
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type:
-            self.rollback()
-        else:
-            self.commit()
-        self.close()
+        try:
+            if exc_type:
+                try:
+                    self.rollback()
+                except Exception as rollback_error:
+                    # Never replace the exception that triggered the
+                    # rollback; the connection is still closed below.
+                    logger.debug(
+                        f"rollback during context exit failed: {rollback_error}"
+                    )
+            else:
+                self.commit()
+        finally:
+            self.close()
         return False

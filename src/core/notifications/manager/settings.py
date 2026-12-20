@@ -223,14 +223,42 @@ class SettingsMixin(NotificationProtocol):
                 (user_id,),
             )
 
-        level = kwargs.get("level", NotificationLevel.ALL_MESSAGES)
+        # Base the update on the values already stored for this scope. Filling
+        # every omitted field from the permissive defaults meant a partial
+        # update (e.g. only ``mobile_push``) silently re-enabled the
+        # @everyone/role pings, DM notifications and level the user had
+        # suppressed -- a mute bypass driven by an unrelated settings write.
+        # A per-server scope with no row of its own inherits the global row,
+        # because the fan-out resolves a missing per-server row from the
+        # global one; writing a fresh row from defaults would shadow that
+        # inheritance with a single field changed.
+        base = existing
+        if base is None and server_id is not None:
+            base = self._db.fetch_one(
+                "SELECT id, level, dm_notifications, suppress_everyone, "
+                "suppress_roles, mobile_push FROM notif_settings "
+                "WHERE user_id = ? AND server_id IS NULL",
+                (user_id,),
+            )
+
+        if base is not None:
+            level = kwargs.get("level", NotificationLevel(base["level"]))
+            dm_notifications = bool(
+                kwargs.get("dm_notifications", base["dm_notifications"])
+            )
+            suppress_everyone = bool(
+                kwargs.get("suppress_everyone", base["suppress_everyone"])
+            )
+            suppress_roles = bool(kwargs.get("suppress_roles", base["suppress_roles"]))
+            mobile_push = bool(kwargs.get("mobile_push", base["mobile_push"]))
+        else:
+            level = kwargs.get("level", NotificationLevel.ALL_MESSAGES)
+            dm_notifications = bool(kwargs.get("dm_notifications", True))
+            suppress_everyone = bool(kwargs.get("suppress_everyone", False))
+            suppress_roles = bool(kwargs.get("suppress_roles", False))
+            mobile_push = bool(kwargs.get("mobile_push", True))
         if isinstance(level, str):
             level = NotificationLevel(level)
-
-        dm_notifications = bool(kwargs.get("dm_notifications", True))
-        suppress_everyone = bool(kwargs.get("suppress_everyone", False))
-        suppress_roles = bool(kwargs.get("suppress_roles", False))
-        mobile_push = bool(kwargs.get("mobile_push", True))
 
         if existing:
             # Identical re-save (autosave/retry/page reload) used to rewrite the

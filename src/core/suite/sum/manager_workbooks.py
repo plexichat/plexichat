@@ -153,11 +153,149 @@ class SumManagerWorkbooks(SumManagerProtocol):
             raise SumPermissionError("You are not a member of this server")
         # Materialize the template's current file bytes (operations log is
         # replayed into the snapshot, so the copy starts fully materialized).
-        data = self._file_bytes(int(template_id))
+        workbook_id = self._generate_id()
+        data = self._fresh_identity_bytes(
+            self._file_bytes(int(template_id)), workbook_id
+        )
         revision = int(template.get("current_revision") or 0)
         return self._publish_workbook(
-            user_id, title, scope, server_id, data, revision, template=False
+            user_id,
+            title,
+            scope,
+            server_id,
+            data,
+            revision,
+            template=False,
+            workbook_id=workbook_id,
         )
+
+    def _fresh_identity_bytes(self, data: bytes, workbook_id: int) -> bytes:
+        """Reset the copied file's identity-scoped state for a new workbook.
+
+        The workbook file's ``sum_operations`` log is the replay/dedupe
+        authority for client-chosen operation ids, and its key
+        (``actor_id, operation_id``) is scoped to the file it lives in.
+        Template instantiation copies the template's file wholesale, so
+        without this reset a nonce reused in the copy would replay the
+        template's revision and silently suppress the new edit. The copy is a
+        new identity: it starts with an empty log and its own id in
+        ``sum_meta``.
+        """
+        from .container import encode_container
+
+        connection, path = self._open_sqlite(data)
+        try:
+            self._reset_file_identity(connection, workbook_id)
+            connection.commit()
+            with open(path, "rb") as file_handle:
+                raw = file_handle.read()
+        finally:
+            self._close_sqlite(connection, path)
+        return encode_container(raw)
+
+    def _adopt_uploaded_identity(self, data: bytes, workbook_id: int) -> bytes:
+        """Re-identify a whole-file upload that came from another workbook.
+
+        ``upload_file`` publishes an arbitrary user-supplied ``.plexisum``
+        blob, and the file's ``sum_operations`` log is the replay/dedupe
+        authority for client-chosen operation ids. Importing a file exported
+        from a different workbook would graft that workbook's keys onto this
+        one: a nonce replayed from the exported log would resolve to the
+        foreign revision and silently suppress the new edit here, and the
+        foreign history would surface through ``replay_operations``. Keeping
+        the log is only safe when the file attests to this workbook's own
+        identity in ``sum_meta`` (the backup/restore round trip) *and* every
+        kept row belongs to this workbook's operation history; otherwise the
+        import is a new identity and starts with an empty log, exactly like
+        template instantiation.
+        """
+        connection, path = self._open_sqlite(data)
+        try:
+            rows = connection.execute(
+                "SELECT value FROM sum_meta WHERE key = 'workbook_id'"
+            ).fetchall()
+            # A single matching row is the only unambiguous attestation. An
+            # upload is arbitrary SQLite, so sum_meta need not carry its
+            # primary key: duplicate rows could name several identities and a
+            # first-row match would keep the foreign log.
+            if len(rows) == 1 and str(rows[0]["value"]) == str(int(workbook_id)):
+                # The identity row is client-supplied metadata, not proof: a
+                # crafted import can claim it while carrying another
+                # generation's log. Adopt rows only when this workbook
+                # already knows each (actor, nonce, revision); a genuine
+                # backup is a subset of its own history, while a foreign or
+                # colliding row is not.
+                uploaded_keys = [
+                    self._operation_key(row)
+                    for row in connection.execute(
+                        "SELECT actor_id, operation_id, result_revision "
+                        "FROM sum_operations"
+                    ).fetchall()
+                ]
+                known = self._known_operation_keys(int(workbook_id))
+                if all(key is not None and key in known for key in uploaded_keys):
+                    return data
+            self._reset_file_identity(connection, workbook_id)
+            connection.commit()
+            with open(path, "rb") as file_handle:
+                return file_handle.read()
+        finally:
+            self._close_sqlite(connection, path)
+
+    @staticmethod
+    def _reset_file_identity(connection: sqlite3.Connection, workbook_id: int) -> None:
+        """Drop the file-scoped operation keys and stamp the owning id."""
+        connection.execute("DELETE FROM sum_operations")
+        # Delete before inserting rather than INSERT OR REPLACE: an uploaded
+        # file's sum_meta may lack the key's uniqueness, and a stale foreign
+        # row left behind would make later identity checks ambiguous.
+        connection.execute("DELETE FROM sum_meta WHERE key = 'workbook_id'")
+        connection.execute(
+            "INSERT INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
+            (str(int(workbook_id)),),
+        )
+
+    @staticmethod
+    def _operation_key(row: Any) -> Optional[Tuple[int, str, int]]:
+        """Parse an oplog row into its dedupe key, or None when malformed."""
+        try:
+            return (
+                int(row["actor_id"]),
+                str(row["operation_id"]),
+                int(row["result_revision"]),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def _known_operation_keys(self, workbook_id: int) -> set[Tuple[int, str, int]]:
+        """Every oplog key this workbook's current generation has produced.
+
+        The main-database log holds operations not yet flushed into the file;
+        the stored file holds every operation since its last identity reset.
+        A genuine backup/restore is a subset of their union, so a row outside
+        it came from another generation (or was rewritten to collide).
+        """
+        known: set[Tuple[int, str, int]] = set()
+        for row in self._db.fetch_all(
+            "SELECT actor_id, operation_id, result_revision FROM sum_operations "
+            "WHERE workbook_id = ?",
+            (int(workbook_id),),
+        ):
+            key = self._operation_key(row)
+            if key is not None:
+                known.add(key)
+        connection, path = self._open_sqlite(self._file_bytes(int(workbook_id)))
+        try:
+            rows = connection.execute(
+                "SELECT actor_id, operation_id, result_revision FROM sum_operations"
+            ).fetchall()
+        finally:
+            self._close_sqlite(connection, path)
+        for row in rows:
+            key = self._operation_key(row)
+            if key is not None:
+                known.add(key)
+        return known
 
     def _publish_workbook(
         self,
@@ -861,6 +999,10 @@ class SumManagerWorkbooks(SumManagerProtocol):
             db_bytes, _, _ = decode_container(data)
         else:
             db_bytes = data
+        # The uploaded file brings its own operation log. Keep it only when it
+        # attests to this workbook's identity; an import of another workbook's
+        # file must not inherit its client nonces.
+        db_bytes = self._adopt_uploaded_identity(db_bytes, int(workbook_id))
         # A whole-file upload replaces every cell at once, so it cannot rely on
         # the per-cell apply_operation gate. Compare it with the materialized
         # file first and refuse any non-owner rewrite of a protected cell.

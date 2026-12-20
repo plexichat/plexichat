@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.ratelimit]
 _SCRIPT = valkey_module._TOKEN_BUCKET_WITH_SECONDARY_LUA
 _DECL = "local last_update = now"
 _FROM_STATE = "last_update = tonumber(state.last_update)"
-_QUOTA = "local quota_now = math.max(now, last_update)"
+_QUOTA = "local quota_now = math.max(now, math.min(last_update, now + skew))"
 
 
 def test_quota_clock_is_derived_after_high_water_is_loaded() -> None:

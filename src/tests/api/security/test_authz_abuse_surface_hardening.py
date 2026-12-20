@@ -448,12 +448,18 @@ class TestWsHardening:
         assert filter_event_by_intents(msg, GatewayIntent.GUILD_MESSAGES) is True
 
     def test_gateway_setup_defaults(self):
-        import inspect
-        from src.api.websocket import setup
+        from src.api.websocket import _SETUP_TUNING_DEFAULTS, _tuning_value
 
-        sig = inspect.signature(setup)
-        assert sig.parameters["rate_limit_per_minute"].default == 120
-        assert sig.parameters["max_connections_per_user"].default == 5
+        # setup() resolves omitted arguments from the websocket config section
+        # so an operator override is no longer shadowed; these are the fallback
+        # defaults that apply when the section is missing or holds a bad value.
+        assert _SETUP_TUNING_DEFAULTS["rate_limit_per_minute"] == 120
+        assert _SETUP_TUNING_DEFAULTS["max_connections_per_user"] == 5
+        assert _tuning_value({}, "rate_limit_per_minute") == 120
+        assert _tuning_value({}, "max_connections_per_user") == 5
+        assert (
+            _tuning_value({"rate_limit_per_minute": 0}, "rate_limit_per_minute") == 120
+        )
 
 
 # ---------------------------------------------------------------------------

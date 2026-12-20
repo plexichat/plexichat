@@ -55,6 +55,40 @@ def _bounded_timeout_ms(value: Any, default: int) -> int:
     return max(_MIN_TIMEOUT_MS, min(numeric, _MAX_TIMEOUT_MS))
 
 
+#: Bounded tolerance for wall-clock skew between workers when a shared
+#: ``last_seen`` stamp is used as proof of life. ``pres_presence.last_seen`` is
+#: written by whichever worker last heartbeated the user, so a peer whose clock
+#: leads ours legitimately writes a stamp slightly in the future. Anything
+#: beyond this horizon is corrupt, not proof of life: every timeout/eviction
+#: check compares the stamp against a cutoff, and ``now - last_seen`` stays
+#: negative for a far-future stamp, so the member would never age out (the
+#: shared online index would keep a dead worker's ghost, the startup sweep
+#: would skip its row and the heartbeat throttle would never rewrite it).
+#: Matches the gateway's session-creation skew tolerance.
+PRESENCE_MAX_CLOCK_SKEW_MS = 60 * 1000
+
+
+def _plausible_last_seen_ms(value: Any, now: int) -> Optional[int]:
+    """Return a peer-written ``last_seen`` stamp only when it can be a lease.
+
+    ``pres_presence.last_seen`` is the per-member liveness lease behind the
+    shared ``presence:online_users`` index and is written by every worker, so
+    it is untrusted here. A stamp beyond ``PRESENCE_MAX_CLOCK_SKEW_MS`` ahead
+    of our clock is corrupt (see the constant); booleans and non-integers are
+    not proof of life either. Stamps in the past are returned unchanged --
+    callers apply their own timeout window.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        stamp = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if stamp > now + PRESENCE_MAX_CLOCK_SKEW_MS:
+        return None
+    return stamp
+
+
 class PresenceManagerBase(BaseManager):
     """Base class providing typed access to shared state and utility methods."""
 

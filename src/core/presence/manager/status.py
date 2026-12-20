@@ -20,7 +20,7 @@ from src.core.database.valkey_client.lock import (
 
 from src.core.security.hardening import HardeningViolation
 
-from .base import PresenceManagerBase
+from .base import PresenceManagerBase, PRESENCE_MAX_CLOCK_SKEW_MS
 from ..models import Presence, UserStatus
 from ..exceptions import InvalidStatusError
 from ..validation import validate_status
@@ -172,6 +172,11 @@ class StatusMixin(PresenceManagerBase):
                 return
 
             cutoff = now - self._presence_timeout_ms
+            # A far-future peer stamp (corrupt clock/write) always satisfies
+            # ``last_seen >= cutoff`` until the clock catches up, so it would
+            # look live forever. Reject anything beyond the bounded skew
+            # horizon so a ghost cannot survive revalidation.
+            ceiling = now + PRESENCE_MAX_CLOCK_SKEW_MS
             valid_ids: set = set()
             # Inspect only a bounded prefix of the cross-worker set per pass
             # instead of every member. DB lease checks stay chunked (500) and
@@ -185,8 +190,8 @@ class StatusMixin(PresenceManagerBase):
                     f"""SELECT user_id FROM pres_presence
                         WHERE user_id IN ({placeholders})
                         AND status IN ('online', 'idle', 'dnd')
-                        AND last_seen >= ?""",
-                    tuple(chunk) + (cutoff,),
+                        AND last_seen >= ? AND last_seen <= ?""",
+                    tuple(chunk) + (cutoff, ceiling),
                 )
                 valid_ids.update(row["user_id"] for row in rows)
 
@@ -316,6 +321,12 @@ class StatusMixin(PresenceManagerBase):
         """
         now = self._get_timestamp()
         cutoff = now - self._presence_timeout_ms
+        # ``last_seen`` is peer-written: a stamp beyond the bounded skew
+        # horizon is corrupt, not proof of life. Without the upper arm a
+        # far-future value never satisfies ``last_seen < cutoff``, so a dead
+        # worker's row would survive every sweep while its ghost stayed in the
+        # shared online index.
+        ceiling = now + PRESENCE_MAX_CLOCK_SKEW_MS
         offline = UserStatus.OFFLINE.value
         client = get_valkey_client() if valkey_available() else None
         count = 0
@@ -332,9 +343,9 @@ class StatusMixin(PresenceManagerBase):
             try:
                 rows = self._db.fetch_all(
                     "SELECT user_id FROM pres_presence "
-                    "WHERE status != ? AND last_seen < ? "
+                    "WHERE status != ? AND (last_seen < ? OR last_seen > ?) "
                     "ORDER BY user_id LIMIT ?",
-                    (offline, cutoff, _STARTUP_SWEEP_CHUNK_SIZE),
+                    (offline, cutoff, ceiling, _STARTUP_SWEEP_CHUNK_SIZE),
                 )
             except Exception as e:
                 logger.warning(f"Presence startup sweep DB read failed: {e}")
@@ -357,8 +368,8 @@ class StatusMixin(PresenceManagerBase):
                 result = self._db.execute(
                     f"UPDATE pres_presence SET status = ?, updated_at = ? "
                     f"WHERE user_id IN ({placeholders}) "
-                    f"AND status != ? AND last_seen < ?",
-                    (offline, now, *swept_ids, offline, cutoff),
+                    f"AND status != ? AND (last_seen < ? OR last_seen > ?)",
+                    (offline, now, *swept_ids, offline, cutoff, ceiling),
                 )
                 chunk_count = getattr(result, "rowcount", 0) or 0
             except Exception as e:
@@ -389,8 +400,8 @@ class StatusMixin(PresenceManagerBase):
                         confirmed = self._db.fetch_all(
                             f"SELECT user_id FROM pres_presence "
                             f"WHERE user_id IN ({placeholders}) "
-                            f"AND status = ? AND last_seen < ?",
-                            (*swept_ids, offline, cutoff),
+                            f"AND status = ? AND (last_seen < ? OR last_seen > ?)",
+                            (*swept_ids, offline, cutoff, ceiling),
                         )
                         actually_swept = []
                         for row in confirmed or []:

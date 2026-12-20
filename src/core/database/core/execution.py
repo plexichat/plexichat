@@ -1169,11 +1169,18 @@ class DatabaseExecutionMixin:
     ) -> None:
         """Commit and NEVER swallow failure.
 
-        A failed commit means the write was not persisted (classic case:
+        A failed commit means the write may not be persisted (classic case:
         PostgreSQL connection drop between statement success and COMMIT).
         Silently discarding that error makes callers believe lost writes
-        succeeded. Retry once on the same connection (safe: a failed commit
-        persisted nothing), then log ERROR and re-raise.
+        succeeded.
+
+        A retry is only safe while the driver still reports an open
+        transaction. A failed COMMIT can end the transaction (SQLite rolls
+        back on any non-BUSY COMMIT error, PostgreSQL closes it on a failed
+        COMMIT); re-issuing COMMIT then is a no-op that "succeeds" and would
+        report the lost write as durable. So retry once only when
+        ``conn.in_transaction`` is True (e.g. SQLITE_BUSY), otherwise log
+        ERROR and re-raise the original error.
         """
         try:
             conn.commit()
@@ -1181,8 +1188,16 @@ class DatabaseExecutionMixin:
         except Exception as first_error:
             logger.error(
                 f"Commit failed ({type(first_error).__name__}) during {context}: "
-                f"{first_error}; retrying once"
+                f"{first_error}"
             )
+            if getattr(conn, "in_transaction", False) is not True:
+                logger.error(
+                    f"Commit FAILED permanently during {context}: "
+                    f"{first_error} — the transaction is already closed, so "
+                    "the write was NOT persisted; not retrying"
+                )
+                self.monitor.record_error(type(first_error).__name__)
+                raise
 
         try:
             time.sleep(0.05)

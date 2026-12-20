@@ -18,6 +18,7 @@ import math
 import threading
 from typing import Any, Optional, cast
 
+import utils.config as config
 import utils.logger as logger
 
 from .opcodes import GatewayOpcode, GatewayCloseCode
@@ -171,15 +172,55 @@ def cross_worker_listener_status() -> dict:
         }
 
 
+#: Fallbacks for the tunables :func:`setup` hands to ``SessionManager`` and
+#: ``GatewayDispatcher``. Keep in step with ``config_defaults.websocket``.
+_SETUP_TUNING_DEFAULTS = {
+    "heartbeat_interval_ms": 45000,
+    "session_timeout_ms": 60000,
+    "max_connections_per_user": 5,
+    "rate_limit_per_minute": 120,
+}
+
+
+def _websocket_tuning() -> dict:
+    """Return the ``websocket`` config section, tolerating a bad one.
+
+    ``config.get`` raises when the config loader was never initialised (a bare
+    embedded import) and the section may be any YAML scalar. Neither may break
+    gateway startup: fall back to an empty section so the built-in defaults
+    apply.
+    """
+    try:
+        section = config.get("websocket", {})
+    except Exception:
+        return {}
+    return section if isinstance(section, dict) else {}
+
+
+def _tuning_value(section: dict, key: str) -> int:
+    """Resolve one positive-integer tuning value from config.
+
+    A missing, non-numeric or non-positive value falls back to the default:
+    a zero/negative heartbeat or connection cap is a misconfiguration, not a
+    request to disable the gateway.
+    """
+    default = _SETUP_TUNING_DEFAULTS[key]
+    try:
+        value = int(section.get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 def setup(
     auth_module=None,
     events_module=None,
     presence_module=None,
     servers_module=None,
-    heartbeat_interval_ms: int = 45000,
-    session_timeout_ms: int = 60000,
-    max_connections_per_user: int = 5,
-    rate_limit_per_minute: int = 120,
+    heartbeat_interval_ms: Optional[int] = None,
+    session_timeout_ms: Optional[int] = None,
+    max_connections_per_user: Optional[int] = None,
+    rate_limit_per_minute: Optional[int] = None,
 ) -> None:
     """
     Initialize the WebSocket gateway module.
@@ -189,13 +230,32 @@ def setup(
         events_module: Events module for event subscription
         presence_module: Presence module for status updates
         servers_module: Servers module for guild data
-        heartbeat_interval_ms: Heartbeat interval in milliseconds
-        session_timeout_ms: Session timeout for resume
-        max_connections_per_user: Max concurrent connections per user
-        rate_limit_per_minute: Max events per minute per connection
+        heartbeat_interval_ms: Heartbeat interval in milliseconds. When
+            omitted, ``websocket.heartbeat_interval_ms`` from config is used.
+        session_timeout_ms: Session timeout for resume. When omitted,
+            ``websocket.session_timeout_ms`` from config is used.
+        max_connections_per_user: Max concurrent connections per user. When
+            omitted, ``websocket.max_connections_per_user`` from config is used.
+        rate_limit_per_minute: Max events per minute per connection. When
+            omitted, ``websocket.rate_limit_per_minute`` from config is used.
     """
     global _session_manager, _dispatcher, _auth_module, _events_module
     global _presence_module, _servers_module, _setup_complete
+
+    # The tuning knobs are declared in the ``websocket`` config section, but
+    # setup() used to keep its hard-coded parameter defaults no matter what the
+    # operator configured: every caller omitted them, so a config override was
+    # silently shadowed. Resolve omitted arguments from config; an explicit
+    # argument still wins (tests and embedded callers rely on that).
+    tuning = _websocket_tuning()
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _tuning_value(tuning, "heartbeat_interval_ms")
+    if session_timeout_ms is None:
+        session_timeout_ms = _tuning_value(tuning, "session_timeout_ms")
+    if max_connections_per_user is None:
+        max_connections_per_user = _tuning_value(tuning, "max_connections_per_user")
+    if rate_limit_per_minute is None:
+        rate_limit_per_minute = _tuning_value(tuning, "rate_limit_per_minute")
 
     _auth_module = auth_module
     _events_module = events_module

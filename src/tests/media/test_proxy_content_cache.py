@@ -48,10 +48,16 @@ class _FakeStream:
         self.cache_control = cache_control
         self.etag = etag
         self.content_type = content_type
+        self.closed = False
 
     def read(self, size=-1):
         data, self._data = self._data, b""
         return data
+
+    def close(self):
+        # Mirrors the real ResponseStreamWrapper contract: the proxy closes
+        # the upstream body on every exit path.
+        self.closed = True
 
 
 def _make_proxy(db, tmp_path, **kwargs):

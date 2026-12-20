@@ -1043,7 +1043,16 @@ class LifecycleMixin(AuthManagerProtocol):
         # The atomic consume() above already recorded the pre-rotation token,
         # so a later replay is detectable even though its hash no longer
         # matches the live session row.
-        invalidate_pattern("token_verify:*")
+        # Scope the drop to the credential being rotated: verify verdicts are
+        # keyed per token (``safe_token_cache_key`` + an IP/UA binding
+        # suffix), and this refresh retires exactly one token. The trailing
+        # ``*`` clears every binding variant of it. Flushing the whole
+        # ``token_verify:*`` keyspace would drop every other authenticated
+        # user's memoised TokenInfo on one account's rotation, forcing a
+        # site-wide DB re-verification thundering herd -- and the route then
+        # re-verifies the freshly minted token, which pays for that miss
+        # itself. Mirrors the scoped drop in ``logout`` below.
+        invalidate_pattern(f"{safe_token_cache_key(token)}*")
         return new_token
 
     def logout(
@@ -1417,11 +1426,21 @@ class LifecycleMixin(AuthManagerProtocol):
                 by_user[uid].append(self._session_from_row(r))
         return by_user
 
-    def revoke_session(self, user_id: int, session_id: int) -> bool:
-        cursor = self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE id = ? AND user_id = ?",
-            (session_id, user_id),
-        )
+    def revoke_session(
+        self, user_id: int, session_id: int, *, require_live: bool = False
+    ) -> bool:
+        """Revoke one of ``user_id``'s sessions.
+
+        ``require_live`` turns the write into a compare-and-set on
+        ``revoked = 0``: it returns False (and skips the audit/alert/socket
+        side effects) when the row was already revoked. Callers that mint a
+        replacement credential -- session-id rotation -- use it to fail
+        closed instead of acting on a session another writer just killed.
+        """
+        query = "UPDATE auth_sessions SET revoked = 1 WHERE id = ? AND user_id = ?"
+        if require_live:
+            query += " AND revoked = 0"
+        cursor = self._db.execute(query, (session_id, user_id))
         # Invalidate after the write so a concurrent verify_token cannot
         # re-cache the still-valid row in between.
         invalidate_pattern("token_verify:*")

@@ -54,10 +54,16 @@ def test_move_role_rejects_role_promoted_between_check_and_write(
 
     monkeypatch.setattr(db, "execute", execute)
 
-    with pytest.raises(RoleHierarchyError):
+    with pytest.raises(RoleHierarchyError, match="Role changed concurrently"):
         servers.move_role(moderator.id, target.id, 6)
 
     assert promoted["done"]
     row = db.fetch_one("SELECT position FROM srv_roles WHERE id = ?", (target.id,))
     assert row is not None
-    assert row["position"] == 20
+    # move_role now runs its re-check + CAS write inside a transaction (the
+    # 142 -> 143 advisory-lock section). The injected promotion shares that
+    # transaction in this harness -- SQLite serialises writers, so a genuinely
+    # separate concurrent writer cannot commit in the gap -- and is therefore
+    # rolled back together with the refused move. What must hold is that the
+    # stale move did not land and the CAS, not a pre-lock check, refused it.
+    assert row["position"] == 5

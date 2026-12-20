@@ -620,6 +620,42 @@ class RoleCrudMixin(RoleHandlerProtocol):
             if not is_postgres:
                 self.db.begin_transaction()
 
+            # SECURITY: the ``roles.manage`` verdict and the hierarchy decision
+            # above were resolved BEFORE this transaction acquired the shared
+            # 142 -> 143 advisory locks. A peer ``update_role`` (serialized on
+            # those same locks) can demote the actor in that gap, yet the CAS
+            # below only checks the target role's position -- not the actor's
+            # authority -- so a de-authorized actor still deletes the role.
+            # Re-derive the whole verdict under the held lock, immediately
+            # before the privileged delete, and fail closed. Mirrors the
+            # re-derivation ``update_role`` performs in this same module.
+            self.manager.require_permission(user_id, role.server_id, "roles.manage")
+            fresh_owner = self.db.fetch_one(
+                "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                (role.server_id,),
+            )
+            if not fresh_owner:
+                raise RoleHierarchyError(
+                    "Cannot delete role: server not found at write time"
+                )
+            fresh_owner_id = fresh_owner["owner_id"]
+            if type(fresh_owner_id) is not int:
+                raise RoleHierarchyError(
+                    "Cannot delete role: malformed server owner row"
+                )
+            fresh_is_owner = fresh_owner_id == int(user_id)
+            fresh_user_roles = self.manager._get_member_role_rows(
+                role.server_id, user_id
+            )
+            if not can_manage_role(
+                fresh_user_roles,
+                {"position": role.position},
+                fresh_is_owner,
+            ):
+                raise RoleHierarchyError(
+                    "Cannot delete a role at or above your highest role"
+                )
+
             cursor = self.db.execute(
                 "UPDATE srv_roles SET deleted = 1 WHERE id = ? AND position = ?",
                 (role_id, role.position),
@@ -681,27 +717,92 @@ class RoleCrudMixin(RoleHandlerProtocol):
         if int(position) == int(role.position):
             return role
 
-        # Re-assert the position the hierarchy decision was made against at
-        # write time, mirroring update_role and delete_role. Without this CAS
-        # predicate the read-then-write window lets a concurrent promotion turn
-        # a previously-authorized move of a lower role into a move of a role
-        # that is now at/above the actor's own rank. Refuse the stale write
-        # rather than acting on an authorization decision that no longer holds.
-        cursor = self.db.execute(
-            "UPDATE srv_roles SET position = ?, updated_at = ? "
-            "WHERE id = ? AND position = ?",
-            (position, self.manager._get_timestamp(), role_id, role.position),
-        )
-        rowcount = getattr(cursor, "rowcount", None)
-        if isinstance(rowcount, int) and rowcount <= 0:
-            raise RoleHierarchyError("Role changed concurrently, retry")
+        # A role move rewrites position, which is the tie-breaker for the
+        # hierarchy and for channel overrides, so it can invalidate the same
+        # permission gates as update_role/delete_role. Take the SAME shared
+        # advisory locks (142 -> 143, keyed by server_id) those RBAC mutations
+        # take, in the fixed ascending order, so this re-check + write cannot
+        # race a concurrent role change. SQLite serialises writers itself.
+        is_postgres = getattr(self.db, "type", "") == "postgres"
+        if is_postgres:
+            self.db.begin_transaction()
+            try:
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (142, int(role.server_id) & 0x3FFFFFFF),
+                )
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(role.server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self.db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self.db.begin_transaction()
 
-        # Position is the tie-breaker for channel overrides (a higher role's
-        # deny wins an allow from a lower role) and for role hierarchy. Moving
-        # a role therefore changes resolved permissions for every member who
-        # holds it, so retire the server's cached snapshots and decision epochs
-        # or the old ordering keeps serving stale grants/denials until TTL.
-        self.manager._invalidate_server_permission_caches(role.server_id)
+            # SECURITY: the ``roles.manage`` verdict, the target-rank check and
+            # the destination ceiling above were all resolved BEFORE this
+            # transaction acquired the shared 142 -> 143 advisory locks. A peer
+            # update_role/assign_role (serialized on those same locks) can
+            # demote the actor in that gap, yet the CAS below only checks the
+            # *target role's* position -- not the actor's authority. Re-derive
+            # the whole verdict under the held lock, immediately before the
+            # privileged move, and fail closed. Mirrors update_role/delete_role.
+            self.manager.require_permission(user_id, role.server_id, "roles.manage")
+            fresh_owner = self.db.fetch_one(
+                "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                (role.server_id,),
+            )
+            if not fresh_owner:
+                raise RoleHierarchyError(
+                    "Cannot move role: server not found at write time"
+                )
+            fresh_owner_id = fresh_owner["owner_id"]
+            if type(fresh_owner_id) is not int:
+                raise RoleHierarchyError("Cannot move role: malformed server owner row")
+            fresh_is_owner = fresh_owner_id == int(user_id)
+            fresh_user_roles = self.manager._get_member_role_rows(
+                role.server_id, user_id
+            )
+            if not can_manage_role(
+                fresh_user_roles, {"position": role.position}, fresh_is_owner
+            ):
+                raise RoleHierarchyError(
+                    "Cannot move a role at or above your highest role"
+                )
+            fresh_user_highest = max(
+                (r.get("position", 0) for r in fresh_user_roles), default=0
+            )
+            if position >= fresh_user_highest and not fresh_is_owner:
+                raise RoleHierarchyError("Cannot move role above your highest role")
+
+            # Re-assert the position the hierarchy decision was made against at
+            # write time, mirroring update_role and delete_role. Without this CAS
+            # predicate the read-then-write window lets a concurrent promotion turn
+            # a previously-authorized move of a lower role into a move of a role
+            # that is now at/above the actor's own rank. Refuse the stale write
+            # rather than acting on an authorization decision that no longer holds.
+            cursor = self.db.execute(
+                "UPDATE srv_roles SET position = ?, updated_at = ? "
+                "WHERE id = ? AND position = ?",
+                (position, self.manager._get_timestamp(), role_id, role.position),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            if isinstance(rowcount, int) and rowcount <= 0:
+                raise RoleHierarchyError("Role changed concurrently, retry")
+
+            # Position is the tie-breaker for channel overrides (a higher role's
+            # deny wins an allow from a lower role) and for role hierarchy. Moving
+            # a role therefore changes resolved permissions for every member who
+            # holds it, so retire the server's cached snapshots and decision epochs
+            # or the old ordering keeps serving stale grants/denials until TTL.
+            self.manager._invalidate_server_permission_caches(role.server_id)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         result = self.get_role(role_id, user_id)
         assert result is not None

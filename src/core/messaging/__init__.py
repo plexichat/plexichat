@@ -616,6 +616,7 @@ def update_user_filter_settings(
     nsfw_filter: Optional[bool] = None,
     spoiler_click_to_reveal: Optional[bool] = None,
     custom_blocked_words: Optional[List[str]] = None,
+    filter_action: Optional[FilterAction] = None,
 ) -> ContentFilter:
     """Update user's content filter settings."""
     return _get_manager().update_user_filter_settings(
@@ -624,6 +625,7 @@ def update_user_filter_settings(
         nsfw_filter,
         spoiler_click_to_reveal,
         custom_blocked_words,
+        filter_action,
     )
 
 
@@ -644,6 +646,7 @@ def update_user_message_settings(
     max_attachments_per_message: Optional[int] = None,
     read_receipts_enabled: Optional[bool] = None,
     typing_indicators_enabled: Optional[bool] = None,
+    compact_messages_enabled: Optional[bool] = None,
 ) -> UserMessageSettings:
     """Update user's message settings."""
     return _get_manager().update_user_message_settings(
@@ -655,6 +658,7 @@ def update_user_message_settings(
         max_attachments_per_message,
         read_receipts_enabled,
         typing_indicators_enabled,
+        compact_messages_enabled,
     )
 
 

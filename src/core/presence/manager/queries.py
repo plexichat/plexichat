@@ -12,7 +12,7 @@ from src.core.database import (
     get_valkey_client,
 )
 
-from .base import PresenceManagerBase
+from .base import PresenceManagerBase, PRESENCE_MAX_CLOCK_SKEW_MS
 from ..models import UserStatus
 
 
@@ -144,7 +144,12 @@ class OnlineQueryMixin(PresenceManagerBase):
 
         limit = min(len(present), MAX_ONLINE_QUERY_ORPHANS_PER_CHECK)
         inspected = present[:limit]
-        cutoff = self._get_timestamp() - self._presence_timeout_ms
+        now = self._get_timestamp()
+        cutoff = now - self._presence_timeout_ms
+        # A peer stamp far in the future is corrupt, not proof of life: it
+        # would satisfy ``last_seen >= cutoff`` until the clock catches up,
+        # pinning a dead worker's member past every prune.
+        ceiling = now + PRESENCE_MAX_CLOCK_SKEW_MS
         live: set = set()
         try:
             for start in range(0, len(inspected), _ONLINE_LEASE_CHUNK):
@@ -154,8 +159,8 @@ class OnlineQueryMixin(PresenceManagerBase):
                     f"""SELECT user_id FROM pres_presence
                         WHERE user_id IN ({placeholders})
                         AND status IN ('online', 'idle', 'dnd')
-                        AND last_seen >= ?""",
-                    tuple(chunk) + (cutoff,),
+                        AND last_seen >= ? AND last_seen <= ?""",
+                    tuple(chunk) + (cutoff, ceiling),
                 )
                 live.update(int(row["user_id"]) for row in rows)
         except Exception as e:

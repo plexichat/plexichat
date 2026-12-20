@@ -816,6 +816,7 @@ class MessagingManager(BaseManager):
         nsfw_filter: Optional[bool] = None,
         spoiler_click_to_reveal: Optional[bool] = None,
         custom_blocked_words: Optional[List[str]] = None,
+        filter_action: Optional[_models.FilterAction] = None,
     ) -> ContentFilter:
         """Update user's content filter settings."""
         return self._content_filter_svc.update_filter_settings(
@@ -824,6 +825,7 @@ class MessagingManager(BaseManager):
             nsfw_filter,
             spoiler_click_to_reveal,
             custom_blocked_words,
+            filter_action,
         )
 
     # === User Message Settings ===
@@ -842,6 +844,7 @@ class MessagingManager(BaseManager):
         max_attachments_per_message: Optional[int] = None,
         read_receipts_enabled: Optional[bool] = None,
         typing_indicators_enabled: Optional[bool] = None,
+        compact_messages_enabled: Optional[bool] = None,
     ) -> UserMessageSettings:
         """Update user's message settings."""
         return self._user_settings_svc.update_message_settings(
@@ -853,6 +856,7 @@ class MessagingManager(BaseManager):
             max_attachments_per_message,
             read_receipts_enabled,
             typing_indicators_enabled,
+            compact_messages_enabled,
         )
 
     # === Attachments ===

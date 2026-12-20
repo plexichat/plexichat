@@ -76,6 +76,17 @@ IDEMPOTENCY_HEADER = "X-Plexichat-Event-Id"
 # persisted by an older version or tampered with after insertion, so the
 # payload and every header are bounded again immediately before the POST.
 MAX_DELIVERY_PAYLOAD_BYTES = 1024 * 1024
+# The response body of an outbound webhook is never used: deliver() needs the
+# status code and, on a redirect, the Location header only. A plain
+# ``session.post()`` makes httpx read -- and content-decode -- the whole body
+# before it returns, so a hostile endpoint could answer with an endless body or
+# a gzip/br/zstd bomb and exhaust the delivering worker's memory even though
+# the request timeout bounds each socket read. Real clients are driven through
+# ``stream()`` instead and at most this many raw (still-encoded) bytes are
+# drained: enough to let an ordinary small response release its keep-alive
+# connection, far too little to buffer a bomb. Anything larger is left unread
+# and the connection is closed.
+MAX_DELIVERY_RESPONSE_DRAIN_BYTES = 64 * 1024
 MAX_HEADER_NAME_LENGTH = 128
 MAX_HEADER_VALUE_LENGTH = 4096
 MAX_BATCH_LIMIT = 1000
@@ -343,6 +354,13 @@ class _DiscardingCookieJar(http.cookiejar.CookieJar):
 
     def set_cookie(self, cookie):  # noqa: ARG002 - intentionally stateless
         return None
+
+
+class _ResponseHead(NamedTuple):
+    """Status and headers of a streamed response, kept after the body closes."""
+
+    status_code: int
+    headers: Any
 
 
 class WebhookDeliveryError(Exception):
@@ -618,6 +636,53 @@ class WebhookDeliverer:
         return session.post(request_url, json=payload, headers=headers)
 
     @staticmethod
+    def _post_bounded(
+        session: Any,
+        request_url: str,
+        payload: Dict[str, Any],
+        headers: Dict[str, str],
+        extensions: Dict[str, Any],
+        body: Optional[bytes] = None,
+    ) -> Any:
+        """Issue one POST without materialising the response body.
+
+        Returns an object exposing ``status_code`` and ``headers`` (the only
+        fields ``deliver()`` consumes), never the body. Streaming clients are
+        driven through ``stream()`` and at most
+        :data:`MAX_DELIVERY_RESPONSE_DRAIN_BYTES` raw bytes are read; the raw
+        stream is used deliberately so the content decoder never runs on an
+        attacker-chosen gzip/br/zstd bomb. Minimal test doubles that expose
+        only ``post`` keep the buffered call shape.
+        """
+        stream: Any = getattr(session, "stream", None)
+        if not callable(stream):
+            return WebhookDeliverer._post(
+                session, request_url, payload, headers, extensions, body
+            )
+
+        kwargs: Dict[str, Any] = {"headers": headers}
+        if extensions:
+            kwargs["extensions"] = extensions
+        if body is not None:
+            kwargs["content"] = body
+        else:
+            kwargs["json"] = payload
+
+        stream_call: Any = stream
+        with stream_call("POST", request_url, **kwargs) as response:
+            drained = 0
+            try:
+                for chunk in response.iter_raw():
+                    drained += len(chunk)
+                    if drained > MAX_DELIVERY_RESPONSE_DRAIN_BYTES:
+                        break
+            except Exception:
+                # A broken drain must not mask the status/headers already
+                # received; the context manager closes the response anyway.
+                logger.debug("Could not drain webhook response body", exc_info=True)
+            return _ResponseHead(int(response.status_code), response.headers)
+
+    @staticmethod
     def _redirect_location(response: Any) -> Optional[str]:
         """Read a bounded ``Location`` header, tolerating minimal test clients."""
         headers = getattr(response, "headers", None)
@@ -771,7 +836,7 @@ class WebhookDeliverer:
         for hop in range(MAX_REDIRECTS + 1):
             session = self._session(current_hostname)
             try:
-                response = self._post(
+                response = self._post_bounded(
                     session, request_url, payload, headers, extensions, payload_bytes
                 )
             except Exception as exc:

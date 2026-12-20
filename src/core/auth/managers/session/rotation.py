@@ -18,10 +18,9 @@ from typing import Optional
 
 from ...exceptions import TokenExpiredError, TokenInvalidError
 from ...models import Session
-from src.core.database import invalidate_pattern
 from ..protocol import AuthManagerProtocol
 
-from ...session_lifetime import absolute_session_expired
+from ...session_lifetime import absolute_session_expired, dict_config_block
 from ...tokens import is_expired
 
 
@@ -86,7 +85,7 @@ class RotationMixin(AuthManagerProtocol):
             raise TokenExpiredError("Session expired")
         if absolute_session_expired(
             row.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            dict_config_block(self._config, "sessions").get("absolute_timeout_hours"),
             now,
         ):
             raise TokenExpiredError("Session lifetime exceeded")
@@ -113,8 +112,22 @@ class RotationMixin(AuthManagerProtocol):
 
         # Revoke first: on any failure below the user has no stale session left
         # (fail closed), and a fresh login mints a brand-new id anyway.
-        self.revoke_session(user_id, old_session_id)
-        invalidate_pattern("token_verify:*")
+        #
+        # The revoke is a liveness CAS, not an unconditional write. The read
+        # above and this write are separate statements: a concurrent
+        # revocation (admin revoke, logout, logout_all, a 2FA replay family
+        # revoke) or another rotation can commit in between. An unconditional
+        # revoke let this call mint a fresh successor afterwards -- reviving a
+        # credential the other writer had just killed, or handing two
+        # concurrent rotations two live successors from one row. Losing the
+        # CAS means the row is no longer ours to rotate, so fail closed.
+        if not self.revoke_session(user_id, old_session_id, require_live=True):
+            raise TokenInvalidError("Session no longer valid")
+        # No second verify-cache drop here: revoke_session already invalidated
+        # ``token_verify:*`` immediately after its liveness-CAS write. Repeating
+        # the whole-namespace flush would run a second SCAN+DEL over the shared
+        # keyspace and evict every other user's verdict that was warmed between
+        # the two drops, for no extra revocation coverage.
 
         return self._create_session(
             user_id, row.get("device_id"), ip_address, user_agent

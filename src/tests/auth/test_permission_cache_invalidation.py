@@ -68,3 +68,73 @@ class TestVerifyPermissionCache:
         auth_manager.grant_permission(user.id, "admin.system")
 
         assert "admin.system" in auth_manager.verify_token(result.token).permissions
+
+
+class TestPrivilegeCacheDropCounts:
+    def test_helper_drops_each_namespace_exactly_once(self):
+        """One call clears each cached auth view once -- no twin SCAN+DEL."""
+        from collections import Counter
+        from unittest.mock import patch
+
+        import src.core.admin.permission_grant_cache as grant_cache
+        import src.core.database as db_mod
+        from src.core.auth.privilege_cache import invalidate_privilege_caches
+
+        counts = Counter()
+        grant_drops = []
+
+        def counting_invalidate(pattern):
+            counts[pattern] += 1
+            return 0
+
+        with (
+            # The helper imports invalidate_pattern lazily from this module.
+            patch.object(db_mod, "invalidate_pattern", counting_invalidate),
+            patch.object(
+                grant_cache,
+                "invalidate_grant_cache",
+                lambda: grant_drops.append(True),
+            ),
+        ):
+            invalidate_privilege_caches()
+
+        assert dict(counts) == {
+            "token_verify:*": 1,
+            "user_data:*": 1,
+            "user_by_username:*": 1,
+            "user_profile:*": 1,
+        }, f"each auth cache namespace must be dropped once, got {dict(counts)}"
+        assert grant_drops == [True], "the grant cache must be cleared exactly once"
+
+    def test_update_user_permissions_drops_each_cached_view_once(
+        self, db, auth_manager
+    ):
+        """A permission-map write evicts every view once, not twice."""
+        from collections import Counter
+        from unittest.mock import patch
+
+        import src.core.database as db_mod
+        from src.core.auth.managers import profile as profile_mod
+
+        user, _ = _register_and_login(auth_manager, "perm_count_update_user")
+        counts = Counter()
+        deleted = []
+
+        with (
+            patch.object(
+                profile_mod,
+                "invalidate_pattern",
+                lambda pattern: counts.update([pattern]) or 0,
+            ),
+            patch.object(db_mod, "cache_delete", lambda key: deleted.append(key)),
+        ):
+            auth_manager.update_user(
+                user.id, permissions={**user.permissions, "admin.system": True}
+            )
+
+        assert dict(counts) == {
+            "token_verify:*": 1,
+            "user_data:*": 1,
+            "user_by_username:*": 1,
+        }, f"a permission write must drop each view once, got {dict(counts)}"
+        assert deleted == [f"user_profile:{user.id}"]

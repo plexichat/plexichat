@@ -8,7 +8,9 @@ import time
 import io
 import ipaddress
 import importlib
-from typing import Optional, Tuple, BinaryIO, Iterator
+import threading
+from collections import OrderedDict
+from typing import Any, Optional, Tuple, BinaryIO, Iterator
 from urllib.parse import urlparse
 
 try:
@@ -18,9 +20,12 @@ except Exception:
 
 try:
     from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.exceptions import ClosedPoolError, EmptyPoolError
 except Exception:
     HTTPConnectionPool = None
     HTTPSConnectionPool = None
+    ClosedPoolError = None
+    EmptyPoolError = None
 
 import utils.logger as logger
 from src.utils.security import URLValidator, bracket_ip_literal
@@ -34,6 +39,18 @@ from ..exceptions import (
 )
 from .._proxy_cache import ProxyContentCache
 
+# A pooled origin can be evicted (and its pool closed) by another thread
+# between checkout and use. No request has been sent at that point, so the
+# fetch retries once on the fresh pool instead of failing on the race.
+_RETRYABLE_POOL_ERRORS = (ClosedPoolError,) if ClosedPoolError is not None else ()
+
+# A request blocked waiting for a connection slot wakes with EmptyPoolError
+# after ``pool_timeout``. That is a genuine timeout when the pool is still
+# open (fan-out saturated the per-origin cap), but when the pool was evicted
+# and closed while the request waited, it can never hand out a connection and
+# the fetch should retry on the fresh pool instead.
+_EMPTY_POOL_ERRORS = (EmptyPoolError,) if EmptyPoolError is not None else ()
+
 
 class ResponseStreamWrapper(io.RawIOBase):
     """
@@ -44,9 +61,13 @@ class ResponseStreamWrapper(io.RawIOBase):
     def __init__(
         self, response_iterator: Iterator[bytes], max_size: int, initial: bytes = b""
     ):
+        # Take ownership of the upstream body before the size check: if the
+        # sniffed prefix alone is over the cap, __init__ raises and the
+        # object is collected, and close() must still be able to release the
+        # response instead of failing on a missing attribute.
+        self._iterator = iter(response_iterator)
         if len(initial) > max_size:
             raise ValueError(f"Content exceeds maximum size of {max_size} bytes")
-        self._iterator = iter(response_iterator)
         self._max_size = max_size
         self._bytes_read = len(initial)
         self._hash = hashlib.sha256()
@@ -106,6 +127,24 @@ class ResponseStreamWrapper(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
+    def close(self) -> None:
+        """Close the upstream response stream, then this adapter.
+
+        ``io.RawIOBase.close`` only flips the closed flag.  The wrapped
+        urllib3 body iterator is a generator whose frame owns the
+        ``HTTPResponse``, so closing it releases the connection instead of
+        stranding it until garbage collection when a fetch is abandoned
+        early -- a body that trips the size cap, a storage write failure, or
+        a caller that stops reading.
+        """
+        if not self.closed:
+            try:
+                close = getattr(self._iterator, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                super().close()
+
     @property
     def bytes_read(self) -> int:
         return self._bytes_read
@@ -151,6 +190,17 @@ class ExternalProxy:
     SNIFF_WINDOW_SIZE = 4096
 
     MAX_CONTENT_SIZE = 10 * 1024 * 1024
+
+    # Connection reuse: one urllib3 pool per pinned origin, bounded so a
+    # spray of distinct origins cannot retain sockets forever. ``maxsize``
+    # bounds concurrent checked-out connections per origin; the old code
+    # built a one-connection pool per request, so every fetch repeated the
+    # TCP + TLS handshake and warm connections were never reused.
+    MAX_POOLED_ORIGINS = 64
+    # Room for a page's concurrent fan-out to one CDN origin; the old
+    # one-connection pool serialized everything. A request that cannot get a
+    # connection waits at most the request timeout (see ``pool_timeout``).
+    MAX_CONNECTIONS_PER_POOL = 32
 
     def __init__(
         self,
@@ -572,6 +622,84 @@ class ExternalProxy:
             remaining_ttl=max(0, int((row["expires_at"] - now) / 1000)),
         )
 
+    @staticmethod
+    def _pool_key(
+        scheme: str, hostname: str, resolved_ip: str, port: int
+    ) -> Tuple[str, str, str, int]:
+        """Key a pooled connection by the origin it actually connects to.
+
+        The TLS hostname is part of the key: two names resolving to the same
+        address must never share a pool, or one vhost's request could ride a
+        warm TLS connection opened (and certificate-checked) for the other.
+        """
+        return (scheme, str(hostname or "").lower().rstrip("."), resolved_ip, port)
+
+    def _connection_pool(
+        self, scheme: str, hostname: str, resolved_ip: str, port: int, url: str
+    ) -> Any:
+        """Return the shared urllib3 pool for one pinned origin.
+
+        The previous code constructed a fresh ``HTTP(S)ConnectionPool`` for
+        every fetch with ``maxsize=1``: each external media request paid a
+        new TCP + TLS handshake to a host it had just talked to, and the warm
+        connection was thrown away. Pools are now reused per origin (the
+        validated IP is the connect target; the hostname is part of the key
+        for TLS), which keeps keep-alive effective across requests.
+
+        ``headers``/``timeout`` stay per-request (passed to ``urlopen``) so a
+        pooled connection carries no earlier request's Host header. Access is
+        guarded because fetches run on multiple API worker threads; urllib3
+        pools are themselves thread-safe once checked out.
+        """
+        pools = getattr(self, "_pools", None)
+        if pools is None:
+            pools = OrderedDict()
+            self._pools = pools
+        lock = getattr(self, "_pools_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pools_lock = lock
+        key = self._pool_key(scheme, hostname, resolved_ip, port)
+        evicted = []
+        with lock:
+            pool = pools.get(key)
+            if pool is not None:
+                pools.move_to_end(key)
+                return pool
+            if scheme == "http":
+                if HTTPConnectionPool is None:
+                    raise ProxyFetchError("urllib3 is required for proxying", url)
+                pool = HTTPConnectionPool(
+                    resolved_ip,
+                    port,
+                    maxsize=self.MAX_CONNECTIONS_PER_POOL,
+                    block=True,
+                )
+            elif scheme == "https":
+                if HTTPSConnectionPool is None:
+                    raise ProxyFetchError("urllib3 is required for proxying", url)
+                pool = HTTPSConnectionPool(
+                    resolved_ip,
+                    port,
+                    maxsize=self.MAX_CONNECTIONS_PER_POOL,
+                    block=True,
+                    cert_reqs="CERT_REQUIRED",
+                    server_hostname=hostname,
+                    assert_hostname=hostname,
+                )
+            else:
+                raise ProxyFetchError(f"Unsupported scheme: {scheme}", url)
+            pools[key] = pool
+            while len(pools) > self.MAX_POOLED_ORIGINS:
+                _old_key, old_pool = pools.popitem(last=False)
+                evicted.append(old_pool)
+        for old_pool in evicted:
+            try:
+                old_pool.close()
+            except Exception as exc:  # best effort: eviction must not fail a fetch
+                logger.debug(f"proxy pool close failed during eviction: {exc}")
+        return pool
+
     def _fetch_url(
         self, url: str, hostname: str, resolved_ip: str
     ) -> Tuple[str, ResponseStreamWrapper]:
@@ -613,46 +741,50 @@ class ExternalProxy:
         }
         timeout = self._timeout
 
+        # The urllib3 response owns the connection until its body is consumed
+        # or closed. Every early exit below -- status/content-type rejection,
+        # declared-size cap, sniff failure or a read timeout mid-body --
+        # abandoned it to garbage collection, so the connection was not
+        # released until GC. Track it and close it on any exit that does not
+        # hand ownership to the ResponseStreamWrapper.
+        response: Any = None
         try:
-            if parsed.scheme == "http":
-                if HTTPConnectionPool is None:
-                    raise ProxyFetchError("urllib3 is required for proxying", url)
-                pool = HTTPConnectionPool(
-                    resolved_ip,
-                    port,
-                    maxsize=1,
-                    block=True,
-                    headers=headers,
-                    timeout=timeout,
+            for attempt in (1, 2):
+                pool = self._connection_pool(
+                    parsed.scheme, hostname, resolved_ip, port, url
                 )
-            elif parsed.scheme == "https":
-                if HTTPSConnectionPool is None:
-                    raise ProxyFetchError("urllib3 is required for proxying", url)
-                pool = HTTPSConnectionPool(
-                    resolved_ip,
-                    port,
-                    maxsize=1,
-                    block=True,
-                    headers=headers,
-                    timeout=timeout,
-                    cert_reqs="CERT_REQUIRED",
-                    server_hostname=hostname,
-                    assert_hostname=hostname,
-                )
-            else:
-                raise ProxyFetchError(f"Unsupported scheme: {parsed.scheme}", url)
-
-            response = pool.urlopen(
-                "GET",
-                path,
-                headers=headers,
-                timeout=timeout,
-                retries=False,
-                redirect=False,
-                assert_same_host=False,
-                preload_content=False,
-                decode_content=True,
-            )
+                try:
+                    response = pool.urlopen(
+                        "GET",
+                        path,
+                        headers=headers,
+                        timeout=timeout,
+                        # Never wait forever for a checked-out connection:
+                        # under fan-out the pool can be exhausted, and the
+                        # request deadline is the same budget the socket
+                        # read gets.
+                        pool_timeout=timeout,
+                        retries=False,
+                        redirect=False,
+                        assert_same_host=False,
+                        preload_content=False,
+                        decode_content=True,
+                    )
+                    break
+                except _RETRYABLE_POOL_ERRORS:
+                    # The pool was evicted and closed between checkout and
+                    # use; nothing was sent, so one retry on the fresh pool
+                    # is safe.
+                    if attempt == 2:
+                        raise
+                except _EMPTY_POOL_ERRORS:
+                    # The pool was evicted and closed while this request
+                    # waited for a connection slot; it can never hand one
+                    # back, so retry on the fresh pool. A pool that is
+                    # merely saturated is still open -- that wait is a real
+                    # timeout and must propagate.
+                    if attempt == 2 or getattr(pool, "pool", None) is not None:
+                        raise
 
             status_code = getattr(response, "status", 200)
             try:
@@ -705,11 +837,21 @@ class ExternalProxy:
             stream_wrapper.cache_control = cache_control
             stream_wrapper.etag = etag
 
+            # Ownership of the upstream body (and its connection) moved to
+            # the wrapper: its close() releases them, so do not close here.
+            response = None
             return content_type, stream_wrapper
         except ProxyFetchError:
             raise
         except Exception as e:
             raise ProxyFetchError(f"Failed to fetch URL: {e}", url)
+        finally:
+            if response is not None:
+                # A close error must not mask the error that brought us here.
+                try:
+                    response.close()
+                except Exception as close_error:
+                    logger.debug(f"proxy response close failed: {close_error}")
 
     def _sniff_content(
         self, gen: Iterator[bytes], content_type: str, url: str
@@ -793,6 +935,15 @@ class ExternalProxy:
                     f"proxy cache cleanup failed for {storage_path!r}: {cleanup_error}"
                 )
             raise ProxyCacheError(f"Failed to cache content: {e}", url)
+        finally:
+            # The wrapper owns the upstream response iterator.  Close it on
+            # every exit path: a mid-body rejection (size cap) or a storage
+            # failure must release the connection now, not at GC.  A close
+            # error must not mask the error that brought us here.
+            try:
+                stream_wrapper.close()
+            except Exception as close_error:
+                logger.debug(f"proxy response stream close failed: {close_error}")
 
         checksum = stream_wrapper.hex_digest
         size = stream_wrapper.bytes_read

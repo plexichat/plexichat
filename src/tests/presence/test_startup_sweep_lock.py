@@ -243,3 +243,24 @@ def test_sweep_runs_and_releases_lock_when_acquired(
     assert count >= 1
     assert manager.get_status(user.id) is UserStatus.OFFLINE
     assert released == [("presence:startup_sweep", "token-123")]
+
+
+def test_sweep_resets_far_future_rows_to_offline(manager, auth_manager, pii_gen):
+    """A peer stamp beyond the skew horizon is corrupt, not proof of life.
+
+    ``last_seen`` is the per-member lease the sweep uses to spare live
+    siblings. A far-future value never satisfies ``last_seen < cutoff``, so a
+    crashed worker's row would survive every startup sweep while its ghost
+    stayed in the shared online index.
+    """
+    user = _make_user(auth_manager, pii_gen, "future")
+    manager.set_status(user.id, UserStatus.ONLINE)
+    manager._db.execute(
+        "UPDATE pres_presence SET last_seen = ? WHERE user_id = ?",
+        (manager._get_timestamp() + 10**12, user.id),
+    )
+
+    swept = manager.sweep_all_offline()
+
+    assert swept >= 1
+    assert manager.get_status(user.id) is UserStatus.OFFLINE

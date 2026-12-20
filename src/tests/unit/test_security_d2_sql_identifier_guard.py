@@ -89,6 +89,10 @@ NON_IDENTIFIER_SITES: dict[tuple[str, str], str] = {
         "src/core/database/core/transactions.py",
         "self.transaction_depth",
     ): "internal bounded integer counter used in a SAVEPOINT name, never request-derived",
+    (
+        "src/core/database/core/transactions.py",
+        "next_depth",
+    ): "internal bounded integer counter (transaction_depth + 1) used in a SAVEPOINT name, never request-derived",
 }
 
 # Every site whose value comes from a fixed catalogue defined in the code base
