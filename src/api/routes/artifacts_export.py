@@ -16,9 +16,10 @@ import json
 import re
 import zipfile
 from html.parser import HTMLParser
-from io import BytesIO
+from io import BytesIO, StringIO
 from typing import Any, Dict, List, Optional
 
+from src.core.artifacts.export import security as export_security
 from src.core.database.cache.request_local import coalesced_cache_get
 
 # ``reportlab`` is deliberately NOT imported here. This module is pulled in
@@ -573,16 +574,21 @@ def _odf_text(value: str) -> str:
     return _html.escape(_ODF_INVALID_CHARS.sub("", value or ""), quote=False)
 
 
-def _odf_content_xml(title: str, lines: List[str]) -> str:
-    """Build the document body: a bold title paragraph, then the text."""
-    paragraphs = [
-        '<text:p text:style-name="ExportTitle">'
-        f"{_odf_text(title) or 'Document'}</text:p>",
-        "<text:p/>",
-    ]
-    paragraphs.extend(f"<text:p>{_odf_text(line)}</text:p>" for line in lines)
+def _odf_content_xml(
+    title: str, lines: List[str], max_bytes: Optional[int] = None
+) -> str:
+    """Build the document body: a bold title paragraph, then the text.
 
-    return (
+    ``max_bytes`` bounds the UTF-8 size of the XML while it is assembled.
+    Every input line becomes one ``<text:p>`` paragraph, so a few megabytes
+    of newline-heavy text renders tens of megabytes of XML (and hundreds of
+    megabytes of transient paragraph objects) while the DEFLATE'd ODT stays
+    tiny -- the route's compressed-size gate can never see that blowup. Fail
+    closed at the same export ceiling instead, so assembly and any consumer
+    inflating the archive are bounded by the configured byte budget.
+    """
+    limit = export_security.MAX_EXPORT_BYTES if max_bytes is None else max_bytes
+    prologue = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<office:document-content "
         'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
@@ -596,10 +602,36 @@ def _odf_content_xml(title: str, lines: List[str]) -> str:
         "</style:style>"
         "</office:automatic-styles>"
         "<office:body><office:text>"
-        + "".join(paragraphs)
-        + "</office:text></office:body>"
-        "</office:document-content>"
     )
+    epilogue = "</office:text></office:body></office:document-content>"
+    budget = limit - len(prologue.encode("utf-8")) - len(epilogue.encode("utf-8"))
+    if budget < 0:
+        raise export_security.ExportTooLarge(
+            f"ODT document exceeds the {limit} byte export limit"
+        )
+
+    out = StringIO()
+    out.write(prologue)
+    written = 0
+
+    def _write_paragraph(paragraph: str) -> None:
+        nonlocal written
+        written += len(paragraph.encode("utf-8"))
+        if written > budget:
+            raise export_security.ExportTooLarge(
+                f"ODT document exceeds the {limit} byte export limit"
+            )
+        out.write(paragraph)
+
+    _write_paragraph(
+        '<text:p text:style-name="ExportTitle">'
+        f"{_odf_text(title) or 'Document'}</text:p>"
+    )
+    _write_paragraph("<text:p/>")
+    for line in lines:
+        _write_paragraph(f"<text:p>{_odf_text(line)}</text:p>")
+    out.write(epilogue)
+    return out.getvalue()
 
 
 def _odf_meta_xml(title: str) -> str:
@@ -622,6 +654,23 @@ def _artifact_export_odt(artifact: Any, text: str) -> bytes:
     """Render an ODT export using extracted text."""
     title = artifact.title or "Document"
     lines = (text or "").split("\n")
+    meta_xml = _odf_meta_xml(title)
+
+    # Budget the variable paragraph stream against the same uncompressed
+    # export ceiling the route applies to the compressed download, minus
+    # every fixed member (and the stored mimetype) shipped alongside it, so
+    # the assembled ODF package can never exceed the byte limit either way.
+    fixed_members = (
+        ("META-INF/manifest.xml", _ODF_MANIFEST),
+        ("styles.xml", _ODF_STYLES),
+        ("meta.xml", meta_xml),
+    )
+    content_budget = (
+        export_security.MAX_EXPORT_BYTES
+        - len(_ODF_MIMETYPE.encode("utf-8"))
+        - sum(len(member.encode("utf-8")) for _, member in fixed_members)
+    )
+    content_xml = _odf_content_xml(title, lines, max_bytes=content_budget)
 
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -630,7 +679,7 @@ def _artifact_export_odt(artifact: Any, text: str) -> bytes:
         mimetype = zipfile.ZipInfo("mimetype", date_time=_ODF_ZIP_EPOCH)
         archive.writestr(mimetype, _ODF_MIMETYPE, compress_type=zipfile.ZIP_STORED)
         archive.writestr("META-INF/manifest.xml", _ODF_MANIFEST)
-        archive.writestr("content.xml", _odf_content_xml(title, lines))
+        archive.writestr("content.xml", content_xml)
         archive.writestr("styles.xml", _ODF_STYLES)
-        archive.writestr("meta.xml", _odf_meta_xml(title))
+        archive.writestr("meta.xml", meta_xml)
     return buf.getvalue()
