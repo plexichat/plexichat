@@ -67,9 +67,7 @@ def test_api_allowlist_keys_are_accepted_by_both_wrappers():
     manager_params = inspect.signature(
         MessagingManager.update_user_message_settings
     ).parameters
-    module_params = inspect.signature(
-        messaging.update_user_message_settings
-    ).parameters
+    module_params = inspect.signature(messaging.update_user_message_settings).parameters
 
     missing = {
         key: where

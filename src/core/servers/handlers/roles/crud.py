@@ -761,9 +761,7 @@ class RoleCrudMixin(RoleHandlerProtocol):
                 )
             fresh_owner_id = fresh_owner["owner_id"]
             if type(fresh_owner_id) is not int:
-                raise RoleHierarchyError(
-                    "Cannot move role: malformed server owner row"
-                )
+                raise RoleHierarchyError("Cannot move role: malformed server owner row")
             fresh_is_owner = fresh_owner_id == int(user_id)
             fresh_user_roles = self.manager._get_member_role_rows(
                 role.server_id, user_id

@@ -106,7 +106,9 @@ class TestPrivilegeCacheDropCounts:
         }, f"each auth cache namespace must be dropped once, got {dict(counts)}"
         assert grant_drops == [True], "the grant cache must be cleared exactly once"
 
-    def test_update_user_permissions_drops_each_cached_view_once(self, db, auth_manager):
+    def test_update_user_permissions_drops_each_cached_view_once(
+        self, db, auth_manager
+    ):
         """A permission-map write evicts every view once, not twice."""
         from collections import Counter
         from unittest.mock import patch

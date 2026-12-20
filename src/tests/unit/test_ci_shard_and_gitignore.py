@@ -247,9 +247,7 @@ def test_precommit_runs_the_shard_map_check():
         (_PROJECT_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     )
     hooks = {
-        hook["id"]: hook
-        for repo in config["repos"]
-        for hook in repo.get("hooks", [])
+        hook["id"]: hook for repo in config["repos"] for hook in repo.get("hooks", [])
     }
     assert "pytest-shard-map" in hooks, (
         "no pytest-shard-map hook in .pre-commit-config.yaml: the shard job "

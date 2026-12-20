@@ -268,9 +268,7 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             # cover the role/member hierarchy and the grantability ceiling --
             # not the capability itself. Re-check it under the held lock and
             # fail closed before the privileged grant.
-            self.manager.require_permission(
-                user_id, server_id, "members.manage_roles"
-            )
+            self.manager.require_permission(user_id, server_id, "members.manage_roles")
 
             # The grantability check above ran against a snapshot read before
             # this transaction. ``update_role`` takes these same 142 -> 143

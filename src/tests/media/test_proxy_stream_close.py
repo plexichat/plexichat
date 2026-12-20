@@ -232,9 +232,7 @@ def test_fetch_url_keeps_response_open_on_success(monkeypatch):
     )
     proxy = _proxy_with_response(monkeypatch, response)
 
-    content_type, wrapper = proxy._fetch_url(
-        _URL, "example.com", "93.184.216.34"
-    )
+    content_type, wrapper = proxy._fetch_url(_URL, "example.com", "93.184.216.34")
 
     assert content_type == "image/png"
     assert wrapper.read() == _PNG_SIGNATURE

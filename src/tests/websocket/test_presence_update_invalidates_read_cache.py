@@ -9,13 +9,11 @@ kept receiving the pre-invisible status (and custom status) until the TTL
 lapsed, which is exactly the state invisible mode must hide.
 """
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import src.api as api
-from src.api.routes import presence as presence_routes
 from src.api.routes.presence import _PRESENCE_READ_PREFIX, get_user_presence
 from src.api.websocket.handlers.presence import PresenceHandler
 from src.core.auth.models import AccountType, TokenInfo

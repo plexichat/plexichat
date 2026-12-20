@@ -162,9 +162,7 @@ def test_import_with_duplicate_workbook_ids_starts_a_new_identity(
     raw = _rewrite_file(
         manager,
         source_id,
-        lambda connection: _duplicate_workbook_id(
-            connection, [target_id, source_id]
-        ),
+        lambda connection: _duplicate_workbook_id(connection, [target_id, source_id]),
     )
     manager.upload_file(owner.id, target_id, raw)
 
@@ -187,9 +185,7 @@ def test_import_with_identical_duplicate_target_ids_starts_a_new_identity(
     raw = _rewrite_file(
         manager,
         source_id,
-        lambda connection: _duplicate_workbook_id(
-            connection, [target_id, target_id]
-        ),
+        lambda connection: _duplicate_workbook_id(connection, [target_id, target_id]),
     )
     manager.upload_file(owner.id, target_id, raw)
 

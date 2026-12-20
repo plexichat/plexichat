@@ -500,9 +500,7 @@ class _PdfAssemblyBudget:
         self.used = 0
 
     def charge(self, line: str) -> None:
-        self.used += (
-            len(line.encode("utf-8", "replace")) + _PDF_LINE_OVERHEAD_BYTES
-        )
+        self.used += len(line.encode("utf-8", "replace")) + _PDF_LINE_OVERHEAD_BYTES
         if self.used > self.limit:
             raise export_security.ExportTooLarge(
                 f"PDF document exceeds the {self.limit} byte export limit"
