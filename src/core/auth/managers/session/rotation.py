@@ -21,7 +21,7 @@ from ...models import Session
 from src.core.database import invalidate_pattern
 from ..protocol import AuthManagerProtocol
 
-from ...session_lifetime import absolute_session_expired
+from ...session_lifetime import absolute_session_expired, dict_config_block
 from ...tokens import is_expired
 
 
@@ -86,7 +86,7 @@ class RotationMixin(AuthManagerProtocol):
             raise TokenExpiredError("Session expired")
         if absolute_session_expired(
             row.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            dict_config_block(self._config, "sessions").get("absolute_timeout_hours"),
             now,
         ):
             raise TokenExpiredError("Session lifetime exceeded")
