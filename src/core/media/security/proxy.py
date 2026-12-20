@@ -20,11 +20,12 @@ except Exception:
 
 try:
     from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
-    from urllib3.exceptions import ClosedPoolError
+    from urllib3.exceptions import ClosedPoolError, EmptyPoolError
 except Exception:
     HTTPConnectionPool = None
     HTTPSConnectionPool = None
     ClosedPoolError = None
+    EmptyPoolError = None
 
 import utils.logger as logger
 from src.utils.security import URLValidator, bracket_ip_literal
@@ -42,6 +43,13 @@ from .._proxy_cache import ProxyContentCache
 # between checkout and use. No request has been sent at that point, so the
 # fetch retries once on the fresh pool instead of failing on the race.
 _RETRYABLE_POOL_ERRORS = (ClosedPoolError,) if ClosedPoolError is not None else ()
+
+# A request blocked waiting for a connection slot wakes with EmptyPoolError
+# after ``pool_timeout``. That is a genuine timeout when the pool is still
+# open (fan-out saturated the per-origin cap), but when the pool was evicted
+# and closed while the request waited, it can never hand out a connection and
+# the fetch should retry on the fresh pool instead.
+_EMPTY_POOL_ERRORS = (EmptyPoolError,) if EmptyPoolError is not None else ()
 
 
 class ResponseStreamWrapper(io.RawIOBase):
@@ -768,6 +776,14 @@ class ExternalProxy:
                     # use; nothing was sent, so one retry on the fresh pool
                     # is safe.
                     if attempt == 2:
+                        raise
+                except _EMPTY_POOL_ERRORS:
+                    # The pool was evicted and closed while this request
+                    # waited for a connection slot; it can never hand one
+                    # back, so retry on the fresh pool. A pool that is
+                    # merely saturated is still open -- that wait is a real
+                    # timeout and must propagate.
+                    if attempt == 2 or getattr(pool, "pool", None) is not None:
                         raise
 
             status_code = getattr(response, "status", 200)

@@ -303,6 +303,42 @@ class TestProxyFetchUrl:
 
         assert stale.urlopen.call_count == 2
 
+    def test_fetch_retries_when_evicted_pool_stalls_waiter(self):
+        from urllib3.exceptions import EmptyPoolError
+
+        proxy = self._proxy()
+        stale, fresh = Mock(), Mock()
+        # The evicted pool was closed while a request waited on checkout, so
+        # the wait ends in EmptyPoolError with the pool queue disabled.
+        stale.pool = None
+        stale.urlopen.side_effect = EmptyPoolError(stale, "Pool is empty.")
+        fresh.urlopen.return_value = self._mock_response()
+
+        with patch.object(proxy, "_connection_pool", side_effect=[stale, fresh]):
+            content_type, _wrapper = proxy._fetch_url(
+                "https://example.com/a.png", "example.com", "93.184.216.34"
+            )
+
+        assert content_type == "image/png"
+        assert fresh.urlopen.call_count == 1
+
+    def test_fetch_does_not_retry_saturated_pool_timeout(self):
+        from urllib3.exceptions import EmptyPoolError
+
+        proxy = self._proxy()
+        saturated = Mock()
+        # Still-open pool: the fan-out cap, not eviction, caused the wait.
+        saturated.pool = Mock()
+        saturated.urlopen.side_effect = EmptyPoolError(saturated, "Pool is empty.")
+
+        with patch.object(proxy, "_connection_pool", return_value=saturated):
+            with pytest.raises(ProxyFetchError, match="Failed to fetch URL"):
+                proxy._fetch_url(
+                    "https://example.com/a.png", "example.com", "93.184.216.34"
+                )
+
+        assert saturated.urlopen.call_count == 1
+
     def test_connection_pool_cache_is_bounded(self):
         proxy = self._proxy()
         first, second = Mock(), Mock()
