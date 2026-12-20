@@ -496,6 +496,7 @@
     "src/tests/artifacts/test_delete_and_size_validation.py": 0,
     "src/tests/artifacts/test_export.py": 0,
     "src/tests/artifacts/test_export_live_hardening.py": 1,
+    "src/tests/artifacts/test_export_pdf_assembly_budget.py": 0,
     "src/tests/artifacts/test_export_rich_html_url_authority.py": 1,
     "src/tests/artifacts/test_export_scheme_authority_steering.py": 0,
     "src/tests/artifacts/test_feature_settings_bulk_batching.py": 1,
