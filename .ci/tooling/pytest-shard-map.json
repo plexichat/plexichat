@@ -3045,6 +3045,7 @@
     "src/tests/suite/test_sum_import_workbook_size_cap.py": 0,
     "src/tests/suite/test_sum_is_pattern_len_hoist.py": 1,
     "src/tests/suite/test_sum_operation_body_cap.py": 1,
+    "src/tests/suite/test_sum_operation_id_replay_scoping.py": 1,
     "src/tests/suite/test_sum_operation_mutation_bot_token_owner_guard.py": 0,
     "src/tests/suite/test_sum_owner_row_type_confusion.py": 1,
     "src/tests/suite/test_sum_permission_batching.py": 0,
