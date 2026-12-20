@@ -101,3 +101,44 @@ def test_second_concurrent_rotation_fails_closed(db, auth_manager):
 
     live = [r["id"] for r in _sessions(db, user.id) if not int(r["revoked"])]
     assert live == [first.id], "exactly one live successor may exist"
+
+
+def test_rotation_drops_verify_namespace_once(db, auth_manager):
+    """One rotation performs one whole-namespace verify drop, not two.
+
+    ``rotate_session_id`` revokes the old session through ``revoke_session``,
+    which invalidates ``token_verify:*`` right after its liveness-CAS write.
+    The rotation used to invalidate the same namespace again immediately
+    afterwards: a second SCAN+DEL over the shared keyspace that also evicted
+    every other user's verdict warmed between the two drops, without adding
+    any revocation coverage (the session was already dead and its token already
+    evicted by the first drop). Count the namespace drops across one successful
+    rotation and keep it at exactly one.
+    """
+    from src.core.auth.managers.session import lifecycle as lifecycle_mod
+    from src.core.auth.managers.session import rotation as rotation_mod
+
+    user, login = _register_and_login(auth_manager, "rotate_drop_once")
+    old_sid = login.session.id
+    drops = []
+
+    def counting_invalidate(pattern):
+        if pattern == "token_verify:*":
+            drops.append(pattern)
+        return 0
+
+    with (
+        patch.object(lifecycle_mod, "invalidate_pattern", counting_invalidate),
+        # The fix removes rotation's own import/call, so create the attribute
+        # when absent: the test counts drops whether they come from the
+        # rotation module or from the revoke it delegates to.
+        patch.object(
+            rotation_mod, "invalidate_pattern", counting_invalidate, create=True
+        ),
+    ):
+        rotated = auth_manager.rotate_session_id(user.id, old_sid)
+
+    assert rotated.id != old_sid
+    assert drops == ["token_verify:*"], (
+        f"expected one verify-namespace drop per rotation, got {len(drops)}"
+    )

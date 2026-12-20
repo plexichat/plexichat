@@ -18,7 +18,6 @@ from typing import Optional
 
 from ...exceptions import TokenExpiredError, TokenInvalidError
 from ...models import Session
-from src.core.database import invalidate_pattern
 from ..protocol import AuthManagerProtocol
 
 from ...session_lifetime import absolute_session_expired, dict_config_block
@@ -124,7 +123,11 @@ class RotationMixin(AuthManagerProtocol):
         # CAS means the row is no longer ours to rotate, so fail closed.
         if not self.revoke_session(user_id, old_session_id, require_live=True):
             raise TokenInvalidError("Session no longer valid")
-        invalidate_pattern("token_verify:*")
+        # No second verify-cache drop here: revoke_session already invalidated
+        # ``token_verify:*`` immediately after its liveness-CAS write. Repeating
+        # the whole-namespace flush would run a second SCAN+DEL over the shared
+        # keyspace and evict every other user's verdict that was warmed between
+        # the two drops, for no extra revocation coverage.
 
         return self._create_session(
             user_id, row.get("device_id"), ip_address, user_agent
