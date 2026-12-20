@@ -748,6 +748,7 @@
     "src/tests/auth/test_refresh_rotation_cross_worker_cas.py": 1,
     "src/tests/auth/test_refresh_secret_hashed_once.py": 1,
     "src/tests/auth/test_refresh_token_binding_context.py": 0,
+    "src/tests/auth/test_refresh_verify_cache_scope.py": 1,
     "src/tests/auth/test_registration.py": 0,
     "src/tests/auth/test_registration_disabled_gate.py": 0,
     "src/tests/auth/test_registration_license_cap_fail_closed.py": 0,

@@ -1043,7 +1043,16 @@ class LifecycleMixin(AuthManagerProtocol):
         # The atomic consume() above already recorded the pre-rotation token,
         # so a later replay is detectable even though its hash no longer
         # matches the live session row.
-        invalidate_pattern("token_verify:*")
+        # Scope the drop to the credential being rotated: verify verdicts are
+        # keyed per token (``safe_token_cache_key`` + an IP/UA binding
+        # suffix), and this refresh retires exactly one token. The trailing
+        # ``*`` clears every binding variant of it. Flushing the whole
+        # ``token_verify:*`` keyspace would drop every other authenticated
+        # user's memoised TokenInfo on one account's rotation, forcing a
+        # site-wide DB re-verification thundering herd -- and the route then
+        # re-verifies the freshly minted token, which pays for that miss
+        # itself. Mirrors the scoped drop in ``logout`` below.
+        invalidate_pattern(f"{safe_token_cache_key(token)}*")
         return new_token
 
     def logout(
