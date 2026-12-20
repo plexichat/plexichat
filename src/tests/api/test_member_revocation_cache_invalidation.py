@@ -80,3 +80,47 @@ def test_every_revocation_path_uses_the_invalidation_helper():
             and n.func.id == "_invalidate_member_access_caches"
         ]
         assert calls, f"{label}: {funcname} does not invalidate access caches"
+
+
+def test_revocation_helper_drops_each_namespace_exactly_once():
+    """Count the drops: a repeated SCAN+DEL over the same glob is wasted work.
+
+    The helper used to clear the role listing and both emoji namespaces twice
+    (an earlier block plus a later one that re-stated the same calls). Set
+    membership hides the duplicate, so count each invalidation instead: one
+    revocation must issue exactly one drop per namespace.
+    """
+    from collections import Counter
+    from unittest.mock import patch
+
+    from src.api.routes.servers import members as members_mod
+
+    counts = Counter()
+
+    def counting_invalidate(pattern):
+        counts[pattern] += 1
+        return 0
+
+    def counting_roles_helper():
+        counts["_invalidate_roles_listing_cache"] += 1
+
+    with (
+        patch.object(members_mod, "invalidate_pattern", counting_invalidate),
+        patch.object(
+            members_mod,
+            "_invalidate_roles_listing_cache",
+            counting_roles_helper,
+        ),
+    ):
+        members_mod._invalidate_member_access_caches()
+
+    assert dict(counts) == {
+        "server_members_api:*": 1,
+        "user_servers_api:*": 1,
+        "server_channels_api:*": 1,
+        "server_stickers_api:*": 1,
+        "server_sounds_api:*": 1,
+        "_invalidate_roles_listing_cache": 1,
+        "emoji_list_api:*": 1,
+        "emoji_detail_api:*": 1,
+    }, f"one revocation must drop each namespace once, got {dict(counts)}"

@@ -71,9 +71,6 @@ def _invalidate_member_access_caches() -> None:
     # Roles and emoji libraries are per-viewer response caches filled behind a
     # membership gate. A removed member must not keep reading them (roles have
     # a 300s TTL) after kick/ban/leave, so evict them with the other caches.
-    _invalidate_roles_listing_cache()
-    invalidate_pattern("emoji_list_api:*")
-    invalidate_pattern("emoji_detail_api:*")
     # Reuse the roles helper so this stays in lockstep with role/permission
     # changes (it also clears the permission-derived channel caches). Do not
     # inline a partial glob here: a drift would re-open the stale-authz hole.
@@ -81,7 +78,8 @@ def _invalidate_member_access_caches() -> None:
     # Emoji caches are keyed ``<prefix>:sid:<sid>:...`` per credential. Clear
     # both list and detail namespaces; kick/ban/leave is rare enough that a
     # global clear is safer than threading server_id through every caller and
-    # risking a missed detail entry.
+    # risking a missed detail entry. Each namespace is cleared exactly once:
+    # a second SCAN+DEL over the same glob is pure duplicated work.
     invalidate_pattern("emoji_list_api:*")
     invalidate_pattern("emoji_detail_api:*")
 
