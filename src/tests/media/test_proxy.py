@@ -224,6 +224,105 @@ class TestProxyFetchUrl:
         assert wrapper.bytes_read == len(payload)
         assert wrapper.hex_digest == hashlib.sha256(payload).hexdigest()
 
+    def test_connection_pool_reused_across_fetches(self):
+        proxy = self._proxy()
+        pool = Mock()
+        pool.urlopen.side_effect = [self._mock_response(), self._mock_response()]
+
+        with patch(
+            "src.core.media.security.proxy.HTTPSConnectionPool", return_value=pool
+        ) as pool_cls:
+            proxy._fetch_url(
+                "https://example.com/a.png", "example.com", "93.184.216.34"
+            )
+            proxy._fetch_url(
+                "https://example.com/b.png", "example.com", "93.184.216.34"
+            )
+
+        # One pool per origin: the second fetch reuses the warm connection
+        # instead of paying another TCP + TLS handshake.
+        assert pool_cls.call_count == 1
+        assert pool.urlopen.call_count == 2
+        # A one-connection pool would serialize a page's fan-out.
+        assert (
+            pool_cls.call_args.kwargs["maxsize"]
+            == ExternalProxy.MAX_CONNECTIONS_PER_POOL
+        )
+        assert pool_cls.call_args.kwargs["maxsize"] > 1
+
+    def test_connection_pool_not_shared_across_hostnames_on_same_ip(self):
+        proxy = self._proxy()
+        pool_a, pool_b = Mock(), Mock()
+        pool_a.urlopen.return_value = self._mock_response()
+        pool_b.urlopen.return_value = self._mock_response()
+
+        with patch(
+            "src.core.media.security.proxy.HTTPSConnectionPool",
+            side_effect=[pool_a, pool_b],
+        ) as pool_cls:
+            proxy._fetch_url("https://a.example/img.png", "a.example", "93.184.216.34")
+            proxy._fetch_url("https://b.example/img.png", "b.example", "93.184.216.34")
+
+        # Same address, different TLS names: B must never ride a connection
+        # that was opened and certificate-checked for A.
+        assert pool_cls.call_count == 2
+        assert pool_a.urlopen.call_count == 1
+        assert pool_b.urlopen.call_count == 1
+
+    def test_fetch_retries_when_pool_evicted_between_checkout_and_use(self):
+        from urllib3.exceptions import ClosedPoolError
+
+        proxy = self._proxy()
+        stale, fresh = Mock(), Mock()
+        stale.urlopen.side_effect = ClosedPoolError(stale, "Pool is closed.")
+        fresh.urlopen.return_value = self._mock_response()
+
+        with patch.object(
+            proxy, "_connection_pool", side_effect=[stale, fresh]
+        ) as pool_factory:
+            content_type, _wrapper = proxy._fetch_url(
+                "https://example.com/a.png", "example.com", "93.184.216.34"
+            )
+
+        assert content_type == "image/png"
+        assert pool_factory.call_count == 2
+        fresh.urlopen.assert_called_once()
+
+    def test_fetch_fails_after_one_retry_when_pool_stays_closed(self):
+        from urllib3.exceptions import ClosedPoolError
+
+        proxy = self._proxy()
+        stale = Mock()
+        stale.urlopen.side_effect = ClosedPoolError(stale, "Pool is closed.")
+
+        with patch.object(proxy, "_connection_pool", return_value=stale):
+            with pytest.raises(ProxyFetchError, match="Failed to fetch URL"):
+                proxy._fetch_url(
+                    "https://example.com/a.png", "example.com", "93.184.216.34"
+                )
+
+        assert stale.urlopen.call_count == 2
+
+    def test_connection_pool_cache_is_bounded(self):
+        proxy = self._proxy()
+        first, second = Mock(), Mock()
+        first.urlopen.return_value = self._mock_response()
+        second.urlopen.return_value = self._mock_response()
+
+        with (
+            patch.object(ExternalProxy, "MAX_POOLED_ORIGINS", 1),
+            patch(
+                "src.core.media.security.proxy.HTTPSConnectionPool",
+                side_effect=[first, second],
+            ),
+        ):
+            proxy._fetch_url("https://a.example/1.png", "a.example", "93.184.216.34")
+            proxy._fetch_url("https://b.example/1.png", "b.example", "93.184.216.34")
+
+        # The least-recently-used pool is closed, not leaked.
+        first.close.assert_called_once()
+        second.close.assert_not_called()
+
 
 class TestProxyUnavailable:
     """MediaManager proxy accessors raise when the proxy is disabled."""
