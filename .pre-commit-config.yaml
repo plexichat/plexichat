@@ -134,3 +134,19 @@ repos:
         language: system
         pass_filenames: false
         files: ^src/core/migrations/migrations/.*\.py$
+
+      #  The shard map must cover every test file exactly once. The shard job
+      #  tolerates a stale map on purpose -- an unmapped file is dealt by the
+      #  crc32 fallback and only a NOTE is printed, so the run stays green --
+      #  which is how sixteen new modules, and then
+      #  test_setup_forwards_websocket_config.py right after the map was
+      #  regenerated, landed without an entry. The shard-map unit tests do fail
+      #  on the drift, but only when the sharded suite reaches them; this hook
+      #  runs --check as soon as the test tree, the map or the tool changes,
+      #  locally and in the lint stage.
+      - id: pytest-shard-map
+        name: pytest shard map covers the test tree
+        entry: python .ci/tooling/balance_pytest_shards.py --check
+        language: system
+        pass_filenames: false
+        files: ^(src/(tests|utils/common_utils/tests)/.*\.py|\.ci/tooling/(pytest-shard-map\.json|balance_pytest_shards\.py))$

@@ -4007,6 +4007,7 @@
     "src/tests/websocket/test_session_install_version_guard.py": 0,
     "src/tests/websocket/test_session_release_fail_closed.py": 1,
     "src/tests/websocket/test_session_shared_delete_version_guard.py": 0,
+    "src/tests/websocket/test_setup_forwards_websocket_config.py": 1,
     "src/tests/websocket/test_shared_session_bounded_decode.py": 1,
     "src/tests/websocket/test_shared_session_future_activity_bound.py": 0,
     "src/tests/websocket/test_shared_session_hydration_type_coercion.py": 0,

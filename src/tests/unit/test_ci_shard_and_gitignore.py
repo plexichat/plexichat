@@ -8,6 +8,8 @@ the wrong currency: the hashed split matched counts (382 against 390) and still
 ran 341.7s against 286.6s. The map it writes is committed, so the invariant
 worth pinning is that it still covers the tree exactly once and that its shard
 numbers are real -- a stale map silently deals files by the fallback hash.
+Because that fallback keeps the shard job green, the same invariant is pinned
+as a pre-commit hook, and one test here guards the hook from being removed.
 
 ``.ci/tooling/check_gitignore_packages.py`` exists because
 ``src/core/selftest/services/data/`` was hidden by the root ``data/`` ignore
@@ -18,9 +20,11 @@ path the ignore rules do match.
 """
 
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -85,6 +89,33 @@ def test_check_reports_a_file_missing_from_the_map(tmp_path, monkeypatch):
     stale = tmp_path / "map.json"
     stale.write_text(__import__("json").dumps(data), encoding="utf-8")
     assert shards.check(str(stale)) == 1
+
+
+def test_precommit_runs_the_shard_map_check():
+    """The shard job stays green on a stale map, so the hook is the early gate."""
+    config = yaml.safe_load(
+        (_PROJECT_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    )
+    hooks = {
+        hook["id"]: hook
+        for repo in config["repos"]
+        for hook in repo.get("hooks", [])
+    }
+    assert "pytest-shard-map" in hooks, (
+        "no pytest-shard-map hook in .pre-commit-config.yaml: the shard job "
+        "deals unmapped files by crc32 and only prints a note, so a map that "
+        "fell behind the test tree would not fail until the sharded suite's "
+        "own unit tests ran"
+    )
+    hook = hooks["pytest-shard-map"]
+    assert "balance_pytest_shards.py" in hook["entry"]
+    assert "--check" in hook["entry"]
+    assert hook.get("pass_filenames") is False, (
+        "the hook must check the whole tree, not just the staged filenames"
+    )
+    files = hook.get("files")
+    assert files and re.search(files, "src/tests/unit/test_new_module.py")
+    assert re.search(files, ".ci/tooling/pytest-shard-map.json")
 
 
 def test_packing_puts_the_heavy_files_on_opposite_sides():
