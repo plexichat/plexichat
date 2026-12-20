@@ -327,28 +327,44 @@ def _count_http_send() -> None:
         _PLEXIJOIN_TRANSPORT_STATS["sends"] += 1
 
 
-async def _read_bounded_body(response: Any) -> bytes:
+async def _read_bounded_body(response: Any) -> Tuple[bytes, bool]:
     """Read at most :data:`MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES` raw bytes.
 
     ``aiter_raw`` is used deliberately: the decoded iterator would run the
     content decoder on a peer-chosen gzip/br/zstd body, which is exactly the
     bomb this bound defends against. The caller owns ``response`` and closes
     it; a broken drain never masks the status already received.
+
+    Returns ``(raw, complete)``. ``complete`` is False when the body crossed
+    the cap or the raw stream broke: the capped prefix is then not the peer's
+    whole document, so it must never be parsed.
     """
     body = bytearray()
+    complete = False
     try:
         async for chunk in response.aiter_raw():
             body.extend(chunk)
-            if len(body) >= MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES:
+            if len(body) > MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES:
                 del body[MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES:]
                 break
+        else:
+            complete = True
     except Exception:
         logger.debug("Could not drain PlexiJoin response body", exc_info=True)
-    return bytes(body)
+    return bytes(body), complete
 
 
-def _parse_bounded_json(raw: bytes) -> Any:
-    """Parse a capped response body; ``None`` when it is not valid JSON."""
+def _parse_bounded_json(raw: bytes, *, complete: bool) -> Any:
+    """Parse a capped response body; ``None`` unless it was read completely.
+
+    A JSON scalar has no closing delimiter, so a prefix cut at the cap (the
+    first digits of a longer number, ``true``) is itself valid JSON, and a
+    complete value followed only by whitespace parses even when the peer's
+    document continues. Refuse an incomplete read instead of reporting a
+    value the peer never finished sending.
+    """
+    if not complete:
+        return None
     try:
         return json.loads(raw)
     except Exception:
@@ -410,9 +426,11 @@ async def _request_bounded(
         kwargs["content"] = content
     async with stream(method, request_url, **kwargs) as response:
         status_code = int(response.status_code)
-        raw = await _read_bounded_body(response)
+        raw, complete = await _read_bounded_body(response)
     return status_code, (
-        _parse_bounded_json(raw) if parse_json and status_code == 200 else None
+        _parse_bounded_json(raw, complete=complete)
+        if parse_json and status_code == 200
+        else None
     )
 
 

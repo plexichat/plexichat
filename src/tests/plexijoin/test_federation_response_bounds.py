@@ -234,6 +234,30 @@ def test_health_probe_parses_a_small_json_body():
     assert response.raw_read == len(body)
 
 
+def test_health_probe_capped_prefix_is_never_parsed():
+    # json.loads stops after the first value, and a JSON scalar has no closing
+    # delimiter: the first 64 KiB of this body are a valid object followed by
+    # whitespace, while the peer's document continues with an unterminated
+    # object -- the whole body is NOT valid JSON. A capped prefix must fail
+    # closed instead of being reported as the peer's health payload.
+    head = b'{"ok": true}'
+    body = (
+        head
+        + b" " * (pj_manager.MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES - len(head))
+        + b'{"unterminated":'
+    )
+    assert len(body) > pj_manager.MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES
+    _StreamingClient.response_factory = staticmethod(
+        lambda: _StreamingResponse(_chunks([body]))
+    )
+
+    result = asyncio.run(_manager().test_connection(1))
+
+    assert result["success"] is True
+    assert result["status_code"] == 200
+    assert result["remote_status"] is None
+
+
 def test_client_without_stream_keeps_the_buffered_call_shape(monkeypatch):
     class _BufferedOnlyClient:
         def __init__(self):
