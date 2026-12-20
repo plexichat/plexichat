@@ -113,7 +113,17 @@ class RotationMixin(AuthManagerProtocol):
 
         # Revoke first: on any failure below the user has no stale session left
         # (fail closed), and a fresh login mints a brand-new id anyway.
-        self.revoke_session(user_id, old_session_id)
+        #
+        # The revoke is a liveness CAS, not an unconditional write. The read
+        # above and this write are separate statements: a concurrent
+        # revocation (admin revoke, logout, logout_all, a 2FA replay family
+        # revoke) or another rotation can commit in between. An unconditional
+        # revoke let this call mint a fresh successor afterwards -- reviving a
+        # credential the other writer had just killed, or handing two
+        # concurrent rotations two live successors from one row. Losing the
+        # CAS means the row is no longer ours to rotate, so fail closed.
+        if not self.revoke_session(user_id, old_session_id, require_live=True):
+            raise TokenInvalidError("Session no longer valid")
         invalidate_pattern("token_verify:*")
 
         return self._create_session(

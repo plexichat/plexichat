@@ -37,9 +37,13 @@ class AuthManagerProtocol:
         # Implemented by PasswordMixin; declared here for the same reason.
         raise NotImplementedError
 
-    def revoke_session(self, user_id: int, session_id: int) -> bool:
+    def revoke_session(
+        self, user_id: int, session_id: int, *, require_live: bool = False
+    ) -> bool:
         # Implemented by the session-lifecycle mixin; the rotation path revokes
-        # the old session before minting its replacement.
+        # the old session before minting its replacement, with
+        # ``require_live=True`` so it cannot mint over a concurrently revoked
+        # row.
         raise NotImplementedError
 
     blacklist: Any = None

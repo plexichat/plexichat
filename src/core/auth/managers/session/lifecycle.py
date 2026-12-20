@@ -1417,11 +1417,21 @@ class LifecycleMixin(AuthManagerProtocol):
                 by_user[uid].append(self._session_from_row(r))
         return by_user
 
-    def revoke_session(self, user_id: int, session_id: int) -> bool:
-        cursor = self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE id = ? AND user_id = ?",
-            (session_id, user_id),
-        )
+    def revoke_session(
+        self, user_id: int, session_id: int, *, require_live: bool = False
+    ) -> bool:
+        """Revoke one of ``user_id``'s sessions.
+
+        ``require_live`` turns the write into a compare-and-set on
+        ``revoked = 0``: it returns False (and skips the audit/alert/socket
+        side effects) when the row was already revoked. Callers that mint a
+        replacement credential -- session-id rotation -- use it to fail
+        closed instead of acting on a session another writer just killed.
+        """
+        query = "UPDATE auth_sessions SET revoked = 1 WHERE id = ? AND user_id = ?"
+        if require_live:
+            query += " AND revoked = 0"
+        cursor = self._db.execute(query, (session_id, user_id))
         # Invalidate after the write so a concurrent verify_token cannot
         # re-cache the still-valid row in between.
         invalidate_pattern("token_verify:*")
