@@ -235,6 +235,16 @@ _PLEXIJOIN_HTTP_CLIENTS: Dict[Tuple[Any, str], Any] = {}
 # the TCP/TLS connection and then stalls must not pin a request task (or a
 # pooled connection) forever.
 _PLEXIJOIN_REQUEST_TIMEOUT_SECONDS = 10.0
+# The response body of a federation call comes from a remote instance and is
+# never trusted: only the status code is consumed by ``_post_signed``, and the
+# health probe's JSON is informational. A buffered ``client.post()``/``get()``
+# makes httpx read -- and content-decode -- the whole body before returning, so
+# a hostile or compromised peer could answer with an endless body or a
+# gzip/br/zstd bomb and exhaust the worker's memory even though the request
+# timeout bounds each socket read. Real clients are driven through ``stream()``
+# and at most this many raw (still-encoded) bytes are read: enough for a health
+# payload or a short error page, far too little to buffer a bomb.
+MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES = 64 * 1024
 _PLEXIJOIN_HTTP_CLIENT_LOCK = threading.Lock()
 _PLEXIJOIN_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
 
@@ -315,6 +325,95 @@ def _get_http_client(hostname: Any = "") -> Any:
 def _count_http_send() -> None:
     with _PLEXIJOIN_HTTP_CLIENT_LOCK:
         _PLEXIJOIN_TRANSPORT_STATS["sends"] += 1
+
+
+async def _read_bounded_body(response: Any) -> bytes:
+    """Read at most :data:`MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES` raw bytes.
+
+    ``aiter_raw`` is used deliberately: the decoded iterator would run the
+    content decoder on a peer-chosen gzip/br/zstd body, which is exactly the
+    bomb this bound defends against. The caller owns ``response`` and closes
+    it; a broken drain never masks the status already received.
+    """
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_raw():
+            body.extend(chunk)
+            if len(body) >= MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES:
+                del body[MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES:]
+                break
+    except Exception:
+        logger.debug("Could not drain PlexiJoin response body", exc_info=True)
+    return bytes(body)
+
+
+def _parse_bounded_json(raw: bytes) -> Any:
+    """Parse a capped response body; ``None`` when it is not valid JSON."""
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+async def _request_bounded(
+    client: Any,
+    method: str,
+    request_url: str,
+    *,
+    headers: Dict[str, str],
+    extensions: Dict[str, Any],
+    timeout: float,
+    content: Optional[bytes] = None,
+    parse_json: bool = False,
+) -> Tuple[int, Any]:
+    """Issue one request without materialising the peer's response body.
+
+    Returns ``(status_code, parsed_json_or_None)``. With ``parse_json`` the
+    body is parsed only for a 200 (the health probe's informational payload),
+    exactly as the old buffered ``response.json() if is_reachable`` did.
+    Streaming clients are driven through ``stream()`` and their body is read
+    through :func:`_read_bounded_body`; minimal test doubles that expose only
+    ``get``/``post`` keep the buffered call shape.
+    """
+    stream = getattr(client, "stream", None)
+    if not callable(stream):
+        if method == "GET":
+            response = await client.get(
+                request_url,
+                headers=headers,
+                extensions=extensions,
+                timeout=timeout,
+            )
+        else:
+            response = await client.post(
+                request_url,
+                content=content,
+                headers=headers,
+                extensions=extensions,
+                timeout=timeout,
+            )
+        status_code = int(response.status_code)
+        payload = None
+        if parse_json and status_code == 200:
+            try:
+                payload = response.json()
+            except Exception:
+                payload = None
+        return status_code, payload
+
+    kwargs: Dict[str, Any] = {
+        "headers": headers,
+        "extensions": extensions,
+        "timeout": timeout,
+    }
+    if content is not None:
+        kwargs["content"] = content
+    async with stream(method, request_url, **kwargs) as response:
+        status_code = int(response.status_code)
+        raw = await _read_bounded_body(response)
+    return status_code, (
+        _parse_bounded_json(raw) if parse_json and status_code == 200 else None
+    )
 
 
 class PlexiJoinManager:
@@ -708,22 +807,27 @@ class PlexiJoinManager:
             # Connect to the address the validator approved, not the
             # hostname: a rebinding remote must not be able to answer with
             # a different (internal) address for the actual request.
-            response = await client.get(
+            # The health payload is informational: bound the read so a
+            # hostile peer cannot stream an endless/bomb body into memory.
+            status_code, remote_status = await _request_bounded(
+                client,
+                "GET",
                 request_url,
                 headers=pin_headers,
                 extensions=extensions,
                 timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
+                parse_json=True,
             )
             _count_http_send()
-            is_reachable = response.status_code == 200
+            is_reachable = status_code == 200
 
             if is_reachable and connection["status"] in ("pending", "broken"):
                 self.activate_connection(connection_id)
 
             return {
                 "success": is_reachable,
-                "status_code": response.status_code,
-                "remote_status": response.json() if is_reachable else None,
+                "status_code": status_code,
+                "remote_status": remote_status if is_reachable else None,
             }
         except Exception as e:
             if connection["status"] == "active":
@@ -1166,19 +1270,23 @@ class PlexiJoinManager:
         )
         try:
             client = _get_http_client(hostname)
-            response = await client.post(
+            # Only the status code is consumed, so never let the peer's body
+            # be buffered/decoded: stream it and read at most the raw cap.
+            status_code, _ = await _request_bounded(
+                client,
+                "POST",
                 request_url,
-                content=body,
                 headers=headers,
                 extensions=extensions,
                 timeout=_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS,
+                content=body,
             )
             _count_http_send()
-            ok = 200 <= response.status_code < 300
+            ok = 200 <= status_code < 300
             return {
                 "success": ok,
-                "status_code": response.status_code,
-                **({} if ok else {"error": f"remote returned {response.status_code}"}),
+                "status_code": status_code,
+                **({} if ok else {"error": f"remote returned {status_code}"}),
             }
         except RemoteURLBlockedError:
             raise
