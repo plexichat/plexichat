@@ -519,3 +519,18 @@ class TestCloseNeverPoolsDirtyConnection:
         assert conn.rollbacks == 1
         assert conn.in_transaction is False
         assert db.engine.returned == [(conn, {"close": False})]
+
+    def test_already_closed_connection_is_discarded_not_pooled(self):
+        # pg8000 tears its socket down on a network/protocol error, so the
+        # connection can be closed while still in thread-local storage. The
+        # pool has no liveness check on checkout: pooling the dead handle
+        # hands the next borrower a connection whose first statement fails.
+        conn = _CloseFakeConn()
+        conn.closed = True
+        db = _CloseHarness(conn)
+
+        db.close()
+
+        assert conn.rollbacks == 0
+        assert db.engine.returned == [(conn, {"close": True})]
+        assert db._local.connection is None

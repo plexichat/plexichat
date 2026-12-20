@@ -438,10 +438,13 @@ class DatabaseConnectionMixin:
 
             if self.type == "postgres":
                 # A failed rollback leaves the connection's transaction state
-                # unknown: returning it to the pool would let the next
-                # borrower inherit (and possibly commit) the previous
-                # transaction's work. Force-close it instead.
-                force_close = rollback_failed
+                # unknown, and an already-closed connection is a dead handle
+                # (pg8000 tears its socket down on a network/protocol error).
+                # Returning either to the pool would let the next borrower
+                # inherit the previous borrower's state or a dead socket, and
+                # the pool has no liveness check on checkout. Force-close
+                # instead.
+                force_close = rollback_failed or is_closed
                 metadata = self.monitor.get_connection_metadata(conn_id)
                 if metadata and self._max_connection_age_seconds > 0:
                     age = time.time() - metadata.get("created_at", 0)
