@@ -5,6 +5,7 @@ Session management - Manages gateway sessions and connections.
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, cast
+import hashlib
 import json
 import math
 import time
@@ -554,6 +555,15 @@ class Session:
     # guard instead of trusting a stale size. Kept per instance (never shared)
     # so one session's measurements can never leak into another's resume.
     _replay_size_cache: List[tuple] = field(default_factory=list, repr=False)
+    # SHA-256 of the shared ``gateway:session:<id>`` snapshot this object is
+    # based on (None when unknown: no shared read yet, a client without a raw
+    # GET, or a direct construction). It is local metadata only -- never
+    # persisted in ``_session_to_payload`` -- and lets a repeated read of the
+    # SAME snapshot skip the bounded JSON decode: identical raw bytes prove
+    # the record (version included) did not change, which is exactly what the
+    # decode would re-establish. A peer write changes the bytes, so the
+    # digest mismatches and the normal decode/merge path runs.
+    _shared_raw_digest: Optional[bytes] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # A corrupted/persisted limit must not turn the replay buffer into an
@@ -1072,26 +1082,66 @@ def decode_shared_session(raw: Any) -> Optional[Dict[str, Any]]:
     return dict(value)
 
 
-def _read_shared_session_payload(client: Any, key: str) -> Optional[Dict[str, Any]]:
+#: Returned in place of a payload when the shared snapshot is byte-identical
+#: to the one already adjudicated for the local session (see
+#: ``Session._shared_raw_digest``). Distinct from ``None`` (unreadable/absent
+#: value) and from any decoded mapping.
+_SHARED_SESSION_UNCHANGED = object()
+
+
+def _shared_payload_digest(raw: Any) -> Optional[bytes]:
+    """SHA-256 of a raw shared snapshot, or ``None`` when it cannot be hashed.
+
+    Normalises text to its UTF-8 bytes so the digest of a value received from
+    the broker equals the digest of the text this worker wrote (``_persist``
+    has the serialized string in hand). ``None`` disables the reuse shortcut
+    for that read; it never changes what is returned.
+    """
+    if isinstance(raw, str):
+        try:
+            encoded = raw.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+    elif isinstance(raw, (bytes, bytearray)):
+        encoded = bytes(raw)
+    else:
+        return None
+    return hashlib.sha256(encoded).digest()
+
+
+def _read_shared_session_payload(
+    client: Any, key: str, expected_digest: Optional[bytes] = None
+) -> Tuple[Any, Optional[bytes]]:
     """Read one shared snapshot through the bounded decoder.
 
     Prefer the raw GET so the byte ceiling is enforced before any JSON parse;
     fall back to ``get_json`` for minimal clients, decoding the returned value
     under the same shape bounds. Any error or violation is a cache miss.
+
+    Returns ``(payload, digest)``. When ``expected_digest`` is supplied and
+    the raw value hashes to it, the payload is ``_SHARED_SESSION_UNCHANGED``
+    instead of a freshly decoded mapping: identical bytes cannot carry a
+    different version or state, so the caller may keep its current copy
+    without paying for ``json.loads`` and the bounded shape walk again. The
+    digest is ``None`` when the client exposes no raw GET.
     """
     raw_get = getattr(client, "get", None)
     if callable(raw_get):
         try:
-            return decode_shared_session(raw_get(key))
+            raw = raw_get(key)
         except Exception:
-            return None
+            return None, None
+        digest = _shared_payload_digest(raw)
+        if expected_digest is not None and digest == expected_digest:
+            return _SHARED_SESSION_UNCHANGED, digest
+        return decode_shared_session(raw), digest
     get_json = getattr(client, "get_json", None)
     if not callable(get_json):
-        return None
+        return None, None
     try:
-        return decode_shared_session(get_json(key))
+        return decode_shared_session(get_json(key)), None
     except Exception:
-        return None
+        return None, None
 
 
 class SessionManager:
@@ -1245,6 +1295,10 @@ class SessionManager:
             )
             return False
         session.shared_version = version
+        # The shared record now holds exactly ``serialized``: remember its
+        # digest so the next read of this session can skip the bounded decode
+        # when no peer has written since (see ``Session._shared_raw_digest``).
+        session._shared_raw_digest = _shared_payload_digest(serialized)
         return True
 
     @staticmethod
@@ -1509,21 +1563,36 @@ class SessionManager:
             return False
         return True
 
-    def _read_shared_session(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """Read this session's bounded shared snapshot, or ``None``."""
+    def _read_shared_session(
+        self, session_id: str, expected_digest: Optional[bytes] = None
+    ) -> Tuple[Any, Optional[bytes]]:
+        """Read this session's bounded shared snapshot.
+
+        Returns ``(payload, digest)``: ``payload`` is the decoded mapping,
+        ``None`` when absent/unreadable, or ``_SHARED_SESSION_UNCHANGED`` when
+        ``expected_digest`` matches the raw value (no decode was needed).
+        """
         if not valkey_available():
-            return None
+            return None, None
         client = get_valkey_client()
         if not client:
-            return None
-        return _read_shared_session_payload(client, self._session_key(session_id))
+            return None, None
+        return _read_shared_session_payload(
+            client, self._session_key(session_id), expected_digest
+        )
 
     def _load_shared_session(self, session_id: str) -> Optional[Session]:
         """Hydrate a session created by another worker, if it is still valid."""
-        payload = self._read_shared_session(session_id)
-        if payload is None:
+        payload, digest = self._read_shared_session(session_id)
+        if payload is None or payload is _SHARED_SESSION_UNCHANGED:
             return None
-        return self._decode_shared_session(session_id, payload)
+        session = self._decode_shared_session(session_id, payload)
+        if session is not None:
+            # Remember which shared bytes this object was adjudicated from so
+            # a repeat read in the same RESUME can skip the decode when no
+            # peer has written since (see ``Session._shared_raw_digest``).
+            session._shared_raw_digest = digest
+        return session
 
     def _decode_shared_session(
         self, session_id: str, payload: Dict[str, Any]
@@ -1727,7 +1796,15 @@ class SessionManager:
         but is unusable (expired/corrupt) -- fail closed instead of reviving
         the stale copy.
         """
-        payload = self._read_shared_session(session.session_id)
+        payload, digest = self._read_shared_session(
+            session.session_id, expected_digest=session._shared_raw_digest
+        )
+        if payload is _SHARED_SESSION_UNCHANGED:
+            # Byte-identical to the snapshot this object was already
+            # adjudicated from: same version, same state. The GET still
+            # happened (the freshness barrier before a RESUME mutation stays
+            # intact); only the duplicate bounded decode is skipped.
+            return session
         if payload is None:
             # No shared record (single-node mode, broker error, or TTL gone):
             # keep the existing local-only behaviour.
@@ -1743,6 +1820,10 @@ class SessionManager:
         shared = self._decode_shared_session(session.session_id, payload)
         if shared is None:
             return None
+        # The bytes this snapshot was decoded from, kept so the next read in
+        # this request can skip an unchanged decode (see
+        # ``Session._shared_raw_digest``). Set before the merge installs it.
+        shared._shared_raw_digest = digest
         return self._merge_shared_session(session, shared)
 
     def _merge_shared_session(self, local: Session, shared: Session) -> Session:
