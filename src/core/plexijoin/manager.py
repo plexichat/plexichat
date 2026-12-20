@@ -391,7 +391,7 @@ async def _request_bounded(
     through :func:`_read_bounded_body`; minimal test doubles that expose only
     ``get``/``post`` keep the buffered call shape.
     """
-    stream = getattr(client, "stream", None)
+    stream: Any = getattr(client, "stream", None)
     if not callable(stream):
         if method == "GET":
             response = await client.get(
@@ -424,7 +424,8 @@ async def _request_bounded(
     }
     if content is not None:
         kwargs["content"] = content
-    async with stream(method, request_url, **kwargs) as response:
+    stream_call: Any = stream
+    async with stream_call(method, request_url, **kwargs) as response:
         status_code = int(response.status_code)
         raw, complete = await _read_bounded_body(response)
     return status_code, (

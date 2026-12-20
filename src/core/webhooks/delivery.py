@@ -654,7 +654,7 @@ class WebhookDeliverer:
         attacker-chosen gzip/br/zstd bomb. Minimal test doubles that expose
         only ``post`` keep the buffered call shape.
         """
-        stream = getattr(session, "stream", None)
+        stream: Any = getattr(session, "stream", None)
         if not callable(stream):
             return WebhookDeliverer._post(
                 session, request_url, payload, headers, extensions, body
@@ -668,7 +668,8 @@ class WebhookDeliverer:
         else:
             kwargs["json"] = payload
 
-        with stream("POST", request_url, **kwargs) as response:
+        stream_call: Any = stream
+        with stream_call("POST", request_url, **kwargs) as response:
             drained = 0
             try:
                 for chunk in response.iter_raw():

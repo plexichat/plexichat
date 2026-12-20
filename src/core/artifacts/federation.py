@@ -396,7 +396,7 @@ class HttpFederationTransport:
         decoder never runs on a peer-chosen gzip/br/zstd bomb. Minimal test
         doubles that expose only ``post`` keep the buffered call shape.
         """
-        stream = getattr(client, "stream", None)
+        stream: Any = getattr(client, "stream", None)
         if not callable(stream):
             response = client.post(
                 request_url,
@@ -407,7 +407,8 @@ class HttpFederationTransport:
             )
             return int(response.status_code)
 
-        with stream(
+        stream_call: Any = stream
+        with stream_call(
             "POST",
             request_url,
             content=body,
