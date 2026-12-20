@@ -358,9 +358,48 @@ def _artifact_board_text(payload: Dict[str, Any]) -> str:
     )
 
 
+def _strip_html_tags(value: str) -> str:
+    """Replace complete ``<...>`` tags with a space in one linear pass.
+
+    ``re.sub(r"<[^>]+>", " ", value)`` is quadratic on a run of unclosed
+    ``<``: every start position rescans the whole remainder hunting for
+    ``>`` and backtracks one character at a time. A hostile PlexiScribe
+    ``content_html`` is exactly such a run (it is user-authored and reaches
+    the synchronous export route unfiltered), and 32 KB already burned ~1.4 s
+    while artifacts may be megabytes. Scanning with ``str.find`` resumes
+    after every match, so each character is visited a constant number of
+    times.
+
+    Semantics are identical to the regex: the shortest span from a ``<`` to a
+    later ``>`` with at least one character in between becomes a space, and a
+    ``<`` with no complete tag after it stays literal.
+    """
+    out: List[str] = []
+    pos = 0
+    length = len(value)
+    while pos < length:
+        start = value.find("<", pos)
+        if start < 0:
+            out.append(value[pos:])
+            break
+        end = value.find(">", start + 1)
+        if end < 0:
+            out.append(value[pos:])
+            break
+        if end == start + 1:
+            # "<>" has an empty body, which "<[^>]+>" never matches.
+            out.append(value[pos : start + 1])
+            pos = start + 1
+            continue
+        out.append(value[pos:start])
+        out.append(" ")
+        pos = end + 1
+    return "".join(out)
+
+
 def _strip_html_markup(value: str) -> str:
     """Convert HTML to plain text (tags removed, entities decoded)."""
-    text = re.sub(r"<[^>]+>", " ", value or "")
+    text = _strip_html_tags(value or "")
     text = _html.unescape(text).replace("\xa0", " ")
     return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
