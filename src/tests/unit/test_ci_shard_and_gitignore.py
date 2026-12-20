@@ -121,6 +121,51 @@ def test_collect_files_reads_git_snapshots_not_the_worktree(tmp_path, monkeypatc
     ]
 
 
+def _conflicted_repo(tmp_path):
+    """A repo stopped mid-merge, so the index holds an unmerged path.
+
+    ``git ls-files --cached`` shows an unmerged path once per stage (base,
+    ours, theirs) -- the state a generator can meet during a rebase.
+    """
+    repo = tmp_path / "conflicted"
+    (repo / "src/tests").mkdir(parents=True)
+    (repo / "src/tests/test_clean.py").write_text("", encoding="utf-8")
+    (repo / "src/tests/test_conflict.py").write_text("base\n", encoding="utf-8")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "tests@example.com")
+    _git(repo, "config", "user.name", "Tests")
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "checkout", "-qb", "topic")
+    (repo / "src/tests/test_conflict.py").write_text("topic\n", encoding="utf-8")
+    (repo / "src/tests/test_added.py").write_text("", encoding="utf-8")
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "topic")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "src/tests/test_conflict.py").write_text("main\n", encoding="utf-8")
+    _git(repo, "commit", "-qam", "main")
+    merged = subprocess.run(
+        ["git", "merge", "topic"], cwd=repo, capture_output=True, text=True
+    )
+    assert merged.returncode != 0, merged.stdout
+    return repo
+
+
+def test_collect_files_counts_an_unmerged_path_once(tmp_path, monkeypatch):
+    """A generator during a rebase must not weight a conflicted file twice.
+
+    ``git ls-files --cached`` lists an unmerged path once per stage, and
+    ``pack()`` adds a weight for every occurrence: duplicates pack the same
+    file twice and leave phantom load on the shard it was first dealt to, so
+    the map stops being balanced by measured cost.
+    """
+    repo = _conflicted_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    paths = shards.collect_files(("src/tests",), source=shards.SOURCE_INDEX)
+    assert paths == sorted(set(paths))
+    assert paths.count("src/tests/test_conflict.py") == 1
+
+
 def test_check_reads_the_requested_source(tmp_path, monkeypatch):
     """--source index answers for the commit being prepared, not just HEAD."""
     repo = _snapshot_repo(tmp_path)

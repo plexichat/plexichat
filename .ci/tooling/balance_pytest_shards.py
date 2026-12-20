@@ -116,7 +116,11 @@ def collect_files(
                         paths.append(path)
     else:
         paths = _git_test_files(roots, source)
-    return sorted(path for path in paths if _is_shardable(path))
+    # Unmerged index entries are listed once per stage (base, ours, theirs), so
+    # a path can appear three times mid-rebase or mid-merge. The map is keyed
+    # by path and pack() adds a weight per occurrence: return each path once or
+    # a conflicted file is counted twice in the shard load.
+    return sorted({path for path in paths if _is_shardable(path)})
 
 
 def module_path(classname: str) -> Optional[str]:
