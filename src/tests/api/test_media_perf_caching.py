@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
+import src.api as api
 import utils.config as config
 from src.api import media_serving
 from src.api.routes import media as media_routes
@@ -286,3 +287,99 @@ def test_attachment_headers_and_range_are_preserved(
     assert ranged.status_code == 206
     assert ranged.content == payload[:8]
     assert ranged.headers["content-range"] == f"bytes 0-7/{len(payload)}"
+
+
+class _CountingReadStream:
+    """Seekable stream wrapper that records how many bytes were read."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.bytes_read = 0
+
+    def read(self, n=-1):
+        data = self._inner.read(n)
+        self.bytes_read += len(data)
+        return data
+
+    def seek(self, *args):
+        return self._inner.seek(*args)
+
+    def tell(self):
+        return self._inner.tell()
+
+    def seekable(self):
+        return self._inner.seekable()
+
+    def close(self):
+        return self._inner.close()
+
+
+class _CountingReadsMedia:
+    """Delegating proxy that wraps the storage stream the route reads."""
+
+    def __init__(self, real):
+        self._real = real
+        self.stream = None
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def get_file_stream_optimized(self, *args, **kwargs):
+        stream, size, content_type = self._real.get_file_stream_optimized(
+            *args, **kwargs
+        )
+        self.stream = _CountingReadStream(stream)
+        return self.stream, size, content_type
+
+
+def test_attachment_range_reads_only_the_requested_window(
+    attachment_media_dir, test_client, db, auth_manager
+):
+    """A Range response must not read the whole file out of storage first.
+
+    ``serve_attachment`` materialises small seekable bodies to feed the warm
+    body cache. It did that before looking at ``Range`` too, so an 8-byte range
+    read the entire file from storage and only then sliced it in memory. Range
+    serving seeks the already-open stream, so the storage read must be bounded
+    by the requested window.
+    """
+    media = api.get_media()
+    assert media is not None
+    unique = uuid.uuid4().hex[:8]
+    username = f"rangeperf_{unique}"
+    with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
+        user = auth_manager.register(
+            username=username,
+            email=f"{username}@example.com",
+            password="TestPass123!",
+        )
+    payload = b"range-read-probe" * 64  # > the 8-byte window by two orders
+    result = media.upload_file(
+        user_id=user.id,
+        file_data=payload,
+        filename="range_probe.txt",
+        content_type="text/plain",
+    )
+    db.execute(
+        "UPDATE media_files SET scan_status = 'clean' WHERE id = ?",
+        (result.file_id,),
+    )
+    row = db.fetch_one(
+        "SELECT filename FROM media_files WHERE id = ?", (result.file_id,)
+    )
+    signed = media.sign_url(
+        result.file_id,
+        url=f"{ATTACHMENTS_URL}/{row['filename']}",
+        expires_in=600,
+    )
+
+    counting = _CountingReadsMedia(media)
+    media_serving._media_body_cache.clear()
+    with patch.object(api, "get_media", return_value=counting):
+        ranged = test_client.get(signed.url, headers={"Range": "bytes=0-7"})
+
+    assert ranged.status_code == 206, ranged.text
+    assert ranged.content == payload[:8]
+    assert ranged.headers["content-range"] == f"bytes 0-7/{len(payload)}"
+    assert counting.stream is not None
+    assert counting.stream.bytes_read == 8, counting.stream.bytes_read

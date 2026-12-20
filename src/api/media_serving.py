@@ -714,12 +714,19 @@ def register_attachment_route(app: FastAPI) -> None:
                         row["content_type"],
                         row["storage_backend"],
                     )
-                    # Materialise only small, seekable sources: this bounds
-                    # memory and preserves range semantics for push streams.
+                    # Materialise only small, seekable sources for full-body
+                    # responses: this bounds memory and preserves range
+                    # semantics for push streams. A Range request is served
+                    # straight from the seekable stream by
+                    # ``iter_bounded_chunks`` (seek to the window, read only
+                    # that window), so reading the whole file into memory
+                    # first turned an 8-byte range into a full-file read.
                     # The original handle is closed as soon as its bytes are
                     # captured so no file descriptor is leaked.
-                    if size <= _MEDIA_BODY_MAX_FILE_BYTES and is_seekable_stream(
-                        stream
+                    if (
+                        size <= _MEDIA_BODY_MAX_FILE_BYTES
+                        and not request.headers.get("Range")
+                        and is_seekable_stream(stream)
                     ):
                         try:
                             stream.seek(0)
