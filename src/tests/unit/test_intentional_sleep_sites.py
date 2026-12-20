@@ -267,6 +267,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         "yield to the loop after the gather so refreshes scheduled during it "
         "get a turn before the fencing assertion",
     ),
+    "database/test_transaction_cleanup_bounds.py": (
+        1,
+        "idle past the pool reclaim threshold and grace window so the reaper evicts the transaction's connection",
+    ),
     "database/test_pool_close_no_resurrection.py": (
         1,
         "poll the pool's wait-queue depth in 10 ms ticks until the waiter is queued",
