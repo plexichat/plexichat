@@ -204,9 +204,10 @@ class SumManagerWorkbooks(SumManagerProtocol):
         foreign revision and silently suppress the new edit here, and the
         foreign history would surface through ``replay_operations``. Keeping
         the log is only safe when the file attests to this workbook's own
-        identity in ``sum_meta`` (the backup/restore round trip); otherwise
-        the import is a new identity and starts with an empty log, exactly
-        like template instantiation.
+        identity in ``sum_meta`` (the backup/restore round trip) *and* every
+        kept row belongs to this workbook's operation history; otherwise the
+        import is a new identity and starts with an empty log, exactly like
+        template instantiation.
         """
         connection, path = self._open_sqlite(data)
         try:
@@ -218,7 +219,22 @@ class SumManagerWorkbooks(SumManagerProtocol):
             # primary key: duplicate rows could name several identities and a
             # first-row match would keep the foreign log.
             if len(rows) == 1 and str(rows[0]["value"]) == str(int(workbook_id)):
-                return data
+                # The identity row is client-supplied metadata, not proof: a
+                # crafted import can claim it while carrying another
+                # generation's log. Adopt rows only when this workbook
+                # already knows each (actor, nonce, revision); a genuine
+                # backup is a subset of its own history, while a foreign or
+                # colliding row is not.
+                uploaded_keys = [
+                    self._operation_key(row)
+                    for row in connection.execute(
+                        "SELECT actor_id, operation_id, result_revision "
+                        "FROM sum_operations"
+                    ).fetchall()
+                ]
+                known = self._known_operation_keys(int(workbook_id))
+                if all(key is not None and key in known for key in uploaded_keys):
+                    return data
             self._reset_file_identity(connection, workbook_id)
             connection.commit()
             with open(path, "rb") as file_handle:
@@ -238,6 +254,48 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "INSERT INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
             (str(int(workbook_id)),),
         )
+
+    @staticmethod
+    def _operation_key(row: Any) -> Optional[Tuple[int, str, int]]:
+        """Parse an oplog row into its dedupe key, or None when malformed."""
+        try:
+            return (
+                int(row["actor_id"]),
+                str(row["operation_id"]),
+                int(row["result_revision"]),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def _known_operation_keys(self, workbook_id: int) -> set[Tuple[int, str, int]]:
+        """Every oplog key this workbook's current generation has produced.
+
+        The main-database log holds operations not yet flushed into the file;
+        the stored file holds every operation since its last identity reset.
+        A genuine backup/restore is a subset of their union, so a row outside
+        it came from another generation (or was rewritten to collide).
+        """
+        known: set[Tuple[int, str, int]] = set()
+        for row in self._db.fetch_all(
+            "SELECT actor_id, operation_id, result_revision FROM sum_operations "
+            "WHERE workbook_id = ?",
+            (int(workbook_id),),
+        ):
+            key = self._operation_key(row)
+            if key is not None:
+                known.add(key)
+        connection, path = self._open_sqlite(self._file_bytes(int(workbook_id)))
+        try:
+            rows = connection.execute(
+                "SELECT actor_id, operation_id, result_revision FROM sum_operations"
+            ).fetchall()
+        finally:
+            self._close_sqlite(connection, path)
+        for row in rows:
+            key = self._operation_key(row)
+            if key is not None:
+                known.add(key)
+        return known
 
     def _publish_workbook(
         self,
