@@ -620,6 +620,42 @@ class RoleCrudMixin(RoleHandlerProtocol):
             if not is_postgres:
                 self.db.begin_transaction()
 
+            # SECURITY: the ``roles.manage`` verdict and the hierarchy decision
+            # above were resolved BEFORE this transaction acquired the shared
+            # 142 -> 143 advisory locks. A peer ``update_role`` (serialized on
+            # those same locks) can demote the actor in that gap, yet the CAS
+            # below only checks the target role's position -- not the actor's
+            # authority -- so a de-authorized actor still deletes the role.
+            # Re-derive the whole verdict under the held lock, immediately
+            # before the privileged delete, and fail closed. Mirrors the
+            # re-derivation ``update_role`` performs in this same module.
+            self.manager.require_permission(user_id, role.server_id, "roles.manage")
+            fresh_owner = self.db.fetch_one(
+                "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                (role.server_id,),
+            )
+            if not fresh_owner:
+                raise RoleHierarchyError(
+                    "Cannot delete role: server not found at write time"
+                )
+            fresh_owner_id = fresh_owner["owner_id"]
+            if type(fresh_owner_id) is not int:
+                raise RoleHierarchyError(
+                    "Cannot delete role: malformed server owner row"
+                )
+            fresh_is_owner = fresh_owner_id == int(user_id)
+            fresh_user_roles = self.manager._get_member_role_rows(
+                role.server_id, user_id
+            )
+            if not can_manage_role(
+                fresh_user_roles,
+                {"position": role.position},
+                fresh_is_owner,
+            ):
+                raise RoleHierarchyError(
+                    "Cannot delete a role at or above your highest role"
+                )
+
             cursor = self.db.execute(
                 "UPDATE srv_roles SET deleted = 1 WHERE id = ? AND position = ?",
                 (role_id, role.position),
