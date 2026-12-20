@@ -4,7 +4,7 @@ Plexichat is a self-hosted real-time messaging platform. It gives you servers, c
 
 This portal is the narrative documentation for the backend: installation, configuration, deployment, API route-group guides, gateway guides, and reference material. For exact request and response schemas, use the generated OpenAPI documentation.
 
-Current server version: **1.0.0a251** — see [Versioning and updates](deployment/versioning.md) for the release scheme.
+Current server version: **1.0.0a252** — see [Versioning and updates](deployment/versioning.md) for the release scheme.
 
 ## Documentation surfaces
 
@@ -131,4 +131,4 @@ With the defaults (`server.host` `127.0.0.1`, `server.port` `8000`, `api.api_pre
 | `/api/v1/status` | `GET` | Server state, version, and uptime |
 | `/api/v1/capabilities` | `GET` | Public capability/feature state; no token required |
 
-The running build is `1.0.0a251` (`src/server/lifecycle.py`). Health and readiness endpoints are implemented in `src/api/routes/health.py`, version and status endpoints in `src/api/routes/version.py`, and the gateway in `src/api/websocket/gateway.py`.
+The running build is `1.0.0a252` (`src/server/lifecycle.py`). Health and readiness endpoints are implemented in `src/api/routes/health.py`, version and status endpoints in `src/api/routes/version.py`, and the gateway in `src/api/websocket/gateway.py`.
