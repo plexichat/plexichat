@@ -153,11 +153,49 @@ class SumManagerWorkbooks(SumManagerProtocol):
             raise SumPermissionError("You are not a member of this server")
         # Materialize the template's current file bytes (operations log is
         # replayed into the snapshot, so the copy starts fully materialized).
-        data = self._file_bytes(int(template_id))
+        workbook_id = self._generate_id()
+        data = self._fresh_identity_bytes(
+            self._file_bytes(int(template_id)), workbook_id
+        )
         revision = int(template.get("current_revision") or 0)
         return self._publish_workbook(
-            user_id, title, scope, server_id, data, revision, template=False
+            user_id,
+            title,
+            scope,
+            server_id,
+            data,
+            revision,
+            template=False,
+            workbook_id=workbook_id,
         )
+
+    def _fresh_identity_bytes(self, data: bytes, workbook_id: int) -> bytes:
+        """Reset the copied file's identity-scoped state for a new workbook.
+
+        The workbook file's ``sum_operations`` log is the replay/dedupe
+        authority for client-chosen operation ids, and its key
+        (``actor_id, operation_id``) is scoped to the file it lives in.
+        Template instantiation copies the template's file wholesale, so
+        without this reset a nonce reused in the copy would replay the
+        template's revision and silently suppress the new edit. The copy is a
+        new identity: it starts with an empty log and its own id in
+        ``sum_meta``.
+        """
+        from .container import encode_container
+
+        connection, path = self._open_sqlite(data)
+        try:
+            connection.execute("DELETE FROM sum_operations")
+            connection.execute(
+                "INSERT OR REPLACE INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
+                (str(int(workbook_id)),),
+            )
+            connection.commit()
+            with open(path, "rb") as file_handle:
+                raw = file_handle.read()
+        finally:
+            self._close_sqlite(connection, path)
+        return encode_container(raw)
 
     def _publish_workbook(
         self,
