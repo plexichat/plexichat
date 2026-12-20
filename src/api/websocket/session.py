@@ -823,12 +823,23 @@ class Session:
             )
 
     def _rebuild_replay_size_cache(self) -> None:
-        """Recompute the per-event cache from the current buffer in one pass."""
+        """Recompute the per-event cache and byte total from the buffer."""
+        # The running total must be rebuilt alongside the cache: callers
+        # reach this pass after ``replay_events`` was mutated directly, and
+        # the eviction loop subtracts each evicted entry's size from
+        # ``replay_bytes``. Leaving the stale total behind (it never counted
+        # the directly appended entries) made that subtraction drive the
+        # total negative, which silently disabled the
+        # ``MAX_SESSION_REPLAY_BYTES`` ceiling for the rest of the session.
         cache: List[tuple] = []
+        total = 0
         for event in self.replay_events:
             key = _size_key(event) if isinstance(event, dict) else _UNCACHEABLE
-            cache.append((key, payload_size(event)))
+            size = payload_size(event)
+            cache.append((key, size))
+            total += size
         self._replay_size_cache = cache
+        self.replay_bytes = total
 
     def get_replay_events(self, after_sequence: int) -> List[Dict[str, Any]]:
         """Get events after a specific sequence number.

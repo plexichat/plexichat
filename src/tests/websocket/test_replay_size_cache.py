@@ -102,6 +102,39 @@ def test_total_byte_budget_with_cache():
     assert session.get_replay_events(0) == session.replay_events
 
 
+def test_direct_mutation_rebuild_recounts_total_bytes():
+    """A rebuild after a direct append must recount ``replay_bytes``.
+
+    ``add_replay_event`` rebuilds the per-event cache when a caller mutated
+    ``replay_events`` directly, but the running byte total used to keep its
+    old value.  The eviction loop subtracts every evicted entry's size from
+    that total, so a directly appended frame -- never added to it -- drove
+    the total negative once evicted, and ``MAX_SESSION_REPLAY_BYTES``
+    stopped evicting anything for the rest of the session.
+    """
+    session = Session(session_id="s", user_id=1)
+    session.add_replay_event(_event(1, "ok"))
+    session.replay_events.append(_event(2, "x" * (200 * 1024)))
+    # The length mismatch below is what triggers the rebuild.
+    session.add_replay_event(_event(3, "ok"))
+
+    assert session.replay_bytes == sum(
+        payload_size(event) for event in session.replay_events
+    )
+    assert session.replay_bytes > 0
+
+    # With the total recounted, the byte ceiling keeps evicting: directly
+    # appended frames are now visible to the eviction loop instead of being
+    # subtracted from a total that never included them.
+    wide = Session(session_id="w", user_id=1, max_replay_events=1000)
+    for i in range(45):
+        wide.replay_events.append(_event(i + 1, "y" * (200 * 1024)))
+    wide.add_replay_event(_event(100, "ok"))
+
+    assert wide.replay_bytes <= MAX_SESSION_REPLAY_BYTES
+    assert wide.replay_bytes == sum(payload_size(event) for event in wide.replay_events)
+
+
 def test_unicode_and_nested_events_match_fresh_measurement():
     """The structural key preserves size equivalence for non-ASCII/escaped data."""
     events = [
