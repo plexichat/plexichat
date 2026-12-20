@@ -54,6 +54,23 @@ class _GeneratorStream(io.RawIOBase):
         self._buffer = self._buffer[n:]
         return result
 
+    def close(self) -> None:
+        """Close the wrapped generator, then this adapter.
+
+        ``io.RawIOBase.close`` only flips the closed flag. The generator's
+        ``finally`` is what releases the storage handle (an fd locally, a
+        GET response body on S3), so an early close -- client disconnect or
+        a satisfied Range window -- must propagate or the handle survives
+        until garbage collection.
+        """
+        if not self.closed:
+            try:
+                close = getattr(self._gen, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                super().close()
+
 
 class EncryptedStorage(StorageBackendBase):
     """

@@ -143,6 +143,39 @@ def test_streamed_encrypted_file_is_opened_once(encrypted_storage):
     assert backend.retrieve_calls == []
 
 
+def test_streamed_encrypted_file_early_close_releases_storage_handle(
+    encrypted_storage,
+):
+    """Closing a streamed result must close the storage handle immediately.
+
+    The streaming result is an ``io.RawIOBase`` adapter over the decrypting
+    generator, and that generator's ``finally`` is what closes the stored
+    object.  ``RawIOBase.close`` only flips the closed flag, so without
+    propagation an early close (client disconnect, Range window satisfied)
+    strands the handle -- an fd locally, a GET response body on S3 -- until
+    the generator is garbage collected.
+    """
+    storage, backend = encrypted_storage
+    payload = bytes(range(256)) * 64  # 16 KiB > streaming threshold
+
+    storage.store_stream(
+        io.BytesIO(payload), _PATH, "application/octet-stream", len(payload)
+    )
+    backend.opened_streams.clear()
+
+    stream, size = storage.retrieve_stream(_PATH)
+    assert size == len(payload)
+    assert not stream.seekable()
+
+    # Start decryption, then close before the stream is exhausted, exactly
+    # like a client that disconnects mid-response.
+    assert stream.read(32)
+    stream.close()
+
+    assert len(backend.opened_streams) == 1
+    assert backend.opened_streams[0].closed
+
+
 def test_legacy_unencrypted_file_still_serves(encrypted_storage):
     storage, backend = encrypted_storage
     payload = b"legacy plaintext attachment"
