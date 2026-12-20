@@ -102,6 +102,74 @@ class TestFairAcquisition:
         assert pool.get_connection(timeout=0.5) is held
         pool.return_connection(held)
 
+    def test_parked_unqueued_waiter_keeps_its_turn_over_later_arrival(self):
+        """A caller parked without a queue slot must not be overtaken.
+
+        Interleaving reproduced: W arrives while a connection is available
+        but an older waiter H is queued, so W parks without registering a
+        token. H then consumes the connection, leaving W parked and
+        headless. A later arrival M registers a token and -- because W is
+        invisible to the queue -- becomes the head, so M takes the next
+        returned connection although W has waited longer. Under sustained
+        fan-out every new arrival can repeat that and starve W until it
+        times out.
+        """
+        pool = ConnectionPool(lambda: _Conn(), min_size=0, max_size=1, label="test")
+        first = pool.get_connection(timeout=1)
+        with pool._condition:
+            older = object()
+            pool._wait_queue.append(older)  # H, parked first
+            returned = _Conn()
+            pool._available.append(returned)  # a connection was just returned
+        acquired = []
+        release = threading.Event()
+
+        def waiter(name, timeout):
+            try:
+                conn = pool.get_connection(timeout=timeout)
+            except Exception:
+                return
+            acquired.append(name)
+            release.wait(3)
+            pool.return_connection(conn)
+
+        w = threading.Thread(target=waiter, args=("W", 3))
+        m = None
+        first_returned = False
+        try:
+            w.start()
+            # Every parked waiter must hold a queue slot, or later arrivals
+            # cannot see that it is ahead of them.
+            assert _wait_for(lambda: len(pool._wait_queue) == 2), (
+                "parked waiter did not join the wait queue"
+            )
+            with pool._condition:
+                # H consumed the returned connection; W is now head.
+                pool._wait_queue.remove(older)
+                pool._available.remove(returned)
+            m = threading.Thread(target=waiter, args=("M", 3))
+            m.start()
+            assert _wait_for(lambda: len(pool._wait_queue) == 2)  # W + M
+            pool.return_connection(first)
+            first_returned = True
+            assert _wait_for(lambda: acquired == ["W"]), (
+                f"later arrival overtook parked waiter: {acquired}"
+            )
+            release.set()
+            assert _wait_for(lambda: acquired == ["W", "M"])
+        finally:
+            release.set()
+            with pool._condition:
+                if older in pool._wait_queue:
+                    pool._wait_queue.remove(older)
+                if returned in pool._available:
+                    pool._available.remove(returned)
+            if not first_returned:
+                pool.return_connection(first)
+            w.join(timeout=5)
+            if m is not None:
+                m.join(timeout=5)
+
     def test_timed_out_waiter_leaves_no_queue_slot(self):
         pool = ConnectionPool(lambda: _Conn(), min_size=0, max_size=1)
         first = pool.get_connection(timeout=1)

@@ -167,15 +167,8 @@ class ConnectionPool:
                 # leak case) so capacity is restored promptly.
                 self._reap_idle_unlocked()
 
-            # Register before blocking so a return that happens between the
-            # capacity check and the first wait() cannot be missed.
             token: Any = None
             wait_started: Optional[float] = None
-            if not self._available and self._total_created >= self._max_size:
-                token = object()
-                self._wait_queue.append(token)
-                wait_started = time.monotonic()
-
             try:
                 while True:
                     if self._closed:
@@ -187,13 +180,16 @@ class ConnectionPool:
                     has_capacity = (
                         bool(self._available) or self._total_created < self._max_size
                     )
-                    # A caller that never registered (``token is None``) is only
-                    # the head when nobody is queued. It usually arrives when a
-                    # connection just became available, but treating that as
-                    # "head" lets it steal the connection from older parked
-                    # waiters -- exactly the starvation the FIFO queue exists to
-                    # prevent (a busy thread doing back-to-back statements keeps
-                    # re-taking its own returned connection while others wait).
+                    # A caller that has not parked yet (``token is None``) is
+                    # only the head when nobody is queued. It usually arrives
+                    # when a connection just became available, but treating
+                    # that as "head" lets it steal the connection from older
+                    # parked waiters -- exactly the starvation the FIFO queue
+                    # exists to prevent (a busy thread doing back-to-back
+                    # statements keeps re-taking its own returned connection
+                    # while others wait). If it cannot proceed it registers
+                    # before waiting, so every parked waiter holds a slot and
+                    # later arrivals queue behind it.
                     is_head = not self._wait_queue or self._wait_queue[0] is token
                     if has_capacity and is_head:
                         break
@@ -203,6 +199,19 @@ class ConnectionPool:
                             f"{self._label} connection pool exhausted: "
                             "no available connections"
                         )
+                    if token is None:
+                        # Join the FIFO queue at the moment we actually park.
+                        # A caller that arrived while a connection was
+                        # available but had to wait behind older waiters used
+                        # to stay invisible to the queue; a later arrival
+                        # could then register and jump ahead of it, starving
+                        # it under sustained fan-out. Registering here also
+                        # closes the window between the capacity check and
+                        # the first wait(), which we hold the lock across.
+                        token = object()
+                        self._wait_queue.append(token)
+                        wait_started = time.monotonic()
+                        continue
                     self._condition.wait(remaining)
 
                 if self._available:
