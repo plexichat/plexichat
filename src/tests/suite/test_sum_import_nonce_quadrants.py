@@ -9,7 +9,8 @@ around it:
 
 * a file with no ``workbook_id`` at all must fail closed (reset);
 * an ambiguous file with duplicate ``workbook_id`` rows must fail closed:
-  a single matching row is not attestation while another row disagrees;
+  a single matching row is not attestation while another row disagrees,
+  and duplicates that all name the target are still ambiguous;
 * importing the same file twice must neither graft the foreign log on the
   second import nor duplicate a replayed operation;
 * an edit that commits while the import is in flight must survive the
@@ -157,6 +158,31 @@ def test_import_with_duplicate_workbook_ids_starts_a_new_identity(
         source_id,
         lambda connection: _duplicate_workbook_id(
             connection, [target_id, source_id]
+        ),
+    )
+    manager.upload_file(owner.id, target_id, raw)
+
+    assert _file_workbook_ids(manager, target_id) == [str(target_id)]
+    _assert_new_identity(manager, owner, target_id, source_sheet, "source-nonce")
+
+
+def test_import_with_identical_duplicate_target_ids_starts_a_new_identity(
+    db, two_users, server_manager
+):
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    source_id, source_sheet = _source_with_nonce(manager, owner)
+    target_id = _target(manager, owner)
+
+    # Both rows name the target, so a guard that dedupes the values or only
+    # checks whether they agree would attest identity and keep the source's
+    # log. The file is still malformed and its nonce must not suppress the
+    # new edit.
+    raw = _rewrite_file(
+        manager,
+        source_id,
+        lambda connection: _duplicate_workbook_id(
+            connection, [target_id, target_id]
         ),
     )
     manager.upload_file(owner.id, target_id, raw)
