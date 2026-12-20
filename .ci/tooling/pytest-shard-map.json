@@ -4049,7 +4049,13 @@
     "src/utils/common_utils/tests/validator/test_validator.py": 0,
     "src/utils/common_utils/tests/version/test_version.py": 1,
     "src/tests/auth/test_ws_ticket_non_dict_config_blocks.py": 1,
-    "src/tests/websocket/test_session_install_version_guard.py": 0
+    "src/tests/websocket/test_session_install_version_guard.py": 0,
+    "src/tests/artifacts/test_export_strip_html_linear.py": 0,
+    "src/tests/auth/test_email_change_notifies_old_address.py": 0,
+    "src/tests/servers/test_move_role_authority_recheck_toctou.py": 1,
+    "src/tests/servers/test_role_assignment_capability_recheck_toctou.py": 1,
+    "src/tests/servers/test_role_delete_authority_recheck_toctou.py": 1,
+    "src/tests/suite/test_sum_import_identity_tampering.py": 0
   },
   "shards": 2,
   "source": [
