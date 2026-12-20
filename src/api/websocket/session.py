@@ -2273,7 +2273,23 @@ class SessionManager:
         shared = self._load_shared_session(session_id)
         if shared is not None:
             with self._lock:
-                self._sessions[session_id] = shared
+                # Re-adjudicate at install time (mirrors the merge install
+                # guard): a newer local snapshot installed after the
+                # decode's version guards must not be overwritten by this
+                # stale decode, which would silently drop it from the map
+                # and hand the caller the older snapshot. Spare the newer
+                # local object; a later fetch re-decides against the
+                # advanced shared record.
+                current = self._sessions.get(session_id)
+                current_version = getattr(current, "shared_version", None)
+                if (
+                    current is not None
+                    and type(current_version) is int
+                    and current_version > shared.shared_version
+                ):
+                    shared = current
+                else:
+                    self._sessions[session_id] = shared
             # Hydration inserts into the same map; cap it here too so an
             # attacker cannot grow the map by probing many valid ids.
             self._evict_sessions_if_needed()
