@@ -210,10 +210,14 @@ class SumManagerWorkbooks(SumManagerProtocol):
         """
         connection, path = self._open_sqlite(data)
         try:
-            row = connection.execute(
+            rows = connection.execute(
                 "SELECT value FROM sum_meta WHERE key = 'workbook_id'"
-            ).fetchone()
-            if row is not None and str(row["value"]) == str(int(workbook_id)):
+            ).fetchall()
+            # A single matching row is the only unambiguous attestation. An
+            # upload is arbitrary SQLite, so sum_meta need not carry its
+            # primary key: duplicate rows could name several identities and a
+            # first-row match would keep the foreign log.
+            if len(rows) == 1 and str(rows[0]["value"]) == str(int(workbook_id)):
                 return data
             self._reset_file_identity(connection, workbook_id)
             connection.commit()
@@ -226,8 +230,12 @@ class SumManagerWorkbooks(SumManagerProtocol):
     def _reset_file_identity(connection: sqlite3.Connection, workbook_id: int) -> None:
         """Drop the file-scoped operation keys and stamp the owning id."""
         connection.execute("DELETE FROM sum_operations")
+        # Delete before inserting rather than INSERT OR REPLACE: an uploaded
+        # file's sum_meta may lack the key's uniqueness, and a stale foreign
+        # row left behind would make later identity checks ambiguous.
+        connection.execute("DELETE FROM sum_meta WHERE key = 'workbook_id'")
         connection.execute(
-            "INSERT OR REPLACE INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
+            "INSERT INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
             (str(int(workbook_id)),),
         )
 
