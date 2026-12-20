@@ -20,7 +20,9 @@ path the ignore rules do match.
 """
 
 import importlib.util
+import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -49,7 +51,108 @@ def _in_project_root(monkeypatch):
 
 
 def _map():
-    return shards.load_map(str(_PROJECT_ROOT / shards.DEFAULT_MAP))
+    """The committed map, read from HEAD.
+
+    A shared checkout's file on disk can be another session's edit in
+    progress; the invariant these tests pin is about the artifact CI reads,
+    which is the committed one.
+    """
+    committed = subprocess.run(
+        ["git", "show", f"HEAD:{shards.DEFAULT_MAP}"],
+        cwd=_PROJECT_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(committed.stdout)
+
+
+def _git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def _snapshot_repo(tmp_path):
+    """A repo whose worktree, index and HEAD disagree, as a shared checkout's do.
+
+    HEAD has two test files. On disk one of them is deleted (another session's
+    in-progress change), an untracked file exists (another session's new test),
+    and a third file is staged for the commit being prepared.
+    """
+    repo = tmp_path / "repo"
+    (repo / "src/tests").mkdir(parents=True)
+    for name in ("test_committed.py", "test_deleted_in_worktree.py"):
+        (repo / "src/tests" / name).write_text("", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "tests@example.com")
+    _git(repo, "config", "user.name", "Tests")
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "tree")
+    (repo / "src/tests" / "test_deleted_in_worktree.py").unlink()
+    (repo / "src/tests" / "test_untracked.py").write_text("", encoding="utf-8")
+    (repo / "src/tests" / "test_staged.py").write_text("", encoding="utf-8")
+    _git(repo, "add", "src/tests/test_staged.py")
+    return repo
+
+
+def test_collect_files_reads_git_snapshots_not_the_worktree(tmp_path, monkeypatch):
+    """A dirty shared checkout must not shrink the set of files to cover.
+
+    The map lost entries twice because it was regenerated from a worktree
+    snapshot older than the commits around it (the guard commit staging a map
+    from before another lane's test landed). HEAD and the index are the
+    snapshots the map is actually for; the worktree is only one lane's view.
+    """
+    repo = _snapshot_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    roots = ("src/tests",)
+    assert shards.collect_files(roots, source=shards.SOURCE_HEAD) == [
+        "src/tests/test_committed.py",
+        "src/tests/test_deleted_in_worktree.py",
+    ]
+    assert shards.collect_files(roots, source=shards.SOURCE_INDEX) == [
+        "src/tests/test_committed.py",
+        "src/tests/test_deleted_in_worktree.py",
+        "src/tests/test_staged.py",
+    ]
+    assert shards.collect_files(roots, source=shards.SOURCE_WORKTREE) == [
+        "src/tests/test_committed.py",
+        "src/tests/test_staged.py",
+        "src/tests/test_untracked.py",
+    ]
+
+
+def test_check_reads_the_requested_source(tmp_path, monkeypatch):
+    """--source index answers for the commit being prepared, not just HEAD."""
+    repo = _snapshot_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    head = shards.collect_files(("src/tests",), source=shards.SOURCE_HEAD)
+    map_path = repo / "map.json"
+    map_path.write_text(
+        json.dumps(
+            {"shards": 2, "files": {path: i % 2 for i, path in enumerate(head)}}
+        ),
+        encoding="utf-8",
+    )
+    assert shards.check(str(map_path), source=shards.SOURCE_HEAD) == 0
+    # test_staged.py is in the index but not in the map: the pre-commit gate
+    # must say so before the commit, not after it.
+    assert shards.check(str(map_path), source=shards.SOURCE_INDEX) == 1
+
+
+def test_write_map_leaves_the_old_map_when_the_write_fails(tmp_path, monkeypatch):
+    """Readers never see a half-written map, even if the write dies halfway."""
+    target = tmp_path / "map.json"
+    target.write_text('{"old": true}\n', encoding="utf-8")
+
+    def explode(data, handle, **kwargs):
+        handle.write("{")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shards.json, "dump", explode)
+    with pytest.raises(OSError):
+        shards.write_map(str(target), {"new": True})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"old": True}
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_map_covers_every_shardable_test_file_exactly_once():
@@ -77,8 +180,10 @@ def test_shard_numbers_are_within_range():
     assert bad == {}
 
 
-def test_committed_map_passes_its_own_check(capsys):
-    assert shards.check(str(_PROJECT_ROOT / shards.DEFAULT_MAP)) == 0
+def test_committed_map_passes_its_own_check(capsys, tmp_path):
+    committed = tmp_path / "map.json"
+    committed.write_text(json.dumps(_map()), encoding="utf-8")
+    assert shards.check(str(committed), source=shards.SOURCE_HEAD) == 0
     assert "OK:" in capsys.readouterr().out
 
 
@@ -110,6 +215,10 @@ def test_precommit_runs_the_shard_map_check():
     hook = hooks["pytest-shard-map"]
     assert "balance_pytest_shards.py" in hook["entry"]
     assert "--check" in hook["entry"]
+    assert "--source index" in hook["entry"], (
+        "the hook must judge the staged tree the commit is built from, not "
+        "the working tree a shared checkout may be holding mid-change"
+    )
     assert hook.get("pass_filenames") is False, (
         "the hook must check the whole tree, not just the staged filenames"
     )

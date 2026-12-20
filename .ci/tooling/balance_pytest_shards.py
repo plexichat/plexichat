@@ -17,10 +17,19 @@ The result is ``.ci/tooling/pytest-shard-map.json``, committed and read by the
 for them and ``--check`` reports the drift, so regenerating after a rebalance
 is a visible, reviewable change rather than a silent re-deal.
 
+The tree to cover is read from git, not from the filesystem. A working tree is
+only a snapshot: a shared checkout can hold another session's half-finished
+additions and deletions, and a map regenerated from that snapshot silently
+drops entries for files that are still committed. ``--source head`` (the
+default) covers the committed tree, ``--source index`` the staged tree a
+pre-commit run is about to commit, and ``--source worktree`` the files on disk
+(the old behaviour, for a checkout that is nobody else's).
+
 Usage::
 
     python .ci/tooling/balance_pytest_shards.py test-results-0.xml test-results-1.xml
     python .ci/tooling/balance_pytest_shards.py --check
+    python .ci/tooling/balance_pytest_shards.py --check --source index
 
 Exit codes: 0 = clean/written, 1 = drift (-check only), 2 = usage error.
 """
@@ -31,6 +40,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 import zlib
 
@@ -50,20 +60,63 @@ EXCLUDED = (
 # How far the two halves may drift before --check complains. The split exists to
 # stop one half doing most of the work, not to hit a millisecond.
 MAX_IMBALANCE_PERCENT = 5.0
+# Where the expected file set comes from: the committed tree (default), the
+# staged tree (what a pre-commit run is about to commit), or the files on disk.
+SOURCE_HEAD = "head"
+SOURCE_INDEX = "index"
+SOURCE_WORKTREE = "worktree"
+SOURCES = (SOURCE_HEAD, SOURCE_INDEX, SOURCE_WORKTREE)
+DEFAULT_SOURCE = SOURCE_HEAD
 
 
-def collect_files(roots: Sequence[str] = TEST_ROOTS) -> List[str]:
-    """Every test file the shard job is expected to deal out."""
-    files: List[str] = []
-    for root in roots:
-        for dirpath, dirnames, names in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-            for name in names:
-                if name.startswith("test_") and name.endswith(".py"):
+def _is_shardable(path: str) -> bool:
+    name = os.path.basename(path)
+    return (
+        name.startswith("test_")
+        and name.endswith(".py")
+        and os.path.normpath(path) not in EXCLUDED
+    )
+
+
+def _git_test_files(roots: Sequence[str], source: str) -> List[str]:
+    """Test files under ``roots`` as git sees them, for ``source``."""
+    if source == SOURCE_HEAD:
+        command = ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--"]
+    else:
+        command = ["git", "ls-files", "-z", "--cached", "--"]
+    completed = subprocess.run(command + list(roots), capture_output=True, check=False)
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode(errors="replace").strip()
+        raise SystemExit(f"cannot read the test tree from git ({source}): {stderr}")
+    return [path for path in completed.stdout.decode().split("\0") if path]
+
+
+def collect_files(
+    roots: Sequence[str] = TEST_ROOTS, source: str = DEFAULT_SOURCE
+) -> List[str]:
+    """Every test file the shard job is expected to deal out.
+
+    ``source`` selects the snapshot: ``head`` is the committed tree, ``index``
+    the staged one, ``worktree`` the filesystem. The first two are the map's
+    real domain -- the map is committed and the shard job reads it from a
+    checkout -- while the working tree may be a stale snapshot shared with
+    other in-progress work, which is how entries for still-committed files
+    disappeared from regenerated maps.
+    """
+    if source not in SOURCES:
+        raise ValueError(f"unknown source {source!r}; expected one of {SOURCES}")
+    if source == SOURCE_WORKTREE:
+        paths: List[str] = []
+        for root in roots:
+            for dirpath, dirnames, names in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for name in names:
                     path = os.path.normpath(os.path.join(dirpath, name))
-                    if path not in EXCLUDED:
-                        files.append(path)
-    return sorted(files)
+                    if _is_shardable(path):
+                        paths.append(path)
+    else:
+        paths = _git_test_files(roots, source)
+    return sorted(path for path in paths if _is_shardable(path))
 
 
 def module_path(classname: str) -> Optional[str]:
@@ -124,8 +177,10 @@ def pack(
     return assignment
 
 
-def build(reports: Sequence[str], shards: int) -> Dict[str, object]:
-    files = collect_files()
+def build(
+    reports: Sequence[str], shards: int, source: str = DEFAULT_SOURCE
+) -> Dict[str, object]:
+    files = collect_files(source=source)
     weights = weights_from_reports(reports)
     assignment = pack(files, weights, shards)
     return {
@@ -138,9 +193,21 @@ def build(reports: Sequence[str], shards: int) -> Dict[str, object]:
 
 
 def write_map(path: str, data: Dict[str, object]) -> None:
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    """Write the map atomically.
+
+    A plain truncate-then-write leaves a reader -- the shard job, or a
+    concurrent regeneration -- looking at a half-written JSON document. The
+    temporary file is a sibling, so the final rename stays on one filesystem.
+    """
+    temporary = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def load_map(path: str) -> Dict[str, object]:
@@ -160,7 +227,7 @@ def report(data: Dict[str, object]) -> List[str]:
     ]
 
 
-def check(path: str) -> int:
+def check(path: str, source: str = DEFAULT_SOURCE) -> int:
     """Fail when the committed map no longer covers the tree or is lopsided."""
     if not os.path.exists(path):
         print(f"FAIL: {path} is missing", file=sys.stderr)
@@ -172,7 +239,7 @@ def check(path: str) -> int:
         print(f"FAIL: {path} declares {shards} shard(s)", file=sys.stderr)
         return 1
 
-    expected = set(collect_files())
+    expected = set(collect_files(source=source))
     missing = sorted(expected - set(assignment))
     extra = sorted(set(assignment) - expected)
     for path_name in missing:
@@ -199,7 +266,7 @@ def check(path: str) -> int:
     drift = (max(sizes) - min(sizes)) / max(max(sizes), 1) * 100
     print(
         f"OK: {len(assignment)} test file(s) across {shards} shard(s) "
-        f"(file-count drift {drift:.1f}%)"
+        f"from {source} (file-count drift {drift:.1f}%)"
     )
     if drift > MAX_IMBALANCE_PERCENT:
         print(
@@ -227,16 +294,26 @@ def main(argv: Sequence[str]) -> int:
         action="store_true",
         help="verify the committed map against the tree instead of writing it",
     )
+    parser.add_argument(
+        "--source",
+        choices=SOURCES,
+        default=DEFAULT_SOURCE,
+        help=(
+            "which snapshot the expected test tree comes from: head (the "
+            "committed tree, default), index (the staged tree pre-commit sees) "
+            "or worktree (the files on disk)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.check:
-        return check(args.output)
+        return check(args.output, source=args.source)
     if not args.reports:
         parser.error("give at least one JUnit report to balance from")
     if args.shards < 2:
         parser.error("--shards must be at least 2")
 
-    data = build(args.reports, args.shards)
+    data = build(args.reports, args.shards, source=args.source)
     write_map(args.output, data)
     print(f"wrote {args.output} from {', '.join(data['source'])}")
     for line in report(data):
