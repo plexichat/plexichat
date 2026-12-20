@@ -10,11 +10,16 @@ matrix:
 * a structural nonce reused in a second workbook is not collapsed;
 * a workbook instantiated from a template starts without the template's
   operation keys (template instantiation copies the file bytes wholesale);
+* a whole-file export/import round trip keeps the file log only while the file
+  attests to the same workbook identity; importing another workbook's file is
+  a new identity and must not graft its operation keys onto this one;
 * chart features carry no client nonce at all: they never enter the revision
   log, so there is no dedupe key that could collide or replay;
 * server-generated import keys change on retry, so a stale retry is fenced by
   the revision CAS instead of the key.
 """
+
+import base64
 
 import pytest
 
@@ -486,3 +491,111 @@ def test_import_retry_with_a_fresh_key_is_fenced_by_the_revision_cas(
         first["operation_id"]
     ]
     assert int(manager.get_workbook(owner.id, workbook_id)["current_revision"]) == 1
+
+
+# === Whole-file export / import ===========================================
+
+
+def _file_op_ids(manager, workbook_id):
+    connection, path = manager._open_sqlite(manager._file_bytes(int(workbook_id)))
+    try:
+        return [
+            row["operation_id"]
+            for row in connection.execute(
+                "SELECT operation_id FROM sum_operations ORDER BY result_revision ASC"
+            ).fetchall()
+        ]
+    finally:
+        manager._close_sqlite(connection, path)
+
+
+def test_workbook_file_round_trip_preserves_the_operation_log(
+    db, two_users, server_manager
+):
+    """Downloading and re-uploading the same workbook keeps its replay keys.
+
+    This is the backup/restore contract: a client retry that was already
+    applied before the restore must still replay instead of applying twice
+    (a structural retry would shift rows twice).
+    """
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    workbook = manager.create_workbook(owner.id, "Round trip")
+    workbook_id = int(workbook["id"])
+    sheet_id = int(workbook["sheets"][0]["id"])
+    manager.apply_operation(
+        owner.id, workbook_id, sheet_id, "round-trip-nonce", "set_cell", 0, _cells(0, 7)
+    )
+
+    exported = manager.download_file(owner.id, workbook_id)
+    raw = base64.b64decode(exported["content"])
+    # A later edit makes the exported file stale, like restoring a backup.
+    manager.apply_operation(
+        owner.id, workbook_id, sheet_id, "later-nonce", "set_cell", 1, _cells(1, 8)
+    )
+    uploaded = manager.upload_file(owner.id, workbook_id, raw, base_revision=2)
+
+    # The uploaded file is this workbook's own identity, so its log survives.
+    assert _file_op_ids(manager, workbook_id) == ["round-trip-nonce"]
+    retry = manager.apply_operation(
+        owner.id,
+        workbook_id,
+        sheet_id,
+        "round-trip-nonce",
+        "set_cell",
+        uploaded["revision"],
+        _cells(0, 7),
+    )
+    assert retry["replayed"] is True
+    assert retry["revision"] == 1
+    # The post-export edit was rolled back by the restore, and the retry did
+    # not re-apply it as a new operation.
+    assert _values(manager, owner.id, workbook_id, sheet_id) == {0: 7}
+
+
+def test_imported_workbook_file_does_not_carry_operation_keys(
+    db, two_users, server_manager
+):
+    """Another workbook's exported log must not become this workbook's log.
+
+    ``upload_file`` replaces the whole file, including the file-scoped
+    ``(actor_id, operation_id)`` replay authority. Importing a file exported
+    from a different workbook keeps that workbook's keys, so reusing one of
+    its nonces here would replay the foreign revision and silently suppress
+    the new edit (and the foreign history would surface through
+    ``replay_operations``).
+    """
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    source = manager.create_workbook(owner.id, "Source")
+    source_id = int(source["id"])
+    source_sheet = int(source["sheets"][0]["id"])
+    manager.apply_operation(
+        owner.id, source_id, source_sheet, "source-nonce", "set_cell", 0, _cells(0, 7)
+    )
+
+    target = manager.create_workbook(owner.id, "Target")
+    target_id = int(target["id"])
+
+    exported = manager.download_file(owner.id, source_id)
+    manager.upload_file(owner.id, target_id, base64.b64decode(exported["content"]))
+
+    # The imported file is a new identity for the target workbook.
+    assert _file_op_ids(manager, target_id) == []
+    assert manager.replay_operations(owner.id, target_id) == []
+    revision = int(manager.get_workbook(owner.id, target_id)["current_revision"])
+    result = manager.apply_operation(
+        owner.id,
+        target_id,
+        source_sheet,
+        "source-nonce",
+        "set_cell",
+        revision,
+        _cells(1, 9),
+    )
+    assert result["replayed"] is False, (
+        "the exported workbook's nonce replayed after import and suppressed "
+        "the new edit"
+    )
+    assert result["revision"] == revision + 1
+    assert _values(manager, owner.id, target_id, source_sheet) == {0: 7, 1: 9}

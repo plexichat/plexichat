@@ -185,17 +185,51 @@ class SumManagerWorkbooks(SumManagerProtocol):
 
         connection, path = self._open_sqlite(data)
         try:
-            connection.execute("DELETE FROM sum_operations")
-            connection.execute(
-                "INSERT OR REPLACE INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
-                (str(int(workbook_id)),),
-            )
+            self._reset_file_identity(connection, workbook_id)
             connection.commit()
             with open(path, "rb") as file_handle:
                 raw = file_handle.read()
         finally:
             self._close_sqlite(connection, path)
         return encode_container(raw)
+
+    def _adopt_uploaded_identity(self, data: bytes, workbook_id: int) -> bytes:
+        """Re-identify a whole-file upload that came from another workbook.
+
+        ``upload_file`` publishes an arbitrary user-supplied ``.plexisum``
+        blob, and the file's ``sum_operations`` log is the replay/dedupe
+        authority for client-chosen operation ids. Importing a file exported
+        from a different workbook would graft that workbook's keys onto this
+        one: a nonce replayed from the exported log would resolve to the
+        foreign revision and silently suppress the new edit here, and the
+        foreign history would surface through ``replay_operations``. Keeping
+        the log is only safe when the file attests to this workbook's own
+        identity in ``sum_meta`` (the backup/restore round trip); otherwise
+        the import is a new identity and starts with an empty log, exactly
+        like template instantiation.
+        """
+        connection, path = self._open_sqlite(data)
+        try:
+            row = connection.execute(
+                "SELECT value FROM sum_meta WHERE key = 'workbook_id'"
+            ).fetchone()
+            if row is not None and str(row["value"]) == str(int(workbook_id)):
+                return data
+            self._reset_file_identity(connection, workbook_id)
+            connection.commit()
+            with open(path, "rb") as file_handle:
+                return file_handle.read()
+        finally:
+            self._close_sqlite(connection, path)
+
+    @staticmethod
+    def _reset_file_identity(connection: sqlite3.Connection, workbook_id: int) -> None:
+        """Drop the file-scoped operation keys and stamp the owning id."""
+        connection.execute("DELETE FROM sum_operations")
+        connection.execute(
+            "INSERT OR REPLACE INTO sum_meta (key, value) VALUES ('workbook_id', ?)",
+            (str(int(workbook_id)),),
+        )
 
     def _publish_workbook(
         self,
@@ -899,6 +933,10 @@ class SumManagerWorkbooks(SumManagerProtocol):
             db_bytes, _, _ = decode_container(data)
         else:
             db_bytes = data
+        # The uploaded file brings its own operation log. Keep it only when it
+        # attests to this workbook's identity; an import of another workbook's
+        # file must not inherit its client nonces.
+        db_bytes = self._adopt_uploaded_identity(db_bytes, int(workbook_id))
         # A whole-file upload replaces every cell at once, so it cannot rely on
         # the per-cell apply_operation gate. Compare it with the materialized
         # file first and refuse any non-owner rewrite of a protected cell.
