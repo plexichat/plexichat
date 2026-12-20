@@ -15,6 +15,7 @@ from src.core.database.valkey_client import (
     ValkeyOperationError,
 )
 from ..exceptions import RateLimitStoreUnavailable
+from ..state_bounds import normalise_peer_state
 from .base import RateLimitStorage
 
 
@@ -144,17 +145,28 @@ def decode_bucket_state(raw: Any) -> Optional[Dict[str, Any]]:
 
 
 def _bucket_state(client: Any, full_key: str) -> Optional[Dict[str, Any]]:
-    """Bounded, fail-closed read of a shared bucket (blocking client)."""
+    """Bounded, fail-closed read of a shared bucket (blocking client).
+
+    Shape-bounded by :func:`decode_bucket_state`; limiter-owned fields are
+    then clamped by :func:`normalise_peer_state` so a peer's out-of-range
+    counter or deadline cannot pin/bypass the bucket on this worker.
+    """
     raw = client.get(full_key) if hasattr(client, "get") else None
     candidate = raw if raw is not None else client.get_json(full_key)
-    return decode_bucket_state(candidate) if candidate is not None else None
+    if candidate is None:
+        return None
+    decoded = decode_bucket_state(candidate)
+    return normalise_peer_state(decoded, time.time()) if decoded is not None else None
 
 
 async def _abucket_state(client: Any, full_key: str) -> Optional[Dict[str, Any]]:
     """Bounded, fail-closed read of a shared bucket (async client)."""
     raw = await client.aget(full_key) if hasattr(client, "aget") else None
     candidate = raw if raw is not None else await client.aget_json(full_key)
-    return decode_bucket_state(candidate) if candidate is not None else None
+    if candidate is None:
+        return None
+    decoded = decode_bucket_state(candidate)
+    return normalise_peer_state(decoded, time.time()) if decoded is not None else None
 
 
 # The token-bucket evaluation is one Lua script shared by the blocking and the
@@ -195,7 +207,9 @@ _TOKEN_BUCKET_LUA = """
         end
 
         local elapsed = math.max(0, now - last_update)
-        tokens = math.min(capacity, tokens + (elapsed * refill_rate))
+        -- Peer-written state: never let a corrupt balance go negative (it
+        -- would deny forever) or exceed capacity.
+        tokens = math.max(0, math.min(capacity, tokens + (elapsed * refill_rate)))
 
         local allowed = false
         if tokens >= cost then
@@ -278,10 +292,16 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         -- and the read of state.last_update: in Lua a local is not in scope
         -- before its declaration, so placing it earlier reads a nil global and
         -- math.max raises -- failing every fused check closed on a real server.
-        local quota_now = math.max(now, last_update)
+        -- The stamp is peer-written: bound it to the cross-worker skew horizon
+        -- (keep in sync with state_bounds.MAX_CLOCK_SKEW_SECONDS) so a corrupt
+        -- far-future value cannot pin every quota deadline forever.
+        local skew = 60
+        local quota_now = math.max(now, math.min(last_update, now + skew))
 
         local elapsed = math.max(0, now - last_update)
-        tokens = math.min(capacity, tokens + (elapsed * refill_rate))
+        -- Peer-written balance: negative would deny forever, above capacity
+        -- is meaningless.
+        tokens = math.max(0, math.min(capacity, tokens + (elapsed * refill_rate)))
 
         local allowed = false
         if tokens >= cost then
@@ -299,7 +319,12 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
             if not hourly_reset then
                 hourly_reset = quota_now + 3600
             end
+            -- Peer-written quota state: a deadline beyond one window from the
+            -- bounded clock cannot be legitimate, and a negative counter
+            -- would never exhaust the quota.
+            hourly_reset = math.min(hourly_reset, quota_now + 3600)
             local hourly_count = tonumber(state.hourly_count) or 0
+            hourly_count = math.max(0, math.min(hourly_count, hourly_limit))
             if quota_now >= hourly_reset then
                 hourly_reset = quota_now + 3600
                 hourly_count = 0
@@ -318,7 +343,9 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
             if not daily_reset then
                 daily_reset = quota_now + 86400
             end
+            daily_reset = math.min(daily_reset, quota_now + 86400)
             local daily_count = tonumber(state.daily_count) or 0
+            daily_count = math.max(0, math.min(daily_count, daily_limit))
             if quota_now >= daily_reset then
                 daily_reset = quota_now + 86400
                 daily_count = 0

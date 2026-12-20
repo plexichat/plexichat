@@ -26,9 +26,11 @@ from src.core.ratelimit.storage import ValkeyStorage
 pytestmark = [pytest.mark.unit, pytest.mark.ratelimit]
 
 # The high-water clock left by a faster worker, and a worker that lags it.
+# The lag stays inside the cross-worker skew horizon: a stamp further ahead is
+# corrupt and is bounded separately (see test_peer_state_bounds.py).
 _HIGH = 1_000_000.0
-_LAG = _HIGH - 500.0
-_MARKER = "local quota_now = math.max(now, last_update)"
+_LAG = _HIGH - 30.0
+_MARKER = "local quota_now = math.max(now, math.min(last_update, now + skew))"
 
 
 class _QuotaClient:
@@ -62,7 +64,9 @@ class _QuotaClient:
         remaining = int(tokens)
         reset = (cost - tokens) / refill if not allowed else 0.0
 
-        quota_now = max(now, last) if self.clamped else now
+        # The script bounds the peer-written stamp to the skew horizon before
+        # using it as the quota clock.
+        quota_now = max(now, min(last, now + 60)) if self.clamped else now
         secondary = None
         if allowed and hourly:
             hr = float(state.get("hourly_reset", quota_now + 3600))

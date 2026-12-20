@@ -12,6 +12,7 @@ import math
 from typing import Callable, Optional, List, Dict, Any
 from src.core.database import Database
 from ..exceptions import RateLimitStoreUnavailable
+from ..state_bounds import normalise_peer_state
 from .base import RateLimitStorage
 
 
@@ -230,7 +231,10 @@ class DatabaseStorage(RateLimitStorage):
         except (TypeError, ValueError):
             data = {}
         data.update({"tokens": row["tokens"], "last_update": row["last_update"]})
-        return data
+        # Peer-written limiter fields: shape-bounded by the decoder above,
+        # semantically clamped here (a negative counter never exhausts, a
+        # far-future deadline never resets).
+        return normalise_peer_state(data, time.time())
 
     def set_bucket(
         self, key: str, state: Dict[str, Any], ttl: Optional[float] = None
@@ -341,6 +345,10 @@ class DatabaseStorage(RateLimitStorage):
             state: Dict[str, Any] = dict(data) if isinstance(data, dict) else {}
             state["tokens"] = old_tokens
             state["last_update"] = old_last_update
+            # The CAS document is peer-written: clamp limiter-owned fields
+            # before the mutation reads them, so a poisoned counter/window is
+            # repaired in this write rather than trusted and written back.
+            normalise_peer_state(state, now)
 
             mutate_fn(state)
 
@@ -1044,6 +1052,9 @@ class DatabaseStorage(RateLimitStorage):
             # Greatest clock: the quota clock must read the same
             # high-water mark the composing second pass would have read.
             state["last_update"] = max(last_update, now)
+            # Peer-written quota counters/deadlines are clamped before the
+            # callback reads them (same bounds as update_bucket).
+            normalise_peer_state(state, now)
 
             applied = True
             denied_reset: Optional[float] = None
