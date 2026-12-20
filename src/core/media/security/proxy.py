@@ -635,6 +635,13 @@ class ExternalProxy:
         }
         timeout = self._timeout
 
+        # The urllib3 response owns the connection until its body is consumed
+        # or closed. Every early exit below -- status/content-type rejection,
+        # declared-size cap, sniff failure or a read timeout mid-body --
+        # abandoned it to garbage collection, so the connection was not
+        # released until GC. Track it and close it on any exit that does not
+        # hand ownership to the ResponseStreamWrapper.
+        response = None
         try:
             if parsed.scheme == "http":
                 if HTTPConnectionPool is None:
@@ -727,11 +734,21 @@ class ExternalProxy:
             stream_wrapper.cache_control = cache_control
             stream_wrapper.etag = etag
 
+            # Ownership of the upstream body (and its connection) moved to
+            # the wrapper: its close() releases them, so do not close here.
+            response = None
             return content_type, stream_wrapper
         except ProxyFetchError:
             raise
         except Exception as e:
             raise ProxyFetchError(f"Failed to fetch URL: {e}", url)
+        finally:
+            if response is not None:
+                # A close error must not mask the error that brought us here.
+                try:
+                    response.close()
+                except Exception as close_error:
+                    logger.debug(f"proxy response close failed: {close_error}")
 
     def _sniff_content(
         self, gen: Iterator[bytes], content_type: str, url: str

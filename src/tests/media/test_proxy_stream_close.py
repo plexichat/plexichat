@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.core.media.exceptions import ProxyCacheError
+from src.core.media.exceptions import ProxyCacheError, ProxyFetchError
 from src.core.media.security.proxy import ExternalProxy, ResponseStreamWrapper
 
 pytestmark = [pytest.mark.media]
@@ -91,3 +91,154 @@ def test_cache_content_closes_stream_when_storing_fails():
     assert storage.deleted
     assert wrapper.closed is True
     assert state["closed"] is True
+
+
+# ---------------------------------------------------------------------------
+# _fetch_url: every early exit must close the urllib3 response it opened
+# ---------------------------------------------------------------------------
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+class _TrackedPoolResponse:
+    """urllib3-like response that records deterministic ``close()`` calls."""
+
+    def __init__(self, chunks, status=200, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self.closed = False
+        self.close_calls = 0
+        self._chunks = chunks
+
+    def stream(self, amt=None, decode_content=None):
+        for chunk in self._chunks:
+            yield chunk
+
+    def close(self):
+        self.close_calls += 1
+        self.closed = True
+
+
+class _FakePool:
+    def __init__(self, response):
+        self._response = response
+
+    def urlopen(self, *args, **kwargs):
+        return self._response
+
+
+def _proxy_with_response(monkeypatch, response, max_size=1024):
+    import src.core.media.security.proxy as proxy_module
+
+    def _pool(*args, **kwargs):
+        return _FakePool(response)
+
+    monkeypatch.setattr(proxy_module, "HTTPConnectionPool", _pool)
+    monkeypatch.setattr(proxy_module, "HTTPSConnectionPool", _pool)
+    return ExternalProxy(
+        storage_backend=SimpleNamespace(),
+        db=SimpleNamespace(),
+        cache_ttl=60,
+        max_size=max_size,
+    )
+
+
+def test_fetch_url_closes_response_on_http_error(monkeypatch):
+    response = _TrackedPoolResponse([], status=500)
+    proxy = _proxy_with_response(monkeypatch, response)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def test_fetch_url_closes_response_on_redirect(monkeypatch):
+    response = _TrackedPoolResponse([], status=302)
+    proxy = _proxy_with_response(monkeypatch, response)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def test_fetch_url_closes_response_on_disallowed_content_type(monkeypatch):
+    response = _TrackedPoolResponse([b"x"], headers={"Content-Type": "text/plain"})
+    proxy = _proxy_with_response(monkeypatch, response)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def test_fetch_url_closes_response_on_declared_size_cap(monkeypatch):
+    response = _TrackedPoolResponse(
+        [b"x"], headers={"Content-Type": "image/png", "Content-Length": "4096"}
+    )
+    proxy = _proxy_with_response(monkeypatch, response, max_size=64)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def test_fetch_url_closes_response_on_sniff_failure(monkeypatch):
+    response = _TrackedPoolResponse(
+        [b"not-a-png"], headers={"Content-Type": "image/png"}
+    )
+    proxy = _proxy_with_response(monkeypatch, response)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def _timeout_chunks():
+    yield _PNG_SIGNATURE
+    raise TimeoutError("read timed out")
+
+
+def test_fetch_url_closes_response_on_timeout_mid_body(monkeypatch):
+    response = _TrackedPoolResponse(
+        _timeout_chunks(), headers={"Content-Type": "image/png"}
+    )
+    proxy = _proxy_with_response(monkeypatch, response)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def test_fetch_url_closes_response_when_sniffed_prefix_exceeds_cap(monkeypatch):
+    response = _TrackedPoolResponse(
+        [_PNG_SIGNATURE + b"x" * 128], headers={"Content-Type": "image/png"}
+    )
+    proxy = _proxy_with_response(monkeypatch, response, max_size=8)
+
+    with pytest.raises(ProxyFetchError):
+        proxy._fetch_url(_URL, "example.com", "93.184.216.34")
+
+    assert response.close_calls == 1
+
+
+def test_fetch_url_keeps_response_open_on_success(monkeypatch):
+    response = _TrackedPoolResponse(
+        [_PNG_SIGNATURE], headers={"Content-Type": "image/png"}
+    )
+    proxy = _proxy_with_response(monkeypatch, response)
+
+    content_type, wrapper = proxy._fetch_url(
+        _URL, "example.com", "93.184.216.34"
+    )
+
+    assert content_type == "image/png"
+    assert wrapper.read() == _PNG_SIGNATURE
+    # Ownership moved to the wrapper: _fetch_url must not close the body it
+    # hands to the caller.
+    assert response.close_calls == 0
+    wrapper.close()
