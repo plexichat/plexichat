@@ -17,7 +17,7 @@ import re
 import zipfile
 from html.parser import HTMLParser
 from io import BytesIO, StringIO
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 from src.core.artifacts.export import security as export_security
 from src.core.database.cache.request_local import coalesced_cache_get
@@ -434,16 +434,52 @@ _PDF_TITLE_SIZE = 15.0
 _PDF_BODY_SIZE = 10.0
 _PDF_FONT = "Helvetica"
 
+# reportlab retains every page in memory and writes the file in one go on
+# ``save()``, so the assembled document -- not the DEFLATE'd output -- is what
+# a hostile export can blow up. One drawn line costs its text plus a page
+# content operator and its share of the page structure: measured on this
+# renderer, a page of one-character lines retains ~8 KB, i.e. ~140 bytes per
+# line at ~60 lines/page. Charge a conservative floor per line (long lines add
+# their own UTF-8 length) so the in-memory document stays inside the same
+# export byte budget the route applies to the download.
+_PDF_LINE_OVERHEAD_BYTES = 160
 
-def _pdf_wrap(text: str, size: float, max_width: float) -> List[str]:
+
+class _PdfAssemblyBudget:
+    """Byte budget for the PDF document reportlab assembles in memory.
+
+    Fails closed with ``ExportTooLarge`` once the retained representation
+    exceeds the limit. The final PDF is far smaller than what is retained
+    while drawing, so the route's post-render size gate cannot see this
+    amplification on its own.
+    """
+
+    def __init__(self, max_bytes: Optional[int] = None) -> None:
+        self.limit = (
+            export_security.MAX_EXPORT_BYTES if max_bytes is None else max_bytes
+        )
+        self.used = 0
+
+    def charge(self, line: str) -> None:
+        self.used += (
+            len(line.encode("utf-8", "replace")) + _PDF_LINE_OVERHEAD_BYTES
+        )
+        if self.used > self.limit:
+            raise export_security.ExportTooLarge(
+                f"PDF document exceeds the {self.limit} byte export limit"
+            )
+
+
+def _pdf_wrap(text: str, size: float, max_width: float) -> Iterator[str]:
     """Greedy word wrap at the right margin, preserving blank lines.
 
     A word wider than the text area (a long URL or an unbroken token) is
-    hard-split, so no line can run off the page.
+    hard-split, so no line can run off the page. Yields lazily: the caller
+    draws each line as it arrives, so the whole document is never held as a
+    list of wrapped strings.
     """
     from reportlab.pdfbase.pdfmetrics import stringWidth
 
-    lines: List[str] = []
     for paragraph in (text or "").split("\n"):
         current = ""
         for word in paragraph.split(" "):
@@ -452,24 +488,30 @@ def _pdf_wrap(text: str, size: float, max_width: float) -> List[str]:
                 current = candidate
                 continue
             if current:
-                lines.append(current)
+                yield current
                 current = ""
             while stringWidth(word, _PDF_FONT, size) > max_width and len(word) > 1:
                 cut = len(word)
                 while cut > 1 and stringWidth(word[:cut], _PDF_FONT, size) > max_width:
                     cut -= 1
-                lines.append(word[:cut])
+                yield word[:cut]
                 word = word[cut:]
             current = word
-        lines.append(current)
-    return lines
+        yield current
 
 
-def _pdf_draw_lines(pdf: Any, lines: List[str], y: float, size: float) -> float:
+def _pdf_draw_lines(
+    pdf: Any,
+    lines: Iterable[str],
+    y: float,
+    size: float,
+    budget: Optional[_PdfAssemblyBudget] = None,
+) -> float:
     """Draw wrapped lines, paginating when the bottom margin is reached.
 
     Returns the cursor position after the last line so a following block (the
     body, after a wrapped title) continues underneath it instead of overlapping.
+    ``budget`` bounds the in-memory document across every block of one export.
     """
     from reportlab.lib.pagesizes import A4
 
@@ -477,6 +519,8 @@ def _pdf_draw_lines(pdf: Any, lines: List[str], y: float, size: float) -> float:
     line_height = size + 3.0
 
     for line in lines:
+        if budget is not None:
+            budget.charge(line)
         if y <= _PDF_MARGIN:
             pdf.showPage()
             pdf.setFont(_PDF_FONT, size)
@@ -498,6 +542,7 @@ def _artifact_export_pdf(artifact: Any, text: str) -> bytes:
     buf = BytesIO()
     pdf = canvas.Canvas(buf, pagesize=A4)
     pdf.setTitle(_latin1_safe(artifact.title or "Document")[:200])
+    budget = _PdfAssemblyBudget()
 
     y = page_height - _PDF_MARGIN
     pdf.setFont(_PDF_FONT, _PDF_TITLE_SIZE)
@@ -508,6 +553,7 @@ def _artifact_export_pdf(artifact: Any, text: str) -> bytes:
         ),
         y,
         _PDF_TITLE_SIZE,
+        budget,
     )
 
     pdf.setFont(_PDF_FONT, _PDF_BODY_SIZE)
@@ -516,6 +562,7 @@ def _artifact_export_pdf(artifact: Any, text: str) -> bytes:
         _pdf_wrap(_latin1_safe(text or ""), _PDF_BODY_SIZE, max_width),
         y - 6.0,
         _PDF_BODY_SIZE,
+        budget,
     )
 
     pdf.save()
