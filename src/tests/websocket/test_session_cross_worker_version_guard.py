@@ -238,6 +238,118 @@ def test_cross_worker_heal_loser_refused_when_winner_persists_first(
     assert shared["auth_session_id"] == 222
 
 
+def test_cross_worker_bound_resume_loser_refused_when_winner_persists_first(
+    monkeypatch, mock_websocket
+):
+    """A bound (non-heal) resume must also lose closed on a lost CAS.
+
+    The heal path publishes before identifying, but a presenter whose
+    login already matches the stale local origin took the old path:
+    bound/identified first, final persist ignored. If a sibling winner
+    resumed and persisted during this presenter's cap-check window, the
+    loser still identified its socket and replayed its stale buffer
+    while the shared record -- and its live socket -- belonged to the
+    winner. Every resume now publishes through the CAS before the
+    socket is bound or identified, and a loss refuses the takeover.
+    """
+    from src.api.websocket.connection import Connection
+
+    client = _CasClient()
+    mgr_a = _wire(monkeypatch, client)
+    mgr_b = SessionManager()
+    key = mgr_a._session_key("sid")
+    _seed(client, key, 1, [])
+    seeded = client.get_json(key)
+    seeded["auth_session_id"] = 111
+    client.store[key] = json.dumps(seeded, separators=(",", ":"))
+
+    loser_session = mgr_a.get_session("sid")
+    winner_session = mgr_b.get_session("sid")
+    assert loser_session is not None and winner_session is not None
+    assert loser_session.auth_session_id == 111
+    assert winner_session.auth_session_id == 111
+
+    winner_conn = Connection(
+        websocket=mock_websocket,
+        connection_id="winner-conn",
+        heartbeat_interval_ms=45000,
+    )
+    winner_conn.auth_session_id = 111
+    mgr_b.add_connection(winner_conn)
+    mgr_b.can_user_connect = lambda _user_id: True
+
+    def _winner_resumes_during_loser_cap_check(_user_id):
+        assert (
+            mgr_b.resume_session(winner_conn, "sid", 0, auth_session_id=111) is not None
+        )
+        return True
+
+    loser_conn = Connection(
+        websocket=mock_websocket,
+        connection_id="loser-conn",
+        heartbeat_interval_ms=45000,
+    )
+    loser_conn.auth_session_id = 111
+    mgr_a.add_connection(loser_conn)
+    mgr_a.can_user_connect = _winner_resumes_during_loser_cap_check
+
+    assert mgr_a.resume_session(loser_conn, "sid", 0, auth_session_id=111) is None
+
+    # The loser socket was never identified or handed the session.
+    assert loser_conn.is_authenticated is False
+    assert loser_conn.user_id is None
+    assert loser_conn.session_id is None
+    # The winner owns the session, locally and in the shared record.
+    assert winner_conn.is_authenticated is True
+    assert winner_session.auth_session_id == 111
+    shared = client.get_json(key)
+    assert shared["v"] == 2
+    assert shared["auth_session_id"] == 111
+    assert shared["connection_id"] == "winner-conn"
+
+
+def test_create_loser_refused_when_birth_origin_cas_lost(monkeypatch, mock_websocket):
+    """``create_session`` must not identify a socket on a lost origin CAS.
+
+    The birth persist is the new session's origin write. If the shared
+    record for the generated id already exists under a sibling origin,
+    the version CAS refuses this create; identifying anyway would hand
+    this socket a session id whose authoritative record belongs to the
+    sibling. The create is refused before register/bind/identify and
+    the local entry is dropped.
+    """
+    from src.api.websocket.connection import Connection
+
+    client = _CasClient()
+    mgr = _wire(monkeypatch, client)
+    mgr.generate_session_id = lambda: "sid"
+    key = mgr._session_key("sid")
+    _seed(client, key, 3, [])
+    seeded = client.get_json(key)
+    seeded["user_id"] = 8
+    seeded["auth_session_id"] = 999
+    client.store[key] = json.dumps(seeded, separators=(",", ":"))
+
+    conn = Connection(
+        websocket=mock_websocket,
+        connection_id="loser-conn",
+        heartbeat_interval_ms=45000,
+    )
+    conn.auth_session_id = 111
+    mgr.add_connection(conn)
+
+    assert mgr.create_session(conn, 7, 1, auth_session_id=111) is None
+
+    assert conn.is_authenticated is False
+    assert conn.user_id is None
+    assert conn.session_id is None
+    assert "sid" not in mgr._sessions
+    shared = client.get_json(key)
+    assert shared["v"] == 3
+    assert shared["user_id"] == 8
+    assert shared["auth_session_id"] == 999
+
+
 @pytest.mark.parametrize("bad", ["5", True, 2.5, None])
 def test_corrupt_version_fails_closed(monkeypatch, bad):
     client = _CasClient()

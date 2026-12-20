@@ -325,6 +325,13 @@ class ConnectionHandler:
         session = self._session_manager.create_session(
             connection, user_id, intents, auth_session_id=attempt_auth_session_id
         )
+        if session is None:
+            # The birth origin lost its shared CAS (or the shared tier
+            # refused it): never identify this socket on a session whose
+            # authoritative record is not ours. Clear only this attempt's
+            # own auth binding, exactly as the other failure paths do.
+            self._clear_own_auth_session_binding(connection, attempt_auth_session_id)
+            return None, None, int(GatewayCloseCode.UNKNOWN_ERROR)
 
         # One bounded, per-IDENTIFY status memo shared by READY enrichment and
         # the online-transition dispatch. Fresh per call: no cross-user/worker

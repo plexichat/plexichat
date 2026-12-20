@@ -1143,10 +1143,11 @@ class SessionManager:
         Returns True when the snapshot was applied, or when there is no
         shared tier to lose a race against (single-node behaviour, matching
         ``_delete_shared_session``). Returns False when the shared record
-        was NOT updated (CAS mismatch, refusal, or broker error) so an
-        origin heal in ``resume_session`` can fail closed instead of
-        handing back a session whose shared origin belongs to a sibling
-        winner. Other callers may ignore the result as before.
+        was NOT updated (CAS mismatch, refusal, or broker error) so the
+        origin writes in ``create_session``/``resume_session`` can fail
+        closed instead of identifying a socket whose shared origin
+        belongs to a sibling winner. Other callers may ignore the
+        result as before.
         """
         if not valkey_available():
             return True
@@ -2198,7 +2199,7 @@ class SessionManager:
         user_id: int,
         intents: int,
         auth_session_id: Any = _UNSET_AUTH_SESSION,
-    ) -> Session:
+    ) -> Optional[Session]:
         """
         Create a new session for a connection.
 
@@ -2242,9 +2243,23 @@ class SessionManager:
             user_conns = self._user_connections.setdefault(user_id, set())
             user_conns.add(connection.connection_id)
 
+        # Publish the birth origin through the CAS before registering,
+        # binding or identifying this socket (mirrors the resume heal):
+        # a lost CAS means the shared record for this id already belongs
+        # to a sibling session under a different origin, and identifying
+        # here would hand this socket a session id whose authoritative
+        # record is not ours. No shared tier still reports success.
+        if not self._persist_session(session):
+            with self._lock:
+                if self._sessions.get(session_id) is session:
+                    self._sessions.pop(session_id, None)
+                user_conns = self._user_connections.get(user_id)
+                if user_conns is not None:
+                    user_conns.discard(connection.connection_id)
+            return None
+
         # Register in Valkey since we now know the user_id
         self._valkey_register_connection(user_id, connection.connection_id)
-        self._persist_session(session)
         # Sessions outlive their socket for RESUME; nothing removes them in
         # production, so enforce the hard cap on every insertion.
         self._evict_sessions_if_needed()
@@ -2645,22 +2660,21 @@ class SessionManager:
         # Heal the replay buffer too: a stale session can hold frames recorded
         # under privileged intents that the resumed connection no longer has.
         session.prune_replay_events_for_intents(resume_intents)
-        origin_persisted = False
-        if healed_origin:
-            # Cross-worker counterpart of the under-lock revalidation
-            # above: this worker's lock cannot see a sibling winner that
-            # healed the same unbound session during the cap-check
-            # window, and that winner's heal is already the shared
-            # origin. The version CAS is the only serializer that can
-            # see it, so the heal must be published -- and must WIN --
-            # before this socket is identified or handed the replay
-            # buffer. A lost CAS means the session now belongs to the
-            # winner's login; proceeding would let this presenter own
-            # a session bound to another login. Roll the local heal
-            # back so a later refresh/merge cannot resurrect it as the
-            # origin from this stale copy.
-            origin_persisted = self._persist_session(session)
-            if not origin_persisted:
+        # Publish through the CAS before this socket is bound, identified
+        # or handed the replay buffer -- for every resume, not only a
+        # heal. Cross-worker counterpart of the under-lock revalidation
+        # above: this worker's lock cannot see a sibling winner that
+        # resumed (and persisted) this session during the cap-check
+        # window, and that winner's snapshot is already the shared
+        # origin. The version CAS is the only serializer that can see
+        # it, so this attempt must WIN the CAS first. A lost CAS means
+        # the shared session has moved on under a winner: proceeding
+        # would identify this socket on a stale copy and replay its
+        # buffer while the authoritative record belongs to the winner
+        # (for a heal, a session bound to another login). Roll a local
+        # heal back so a later refresh/merge cannot resurrect it.
+        if not self._persist_session(session):
+            if healed_origin:
                 with self._lock:
                     if (
                         self._sessions.get(session_id) is session
@@ -2669,7 +2683,7 @@ class SessionManager:
                         == str(presenter_auth_session_id)
                     ):
                         session.auth_session_id = None
-                return None
+            return None
         if auth_session_id is not _UNSET_AUTH_SESSION:
             # Mirror create_session: the socket's own binding records this
             # attempt's verdict, not a late rebind (revoke matching).
@@ -2697,8 +2711,6 @@ class SessionManager:
             # this resume just issued for the new connection id.
             self._valkey_drop_connection_member(session.user_id, old_conn_id)
 
-        if not origin_persisted:
-            self._persist_session(session)
         return session
 
     def _valkey_drop_connection_member(self, user_id: int, connection_id: str) -> None:
