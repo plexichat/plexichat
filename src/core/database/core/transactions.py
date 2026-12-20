@@ -161,17 +161,18 @@ class DatabaseTransactionMixin:
                 logger.warning(
                     f"Savepoint release failed: {e}, rolling back entire transaction"
                 )
-                cursor.close()
-                conn.rollback()
-                self.transaction_depth = 0
-                self.in_transaction = False
-                # The failed savepoint aborted the whole chain. Clear the
-                # pool's in-transaction marker AND hand the connection back,
-                # otherwise this error path strands a checked-out connection
-                # (marked in_transaction) until the idle reaper eventually
-                # reclaims it. Repeated failures then starve the pool.
-                self._touch_pool(conn, in_transaction=False)
-                self._release_conn()
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+                # The failed savepoint aborted the whole chain. Abort the
+                # outer transaction and unwind the markers/connection without
+                # ever raising: a failing conn.rollback() must not replace the
+                # RELEASE error, and this path must not strand a checked-out
+                # connection (marked in_transaction) until the idle reaper
+                # reclaims it. _end_transaction discards the connection if the
+                # abort leaves the driver in an open transaction.
+                self._end_transaction(conn, abort=True)
                 raise
 
             self.transaction_depth -= 1
@@ -217,14 +218,12 @@ class DatabaseTransactionMixin:
                 except Exception as e:
                     if self._is_no_transaction(e):
                         # Savepoint already gone (e.g. failed transaction) —
-                        # fall back to aborting the whole chain.
-                        conn.rollback()
-                        self.transaction_depth = 0
-                        self.in_transaction = False
-                        self._touch_pool(conn, in_transaction=False)
-                        # The chain is gone: release the pooled connection so
-                        # a failing client cannot pin pool capacity forever.
-                        self._release_conn()
+                        # fall back to aborting the whole chain. _end_transaction
+                        # never raises: a failing conn.rollback() must not
+                        # replace the error that aborted the transaction, and
+                        # the connection must be unwound either way (discarded
+                        # if the abort leaves the driver in an open transaction).
+                        self._end_transaction(conn, abort=True)
                         return
                     raise
                 finally:

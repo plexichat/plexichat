@@ -39,7 +39,15 @@ class _SavepointTrackingCursor:
             if self._conn.savepoint_error is not None:
                 raise self._conn.savepoint_error
             self._conn.savepoints.append(stmt.split()[-1])
+        elif upper.startswith("RELEASE"):
+            if self._conn.release_error is not None:
+                raise self._conn.release_error
+            name = stmt.split()[-1]
+            if name in self._conn.savepoints:
+                del self._conn.savepoints[self._conn.savepoints.index(name) :]
         elif upper.startswith("ROLLBACK TO"):
+            if self._conn.rollback_to_error is not None:
+                raise self._conn.rollback_to_error
             name = stmt.split()[-1]
             if name not in self._conn.savepoints:
                 raise sqlite3.OperationalError(f"no such savepoint: {name}")
@@ -67,9 +75,17 @@ class _SavepointTrackingCursor:
 class _SavepointTrackingConn:
     """Minimal DB-API connection with an injectable SAVEPOINT failure."""
 
-    def __init__(self, savepoint_error=None, rollback_error=None):
+    def __init__(
+        self,
+        savepoint_error=None,
+        rollback_error=None,
+        release_error=None,
+        rollback_to_error=None,
+    ):
         self.savepoint_error = savepoint_error
         self.rollback_error = rollback_error
+        self.release_error = release_error
+        self.rollback_to_error = rollback_to_error
         self.in_transaction = False
         self.savepoints = []
         self.executed = []
@@ -199,3 +215,87 @@ class TestFailedNestedSavepoint:
         harness.commit()
         assert harness.transaction_depth == 0
         assert conn.savepoints == []
+
+
+class TestFailedSavepointRelease:
+    """A failed nested COMMIT must not be masked by its own cleanup."""
+
+    def test_failed_release_preserves_error_and_unwinds(self):
+        conn = _SavepointTrackingConn(
+            release_error=sqlite3.OperationalError("disk I/O error")
+        )
+        harness = _TxHarness(conn)
+        harness.begin_transaction()
+        harness.begin_transaction()
+
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            harness.commit()
+
+        assert harness.transaction_depth == 0
+        assert harness.in_transaction is False
+        assert harness.release_calls == 1
+        assert harness._local.connection is None
+        assert conn.in_transaction is False
+        assert conn.savepoints == []
+
+    def test_failed_release_with_failed_abort_keeps_original_error(self):
+        conn = _SavepointTrackingConn(
+            release_error=sqlite3.OperationalError("disk I/O error"),
+            rollback_error=sqlite3.OperationalError("connection lost"),
+        )
+        harness = _TxHarness(conn)
+        harness.begin_transaction()
+        harness.begin_transaction()
+
+        # The abort fails too: the RELEASE error is still the one the caller
+        # sees (a failing conn.rollback() must not replace it), and the
+        # transaction markers/connection are unwound regardless.
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            harness.commit()
+
+        assert conn.rollbacks == 1
+        assert harness.transaction_depth == 0
+        assert harness.in_transaction is False
+        assert harness.release_calls == 1
+        assert harness._local.connection is None
+
+
+class TestSavepointGoneFallback:
+    """ROLLBACK TO a vanished savepoint must unwind even if ROLLBACK fails."""
+
+    def test_failed_fallback_abort_still_unwinds_and_releases(self):
+        conn = _SavepointTrackingConn(
+            rollback_error=sqlite3.OperationalError("connection lost"),
+            rollback_to_error=sqlite3.OperationalError(
+                "cannot rollback - no transaction is active"
+            ),
+        )
+        harness = _TxHarness(conn)
+        harness.begin_transaction()
+        harness.begin_transaction()
+
+        harness.rollback()  # best-effort cleanup must not raise
+
+        assert conn.rollbacks == 1
+        assert harness.transaction_depth == 0
+        assert harness.in_transaction is False
+        assert harness.release_calls == 1
+        assert harness._local.connection is None
+
+    def test_fallback_abort_releases_connection(self):
+        conn = _SavepointTrackingConn(
+            rollback_to_error=sqlite3.OperationalError(
+                "cannot rollback - no transaction is active"
+            ),
+        )
+        harness = _TxHarness(conn)
+        harness.begin_transaction()
+        harness.begin_transaction()
+
+        harness.rollback()
+
+        assert conn.rollbacks == 1
+        assert harness.transaction_depth == 0
+        assert harness.in_transaction is False
+        assert harness.release_calls == 1
+        assert conn.in_transaction is False

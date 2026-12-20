@@ -236,6 +236,62 @@ class TestBounds:
             pool.close()
 
 
+class _ExitHarness:
+    """Duck-typed ``self`` for ``Database.__exit__`` without a live database."""
+
+    def __init__(self, commit_error=None, rollback_error=None):
+        self.commit_error = commit_error
+        self.rollback_error = rollback_error
+        self.committed = 0
+        self.rolled_back = 0
+        self.closed = 0
+
+    def commit(self):
+        self.committed += 1
+        if self.commit_error is not None:
+            raise self.commit_error
+
+    def rollback(self):
+        self.rolled_back += 1
+        if self.rollback_error is not None:
+            raise self.rollback_error
+
+    def close(self):
+        self.closed += 1
+
+
+class TestContextManagerExit:
+    """``Database.__exit__`` must close and must not mask the body error."""
+
+    def test_exit_after_success_commits_and_closes(self):
+        harness = _ExitHarness()
+
+        assert Database.__exit__(harness, None, None, None) is False
+
+        assert harness.committed == 1
+        assert harness.rolled_back == 0
+        assert harness.closed == 1
+
+    def test_exit_rollback_failure_does_not_mask_body_error(self):
+        harness = _ExitHarness(rollback_error=RuntimeError("rollback boom"))
+
+        # A failing cleanup rollback must not replace the body exception: the
+        # with-statement re-raises the body error after __exit__ returns False.
+        result = Database.__exit__(harness, ValueError, ValueError("body boom"), None)
+
+        assert result is False
+        assert harness.rolled_back == 1
+        assert harness.closed == 1
+
+    def test_exit_commit_failure_still_closes(self):
+        harness = _ExitHarness(commit_error=RuntimeError("commit boom"))
+
+        with pytest.raises(RuntimeError, match="commit boom"):
+            Database.__exit__(harness, None, None, None)
+
+        assert harness.closed == 1
+
+
 class TestRealDatabaseCleanup:
     def test_failed_commit_releases_single_connection_pool(self, tmp_path):
         """A real single-connection pool must not be pinned by a commit error."""
