@@ -551,13 +551,22 @@ def register_attachment_route(app: FastAPI) -> None:
                     )
 
                 try:
-                    # SECURITY: Use hardened utility to extract client IP from trusted proxies.
-                    from src.utils.net import get_client_ip
+                    # The signed-URL block above already resolved this exact
+                    # token through ``get_token_info``, which reuses the auth
+                    # middleware's verdict for this request. Re-verifying a
+                    # resolved credential re-ran the malformed/binding checks
+                    # and charged the token-verify rate-limit bucket a second
+                    # time. Only an unresolved token needs the verification
+                    # (and its admin-session fallback) here.
+                    if token_info is None:
+                        # SECURITY: Use hardened utility to extract client IP from trusted proxies.
+                        from src.utils.net import get_client_ip
 
-                    client_ip = get_client_ip(request)
-
-                    user_agent = request.headers.get("User-Agent")
-                    token_info = auth.verify_token(token, client_ip, user_agent)
+                        token_info = auth.verify_token(
+                            token,
+                            get_client_ip(request),
+                            request.headers.get("User-Agent"),
+                        )
                     if not token_info:
                         raise ValueError("Invalid user token")
                 except Exception as e:
