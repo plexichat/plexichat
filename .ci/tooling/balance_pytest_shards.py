@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import zlib
@@ -85,16 +86,22 @@ def module_path(classname: str) -> Optional[str]:
 
 
 def weights_from_reports(reports: Iterable[str]) -> Dict[str, float]:
-    """Per-file test seconds, summed over every test case in the reports."""
-    weights: Dict[str, float] = {}
+    """Per-file test seconds, summed over every test case in the reports.
+
+    Summed with ``math.fsum``: plain ``+`` is not associative, so the same
+    reports in another order could give a file a weight a few ulps apart and,
+    at a near-tie, deal it to the other shard. ``fsum`` adds exactly and rounds
+    once, so the weight depends on the set of cases, not on their order.
+    """
+    times: Dict[str, List[float]] = {}
     for report in reports:
         root = ET.parse(report).getroot()
         for case in root.iter("testcase"):
             path = module_path(case.get("classname") or "")
             if path is None:
                 continue
-            weights[path] = weights.get(path, 0.0) + float(case.get("time") or 0.0)
-    return weights
+            times.setdefault(path, []).append(float(case.get("time") or 0.0))
+    return {path: math.fsum(durations) for path, durations in times.items()}
 
 
 def pack(
@@ -123,7 +130,9 @@ def build(reports: Sequence[str], shards: int) -> Dict[str, object]:
     assignment = pack(files, weights, shards)
     return {
         "shards": shards,
-        "source": [os.path.basename(report) for report in reports],
+        # Sorted: the map is a function of the report set, not of the order
+        # the paths were typed in, and basenames already carry the shard index.
+        "source": sorted(os.path.basename(report) for report in reports),
         "files": dict(sorted(assignment.items())),
     }
 

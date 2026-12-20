@@ -148,6 +148,45 @@ def test_weights_are_summed_per_module_from_classnames(tmp_path):
     assert weights["src/tests/unit/test_b.py"] == pytest.approx(0.5)
 
 
+def _two_reports(tmp_path):
+    """Reports that share a module, with times that add differently by order.
+
+    ``(0.1 + 0.6) + 0.2`` is ``0.899...9`` but ``(0.2 + 0.1) + 0.6`` is ``0.9``:
+    float addition is not associative, so a plain running sum depends on the
+    order the reports are parsed in.
+    """
+    first = tmp_path / "test-results-0.xml"
+    second = tmp_path / "test-results-1.xml"
+    first.write_text(
+        "<testsuite>"
+        '<testcase classname="src.tests.unit.test_a" name="one" time="0.1" />'
+        '<testcase classname="src.tests.unit.test_a" name="two" time="0.6" />'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    second.write_text(
+        "<testsuite>"
+        '<testcase classname="src.tests.unit.test_a" name="three" time="0.2" />'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    return first, second
+
+
+def test_weights_do_not_depend_on_the_report_order(tmp_path):
+    first, second = _two_reports(tmp_path)
+    forwards = shards.weights_from_reports([str(first), str(second)])
+    backwards = shards.weights_from_reports([str(second), str(first)])
+    assert forwards == backwards
+
+
+def test_build_does_not_depend_on_the_report_order(tmp_path):
+    first, second = _two_reports(tmp_path)
+    assert shards.build([str(first), str(second)], 2) == shards.build(
+        [str(second), str(first)], 2
+    )
+
+
 def test_guard_finds_packages_in_the_source_tree():
     packages = guard.find_packages(("src",))
     assert "src/core/selftest/services/data" in packages
