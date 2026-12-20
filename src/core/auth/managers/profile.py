@@ -227,6 +227,7 @@ class ProfileMixin(AuthManagerProtocol):
             params.append(0)
 
         email_changed = False
+        old_email = None
         if email:
             # M4: the registration path validates email format; profile updates
             # previously skipped it entirely and relied on the DB constraint
@@ -246,6 +247,10 @@ class ProfileMixin(AuthManagerProtocol):
             # no-op for the verified flag).
             email_changed = email != current_for_email.email
             if email_changed:
+                # Keep the address that is being replaced: it is the only
+                # channel that can still reach the legitimate owner after the
+                # change (see the notification after the commit below).
+                old_email = current_for_email.email
                 email_index = self.crypto.blind_index(email, "user_email")
                 email_encrypted = self.crypto.encrypt_data(email, context=str(user_id))
                 # M2 FIX: a changed address is unverified until the user
@@ -486,6 +491,37 @@ class ProfileMixin(AuthManagerProtocol):
                         f"email-change session-revoked alert not emitted: {exc}"
                     )
                 close_user_gateway_connections(user_id, "Email changed")
+
+        # Notify the OLD address first. The change above is a credential
+        # transition (sessions, reset tokens, OAuth links and second factors
+        # are all retired), but the legitimate owner otherwise gets no signal
+        # that the recovery address moved: a stolen session plus the account
+        # password can change it to an attacker inbox and then request a
+        # password reset, which is mailed to the NEW address. This notice is
+        # the owner's chance to react. It runs after the authoritative commit
+        # and independently of the NEW-address verification mail, so a
+        # delivery failure in either message neither blocks the other nor
+        # fails the already-durable change.
+        if updates and email_changed and old_email and self.email_sender:
+            try:
+                self.email_sender.send(
+                    old_email,
+                    "Email Address Changed",
+                    (
+                        "The email address for your PlexiChat account was "
+                        f"changed to {email}.\n\n"
+                        "If you made this change, no action is needed.\n\n"
+                        "If you did not, someone may have access to your "
+                        "account. Sign in with your username and current "
+                        "password, change your password, and change the email "
+                        "address back. If you cannot sign in, contact support."
+                    ),
+                )
+            except Exception as e:
+                logger.error(
+                    f"Failed to send old-address notification after address "
+                    f"change for user {user_id}: {e}"
+                )
 
         # W7 lockout FIX: a changed address is now unverified, so the
         # verification email for the NEW address must actually be sent —
