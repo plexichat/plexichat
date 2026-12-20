@@ -816,6 +816,7 @@ class MessagingManager(BaseManager):
         nsfw_filter: Optional[bool] = None,
         spoiler_click_to_reveal: Optional[bool] = None,
         custom_blocked_words: Optional[List[str]] = None,
+        filter_action: Optional[_models.FilterAction] = None,
     ) -> ContentFilter:
         """Update user's content filter settings."""
         return self._content_filter_svc.update_filter_settings(
@@ -824,6 +825,7 @@ class MessagingManager(BaseManager):
             nsfw_filter,
             spoiler_click_to_reveal,
             custom_blocked_words,
+            filter_action,
         )
 
     # === User Message Settings ===

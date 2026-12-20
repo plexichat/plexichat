@@ -616,6 +616,7 @@ def update_user_filter_settings(
     nsfw_filter: Optional[bool] = None,
     spoiler_click_to_reveal: Optional[bool] = None,
     custom_blocked_words: Optional[List[str]] = None,
+    filter_action: Optional[FilterAction] = None,
 ) -> ContentFilter:
     """Update user's content filter settings."""
     return _get_manager().update_user_filter_settings(
@@ -624,6 +625,7 @@ def update_user_filter_settings(
         nsfw_filter,
         spoiler_click_to_reveal,
         custom_blocked_words,
+        filter_action,
     )
 
 

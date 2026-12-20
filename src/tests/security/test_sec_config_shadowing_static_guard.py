@@ -112,36 +112,158 @@ def _assigned_values(statement: ast.stmt, name: str) -> List[ast.expr]:
     return []
 
 
+def _scoped_nodes(fn: ast.FunctionDef | ast.AsyncFunctionDef):
+    """Nodes in ``fn``'s own scope, never inside a nested function or class.
+
+    A guard that only fires inside a nested helper does not resolve the
+    outer parameter, so nested scopes must not be credited.
+    """
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        ):
+            continue
+        yield node
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _is_none_guard(test: ast.expr, param: str) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == param
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Is)
+        and len(test.comparators) == 1
+        and _is_none(test.comparators[0])
+    )
+
+
+def _literal_fallback(value: ast.expr, key: str) -> bool:
+    """Non-``None`` literals that can replace a configured value.
+
+    The key itself appears as a string literal in a genuine resolution
+    (``resolve(section, "key")``); any other literal is a hard-coded
+    fallback that shadows config when it applies:
+    ``section.get(key, 45000)``, ``section.get(key) or 45000``,
+    ``param if param is None else 45000``.
+    """
+    for sub in ast.walk(value):
+        if isinstance(sub, ast.Constant) and sub.value is not None:
+            if isinstance(sub.value, str) and sub.value == key:
+                continue
+            return True
+    return False
+
+
+def _key_arguments(value: ast.expr) -> Set[str]:
+    """String arguments handed to calls in ``value``."""
+    keys: Set[str] = set()
+    for sub in ast.walk(value):
+        if not isinstance(sub, ast.Call):
+            continue
+        for argument in sub.args:
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                keys.add(argument.value)
+        for keyword in sub.keywords:
+            if isinstance(keyword.value, ast.Constant) and isinstance(
+                keyword.value.value, str
+            ):
+                keys.add(keyword.value.value)
+    return keys
+
+
 def _resolved_from_guard(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> Dict[str, Set[str]]:
-    """Config keys a parameter is resolved from inside ``if <param> is None``.
+    """Config keys a parameter is genuinely resolved from.
 
     That guard is the shape that lets an operator override win while an
     explicit argument still takes precedence: ``param = resolve(section, key)``
-    only runs when the caller omitted ``param``.
+    only runs when the caller omitted ``param``. Every assignment to the
+    parameter inside the guard must name the key in a call and must not carry
+    a literal fallback; one shadowing assignment disqualifies the parameter.
     """
     resolved: Dict[str, Set[str]] = {}
-    for node in ast.walk(fn):
-        if not isinstance(node, ast.If):
+    shadowed: Set[str] = set()
+    for node in _scoped_nodes(fn):
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
             continue
-        test = node.test
-        if not (
-            isinstance(test, ast.Compare)
-            and isinstance(test.left, ast.Name)
-            and len(test.ops) == 1
-            and isinstance(test.ops[0], ast.Is)
-            and len(test.comparators) == 1
-            and _is_none(test.comparators[0])
-        ):
+        if not isinstance(node.test.left, ast.Name):
             continue
-        param = test.left.id
+        param = node.test.left.id
+        if not _is_none_guard(node.test, param):
+            continue
         for statement in node.body:
             for value in _assigned_values(statement, param):
-                for sub in ast.walk(value):
-                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                        resolved.setdefault(param, set()).add(sub.value)
+                keys = _key_arguments(value)
+                if keys and not _literal_fallback(value, param):
+                    resolved.setdefault(param, set()).update(keys)
+                else:
+                    shadowed.add(param)
+    for param in shadowed:
+        resolved.pop(param, None)
     return resolved
+
+
+def _shadowing_use_sites(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef, param: str
+) -> List[str]:
+    """``param or 45000`` / ``param if cond else 45000`` expressions."""
+    hits: List[str] = []
+    for node in _scoped_nodes(fn):
+        if not isinstance(node, (ast.BoolOp, ast.IfExp)):
+            continue
+        names = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+        if param in names and _literal_fallback(node, param):
+            hits.append(ast.unparse(node))
+    return hits
+
+
+def _reassigned_outside_guard(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef, param: str
+) -> List[str]:
+    """Values assigned to ``param`` after its ``is None`` guard.
+
+    A later unconditional assignment overwrites whatever the guard resolved,
+    so the config value is shadowed even though the guard looks correct.
+    """
+    found: List[str] = []
+    guarded = False
+    for statement in fn.body:
+        if isinstance(statement, ast.If) and _is_none_guard(statement.test, param):
+            guarded = True
+            continue
+        if guarded:
+            found.extend(
+                ast.unparse(value) for value in _assigned_values(statement, param)
+            )
+    return found
+
+
+def _setdefault_shadows(fn: ast.FunctionDef | ast.AsyncFunctionDef, key: str) -> bool:
+    """``mapping.setdefault(key, <literal>)`` re-introduces a hard-coded default."""
+    for node in _scoped_nodes(fn):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setdefault"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == key
+        ):
+            continue
+        default = node.args[1] if len(node.args) > 1 else None
+        if default is None:
+            continue
+        if isinstance(default, ast.Name) and default.id == key:
+            continue
+        if _key_arguments(default) and not _literal_fallback(default, key):
+            continue
+        return True
+    return False
 
 
 def _reads_config_section(tree: ast.AST, section: str) -> bool:
@@ -185,6 +307,8 @@ def _shadowing_violations(
     resolved = _resolved_from_guard(fn)
 
     violations: List[str] = []
+    if fn.args.kwarg is not None:
+        violations.append("**kwargs hides config-backed parameters")
     for key in expected_keys:
         if key not in section_keys:
             violations.append(f"{key}: not declared in config_defaults.{section}")
@@ -196,6 +320,12 @@ def _shadowing_violations(
             violations.append(f"{key}: literal default {defaults[key]} shadows config")
         if key not in resolved.get(key, set()):
             violations.append(f"{key}: never resolved from config when omitted")
+        for expression in _shadowing_use_sites(fn, key):
+            violations.append(f"{key}: or-chain {expression} shadows config")
+        for expression in _reassigned_outside_guard(fn, key):
+            violations.append(f"{key}: reassigned outside the None guard: {expression}")
+        if _setdefault_shadows(fn, key):
+            violations.append(f"{key}: setdefault literal shadows config")
     for key in sorted(params & section_keys - set(expected_keys)):
         # A newly config-backed parameter must be registered here, otherwise
         # the guard would silently stop covering it.
@@ -296,6 +426,110 @@ def test_guard_accepts_the_fixed_resolution_shape():
     )
 
 
+# Shadowing shapes that still mention the key, so a detector that only looks
+# for the key string would accept them.  Each one can silently replace the
+# configured value.
+_SHADOWING_SHAPES = {
+    "get-with-literal-default": """
+def setup(heartbeat_interval_ms=None):
+    tuning = _websocket_tuning()
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = tuning.get("heartbeat_interval_ms", 45000)
+""",
+    "or-chain": """
+def setup(heartbeat_interval_ms=None):
+    tuning = _websocket_tuning()
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = tuning.get("heartbeat_interval_ms") or 45000
+""",
+    "second-assignment": """
+def setup(heartbeat_interval_ms=None):
+    tuning = _websocket_tuning()
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _tuning_value(tuning, "heartbeat_interval_ms")
+        heartbeat_interval_ms = heartbeat_interval_ms or 45000
+""",
+    "literal-map-subscript": """
+def setup(heartbeat_interval_ms=None):
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _SETUP_TUNING_DEFAULTS["heartbeat_interval_ms"]
+""",
+    "walrus-or-chain": """
+def setup(heartbeat_interval_ms=None):
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _cfg().get("heartbeat_interval_ms") or 45000
+""",
+    "call-site-or-chain": """
+def setup(heartbeat_interval_ms=None):
+    tuning = _websocket_tuning()
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _tuning_value(tuning, "heartbeat_interval_ms")
+    SessionManager(heartbeat_interval_ms=heartbeat_interval_ms or 45000)
+""",
+    "setdefault-literal": """
+def setup(heartbeat_interval_ms=None):
+    kwargs = {}
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _tuning_value(_websocket_tuning(), "heartbeat_interval_ms")
+    kwargs.setdefault("heartbeat_interval_ms", 45000)
+""",
+    "overwrite-after-guard": """
+def setup(heartbeat_interval_ms=None):
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = _tuning_value(_websocket_tuning(), "heartbeat_interval_ms")
+    heartbeat_interval_ms = 45000
+""",
+}
+
+
+@pytest.mark.parametrize("source", _SHADOWING_SHAPES.values(), ids=_SHADOWING_SHAPES)
+def test_guard_flags_shadowing_shape_variants(source: str):
+    violations = _shadowing_violations(
+        source, "setup", "websocket", ("heartbeat_interval_ms",)
+    )
+    assert any(
+        violation.startswith("heartbeat_interval_ms:") for violation in violations
+    ), violations
+
+
+def test_guard_does_not_credit_a_guard_in_a_nested_helper():
+    source = """
+def setup(heartbeat_interval_ms=None):
+    def _apply():
+        if heartbeat_interval_ms is None:
+            return _tuning_value(_websocket_tuning(), "heartbeat_interval_ms")
+    heartbeat_interval_ms = 45000
+"""
+    violations = _shadowing_violations(
+        source, "setup", "websocket", ("heartbeat_interval_ms",)
+    )
+    assert any(
+        violation == "heartbeat_interval_ms: never resolved from config when omitted"
+        for violation in violations
+    ), violations
+
+
+def test_guard_flags_a_var_keyword_parameter():
+    source = "def setup(**kwargs):\n    pass\n"
+    violations = _shadowing_violations(
+        source, "setup", "websocket", ("heartbeat_interval_ms",)
+    )
+    assert "**kwargs hides config-backed parameters" in violations
+
+
+def test_guard_accepts_get_without_a_default():
+    source = """
+def setup(heartbeat_interval_ms=None):
+    tuning = _websocket_tuning()
+    if heartbeat_interval_ms is None:
+        heartbeat_interval_ms = tuning.get("heartbeat_interval_ms")
+"""
+    assert (
+        _shadowing_violations(source, "setup", "websocket", ("heartbeat_interval_ms",))
+        == []
+    )
+
+
 # ---------------------------------------------------------------------------
 # Settings wrapper forwarding chains
 # ---------------------------------------------------------------------------
@@ -360,46 +594,67 @@ def _repo_source(callable_obj: Any) -> Tuple[str, str]:
     return str(path), path.read_text(encoding="utf-8")
 
 
+def _assert_forwarding_chain(
+    *,
+    service_method: Any,
+    manager_method: Any,
+    wrapper: Any,
+    manager_callee: str,
+    wrapper_callee: str,
+) -> None:
+    """Every field accepted downstream must survive the whole wrapper chain."""
+    service_fields = _signature_parameter_names(service_method)
+    manager_fields = _signature_parameter_names(manager_method)
+    wrapper_fields = _signature_parameter_names(wrapper)
+
+    assert set(service_fields) <= set(manager_fields), (
+        f"{manager_method.__qualname__} dropped service fields: "
+        f"{sorted(set(service_fields) - set(manager_fields))}"
+    )
+    assert set(manager_fields) <= set(wrapper_fields), (
+        f"{wrapper.__module__}.{wrapper.__name__} dropped manager fields: "
+        f"{sorted(set(manager_fields) - set(wrapper_fields))}"
+    )
+
+    manager_path, manager_source = _repo_source(manager_method)
+    assert not _forwarding_gaps(
+        manager_source, manager_method.__name__, manager_callee, service_fields
+    ), f"{manager_path} does not forward every settings field"
+
+    wrapper_path, wrapper_source = _repo_source(wrapper)
+    assert not _forwarding_gaps(
+        wrapper_source, wrapper.__name__, wrapper_callee, manager_fields
+    ), f"{wrapper_path} does not forward every settings field"
+
+
 def test_message_settings_wrapper_chain_forwards_every_field():
     """The service -> manager -> module wrapper chain must stay complete."""
     from src.core import messaging
     from src.core.messaging.manager import MessagingManager
     from src.core.messaging.services.user_settings import UserSettingsService
 
-    service_fields = _signature_parameter_names(
-        UserSettingsService.update_message_settings
-    )
-    manager_fields = _signature_parameter_names(
-        MessagingManager.update_user_message_settings
-    )
-    wrapper_fields = _signature_parameter_names(messaging.update_user_message_settings)
-
-    assert set(service_fields) <= set(manager_fields), (
-        "MessagingManager.update_user_message_settings dropped service fields: "
-        f"{sorted(set(service_fields) - set(manager_fields))}"
-    )
-    assert set(manager_fields) <= set(wrapper_fields), (
-        "src.core.messaging.update_user_message_settings dropped manager fields: "
-        f"{sorted(set(manager_fields) - set(wrapper_fields))}"
+    _assert_forwarding_chain(
+        service_method=UserSettingsService.update_message_settings,
+        manager_method=MessagingManager.update_user_message_settings,
+        wrapper=messaging.update_user_message_settings,
+        manager_callee="update_message_settings",
+        wrapper_callee="update_user_message_settings",
     )
 
-    manager_path, manager_source = _repo_source(
-        MessagingManager.update_user_message_settings
-    )
-    assert not _forwarding_gaps(
-        manager_source,
-        "update_user_message_settings",
-        "update_message_settings",
-        service_fields,
-    ), f"{manager_path} does not forward every settings field"
 
-    wrapper_path, wrapper_source = _repo_source(messaging.update_user_message_settings)
-    assert not _forwarding_gaps(
-        wrapper_source,
-        "update_user_message_settings",
-        "update_user_message_settings",
-        manager_fields,
-    ), f"{wrapper_path} does not forward every settings field"
+def test_message_filter_settings_wrapper_chain_forwards_every_field():
+    """The filter-settings chain must forward ``filter_action`` too."""
+    from src.core import messaging
+    from src.core.messaging.manager import MessagingManager
+    from src.core.messaging.services.content_filter import ContentFilterService
+
+    _assert_forwarding_chain(
+        service_method=ContentFilterService.update_filter_settings,
+        manager_method=MessagingManager.update_user_filter_settings,
+        wrapper=messaging.update_user_filter_settings,
+        manager_callee="update_filter_settings",
+        wrapper_callee="update_user_filter_settings",
+    )
 
 
 _PRE_FIX_MANAGER_FORWARD = """
@@ -422,3 +677,23 @@ def test_forwarding_guard_flags_the_historical_messaging_omission():
         ["user_id", "typing_indicators_enabled", "compact_messages_enabled"],
     )
     assert gaps == ["missing compact_messages_enabled"]
+
+
+_PRE_FIX_FILTER_MANAGER_FORWARD = """
+class MessagingManager:
+    def update_user_filter_settings(self, user_id, profanity_filter=None):
+        return self._content_filter_svc.update_filter_settings(
+            user_id,
+            profanity_filter,
+        )
+"""
+
+
+def test_forwarding_guard_flags_the_historical_filter_omission():
+    gaps = _forwarding_gaps(
+        _PRE_FIX_FILTER_MANAGER_FORWARD,
+        "update_user_filter_settings",
+        "update_filter_settings",
+        ["user_id", "profanity_filter", "filter_action"],
+    )
+    assert gaps == ["missing filter_action"]
