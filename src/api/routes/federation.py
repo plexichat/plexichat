@@ -548,10 +548,21 @@ def _authenticate(
         for conn in connections:
             if not isinstance(conn, dict):
                 continue
-            if verify_payload_signature(
+            if not verify_payload_signature(
                 conn.get("shared_key"), body, signature, timestamp, nonce
-            ) and manager.consume_replay_nonce(int(conn["id"]), nonce, timestamp_int):
+            ):
+                continue
+            # The envelope is authentic for this credential, so the nonce
+            # claim is the single-use decision. It is keyed by connection id
+            # while verification only proves possession of the shared key:
+            # two connections configured with the SAME key each get their own
+            # nonce namespace, and falling through on a failed claim let one
+            # captured envelope be accepted once per connection sharing the
+            # key. A failed claim is terminal: it means replay (or a timestamp
+            # outside the window), never "try the sibling connection".
+            if manager.consume_replay_nonce(int(conn["id"]), nonce, timestamp_int):
                 return conn
+            return None
     return None
 
 
