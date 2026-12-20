@@ -842,6 +842,7 @@ class MessagingManager(BaseManager):
         max_attachments_per_message: Optional[int] = None,
         read_receipts_enabled: Optional[bool] = None,
         typing_indicators_enabled: Optional[bool] = None,
+        compact_messages_enabled: Optional[bool] = None,
     ) -> UserMessageSettings:
         """Update user's message settings."""
         return self._user_settings_svc.update_message_settings(
@@ -853,6 +854,7 @@ class MessagingManager(BaseManager):
             max_attachments_per_message,
             read_receipts_enabled,
             typing_indicators_enabled,
+            compact_messages_enabled,
         )
 
     # === Attachments ===
