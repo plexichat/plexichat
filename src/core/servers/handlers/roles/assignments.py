@@ -261,6 +261,17 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             if not is_postgres:
                 self.db.begin_transaction()
 
+            # SECURITY: the ``members.manage_roles`` verdict above was resolved
+            # BEFORE this transaction acquired the shared 142 -> 143 advisory
+            # locks. A peer ``update_role`` (serialized on those same locks)
+            # can revoke it in that gap, yet the re-derivations below only
+            # cover the role/member hierarchy and the grantability ceiling --
+            # not the capability itself. Re-check it under the held lock and
+            # fail closed before the privileged grant.
+            self.manager.require_permission(
+                user_id, server_id, "members.manage_roles"
+            )
+
             # The grantability check above ran against a snapshot read before
             # this transaction. ``update_role`` takes these same 142 -> 143
             # locks, so a concurrent privileged edit can widen the role's
