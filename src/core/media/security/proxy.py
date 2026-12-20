@@ -44,9 +44,13 @@ class ResponseStreamWrapper(io.RawIOBase):
     def __init__(
         self, response_iterator: Iterator[bytes], max_size: int, initial: bytes = b""
     ):
+        # Take ownership of the upstream body before the size check: if the
+        # sniffed prefix alone is over the cap, __init__ raises and the
+        # object is collected, and close() must still be able to release the
+        # response instead of failing on a missing attribute.
+        self._iterator = iter(response_iterator)
         if len(initial) > max_size:
             raise ValueError(f"Content exceeds maximum size of {max_size} bytes")
-        self._iterator = iter(response_iterator)
         self._max_size = max_size
         self._bytes_read = len(initial)
         self._hash = hashlib.sha256()
@@ -105,6 +109,24 @@ class ResponseStreamWrapper(io.RawIOBase):
 
     def readable(self) -> bool:
         return True
+
+    def close(self) -> None:
+        """Close the upstream response stream, then this adapter.
+
+        ``io.RawIOBase.close`` only flips the closed flag.  The wrapped
+        urllib3 body iterator is a generator whose frame owns the
+        ``HTTPResponse``, so closing it releases the connection instead of
+        stranding it until garbage collection when a fetch is abandoned
+        early -- a body that trips the size cap, a storage write failure, or
+        a caller that stops reading.
+        """
+        if not self.closed:
+            try:
+                close = getattr(self._iterator, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                super().close()
 
     @property
     def bytes_read(self) -> int:
@@ -793,6 +815,15 @@ class ExternalProxy:
                     f"proxy cache cleanup failed for {storage_path!r}: {cleanup_error}"
                 )
             raise ProxyCacheError(f"Failed to cache content: {e}", url)
+        finally:
+            # The wrapper owns the upstream response iterator.  Close it on
+            # every exit path: a mid-body rejection (size cap) or a storage
+            # failure must release the connection now, not at GC.  A close
+            # error must not mask the error that brought us here.
+            try:
+                stream_wrapper.close()
+            except Exception as close_error:
+                logger.debug(f"proxy response stream close failed: {close_error}")
 
         checksum = stream_wrapper.hex_digest
         size = stream_wrapper.bytes_read
