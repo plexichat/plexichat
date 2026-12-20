@@ -234,9 +234,6 @@ class DatabaseConnectionMixin:
                 self._touch_pool(conn, in_transaction=bool(self.in_transaction))
                 return conn
             else:
-                logger.warning(
-                    f"Thread-local connection {conn_id} invalid, reconnecting"
-                )
                 try:
                     self.engine.close_connection(conn, self._pool, {"close": True})
                 except Exception as close_error:
@@ -246,6 +243,24 @@ class DatabaseConnectionMixin:
                 self._local.connection = None
                 self._local.last_valid_check = 0
                 self._local.last_validation = 0
+                if _in_open_transaction:
+                    # The connection backing this thread's open transaction is
+                    # gone: the idle reaper reclaimed it past its grace window,
+                    # the pool was closed, or the socket broke. Reconnecting
+                    # below would silently reset ``transaction_depth`` and run
+                    # the rest of the "transaction" in autocommit -- committing
+                    # part of the work with no error while the final
+                    # commit()/rollback() becomes a no-op. Clear the markers and
+                    # fail loudly so the caller knows the transaction was lost.
+                    self.transaction_depth = 0
+                    self.in_transaction = False
+                    raise RuntimeError(
+                        "database connection for the open transaction was lost; "
+                        "the transaction was aborted"
+                    )
+                logger.warning(
+                    f"Thread-local connection {conn_id} invalid, reconnecting"
+                )
 
         if not auto_connect:
             raise ConnectionError("Database not connected. Call connect() first.")

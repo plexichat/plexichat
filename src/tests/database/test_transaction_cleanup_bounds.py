@@ -13,11 +13,14 @@ the real single-connection-pool leak that motivated the fix.
 """
 
 import sqlite3
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import utils.config as config
+import src.core.database.engines.pool as pool_module
 from src.core.database.core import Database
 from src.core.database.core.transactions import DatabaseTransactionMixin
 from src.core.database.engines.pool import MAX_POOL_SIZE, ConnectionPool
@@ -275,5 +278,80 @@ class TestRealDatabaseCleanup:
                 db.rollback()
             except Exception:
                 pass
+            db.close()
+            Database.reset()
+
+    def test_lost_transaction_connection_fails_loudly_not_autocommit(
+        self, tmp_path, monkeypatch
+    ):
+        """A transaction whose pooled connection is reclaimed must not silently
+        continue in autocommit.
+
+        The idle reaper may reclaim a checked-out connection once a live
+        owner's transaction has been idle past
+        ``IN_TRANSACTION_ALIVE_GRACE_SECONDS`` (the documented last-resort
+        window). The owner's next statement used to transparently reconnect:
+        ``connect()`` reset ``transaction_depth`` to 0, so the rest of the
+        "transaction" ran in autocommit - committing partial work with no
+        error - and the final ``commit()`` was a silent no-op.
+        """
+        Database.reset()
+        config.setup(
+            config_path=str(tmp_path / "config.yaml"),
+            default_config={
+                "database": {
+                    "type": "sqlite",
+                    "path": str(tmp_path / "lost.db"),
+                    "connection_pool": {
+                        "min_connections": 1,
+                        "max_connections": 1,
+                        "idle_reclaim_seconds": 0.05,
+                        "connect_timeout": 2,
+                    },
+                }
+            },
+        )
+        Database.reset()
+        monkeypatch.setattr(pool_module, "IN_TRANSACTION_ALIVE_GRACE_SECONDS", 0.05)
+        db = Database()
+        db.connect()
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        in_transaction = threading.Event()
+        resume = threading.Event()
+        outcome = {}
+
+        def worker():
+            db.begin_transaction()
+            db.execute("INSERT INTO t (v) VALUES ('x')")
+            in_transaction.set()
+            resume.wait(5)
+            try:
+                db.execute("INSERT INTO t (v) VALUES ('y')")
+                db.commit()
+                outcome["result"] = "ok"
+            except RuntimeError as exc:
+                outcome["result"] = str(exc)
+            except BaseException as exc:  # pragma: no cover - asserted below
+                outcome["result"] = f"{type(exc).__name__}: {exc}"
+
+        thread = threading.Thread(target=worker, daemon=True)
+        try:
+            thread.start()
+            assert in_transaction.wait(5)
+            time.sleep(0.15)  # idle past both the reclaim threshold and grace
+            assert db._pool.reap_idle() == 1
+            resume.set()
+            thread.join(5)
+            assert not thread.is_alive()
+            # Loud abort, not a successful-looking partial autocommit.
+            assert outcome["result"] != "ok", outcome
+            assert "transaction" in outcome["result"].lower(), outcome
+            assert db.transaction_depth == 0
+            assert db.in_transaction is False
+            rows = [row["v"] for row in db.fetch_all("SELECT v FROM t ORDER BY id")]
+            assert rows == []  # 'x' rolled back; 'y' was never committed
+        finally:
+            resume.set()
+            thread.join(5)
             db.close()
             Database.reset()
