@@ -31,6 +31,24 @@ pytestmark = [pytest.mark.media]
 _PATH = "uploads/2026/12/attachment.bin"
 
 
+class _CloseTrackingStream:
+    """Proxy that records whether the owner explicitly closed the stream."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.closed = False
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._inner.read(n)
+
+    def close(self) -> None:
+        self.closed = True
+        self._inner.close()
+
+
 class _CountingBackend:
     """Delegate to a real storage backend while counting read calls."""
 
@@ -39,6 +57,7 @@ class _CountingBackend:
         self.exists_calls: list[str] = []
         self.retrieve_stream_calls: list[str] = []
         self.retrieve_calls: list[str] = []
+        self.opened_streams: list[_CloseTrackingStream] = []
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -49,7 +68,10 @@ class _CountingBackend:
 
     def retrieve_stream(self, path: str):
         self.retrieve_stream_calls.append(path)
-        return self._inner.retrieve_stream(path)
+        stream, size = self._inner.retrieve_stream(path)
+        tracked = _CloseTrackingStream(stream)
+        self.opened_streams.append(tracked)
+        return tracked, size
 
     def retrieve(self, path: str) -> bytes:
         self.retrieve_calls.append(path)
@@ -83,6 +105,7 @@ def test_small_encrypted_file_is_opened_once(encrypted_storage):
     storage.store(payload, _PATH, "application/octet-stream")
     backend.retrieve_stream_calls.clear()
     backend.retrieve_calls.clear()
+    backend.opened_streams.clear()
 
     stream, size = storage.retrieve_stream(_PATH)
 
@@ -93,6 +116,11 @@ def test_small_encrypted_file_is_opened_once(encrypted_storage):
     # Before the fix: two retrieve_stream opens and one full retrieve re-read.
     assert backend.retrieve_stream_calls == [_PATH + ".enc"]
     assert backend.retrieve_calls == []
+    # The decrypted payload is fully buffered in memory, so the storage handle
+    # has no remaining consumer: it must be closed before the early return
+    # (an S3 GET body left open strands its connection until GC).
+    assert len(backend.opened_streams) == 1
+    assert backend.opened_streams[0].closed
 
 
 def test_streamed_encrypted_file_is_opened_once(encrypted_storage):

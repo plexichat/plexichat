@@ -264,7 +264,21 @@ class EncryptedStorage(StorageBackendBase):
                 # stream (byte ranges); the bytes are decrypted from the
                 # handle already open above instead of being re-read.
                 if original_size <= self._streaming_threshold:
-                    data = self._encryptor.decrypt_after_header(enc_stream, header, aad)
+                    try:
+                        data = self._encryptor.decrypt_after_header(
+                            enc_stream, header, aad
+                        )
+                    finally:
+                        # The payload now lives in memory: nothing downstream
+                        # will consume (and therefore close) this handle, so
+                        # release it before the early return. On S3 an
+                        # unclosed GET body strands its connection until GC.
+                        try:
+                            enc_stream.close()
+                        except Exception as close_error:
+                            logger.debug(
+                                f"encrypted media stream close failed: {close_error}"
+                            )
                     return io.BytesIO(data), len(data)
 
                 if not self._streaming_encryptor:
