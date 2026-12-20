@@ -91,6 +91,13 @@ def _wire(monkeypatch, *, servers=None, messaging=None, relationships=None):
     monkeypatch.setattr(api, "get_servers", lambda: servers)
     monkeypatch.setattr(api, "get_messaging", lambda: messaging)
     monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    # The global cache buckets keys by a one-second wall-clock epoch. A slow
+    # or loaded worker can cross that boundary inside a burst loop and turn an
+    # expected hit into a miss, so pin the clock: these tests assert the cache
+    # reuses an identical resolution, not how long the burst takes.
+    from src.core.events import gateway_emit as ge
+
+    monkeypatch.setattr(ge._channel_recipient_cache, "_clock", lambda: 0.0)
     clear_channel_recipient_cache()
     return resolve_channel_event_recipients
 
