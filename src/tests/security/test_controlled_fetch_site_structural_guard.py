@@ -253,17 +253,15 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
     FetchSite(
         "federation artifact signed POST",
         "src/core/artifacts/federation.py",
-        "_post_with_retry",
-        "pinned",
-        (
-            "resolve_remote_target",
-            "pinned_request_target",
-            "_get_http_client",
-            "client.post",
-        ),
-        "Remote instance URL is admin-approved but can originate in an inbound "
-        "join request; resolve_remote_target + pinned_request_target screen and "
-        "pin the address before the httpx POST.",
+        "_post_bounded",
+        "allowlisted",
+        ("client.post", "stream(", "iter_raw"),
+        "Private helper that issues the one POST for _post_with_retry, which "
+        "screens and pins the address with resolve_remote_target + "
+        "pinned_request_target and creates the pooled client via "
+        "_get_http_client (trust_env=False, follow_redirects=False); the helper "
+        "only receives that pinned URL and client and drains the response under "
+        "MAX_FEDERATION_RESPONSE_DRAIN_BYTES.",
     ),
     FetchSite(
         "Azure transcription pinned fetch",
@@ -316,22 +314,15 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "the next hop is contacted.",
     ),
     FetchSite(
-        "PlexiJoin connection health check",
+        "PlexiJoin bounded federation request",
         "src/core/plexijoin/manager.py",
-        "test_connection",
-        "pinned",
-        ("resolve_remote_target", "_pinned_target", "_get_http_client", "client.get"),
-        "Stored remote_url is SSRF-validated and the request is pinned to the "
-        "approved IP before the httpx GET.",
-    ),
-    FetchSite(
-        "PlexiJoin signed POST",
-        "src/core/plexijoin/manager.py",
-        "_post_signed",
-        "pinned",
-        ("resolve_remote_target", "_pinned_target", "_get_http_client", "client.post"),
-        "Signed federation POST uses the same resolve + pin seam as the health "
-        "check, so a rebinding peer cannot redirect delivery internally.",
+        "_request_bounded",
+        "allowlisted",
+        ("client.get", "client.post", "stream("),
+        "Private helper shared by test_connection and _post_signed, which both "
+        "validate the stored remote_url with resolve_remote_target and pin the "
+        "address through _pinned_target before creating the client with "
+        "_get_http_client; the helper only bounds and parses the response body.",
     ),
     FetchSite(
         "APNs push POST",

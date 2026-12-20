@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, cast
 import hashlib
+import hmac
 import json
 import math
 import time
@@ -1132,7 +1133,11 @@ def _read_shared_session_payload(
         except Exception:
             return None, None
         digest = _shared_payload_digest(raw)
-        if expected_digest is not None and digest == expected_digest:
+        if (
+            digest is not None
+            and expected_digest is not None
+            and hmac.compare_digest(digest, expected_digest)
+        ):
             return _SHARED_SESSION_UNCHANGED, digest
         return decode_shared_session(raw), digest
     get_json = getattr(client, "get_json", None)
