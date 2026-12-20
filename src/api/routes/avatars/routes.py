@@ -57,6 +57,7 @@ from .storage import (
     _user_initials_cache,
     _server_initials_cache,
     _default_svg_cache,
+    _user_payload_cache,
     _icon_payload_cache,
     _invalidate_user_avatar_cache,
     _invalidate_server_icon_cache,
@@ -240,19 +241,27 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                 ):
                     return Response(status_code=304)
 
-        # 2. Fetch full data (no threadpool - the module handles caching internally)
+        # 2. Fetch full data (no threadpool - the module handles caching
+        # internally). Resolved-payload cache first: an entry is only stored
+        # after the serve-safety verdict below has passed, and uploads/
+        # deletions invalidate it, so a warm hit skips the manager's binary
+        # DB/Valkey lookup without changing the bytes served.
         try:
-            result = None if avatar_absent else avatars.get_user_avatar_data(uid)
-            if result is not None:
-                # SECURITY: defense in depth - never serve a script-carrying
-                # SVG raw, even if a poisoned row bypasses the manager guard.
-                _payload, _ctype, _avatar_checksum = result
-                if not is_serve_safe(_ctype, _payload, _avatar_checksum):
-                    logger.warning(
-                        "Blocked unsafe stored avatar serve for user "
-                        f"{uid} (type={_ctype})"
-                    )
-                    result = None
+            result = None if avatar_absent else _user_payload_cache.get(uid)
+            if result is None and not avatar_absent:
+                result = avatars.get_user_avatar_data(uid)
+                if result is not None:
+                    # SECURITY: defense in depth - never serve a script-carrying
+                    # SVG raw, even if a poisoned row bypasses the manager guard.
+                    _payload, _ctype, _avatar_checksum = result
+                    if is_serve_safe(_ctype, _payload, _avatar_checksum):
+                        _user_payload_cache[uid] = result
+                    else:
+                        logger.warning(
+                            "Blocked unsafe stored avatar serve for user "
+                            f"{uid} (type={_ctype})"
+                        )
+                        result = None
             if not result:
                 # Remember the negative lookup so repeat requests skip both
                 # the checksum and the binary read for this user.

@@ -4021,7 +4021,9 @@
     "src/utils/common_utils/tests/logger/test_logger.py": 0,
     "src/utils/common_utils/tests/logger/test_sanitizer.py": 0,
     "src/utils/common_utils/tests/validator/test_validator.py": 0,
-    "src/utils/common_utils/tests/version/test_version.py": 1
+    "src/utils/common_utils/tests/version/test_version.py": 1,
+    "src/tests/auth/test_ws_ticket_non_dict_config_blocks.py": 1,
+    "src/tests/websocket/test_session_install_version_guard.py": 0
   },
   "shards": 2,
   "source": [

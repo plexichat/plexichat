@@ -433,6 +433,26 @@ class TestFetchWithRedirectsIPv6:
         assert call["url"] == "https://[2606:4700::1111]:8443/a"
         assert call["headers"]["Host"] == "[2606:4700::1111]:8443"
 
+    @pytest.mark.parametrize(
+        ("url", "expected_url"),
+        [
+            ("https://[2606:4700::1111]/a", "https://[2606:4700::1111]:443/a"),
+            ("http://[2606:4700::1111]/a", "http://[2606:4700::1111]:80/a"),
+        ],
+    )
+    def test_ipv6_literal_hostname_is_bracketed_for_default_ports(
+        self, service, url, expected_url
+    ):
+        """The default-port branch must bracket too (RFC 7230).
+
+        Regression: bracketing used to happen only when the port was
+        non-default, so ``https://[v6]/`` produced ``Host: 2606:4700::1111``
+        -- an authority no origin can unambiguously parse.
+        """
+        call = self._run(service, "2606:4700::1111", "2606:4700::1111", url)
+        assert call["url"] == expected_url
+        assert call["headers"]["Host"] == "[2606:4700::1111]"
+
     def test_ipv6_request_url_roundtrips_through_urlparse(self, service):
         """The bracketed authority must parse back to the resolved IP."""
         from urllib.parse import urlparse

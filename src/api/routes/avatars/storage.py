@@ -167,6 +167,24 @@ _user_initials_cache = _BoundedChecksumCache()
 _server_initials_cache = _BoundedChecksumCache()
 _default_svg_cache = _BoundedSvgCache()
 
+# Resolved, already-validated user avatar payloads keyed by user id. Same
+# rationale as ``_icon_payload_cache`` below: without a live Valkey the
+# manager re-reads the avatar row from the DB on every single GET even when
+# the checksum cache already proved the avatar unchanged; an avatar is
+# immutable until an upload/delete (both of which call
+# ``_invalidate_user_avatar_cache``), so the validated
+# ``(bytes, content_type, checksum)`` triple can be safely reused. This
+# removes the binary lookup round-trip from the warm request path.
+#
+# The TTL is load-bearing for the same reason: this cache is process-local,
+# so an upload/delete committed on a peer worker evicts only that worker's
+# entry (plus the shared Valkey checksum). The same 30s window as
+# ``FileMetaCache`` bounds cross-node staleness; same-node invalidation is
+# still immediate.
+_user_payload_cache = LRUCache(
+    maxsize=256, ttl_seconds=DEFAULT_FILE_META_CACHE_TTL_SECONDS
+)
+
 # Resolved, already-validated server icon payloads keyed by server id. Without
 # a live Valkey the manager re-reads the icon row from the DB on every single
 # GET; an icon is immutable until an upload/delete (both of which call
@@ -242,6 +260,7 @@ def _invalidate_user_avatar_cache(user_id: int) -> None:
     _avatar_checksum_cache.pop(user_id, None)
     _avatar_absent_cache.pop(user_id, None)
     _user_initials_cache.pop(user_id, None)
+    _user_payload_cache.pop(user_id, None)
 
 
 def _invalidate_server_icon_cache(server_id: int) -> None:
@@ -295,6 +314,7 @@ __all__ = [
     "_user_initials_cache",
     "_server_initials_cache",
     "_default_svg_cache",
+    "_user_payload_cache",
     "_icon_payload_cache",
     "_invalidate_user_avatar_cache",
     "_invalidate_server_icon_cache",

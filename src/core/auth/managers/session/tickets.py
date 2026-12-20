@@ -8,7 +8,7 @@ from ...models import AccountType, TokenInfo
 from ...permissions import permissions_from_json
 from ...tokens import create_ws_ticket, is_expired, verify_token_hash
 from ..protocol import AuthManagerProtocol
-from ...session_lifetime import absolute_session_expired
+from ...session_lifetime import absolute_session_expired, dict_config_block
 
 
 from typing import Dict
@@ -168,7 +168,7 @@ class TicketMixin(AuthManagerProtocol):
         # ticket for its legitimate holder.
         if absolute_session_expired(
             srow.get("created_at"),
-            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            dict_config_block(self._config, "sessions").get("absolute_timeout_hours"),
             self._get_timestamp(),
         ):
             raise TokenInvalidError("Ticket session lifetime exceeded")
@@ -204,7 +204,7 @@ class TicketMixin(AuthManagerProtocol):
         # is the only transformation on both sides); canonicalizing just this
         # side would not match stored raw indexes. Fail closed on missing or
         # corrupt binding material, matching _verify_session_token.
-        if self._config.get("security", {}).get("token_binding", False):
+        if dict_config_block(self._config, "security").get("token_binding", False):
             if not ip_address:
                 raise TokenInvalidError("IP Binding Required")
             stored_ip_index = srow.get("ip_index")

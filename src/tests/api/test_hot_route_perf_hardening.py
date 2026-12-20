@@ -28,7 +28,7 @@ from starlette.requests import Request
 import src.api as api
 from src.api import media_serving
 from src.api.routes.avatars import routes as avatar_routes
-from src.api.routes.avatars.storage import _icon_payload_cache
+from src.api.routes.avatars.storage import _icon_payload_cache, _user_payload_cache
 from src.core.auth.models import AccountType, TokenInfo
 from src.utils import encryption
 
@@ -312,6 +312,100 @@ def test_attachment_warm_body_cache_never_bypasses_access_check(
             asyncio.run(endpoint(stored, req))
     assert exc.value.status_code == 403
     assert counting.access_checks >= 1  # ran even though the body was cached
+
+
+# --- User avatar route ------------------------------------------------------
+
+
+def _insert_avatar(db, uid: int, payload: bytes, checksum: str = "cksum") -> None:
+    db.execute(
+        "INSERT INTO user_avatars (id, user_id, avatar_data, content_type, "
+        "width, height, size, checksum, animated, uploaded_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (8000 + uid, uid, payload, "image/png", 8, 8, len(payload), checksum, 0, 1),
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_avatar_warm_hit_is_identical_and_skips_lookup(test_client, db):
+    uid = 880001
+    payload = b"\x89PNG\r\n\x1a\n" + b"z" * 128
+    _insert_avatar(db, uid, payload)
+    avatars = api.get_avatars()
+    calls = {"n": 0}
+    original = avatars.get_user_avatar_data
+
+    def counting(*a, **k):
+        calls["n"] += 1
+        return original(*a, **k)
+
+    _user_payload_cache.clear()
+    req = _request(path=f"/api/v1/avatars/users/{uid}")
+    with patch.object(avatars, "get_user_avatar_data", counting):
+        cold = await avatar_routes.get_user_avatar(uid, req)
+        warm = await avatar_routes.get_user_avatar(uid, req)
+
+    assert cold.status_code == 200
+    # The manager's binary lookup ran only once (cold); the warm hit reused it.
+    assert calls["n"] == 1
+    assert _user_payload_cache.stats()["hits"] >= 1
+    assert cold.body == warm.body == payload
+    assert warm.headers["etag"] == cold.headers["etag"]
+    assert warm.headers["x-content-type-options"] == "nosniff"
+    assert warm.headers["content-disposition"] == 'inline; filename="avatar.png"'
+
+
+def test_user_avatar_invalidation_drops_resolved_payload(test_client, db):
+    uid = 880002
+    payload = b"\x89PNG\r\n\x1a\n" + b"q" * 64
+    _insert_avatar(db, uid, payload)
+    avatars = api.get_avatars()
+    calls = {"n": 0}
+    original = avatars.get_user_avatar_data
+
+    def counting(*a, **k):
+        calls["n"] += 1
+        return original(*a, **k)
+
+    _user_payload_cache.clear()
+    req = _request(path=f"/api/v1/avatars/users/{uid}")
+    with patch.object(avatars, "get_user_avatar_data", counting):
+        asyncio.run(avatar_routes.get_user_avatar(uid, req))
+        assert calls["n"] == 1
+        asyncio.run(avatar_routes.get_user_avatar(uid, req))
+        assert calls["n"] == 1  # warm hit
+
+        # An upload/delete invalidates the resolved payload.
+        avatar_routes._invalidate_user_avatar_cache(uid)
+        assert uid not in _user_payload_cache
+        asyncio.run(avatar_routes.get_user_avatar(uid, req))
+        assert calls["n"] == 2  # re-resolved after invalidation
+
+
+def test_unsafe_user_avatar_payload_is_never_cached(test_client, db):
+    uid = 880003
+    malicious = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)">'
+        b"<script>alert(document.cookie)</script></svg>"
+    )
+    _insert_avatar(db, uid, malicious, checksum="evil")
+    _user_payload_cache.clear()
+    req = _request(path=f"/api/v1/avatars/users/{uid}")
+    resp = asyncio.run(avatar_routes.get_user_avatar(uid, req))
+
+    assert resp.status_code == 200
+    # A script-carrying stored avatar must fall back to the safe generated SVG.
+    assert b"<script" not in resp.body
+    assert uid not in _user_payload_cache
+    assert resp.headers["x-content-type-options"] == "nosniff"
+
+
+def test_user_payload_cache_carries_file_meta_ttl_bound():
+    from src.core.media._file_meta_cache import DEFAULT_FILE_META_CACHE_TTL_SECONDS
+
+    assert _user_payload_cache.stats()["ttl_seconds"] == (
+        DEFAULT_FILE_META_CACHE_TTL_SECONDS
+    )
 
 
 # --- Server icon route ------------------------------------------------------
