@@ -339,11 +339,12 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "src/core/media/security/proxy.py",
         "_fetch_url",
         "no_redirect",
-        ("pool.urlopen", "redirect=False", "bracket_ip_literal", "HTTPConnectionPool"),
+        ("pool.urlopen", "redirect=False", "bracket_ip_literal", "_connection_pool"),
         "The caller chain (fetch -> _fetch_validated) screens the URL with "
         "URLValidator and passes the approved hostname/ip here; _fetch_url "
-        "connects to that ip with Host/SNI preserved and urllib3 redirect "
-        "following disabled so a 3xx cannot pivot internally.",
+        "connects to that ip through _connection_pool (HTTP(S)ConnectionPool "
+        "bound to the resolved_ip), with Host/SNI preserved and urllib3 "
+        "redirect following disabled so a 3xx cannot pivot internally.",
     ),
     FetchSite(
         "webhook delivery POST helper",
