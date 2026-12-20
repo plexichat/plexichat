@@ -278,3 +278,20 @@ def test_warm_cache_read_is_served_without_db_write():
 
     assert db.writes == 0
     assert cache_writes[0] == 1
+
+
+@pytest.mark.presence
+def test_far_future_stamp_is_healed_by_heartbeat():
+    """The 30s throttle must not preserve an implausible future stamp.
+
+    ``now - last_seen`` stays negative for a far-future value, so the throttle
+    would skip the rewrite forever and the corrupt stamp would keep pinning
+    the user online on every worker.
+    """
+    with _manager() as (pm, db, cache_writes, monotonic):
+        db.last_seen = START_MS + 10**12
+
+        pm.update_last_seen(USER)
+
+    assert db.writes >= 1
+    assert db.last_seen < START_MS + 10**6

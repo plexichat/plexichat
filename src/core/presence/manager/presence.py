@@ -16,7 +16,7 @@ from src.core.database import (
     get_valkey_client,
 )
 
-from .base import PresenceManagerBase
+from .base import PresenceManagerBase, _plausible_last_seen_ms
 from ..models import Presence, UserStatus, CustomStatus, Activity, ActivityType
 
 
@@ -337,7 +337,12 @@ class PresenceMixin(PresenceManagerBase):
         row = self._db.fetch_one(
             "SELECT last_seen FROM pres_presence WHERE user_id = ?", (user_id,)
         )
-        if row and (now - row["last_seen"]) < 30000:
+        # ``last_seen`` is peer-written. A far-future stamp keeps
+        # ``now - last_seen`` negative, so the throttle would skip the rewrite
+        # forever and the corrupt value would keep pinning the user online on
+        # every worker; only a plausible stamp counts as recently written.
+        persisted = _plausible_last_seen_ms(row["last_seen"], now) if row else None
+        if persisted is not None and (now - persisted) < 30000:
             # Even when the DB write is throttled, the heartbeat is the only
             # periodic signal that can repair a shared online index which lost
             # this member (broker flush/eviction, sibling startup sweep).

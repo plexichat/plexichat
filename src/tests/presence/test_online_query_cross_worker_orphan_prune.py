@@ -47,12 +47,22 @@ class FakeDB:
     def fetch_all(self, sql, params=()):
         if "pres_presence" not in sql:
             return []
-        cutoff = int(params[-1])
-        wanted = {int(value) for value in params[:-1]}
+        # The lease predicate is ``last_seen >= cutoff`` plus, once the
+        # plausibility ceiling exists, ``last_seen <= ceiling``.
+        if "last_seen <= ?" in sql:
+            cutoff, ceiling = int(params[-2]), int(params[-1])
+            wanted = {int(value) for value in params[:-2]}
+        else:
+            cutoff, ceiling = int(params[-1]), None
+            wanted = {int(value) for value in params[:-1]}
         result = []
         for uid in wanted:
             status, last_seen = self.rows.get(uid, (None, -1))
-            if status in ("online", "idle", "dnd") and last_seen >= cutoff:
+            if (
+                status in ("online", "idle", "dnd")
+                and last_seen >= cutoff
+                and (ceiling is None or last_seen <= ceiling)
+            ):
                 result.append({"user_id": uid})
         return result
 
@@ -162,3 +172,27 @@ def test_live_lease_survives_prune(monkeypatch):
     assert pm.get_online_friends(99) == [3, 4]
     assert fake.srem_calls == []
     assert fake.sets[set_key] == {"3", "4"}
+
+
+def test_far_future_lease_is_not_proof_of_life(monkeypatch):
+    """A peer stamp beyond the bounded skew horizon must not pin a ghost.
+
+    ``last_seen`` is written by whichever worker heartbeats the user. A
+    corrupt far-future value keeps ``last_seen >= cutoff`` true forever, so
+    the online-set member would survive every read-side prune.
+    """
+    fake = FakeValkey()
+    set_key = "presence:online_users"
+    fake.sets[set_key] = {"1", "2"}
+    now = [20_000]
+    pm = _harness(
+        monkeypatch,
+        fake,
+        now,
+        {1: ("online", now[0] + 10**12), 2: ("online", 19_000)},
+    )
+    pm._relationships = _Relationships([1, 2])
+
+    assert pm.get_online_friends(99) == [2]
+    assert fake.sets[set_key] == {"2"}
+    assert (set_key, ("1",)) in fake.srem_calls
