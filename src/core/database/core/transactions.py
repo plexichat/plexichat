@@ -72,11 +72,20 @@ class DatabaseTransactionMixin:
             self._touch_pool(conn, in_transaction=True)
             return
 
-        # Nested transaction
-        self.transaction_depth += 1
+        # Nested transaction. Publish the new depth only AFTER the savepoint
+        # exists: if SAVEPOINT fails (an aborted PostgreSQL transaction, a
+        # disk I/O error, a lost connection) an incremented depth claims a
+        # savepoint that is not there. The caller's rollback would then target
+        # the phantom savepoint, raise "no such savepoint" -- masking the
+        # original error -- and leave the connection checked out with
+        # transaction markers nobody owns any more.
+        next_depth = self.transaction_depth + 1
         cursor = conn.cursor()
-        cursor.execute(f"SAVEPOINT sp_{self.transaction_depth}")
-        cursor.close()
+        try:
+            cursor.execute(f"SAVEPOINT sp_{next_depth}")
+        finally:
+            cursor.close()
+        self.transaction_depth = next_depth
 
     def _is_no_transaction(self, e: Exception) -> bool:
         err_str = str(e).lower()
