@@ -269,6 +269,171 @@ def test_template_copy_does_not_inherit_operation_keys(db, two_users, server_man
     assert template_retry["replayed"] is True
 
 
+def test_template_copy_chain_resets_every_generation(db, two_users, server_manager):
+    """A copy used as a template resets the log again: each generation starts
+    empty and only its own nonces replay."""
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    template = manager.create_workbook(owner.id, "Root template", template=True)
+    root_id = int(template["id"])
+    sheet_id = int(template["sheets"][0]["id"])
+    manager.apply_operation(
+        owner.id, root_id, sheet_id, "root-nonce", "set_cell", 0, _cells(0, 1)
+    )
+
+    first = manager.create_from_template(owner.id, root_id, "First copy")
+    first_id = int(first["id"])
+    manager.apply_operation(
+        owner.id,
+        first_id,
+        sheet_id,
+        "first-nonce",
+        "set_cell",
+        int(first["current_revision"]),
+        _cells(1, 2),
+    )
+    # The intermediate copy becomes a template: a chain, not a fork.
+    manager.set_template(owner.id, first_id, True)
+    second = manager.create_from_template(owner.id, first_id, "Second copy")
+    second_id = int(second["id"])
+    second_revision = int(second["current_revision"])
+
+    assert manager.replay_operations(owner.id, second_id) == []
+    assert [
+        op["operation_id"] for op in manager.replay_operations(owner.id, first_id)
+    ] == ["first-nonce"]
+    assert [
+        op["operation_id"] for op in manager.replay_operations(owner.id, root_id)
+    ] == ["root-nonce"]
+
+    # The intermediate copy's nonce is a fresh key in the next generation.
+    result = manager.apply_operation(
+        owner.id,
+        second_id,
+        sheet_id,
+        "first-nonce",
+        "set_cell",
+        second_revision,
+        _cells(2, 3),
+    )
+    assert result["replayed"] is False
+    assert result["revision"] == second_revision + 1
+    # Materialized contents carry across the chain even though the log does not.
+    assert _values(manager, owner.id, second_id, sheet_id) == {0: 1, 1: 2, 2: 3}
+
+
+def test_template_updated_after_copy_stays_out_of_the_copy(
+    db, two_users, server_manager
+):
+    """Editing the template after a copy neither advances the copy's revision
+    nor puts the template's later nonce into the copy's replay history."""
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    template = manager.create_workbook(owner.id, "Live template", template=True)
+    template_id = int(template["id"])
+    sheet_id = int(template["sheets"][0]["id"])
+    manager.apply_operation(
+        owner.id, template_id, sheet_id, "before-copy", "set_cell", 0, _cells(0, 1)
+    )
+
+    copy = manager.create_from_template(owner.id, template_id, "Copy")
+    copy_id = int(copy["id"])
+    copy_revision = int(copy["current_revision"])
+
+    later = manager.apply_operation(
+        owner.id, template_id, sheet_id, "after-copy", "set_cell", 1, _cells(3, 99)
+    )
+    assert later["replayed"] is False
+    assert (
+        int(manager.get_workbook(owner.id, copy_id)["current_revision"])
+        == copy_revision
+    )
+    assert manager.replay_operations(owner.id, copy_id) == []
+
+    # Reusing the post-copy template nonce in the copy is a new edit there...
+    reused = manager.apply_operation(
+        owner.id,
+        copy_id,
+        sheet_id,
+        "after-copy",
+        "set_cell",
+        copy_revision,
+        _cells(4, 5),
+    )
+    assert reused["replayed"] is False
+    assert reused["revision"] == copy_revision + 1
+    assert _values(manager, owner.id, copy_id, sheet_id) == {0: 1, 4: 5}
+    # ... while the template's own nonce still replays in the template.
+    template_retry = manager.apply_operation(
+        owner.id, template_id, sheet_id, "after-copy", "set_cell", 0, _cells(3, 99)
+    )
+    assert template_retry["replayed"] is True
+
+
+def test_template_and_copy_undo_histories_do_not_cross(db, two_users, server_manager):
+    """An undo in the copy never rewinds the template's history (or vice versa).
+
+    The file operation log is the replay authority the editor's history is
+    built from, so each entry an undo adds must stay on its own workbook.
+    """
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    template = manager.create_workbook(owner.id, "Template", template=True)
+    template_id = int(template["id"])
+    sheet_id = int(template["sheets"][0]["id"])
+    manager.apply_operation(
+        owner.id, template_id, sheet_id, "tpl-edit", "set_cell", 0, _cells(0, 11)
+    )
+
+    copy = manager.create_from_template(owner.id, template_id, "Copy")
+    copy_id = int(copy["id"])
+    edited = manager.apply_operation(
+        owner.id,
+        copy_id,
+        sheet_id,
+        "copy-edit",
+        "set_cell",
+        int(copy["current_revision"]),
+        _cells(1, 22),
+    )
+    undone = manager.apply_operation(
+        owner.id,
+        copy_id,
+        sheet_id,
+        "copy-undo",
+        "clear_cell",
+        edited["revision"],
+        [{"row": 1, "column": 0}],
+    )
+    assert undone["replayed"] is False
+
+    copy_history = [
+        op["operation_id"] for op in manager.replay_operations(owner.id, copy_id)
+    ]
+    template_history = [
+        op["operation_id"] for op in manager.replay_operations(owner.id, template_id)
+    ]
+    assert copy_history == ["copy-edit", "copy-undo"]
+    assert template_history == ["tpl-edit"]
+    assert _values(manager, owner.id, template_id, sheet_id) == {0: 11}
+    # The copy's undo cleared its own row 1; a cleared cell reads as blank.
+    copy_values = {
+        row: value
+        for row, value in _values(manager, owner.id, copy_id, sheet_id).items()
+        if value is not None
+    }
+    assert copy_values == {0: 11}
+
+    # The reverse direction: a later template edit stays out of the copy's
+    # history, so a copy undo can never rewind it.
+    manager.apply_operation(
+        owner.id, template_id, sheet_id, "tpl-edit-2", "set_cell", 1, _cells(2, 33)
+    )
+    assert [
+        op["operation_id"] for op in manager.replay_operations(owner.id, copy_id)
+    ] == ["copy-edit", "copy-undo"]
+
+
 # === Ops without a client nonce: chart features ===========================
 
 
