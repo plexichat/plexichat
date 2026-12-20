@@ -157,5 +157,5 @@ Contact `sales@plexichat.com` or visit `https://plexichat.com`.
 
 ## Version
 
-Current version: `1.0.0a250` (Alpha), defined in `src/server/lifecycle.py:16`.
+Current version: `1.0.0a251` (Alpha), defined in `src/server/lifecycle.py:16`.
 See [versioning](docs/deployment/versioning.md#release-flow) for the release flow.
