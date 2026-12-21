@@ -8,6 +8,7 @@ from typing import Optional, Dict, List, Any
 
 import contextlib
 import base64
+import importlib.util
 import json
 import os
 import secrets
@@ -93,44 +94,75 @@ def rename_passkey(user_id: int, passkey_id: int, new_name: str) -> bool:
     )
 
 
+# The WebAuthn dependency is optional and expensive to import: it drags in
+# cryptography/OpenSSL, cbor2, pyasn1 and friends, and this module is imported
+# by the auth package on every process start -- long before any passkey
+# ceremony. Probe for the package cheaply here and load its symbols on first
+# use instead. WEBAUTHN_AVAILABLE keeps its historical meaning (False when the
+# library is missing); the symbol names stay module attributes so callers and
+# tests can keep patching them, and the loader never overwrites a value that
+# was already set.
 try:
-    from webauthn import (
-        generate_authentication_options,
-        generate_registration_options,
-        verify_authentication_response,
-        verify_registration_response,
-    )
-    from webauthn.helpers import options_to_json
-    from webauthn.helpers.structs import (
-        AttestationConveyancePreference,
-        AuthenticatorSelectionCriteria,
-        PublicKeyCredentialDescriptor,
-        ResidentKeyRequirement,
-        UserVerificationRequirement,
-    )
-
-    WEBAUTHN_AVAILABLE = True
-except ImportError:
+    WEBAUTHN_AVAILABLE = importlib.util.find_spec("webauthn") is not None
+except (ImportError, ValueError):
     WEBAUTHN_AVAILABLE = False
+
+generate_authentication_options: Any = None
+generate_registration_options: Any = None
+verify_authentication_response: Any = None
+verify_registration_response: Any = None
+options_to_json: Any = None
+AttestationConveyancePreference: Any = None
+AuthenticatorSelectionCriteria: Any = None
+PublicKeyCredentialDescriptor: Any = None
+ResidentKeyRequirement: Any = None
+UserVerificationRequirement: Any = None
+
+_webauthn_symbols_loaded = False
+
+
+def _ensure_webauthn_symbols() -> None:
+    """Import the ``webauthn`` symbols on first passkey ceremony use."""
+    global _webauthn_symbols_loaded, WEBAUTHN_AVAILABLE
+    global generate_authentication_options, generate_registration_options
+    global verify_authentication_response, verify_registration_response
+    global options_to_json, AttestationConveyancePreference
+    global AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor
+    global ResidentKeyRequirement, UserVerificationRequirement
+
+    if _webauthn_symbols_loaded:
+        return
+    _webauthn_symbols_loaded = True
+
     try:
-        logger.warning("webauthn library not installed. Passkey support disabled.")
-    except RuntimeError:
-        # Logger not configured yet (import runs before setup_logging()).
-        # The notice is best-effort; passkey calls raise at use time.
-        pass
+        import webauthn
+        from webauthn.helpers import options_to_json as _options_to_json
+        from webauthn.helpers import structs as _structs
+    except ImportError:
+        WEBAUTHN_AVAILABLE = False
+        try:
+            logger.warning("webauthn library not installed. Passkey support disabled.")
+        except RuntimeError:
+            # Logger not configured yet; the notice is best-effort and
+            # passkey calls raise at use time.
+            pass
+        return
 
-    from typing import Any
-
-    generate_authentication_options: Any = None
-    generate_registration_options: Any = None
-    verify_authentication_response: Any = None
-    verify_registration_response: Any = None
-    options_to_json: Any = None
-    AttestationConveyancePreference: Any = None
-    AuthenticatorSelectionCriteria: Any = None
-    PublicKeyCredentialDescriptor: Any = None
-    ResidentKeyRequirement: Any = None
-    UserVerificationRequirement: Any = None
+    resolved = {
+        "generate_authentication_options": webauthn.generate_authentication_options,
+        "generate_registration_options": webauthn.generate_registration_options,
+        "verify_authentication_response": webauthn.verify_authentication_response,
+        "verify_registration_response": webauthn.verify_registration_response,
+        "options_to_json": _options_to_json,
+        "AttestationConveyancePreference": _structs.AttestationConveyancePreference,
+        "AuthenticatorSelectionCriteria": _structs.AuthenticatorSelectionCriteria,
+        "PublicKeyCredentialDescriptor": _structs.PublicKeyCredentialDescriptor,
+        "ResidentKeyRequirement": _structs.ResidentKeyRequirement,
+        "UserVerificationRequirement": _structs.UserVerificationRequirement,
+    }
+    for name, value in resolved.items():
+        if globals()[name] is None:
+            globals()[name] = value
 
 
 @dataclass
@@ -342,6 +374,7 @@ class PasskeyManager:
         """Generate WebAuthn registration options for a user."""
         if not WEBAUTHN_AVAILABLE:
             raise RuntimeError("webauthn library not installed")
+        _ensure_webauthn_symbols()
 
         self._ensure_tables()
 
@@ -425,6 +458,7 @@ class PasskeyManager:
         """Complete passkey registration."""
         if not WEBAUTHN_AVAILABLE:
             raise RuntimeError("webauthn library not installed")
+        _ensure_webauthn_symbols()
 
         challenge_row = self._db.fetch_one(
             """
@@ -562,6 +596,7 @@ class PasskeyManager:
         """Generate authentication options for passkey login."""
         if not WEBAUTHN_AVAILABLE:
             raise RuntimeError("webauthn library not installed")
+        _ensure_webauthn_symbols()
 
         self._ensure_tables()
 
@@ -672,6 +707,7 @@ class PasskeyManager:
         """Complete passkey authentication."""
         if not WEBAUTHN_AVAILABLE:
             raise RuntimeError("webauthn library not installed")
+        _ensure_webauthn_symbols()
 
         challenge_row = self._db.fetch_one(
             """
