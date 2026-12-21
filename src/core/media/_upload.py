@@ -628,9 +628,14 @@ class _UploadMixin:
             # or an XML/SVG preview). Scan the leading bytes here so a
             # polyglot such as PNG magic + ``<svg onload=...>`` cannot be
             # stored verbatim merely because it arrived as a stream.
-            if is_browser_renderable(content_type):
-                scan_head = file_data
-                if scan_head is None and temp_path:
+            # In-memory payloads are deliberately skipped: the
+            # ``_run_security_validation`` call below runs ``FileValidator``
+            # on the same bytes, which performs the identical active-markup
+            # check -- scanning here too ran the regex-heavy scan twice for
+            # every browser-renderable upload.
+            if is_browser_renderable(content_type) and file_data is None:
+                scan_head = None
+                if temp_path:
                     try:
                         with open(temp_path, "rb") as _scan_file:
                             scan_head = _scan_file.read(ACTIVE_MARKUP_SCAN_LIMIT)
