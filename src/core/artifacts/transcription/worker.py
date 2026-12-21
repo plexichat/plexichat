@@ -880,20 +880,31 @@ async def _drain_queue() -> None:
             # Poll the thread-safe stdlib queue; never block the loop on a
             # blocking ``queue.get()``.
             await asyncio.sleep(_DRAIN_POLL_INTERVAL)
-    except asyncio.CancelledError:  # pragma: no cover - shutdown
-        pass
+    except asyncio.CancelledError:
+        # Loop shutdown: let the cancellation propagate. Swallowing it made
+        # ``asyncio.run``'s final gather treat this drainer as finished while
+        # its jobs were still writing, and the ``finally`` below used to start
+        # a NEW drainer that kept processing the backlog after shutdown.
+        raise
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
+        # AWAIT the cancelled jobs: ``cancel()`` only requests cancellation,
+        # so returning here would let ``_run_job`` cleanup (release the
+        # provider slot, discard ``_INFLIGHT``) race the closing loop. The
+        # gather is what makes the cancellation complete before we report the
+        # drainer done; it cannot outlive the jobs' own bounded work because
+        # each one already runs under ``_JOB_TIMEOUT``.
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         with _QUEUE_LOCK:
             global _QUEUE_DRAINING
             _QUEUE_DRAINING = False
-            # A job may have been enqueued during shutdown; hand it to a fresh
-            # drainer so it is never stranded in the bounded queue.
-            pending = not _get_queue().empty()
-        if pending:
-            ensure_transcription_drainer()
+        # Deliberately do NOT restart a drainer here. On cancellation we are
+        # shutting down; a fresh drainer would be an orphan task writing after
+        # the drain. Jobs left in the bounded queue keep their DB rows, so a
+        # later sweep can retry them (see schedule_transcribe_call).
 
 
 def schedule_transcribe_call(
