@@ -19,8 +19,15 @@ Streaming is incremental: each body chunk is flushed to the client with
 ``Z_SYNC_FLUSH`` so a compressed stream does not sit in zlib's buffer until the
 next 8 KiB boundary. ``text/event-stream`` is never compressed (a gzip stream
 buffers, which would stall server-sent events).
+
+Large body chunks are deflated on the loop's default executor instead of
+inline: an 816 KB JSON response cost 4.53 ms of event-loop time in the census,
+stalling every other request sharing the worker. zlib releases the GIL, so a
+worker thread genuinely overlaps with the loop; small chunks stay inline
+because a thread hop would dominate their work.
 """
 
+import asyncio
 import zlib
 from typing import Any
 
@@ -54,6 +61,25 @@ UNCOMPRESSED_TEXT_TYPES = frozenset({"text/event-stream"})
 # all. Everything outside 2xx (errors, redirects) is left alone too -- those
 # bodies are tiny and a proxy may be rewriting the response.
 _SKIP_STATUSES = frozenset({204, 206, 304})
+
+#: Body chunks at or above this size are deflated on the loop's default
+#: executor. The census measured 4.53 ms of loop time for an 816 KB JSON body;
+#: a thread hop costs tens of microseconds, so below this threshold the hop
+#: would dominate the work being moved (the same reasoning as the gateway's
+#: inbound ``DECOMPRESS_OFFLOAD_MIN_BYTES``).
+COMPRESS_OFFLOAD_MIN_BYTES = 16 * 1024
+
+
+def _compress_chunk(compressor: Any, body: bytes, more_body: bool) -> bytes:
+    """Feed one body chunk through the stream compressor and flush it.
+
+    Module-level so it can run on a worker thread. The compressor is stateful,
+    so the responder submits one chunk at a time and awaits each call: order is
+    preserved and the zlib context is never used concurrently.
+    """
+    chunk = compressor.compress(body)
+    chunk += compressor.flush(zlib.Z_SYNC_FLUSH if more_body else zlib.Z_FINISH)
+    return chunk
 
 
 def is_compressible_type(content_type: str) -> bool:
@@ -231,11 +257,15 @@ class _GzipResponder:
         body = message.get("body", b"") or b""
         more_body = message.get("more_body", False)
         # Z_SYNC_FLUSH per chunk keeps a streamed response flowing instead of
-        # holding bytes back until zlib's internal buffer fills.
-        chunk = self.compressor.compress(body)
-        chunk += self.compressor.flush(
-            zlib.Z_SYNC_FLUSH if more_body else zlib.Z_FINISH
-        )
+        # holding bytes back until zlib's internal buffer fills. Large chunks
+        # run on a worker thread so one big JSON response cannot stall every
+        # other request on the event loop.
+        if len(body) >= COMPRESS_OFFLOAD_MIN_BYTES:
+            chunk = await asyncio.to_thread(
+                _compress_chunk, self.compressor, body, more_body
+            )
+        else:
+            chunk = _compress_chunk(self.compressor, body, more_body)
         message["body"] = chunk
         await self.send(message)
 

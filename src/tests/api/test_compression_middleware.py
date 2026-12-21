@@ -10,6 +10,8 @@ bodies, user media, event streams).
 import asyncio
 import gzip
 import json
+import threading
+import time
 
 import pytest
 from fastapi import FastAPI, Response
@@ -17,6 +19,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.testclient import TestClient
 
 from src.api.middleware.compression import (
+    COMPRESS_OFFLOAD_MIN_BYTES,
     CompressionMiddleware,
     is_compressible_type,
 )
@@ -301,3 +304,87 @@ def test_streamed_chunks_are_flushed_as_they_are_produced():
 )
 def test_is_compressible_type(content_type: str, expected: bool):
     assert is_compressible_type(content_type) is expected
+
+
+# --- large bodies deflate off the event loop -------------------------------
+# The census measured 4.53 ms of loop time for one 816 KB JSON response. The
+# responder now deflates chunks at or above COMPRESS_OFFLOAD_MIN_BYTES on the
+# loop's default executor (zlib releases the GIL); smaller chunks stay inline
+# so they do not pay for a thread hop. These tests replace the chunk worker
+# with a slow recorder: if it runs inline the ticker cannot advance while it
+# sleeps, if it runs on a worker the loop keeps ticking.
+
+
+async def _collect_with_ticks(app, scope: dict):
+    """Drive an ASGI app while a 1 ms ticker counts loop iterations."""
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.001)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    await asyncio.sleep(0)  # let the ticker reach its first sleep
+    try:
+        messages = await _collect(app, scope)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    return messages, ticks
+
+
+async def _drive_single_body(monkeypatch, body: bytes):
+    """Run one body chunk through the responder; return (worker thread, ticks)."""
+    import src.api.middleware.compression as compression_mod
+
+    seen = {}
+
+    def slow_compress(compressor, chunk, more_body):
+        seen["thread"] = threading.current_thread()
+        time.sleep(0.05)
+        return b""
+
+    monkeypatch.setattr(compression_mod, "_compress_chunk", slow_compress)
+
+    async def app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    _, ticks = await _collect_with_ticks(CompressionMiddleware(app), _http_scope())
+    return seen["thread"], ticks
+
+
+@pytest.mark.asyncio
+async def test_large_body_compresses_off_the_event_loop(monkeypatch):
+    loop_thread = threading.current_thread()
+    body = b"x" * COMPRESS_OFFLOAD_MIN_BYTES
+
+    worker_thread, ticks = await _drive_single_body(monkeypatch, body)
+
+    assert worker_thread is not loop_thread
+    # The loop kept ticking while the worker slept; inline deflate would have
+    # frozen it for the whole 50 ms.
+    assert ticks >= 5
+
+
+@pytest.mark.asyncio
+async def test_small_body_compresses_inline(monkeypatch):
+    loop_thread = threading.current_thread()
+    body = b"x" * (COMPRESS_OFFLOAD_MIN_BYTES - 1)
+
+    worker_thread, ticks = await _drive_single_body(monkeypatch, body)
+
+    assert worker_thread is loop_thread
+    # Inline work blocks the ticker: the 50 ms sleep yields (almost) no ticks.
+    assert ticks < 5
