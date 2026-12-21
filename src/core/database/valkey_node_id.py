@@ -44,7 +44,7 @@ import socket
 import threading
 import time
 import uuid
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import utils.logger as logger
 
@@ -103,6 +103,38 @@ def _next_due(lease: "NodeIdLease") -> float:
     return time.monotonic() + base - jitter
 
 
+def _lease_client(lease: "NodeIdLease") -> Any:
+    """Client to use for ``lease``, following a broker failover.
+
+    ``ValkeyClient`` marks itself broken on a broker/connection error and the
+    process-wide singleton swaps in a fresh client on the next access. The
+    lease captured the retired object at claim time, so every later refresh
+    raised ``ValkeyConnectionError`` on the dead handle: the lease could
+    neither renew nor observe ``"lost"`` once the promoted primary expired it,
+    and a sibling could claim the node id while this worker kept emitting
+    under it. Adopt the replacement only when the held client is unusable --
+    a healthy client (or a lightweight test double without the broker's
+    marker) is never swapped for unrelated process state.
+    """
+    client = lease.client
+    if not getattr(client, "_broken", False):
+        return client
+    try:
+        from src.core.database import get_valkey_client
+
+        replacement = get_valkey_client()
+    except Exception:
+        return client
+    if replacement is None or replacement is client:
+        return client
+    if getattr(replacement, "_broken", False):
+        # The singleton is still cooling down from a failed reconnect; keep
+        # the old handle for this tick rather than adopting another dead one.
+        return client
+    lease.client = replacement
+    return replacement
+
+
 def refresh_lease(lease: "NodeIdLease") -> str:
     """Refresh one lease. Return ``"ok"``, ``"lost"`` or ``"error"``.
 
@@ -112,7 +144,7 @@ def refresh_lease(lease: "NodeIdLease") -> str:
     GET + EXPIRE. ``"lost"`` means the token no longer matches (another worker
     owns the slot); ``"error"`` is a transient failure and must be retried.
     """
-    client = lease.client
+    client = _lease_client(lease)
     eval_lua = getattr(client, "eval_lua", None)
     if callable(eval_lua):
         try:
