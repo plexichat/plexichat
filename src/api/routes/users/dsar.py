@@ -30,6 +30,7 @@ from src.core.dsar import (
     mark_export_downloaded,
 )
 from src.core.dsar.manager import export_expired as dsar_export_expired
+from src.core.media._streaming import iter_bounded_chunks
 from src.core.dsar.privacy import _canonical_subject_id
 from src.core.dsar.security import MAX_SNOWFLAKE_ID
 from src.core.ratelimit.decorators import custom_rate_limit
@@ -434,8 +435,14 @@ class DataExportMixin:
             # out of the for-loop and SKIPS the status flip, leaving
             # the export re-downloadable.
             def _stream_with_marker():
+                # Fixed-size reads: iterating a raw binary stream goes through
+                # readline(), which buffers a whole newline-free object (a ZIP
+                # archive, or one long JSON string value) as a single chunk
+                # before the socket sees any of it. iter_bounded_chunks reads
+                # 64 KiB at a time, so a download pins at most one chunk and
+                # the threadpool iterator applies backpressure between sends.
                 try:
-                    for chunk in raw_stream:
+                    for chunk in iter_bounded_chunks(raw_stream, 0, size):
                         yield chunk
                 finally:
                     try:
