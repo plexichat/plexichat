@@ -100,6 +100,48 @@ _Key = Tuple[int, int, int, str, Tuple[int, int]]
 _SHARED_EPOCH_MIRROR_TTL_SECONDS = 0.25
 _SHARED_EPOCH_MIRROR_MAX_ENTRIES = 4096
 
+#: Expiry for the shared ``rbac:epoch:*`` counters, re-armed on every bump.
+#: The counters used to be permanent: one key per server plus one per
+#: (server, user) that ever saw a role/membership/override mutation, with no
+#: prune path at all -- a keyspace that only grew, even after the server or
+#: member was deleted. A day of idleness is orders of magnitude beyond the
+#: longest consumer cache TTL keyed by these epochs (10s: channel access
+#: decisions, member-role rows, server owner, member presence, typing
+#: audience), so an expired counter cannot revive a decision that is still
+#: cached anywhere. A counter that moves backwards is already tolerated
+#: (stale replica / FLUSHDB, see the high-water clamp); expiring is the same
+#: bounded case, only predictable.
+_SHARED_EPOCH_TTL_SECONDS = 24 * 60 * 60
+
+# INCR every epoch key and arm its expiry in ONE atomic script. A worker that
+# died between INCR and EXPIRE would leave exactly the permanent key this TTL
+# exists to remove (the same failure the rate-limit counter script closes).
+_EPOCH_BUMP_SCRIPT = """
+local ttl = tonumber(ARGV[1])
+local values = {}
+for i = 1, #KEYS do
+    values[i] = redis.call('INCR', KEYS[i])
+    redis.call('EXPIRE', KEYS[i], ttl)
+end
+return values
+"""
+
+
+def _epoch_counter(value: Any) -> int:
+    """Parse one epoch counter reply; reject fractional/garbage values.
+
+    A fractional float must not truncate into a plausible epoch (mirrors the
+    lock/lease verdicts), and a non-numeric reply is a backend fault rather
+    than a zero that would silently re-enable revoked decisions.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"unexpected RBAC epoch {value!r}")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"unexpected RBAC epoch {value!r}")
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("ascii")
+    return int(value)
+
 
 class _ValkeySharedEpochStore:
     """Valkey-backed shared epoch counters with a short, bounded local mirror."""
@@ -179,6 +221,37 @@ class _ValkeySharedEpochStore:
             self._high_water.popitem(last=False)
         return clamped
 
+    def _bump_counters(self, client: Any, keys: List[str]) -> List[int]:
+        """INCR ``keys`` and arm their TTL, atomically where the client can.
+
+        The script path is one round trip and either applies every INCR with
+        its EXPIRE or none of them. A script surface that rejects this script
+        must not cost the cross-worker bump when the plain commands still
+        work: repeating an INCR that did apply is harmless (epochs only need
+        to move forward), so the fallback re-issues them one by one and arms
+        the TTL best-effort -- a failed EXPIRE leaves a valid counter with a
+        missing reclaim deadline, which the next bump repairs.
+        """
+        eval_lua = getattr(client, "eval_lua", None)
+        if callable(eval_lua):
+            try:
+                raw = eval_lua(_EPOCH_BUMP_SCRIPT, keys, [_SHARED_EPOCH_TTL_SECONDS])
+                values = list(raw) if isinstance(raw, (list, tuple)) else []
+                if len(values) != len(keys):
+                    raise ValueError(f"unexpected RBAC epoch reply {raw!r}")
+                return [_epoch_counter(value) for value in values]
+            except Exception:
+                pass
+        values = [int(client.incr(key)) for key in keys]
+        expire = getattr(client, "expire", None)
+        if callable(expire):
+            for key in keys:
+                try:
+                    expire(key, _SHARED_EPOCH_TTL_SECONDS)
+                except Exception:
+                    pass
+        return values
+
     def bump(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
         """Atomically advance the shared counters and return the new values."""
         client = self._client()
@@ -187,8 +260,10 @@ class _ValkeySharedEpochStore:
         try:
             scope = (int(sid), None if uid is None else int(uid))
             server_key, user_key = self._keys(scope[0], scope[1])
-            s = int(client.incr(server_key))
-            u = int(client.incr(user_key)) if user_key is not None else 0
+            keys = [server_key] if user_key is None else [server_key, user_key]
+            values = self._bump_counters(client, keys)
+            s = values[0]
+            u = values[1] if user_key is not None else 0
             with self._lock:
                 s, u = self._observe(scope, (s, u), advance=True)
             self._remember(scope, (s, u))
