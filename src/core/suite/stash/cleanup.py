@@ -9,12 +9,16 @@ failure in one never aborts the cycle.
 
 import logging
 import threading
-import time
 from typing import Any, Dict, Optional
 
 import utils.logger as logger
 
 from ..boundaries import validate_shared_config
+
+#: How long ``stop()`` waits for an in-flight cleanup pass before reporting
+#: the drain as incomplete. Bounded so a stuck DB/media call cannot hang
+#: shutdown forever; the caller still learns the worker did not stop.
+_STOP_JOIN_TIMEOUT = 5.0
 
 # The degraded-fallback warning is emitted on this module's own logger rather
 # than the process-wide AppLogger. That keeps the fail-loud signal observable
@@ -38,6 +42,7 @@ class StashCleanupJob:
         self._db = db
         self._config = config
         self._is_running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def _interval_seconds(self) -> int:
@@ -55,7 +60,17 @@ class StashCleanupJob:
         if self._db is None:
             logger.info("Stash cleanup skipped: no database")
             return
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # A previous stop() timed out. Clearing the stop event for a new
+            # thread would also un-cancel the old one, so refuse to start a
+            # second writer instead.
+            logger.warning(
+                "Stash cleanup previous worker is still draining; not starting another"
+            )
+            return
 
+        self._stop_event.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_forever, daemon=True, name="StashCleanupJob"
@@ -65,17 +80,15 @@ class StashCleanupJob:
 
     def _run_forever(self) -> None:
         interval = self._interval_seconds()
-        while self._is_running:
+        while not self._stop_event.is_set():
             try:
                 self.run_once()
             except Exception as exc:  # pragma: no cover - defensive
                 logger.error(f"Stash cleanup cycle failed: {exc}")
-            # Sleep in small increments so stop() can shut down promptly.
-            slept = 0
-            step = 1.0
-            while self._is_running and slept < interval:
-                time.sleep(min(step, interval - slept))
-                slept += step
+            # Wait on the stop event instead of sleeping in steps: stop()
+            # wakes the loop immediately and no further pass starts once
+            # shutdown has begun.
+            self._stop_event.wait(interval)
 
     def _resolve_manager(self):
         """Return the Stash manager to run a cleanup pass against.
@@ -116,7 +129,16 @@ class StashCleanupJob:
         return StashManager(self._db, media=media)
 
     def run_once(self) -> Dict[str, int]:
-        """Run one cleanup cycle; returns counts of removed rows."""
+        """Run one cleanup cycle; returns counts of removed rows.
+
+        A no-op once :meth:`stop` has been signalled: shutdown must never
+        start another write batch. The stop event is also re-checked between
+        the two batches, so a purge already in flight cannot chain into the
+        ticket cleanup against a database that ``cleanup()`` is about to
+        close.
+        """
+        if self._stop_event.is_set():
+            return {"purged": 0, "expired": 0}
         purged = 0
         expired = 0
         try:
@@ -124,6 +146,8 @@ class StashCleanupJob:
             purged = manager.purge_deleted_items(self._retention_days())
         except Exception as exc:
             logger.error(f"Stash deleted-item purge failed: {exc}")
+        if self._stop_event.is_set():
+            return {"purged": purged, "expired": 0}
         try:
             manager = self._resolve_manager()
             expired = manager.cleanup_expired_tickets()
@@ -136,9 +160,32 @@ class StashCleanupJob:
             )
         return {"purged": purged, "expired": expired}
 
-    def stop(self) -> None:
-        """Stop the background cleanup loop."""
+    def stop(self, timeout: float = _STOP_JOIN_TIMEOUT) -> bool:
+        """Signal the loop and wait for the worker thread to finish.
+
+        Returns True when the worker is gone (never started, or joined).
+        The loop checks the stop event between write batches, so an in-flight
+        batch is allowed to finish before this returns; a batch that outlives
+        ``timeout`` leaves the thread alive and returns False instead of
+        pretending the worker drained.
+        """
+        self._stop_event.set()
         self._is_running = False
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
+        thread = self._thread
+        if thread is None:
+            return True
+        if threading.current_thread() is thread:
+            logger.warning(
+                "Stash cleanup stop called from its own worker thread; "
+                "not joining itself"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"Stash cleanup worker still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
+        self._thread = None
+        return True

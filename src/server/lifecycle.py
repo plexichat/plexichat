@@ -4,7 +4,7 @@ import signal
 import asyncio
 import secrets
 import threading
-from typing import Optional, Dict, Any, TYPE_CHECKING
+from typing import Optional, Dict, Any, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.core.database import Database
@@ -19,6 +19,16 @@ VERSION = "1.0.0a252"
 #: already answers 503 when the signal arrives, so this is also the window a
 #: load balancer gets to observe the drain before the sockets go away.
 DRAIN_GRACE_SECONDS = 2.0
+
+#: Daemon workers started by ``initialize_modules`` that write through the
+#: shared DB/Valkey handles. ``cleanup`` stops and joins each one BEFORE it
+#: closes those handles: a daemon still mid-cycle would otherwise write into a
+#: closed database. Every entry must expose ``stop()`` that signals its loop
+#: and joins the thread; the label is only used in logs. Append here when
+#: another module worker grows a stop hook.
+_BACKGROUND_WORKER_MODULES: tuple[tuple[str, str], ...] = (
+    ("stash_cleanup", "Stash cleanup"),
+)
 
 
 def _build_uvicorn_server(uvi_config: Any, owner: "PlexichatServer") -> Any:
@@ -55,6 +65,7 @@ class PlexichatServer:
         self.shutdown_event = threading.Event()
         self.restart_requested = False
         self._modules = {}
+        self._shutdown_hooks: list[tuple[str, Callable[[], Any]]] = []
         self.worker_id = secrets.token_hex(4)
 
     def get_default_config(self) -> Dict[str, Any]:
@@ -201,6 +212,42 @@ class PlexichatServer:
             if self.server is not None:
                 self.server.should_exit = True
 
+    def register_shutdown_hook(self, name: str, hook: Callable[[], Any]) -> None:
+        """Register a hook that ``cleanup`` runs before closing DB/Valkey.
+
+        Hooks are synchronous and run in registration order. A background
+        worker registers its ``stop`` so an in-flight cycle is signalled and
+        joined while the handles it writes through are still open.
+        """
+        self._shutdown_hooks.append((name, hook))
+
+    def _register_worker_shutdown_hooks(self) -> None:
+        """Register the stop hooks of the module daemon workers."""
+        registered = {name for name, _hook in self._shutdown_hooks}
+        for key, label in _BACKGROUND_WORKER_MODULES:
+            if label in registered:
+                continue
+            worker = self._modules.get(key)
+            stop = getattr(worker, "stop", None)
+            if callable(stop):
+                self.register_shutdown_hook(label, stop)
+
+    def _run_shutdown_hooks(self) -> None:
+        """Run and clear the registered shutdown hooks.
+
+        Idempotent: the list is swapped out first, so a hook that fails (or a
+        second cleanup call) never runs an earlier hook twice. One failing
+        hook must not keep the rest from stopping, nor prevent the handles
+        from closing.
+        """
+        hooks, self._shutdown_hooks = self._shutdown_hooks, []
+        for name, hook in hooks:
+            try:
+                logger.info(f"Stopping {name}...")
+                hook()
+            except Exception as e:
+                logger.error(f"Shutdown hook for {name} failed: {e}")
+
     def cleanup(self) -> None:
         logger.info("Cleaning up resources...")
 
@@ -226,6 +273,13 @@ class PlexichatServer:
                 manager.clear_all_global_sessions()
         except Exception as e:
             logger.debug(f"Error cleaning up global sessions: {e}")
+
+        # Stop module daemon workers BEFORE the DB/Valkey handles below are
+        # closed. Their stop hooks signal the loop and join the thread, so a
+        # cycle already in flight finishes instead of racing the close with
+        # writes into a closed database.
+        self._register_worker_shutdown_hooks()
+        self._run_shutdown_hooks()
 
         if self.db:
             try:
