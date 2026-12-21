@@ -23,7 +23,7 @@ from .boundaries import (
 )
 from .compression import (
     is_compressed,
-    decompress_payload,
+    decompress_payload_async,
     CompressionError,
 )
 from .frames import FrameLimitExceeded, enforce_frame_size
@@ -718,7 +718,10 @@ async def _message_loop(
                 return
             if is_compressed(raw_bytes):
                 try:
-                    data = decompress_payload(raw_bytes)
+                    # Large frames inflate on a worker thread (zlib releases
+                    # the GIL): a burst of them must not stall every other
+                    # connection sharing this event loop.
+                    data = await decompress_payload_async(raw_bytes)
                 except CompressionError as e:
                     # Decompression errors here are size-limit violations
                     # (zip bomb), so use the same clear close code.

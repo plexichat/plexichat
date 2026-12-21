@@ -7,6 +7,7 @@ Security features:
 - Configurable limits via config
 """
 
+import asyncio
 import zlib
 from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple, cast
@@ -27,6 +28,14 @@ ZLIB_SUFFIX = b"\x00\x00\xff\xff"
 # Default security limits (can be overridden via config)
 DEFAULT_MAX_MESSAGE_SIZE = 65536  # 64KB max compressed message
 DEFAULT_MAX_DECOMPRESSED_SIZE = 262144  # 256KB max decompressed (4:1 ratio protection)
+
+#: Compressed frames at or above this size are inflated on the loop's default
+#: executor instead of inline. Inflating one inbound frame near the ceiling
+#: costs ~1-5 ms of CPU (zlib releases the GIL, so a worker genuinely overlaps
+#: with the loop), and a burst of them stalled every other connection on the
+#: worker for tens of milliseconds. A thread hop costs tens of microseconds,
+#: so below this threshold the hop would dominate the work being moved.
+DECOMPRESS_OFFLOAD_MIN_BYTES = 16 * 1024
 
 #: Default for ``websocket.compression_enabled`` (src/config_defaults.py).
 DEFAULT_COMPRESSION_ENABLED = True
@@ -373,6 +382,21 @@ def decompress_payload(data: bytes, max_size: Optional[int] = None) -> Optional[
     except json.JSONDecodeError as e:
         logger.debug(f"JSON decode error: {e}")
         return None
+
+
+async def decompress_payload_async(
+    data: bytes, max_size: Optional[int] = None
+) -> Optional[dict]:
+    """``decompress_payload`` without monopolising the event loop on big frames.
+
+    The size bound (``max_length`` + clamped ceiling) and the JSON parse are
+    identical to the synchronous helper; only *where* they run changes. Small
+    frames stay inline because a thread hop would cost more than they do.
+    Awaiting the worker also keeps one connection's frames in order.
+    """
+    if len(data) >= DECOMPRESS_OFFLOAD_MIN_BYTES:
+        return await asyncio.to_thread(decompress_payload, data, max_size)
+    return decompress_payload(data, max_size)
 
 
 def is_compressed(data: bytes) -> bool:
