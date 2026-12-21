@@ -25,7 +25,11 @@ from src.core.security.hardening.paths import safe_join
 # other than exactly three ASCII digits must be rejected before it can reach
 # module loading.
 _MIGRATION_VERSION_RE = re.compile(r"[0-9]{3}")
-_SAFE_CSP_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+# CSP base64-value grammar (ALPHA / DIGIT / "+" / "/" / "-" / "_", then at most
+# two "=" padding chars). generate_csp_nonce() emits standard base64 of 16
+# bytes, so it always ends in "=="; a narrower shape silently rejected the
+# server's own nonce and left the header nonce out of the document.
+_SAFE_CSP_NONCE_RE = re.compile(r"[A-Za-z0-9+/_-]{1,128}={0,2}")
 _MAX_ADMIN_TEMPLATE_BYTES = 2 * 1024 * 1024
 
 # Admin UI templates are confined to this explicit allowlist (no filesystem
