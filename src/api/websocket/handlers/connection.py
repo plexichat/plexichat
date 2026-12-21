@@ -199,7 +199,12 @@ class ConnectionHandler:
         if not self._is_fresh_unauthenticated(connection):
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
-        if not data:
+        # ``d`` must be a JSON object. The receive loop only guarantees the
+        # frame envelope is an object; a truthy scalar/list payload (e.g.
+        # ``"d": [1, 2]``) would otherwise reach ``data.get`` below and raise
+        # AttributeError, tearing the socket down as an internal error instead
+        # of the documented 4002 DECODE_ERROR for an invalid IDENTIFY payload.
+        if not isinstance(data, dict) or not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         token = data.get("token")
