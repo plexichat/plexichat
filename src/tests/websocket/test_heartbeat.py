@@ -1,10 +1,16 @@
 """Tests for gateway heartbeat handling."""
 
-import pytest
 import time
+from types import SimpleNamespace
 
-from src.api.websocket.opcodes import GatewayOpcode
-from src.api.websocket.connection import ConnectionState
+import pytest
+
+from src.api.websocket import gateway as gateway_mod
+from src.api.websocket.connection import Connection, ConnectionState
+from src.api.websocket.dispatcher import GatewayDispatcher
+from src.api.websocket.handlers import INBOUND_RATE_LIMITS
+from src.api.websocket.opcodes import GatewayCloseCode, GatewayOpcode
+from src.api.websocket.session import SessionManager
 
 
 class TestHeartbeatHandler:
@@ -214,3 +220,172 @@ class TestHeartbeatAckTiming:
         assert connection.last_heartbeat_ack > before, (
             "send_heartbeat_ack must stamp the ACK timestamp once sent"
         )
+
+
+class TestHeartbeatIntervalNegotiation:
+    """HELLO is the single source of truth for the heartbeat cadence."""
+
+    @pytest.mark.asyncio
+    async def test_hello_advertises_the_configured_interval_verbatim(
+        self, mock_websocket
+    ):
+        """No jitter/rounding: the client schedules against this exact value."""
+        session_manager = SessionManager(heartbeat_interval_ms=15000)
+        dispatcher = GatewayDispatcher(session_manager=session_manager)
+        connection = Connection(
+            websocket=mock_websocket,
+            connection_id="negotiated-interval",
+            heartbeat_interval_ms=session_manager.heartbeat_interval_ms,
+        )
+
+        assert await dispatcher.send_hello(connection) is True
+
+        sent = mock_websocket.send_json.await_args.args[0]
+        assert sent == {
+            "op": int(GatewayOpcode.HELLO),
+            "d": {"heartbeat_interval": 15000},
+        }
+        # The liveness timeout is derived from the same negotiated value the
+        # client received, never from a hard-coded default.
+        assert connection.heartbeat_interval_ms == sent["d"]["heartbeat_interval"]
+
+
+class TestFirstHeartbeatTiming:
+    """A client gets two full intervals before it is considered a zombie."""
+
+    @pytest.mark.parametrize("interval_ms", [1000, 15000, 45000])
+    def test_liveness_boundary_is_two_negotiated_intervals(
+        self, connection, interval_ms
+    ):
+        connection.state = ConnectionState.READY
+        connection.heartbeat_interval_ms = interval_ms
+        interval = interval_ms / 1000
+
+        # One interval in (the first heartbeat may still be in flight): alive.
+        connection.last_heartbeat = time.monotonic() - interval
+        assert connection.is_alive is True
+
+        # At twice the interval the socket is a zombie (strict boundary).
+        connection.last_heartbeat = time.monotonic() - (2 * interval)
+        assert connection.is_alive is False
+
+
+class TestHeartbeatMonitor:
+    """Deterministic pins of the zombie-detection loop (no real waiting)."""
+
+    @staticmethod
+    def _ready_connection(mock_websocket, interval_ms=50):
+        connection = Connection(
+            websocket=mock_websocket,
+            connection_id="heartbeat-monitor",
+            heartbeat_interval_ms=interval_ms,
+        )
+        connection.state = ConnectionState.READY
+        connection.user_id = 7
+        return connection
+
+    @pytest.mark.asyncio
+    async def test_two_consecutive_misses_close_with_session_timed_out(
+        self, monkeypatch, mock_websocket
+    ):
+        connection = self._ready_connection(mock_websocket)
+        connection.last_heartbeat = time.monotonic() - 10
+        sleeps = []
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+
+        monkeypatch.setattr(gateway_mod, "asyncio", SimpleNamespace(sleep=fake_sleep))
+
+        await gateway_mod._heartbeat_monitor(connection, SimpleNamespace())
+
+        assert sleeps == [0.05, 0.05], (
+            "one missed check must be tolerated; the close happens on the second"
+        )
+        mock_websocket.close.assert_awaited_once_with(
+            code=int(GatewayCloseCode.SESSION_TIMED_OUT),
+            reason="Session timed out",
+        )
+        assert connection.state == ConnectionState.DISCONNECTED
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_between_misses_resets_the_count(
+        self, monkeypatch, mock_websocket
+    ):
+        connection = self._ready_connection(mock_websocket)
+        connection.last_heartbeat = time.monotonic() - 10
+        sleeps = []
+
+        class _StopMonitor(Exception):
+            pass
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 2:
+                # A heartbeat lands between the first miss and the next check.
+                connection.record_heartbeat()
+            elif len(sleeps) == 3:
+                raise _StopMonitor
+
+        monkeypatch.setattr(gateway_mod, "asyncio", SimpleNamespace(sleep=fake_sleep))
+
+        with pytest.raises(_StopMonitor):
+            await gateway_mod._heartbeat_monitor(connection, SimpleNamespace())
+
+        assert sleeps == [0.05, 0.05, 0.05]
+        mock_websocket.close.assert_not_awaited()
+        assert connection.missed_heartbeats == 0
+
+
+class TestHeartbeatThrottle:
+    """Excess heartbeats are dropped without keeping a zombie alive."""
+
+    @pytest.mark.asyncio
+    async def test_over_budget_heartbeat_does_not_refresh_liveness(
+        self, opcode_handler, connection
+    ):
+        budget, _window = INBOUND_RATE_LIMITS[int(GatewayOpcode.HEARTBEAT)]
+        for _ in range(budget):
+            op, _, close_code = await opcode_handler.handle(
+                connection, GatewayOpcode.HEARTBEAT, None
+            )
+            assert op == GatewayOpcode.HEARTBEAT_ACK
+            assert close_code is None
+
+        # The socket already looks half-dead; a throttled flood must not
+        # reset the miss counter or pretend a fresh heartbeat arrived.
+        connection.missed_heartbeats = 1
+        last_heartbeat = connection.last_heartbeat
+        last_ack = connection.last_heartbeat_ack
+
+        result = await opcode_handler.handle(
+            connection, GatewayOpcode.HEARTBEAT, None
+        )
+
+        assert result == (None, None, None), "excess frames are dropped, not closed"
+        assert connection.last_heartbeat == last_heartbeat
+        assert connection.last_heartbeat_ack == last_ack
+        assert connection.missed_heartbeats == 1
+
+
+class TestHeartbeatSequence:
+    """The heartbeat ``d`` is the client's cursor, never the server's mark."""
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_sequence_payload_is_convention_only(
+        self, opcode_handler, connection
+    ):
+        # Post-RESUME state: the socket counter and replay ceiling were seeded
+        # from the session. A client-supplied heartbeat mark must not move
+        # either one, or replay would rewind/duplicate frames.
+        connection.sequence = 42
+        connection.resume_replay_ceiling = 42
+
+        for client_mark in (0, 7, 42, 999, None):
+            op, _, close_code = await opcode_handler.handle(
+                connection, GatewayOpcode.HEARTBEAT, client_mark
+            )
+            assert op == GatewayOpcode.HEARTBEAT_ACK
+            assert close_code is None
+            assert connection.sequence == 42
+            assert connection.resume_replay_ceiling == 42
