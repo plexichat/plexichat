@@ -327,6 +327,7 @@ def test_build_admin_csp_header_contains_nonce_and_restrictions():
     header = build_admin_csp_header("abc123")
     assert "nonce-abc123" in header
     assert "default-src 'self'" in header
+    assert "object-src 'none'" in header
     assert "frame-ancestors 'none'" in header
     assert "base-uri 'self'" in header
     assert "form-action 'self'" in header

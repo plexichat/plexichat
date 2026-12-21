@@ -48,6 +48,70 @@ CSP_SPA = (
     b"form-action 'self'"
 )
 
+# Directive sources that keep a document policy restrictive: default-src may
+# only be the document itself (or nothing), and a nonce/hash is the only way a
+# script may be admitted besides the document's own bundles.
+_CSP_SAFE_DEFAULT_SOURCES = frozenset({"'self'", "'none'"})
+_CSP_SAFE_FRAME_ANCESTORS = frozenset({"'none'", "'self'"})
+_CSP_SAFE_SCRIPT_SOURCES = frozenset({"'self'", "'none'", "'strict-dynamic'"})
+_NONCE_OR_HASH_PREFIXES = ("'nonce-", "'sha256-", "'sha384-", "'sha512-")
+
+
+def _parse_csp(value: bytes) -> dict[str, tuple[str, ...]]:
+    """Parse a CSP header into lower-cased directive -> source tuple."""
+    directives: dict[str, tuple[str, ...]] = {}
+    for chunk in value.decode("latin-1").split(";"):
+        tokens = chunk.strip().lower().split()
+        if tokens:
+            directives[tokens[0]] = tuple(tokens[1:])
+    return directives
+
+
+def _is_strict_nonce_csp(value: bytes) -> bool:
+    """Whether ``value`` is a restrictive nonce/hash-based document policy.
+
+    A per-response nonce is the only source that lets a document's inline
+    bootstrap run; a static canonical policy can never reproduce it. Keeping
+    such a policy is safe only when it also keeps the baseline the canonical
+    values enforce: a ``default-src`` limited to the document itself, a
+    ``script-src`` that admits nothing but nonces/hashes and the document's own
+    bundles, and restrictive framing when ``frame-ancestors`` is present.
+    Anything else (``default-src *``, ``script-src 'nonce-x' 'unsafe-inline'``,
+    ``frame-ancestors *``) is just a nonce-shaped weakening and is replaced.
+    """
+    directives = _parse_csp(value)
+    default_src = directives.get("default-src", ())
+    if not default_src or not set(default_src) <= _CSP_SAFE_DEFAULT_SOURCES:
+        return False
+    script_src = directives.get("script-src", default_src)
+    if not script_src:
+        return False
+    if not any(token.startswith(_NONCE_OR_HASH_PREFIXES) for token in script_src):
+        return False
+    if not all(
+        token in _CSP_SAFE_SCRIPT_SOURCES or token.startswith(_NONCE_OR_HASH_PREFIXES)
+        for token in script_src
+    ):
+        return False
+    frame_ancestors = directives.get("frame-ancestors")
+    if frame_ancestors is not None and not (
+        set(frame_ancestors) <= _CSP_SAFE_FRAME_ANCESTORS
+    ):
+        return False
+    base_uri = directives.get("base-uri")
+    if base_uri is not None and not set(base_uri) <= {"'none'", "'self'"}:
+        return False
+    return True
+
+
+def _is_html_document(headers: Iterable[Header]) -> bool:
+    return any(
+        name.lower() == b"content-type"
+        and value.strip().lower().startswith(b"text/html")
+        for name, value in headers
+    )
+
+
 _CORS_HEADERS = frozenset(
     {
         b"access-control-allow-origin",
@@ -214,9 +278,26 @@ def enforce_response_policy(
     result = merge_security_headers(result, include_frame=not is_media)
 
     csp = CSP_MEDIA if is_media else (CSP_API if is_api else CSP_SPA)
-    result = _replace_header(
-        result, b"content-security-policy", b"Content-Security-Policy", csp
+    # The canonical values above are static, so they can never carry the
+    # per-response nonce a document's inline bootstrap needs. Replacing a
+    # strict nonce/hash policy with one of them silently disables every
+    # nonce'd script and style -- the admin UI HTML sits under the API prefix
+    # and would otherwise be served ``default-src 'none'``, which blocks its
+    # whole interface. The replacement exists to stop handlers *weakening* a
+    # browser decision, so a policy that keeps the restrictive baseline is
+    # retained instead of being downgraded.
+    existing_csp = next(
+        (value for name, value in result if name.lower() == b"content-security-policy"),
+        None,
     )
+    if not (
+        existing_csp is not None
+        and _is_html_document(result)
+        and _is_strict_nonce_csp(existing_csp)
+    ):
+        result = _replace_header(
+            result, b"content-security-policy", b"Content-Security-Policy", csp
+        )
     result = _replace_header(
         result, b"strict-transport-security", b"Strict-Transport-Security", HSTS_VALUE
     )

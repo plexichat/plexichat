@@ -169,6 +169,10 @@ def build_admin_csp_header(nonce: str) -> str:
     """
     return (
         f"default-src 'self'; "
+        # object-src never inherits a *safe* value from default-src when that
+        # is 'self': plugin/embed content from our own origin (which also
+        # serves user uploads) would stay loadable. Pin it explicitly.
+        f"object-src 'none'; "
         # Chart.js is vendored at /api/v1/admin/static/chart.umd.min.js, so
         # the admin surface does not need any third-party script origin.
         f"script-src 'self' 'nonce-{nonce}'; "
