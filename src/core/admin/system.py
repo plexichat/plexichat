@@ -2,15 +2,41 @@
 System metrics for Plexichat Admin.
 """
 
+import importlib.util
 import time
 import os
 import threading
 from typing import Dict, Any
 
+# ``psutil`` is only needed when an operator actually reads system metrics,
+# but this module is imported during API startup (the admin router builds at
+# boot). Probe for the package cheaply here and load it on first use instead.
+# The module-level name stays an attribute so callers and tests can keep
+# patching it, and the loader only fills a placeholder (never a patched value).
 try:
-    import psutil
-except ImportError:
-    psutil = None
+    PSUTIL_AVAILABLE = importlib.util.find_spec("psutil") is not None
+except (ImportError, ValueError):
+    PSUTIL_AVAILABLE = False
+
+psutil: Any = None
+_psutil_loaded = False
+
+
+def _ensure_psutil() -> None:
+    """Import ``psutil`` on first system-metrics use."""
+    global _psutil_loaded, PSUTIL_AVAILABLE, psutil
+
+    if _psutil_loaded:
+        return
+    _psutil_loaded = True
+    try:
+        import psutil as _psutil
+    except ImportError:
+        PSUTIL_AVAILABLE = False
+        return
+    if psutil is None:
+        psutil = _psutil
+
 
 # Store process start time for uptime calculation
 _process_start_time = time.time()
@@ -18,6 +44,7 @@ _process_start_time = time.time()
 
 def get_system_metrics() -> Dict[str, Any]:
     """Get real-time system and process health metrics."""
+    _ensure_psutil()
     try:
         if psutil is None:
             return {
