@@ -2029,13 +2029,17 @@ class SessionManager:
         """
         key = connection_registry_key(user_id)
         try:
-            members = list(client.smembers(key))
+            # Read the shared SET with the same bounded SSCAN as the count
+            # path: a peer running older code (or writing the key directly)
+            # can leave it far past our hard cap, and materialising it whole
+            # here would defeat the bound this prune exists to enforce.
+            members, _complete = _bounded_registry_members(client, key)
             if not members:
                 return
             # Reuse the bounded read-side prune: it inspects at most
             # MAX_CONNECTION_ORPHANS_PER_CHECK leases and leaves members past
             # that cap untouched for a later pass.
-            kept = self._valkey_prune_orphan_connections(user_id, set(members))
+            kept = self._valkey_prune_orphan_connections(user_id, members)
             room = max(0, MAX_GLOBAL_CONNECTIONS_PER_USER - reserve)
             if len(kept) > room:
                 drop = kept[: len(kept) - room]

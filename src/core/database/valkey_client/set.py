@@ -1,4 +1,4 @@
-from typing import Any, List, Set
+from typing import Any, List, Optional, Set, Tuple
 
 import utils.logger as logger
 
@@ -236,6 +236,57 @@ class SetMixin(ValkeyClientBase):
             logger.error(f"GLIDE SMEMBERS (async) failed for {key}: {e}")
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SMEMBERS failed: {e}")
+
+    def sscan(
+        self,
+        key: str,
+        cursor: int = 0,
+        match: Optional[str] = None,
+        count: Optional[int] = None,
+    ) -> Tuple[str, Set[str]]:
+        """One bounded SSCAN page over a set: ``(next_cursor, members)``.
+
+        Callers that must not materialise a whole shared SET into memory (the
+        cross-worker connection registry) walk it page by page instead of
+        issuing SMEMBERS. GLIDE only accepts a text cursor, so it is sent as
+        ``str(cursor)`` and the broker's cursor is decoded back for the caller
+        to pass in on the next page; ``"0"`` means the walk is complete.
+        """
+        self._ensure_connected()
+        client = self._client
+        assert client is not None
+        full_key = self._prefixed_key(self._sanitize_key(key))
+
+        try:
+            result = client.sscan(full_key, str(cursor), match=match, count=count)
+            raw_cursor, raw_members = result[0], result[1] or []
+            return self._decode(raw_cursor) or "0", self._decode_set(set(raw_members))
+        except Exception as e:
+            logger.error(f"GLIDE SSCAN failed for {key}: {e}")
+            self._note_operation_error(e)
+            raise ValkeyOperationError(f"SSCAN failed: {e}")
+
+    async def asscan(
+        self,
+        key: str,
+        cursor: int = 0,
+        match: Optional[str] = None,
+        count: Optional[int] = None,
+    ) -> Tuple[str, Set[str]]:
+        """Awaitable counterpart of :meth:`sscan`."""
+        aclient = self._ensure_aconnected()
+        full_key = self._prefixed_key(self._sanitize_key(key))
+
+        try:
+            result = await aclient.sscan(
+                full_key, str(cursor), match=match, count=count
+            )
+            raw_cursor, raw_members = result[0], result[1] or []
+            return self._decode(raw_cursor) or "0", self._decode_set(set(raw_members))
+        except Exception as e:
+            logger.error(f"GLIDE SSCAN (async) failed for {key}: {e}")
+            self._note_operation_error(e)
+            raise ValkeyOperationError(f"SSCAN failed: {e}")
 
     def sismember(self, key: str, value: ValkeyValue) -> bool:
         self._ensure_connected()

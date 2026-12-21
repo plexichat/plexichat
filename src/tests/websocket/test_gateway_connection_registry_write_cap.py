@@ -72,6 +72,31 @@ class FakeValkey:
         return 1
 
 
+class PagedValkey(FakeValkey):
+    """Registry double exposing paged SSCAN like the production client."""
+
+    def __init__(self, worker_id="node-B"):
+        super().__init__(worker_id)
+        self.scan_calls = 0
+        self.smembers_calls = 0
+        self.max_batch = 0
+
+    def sscan(self, key, cursor=0, count=None, match=None):
+        self.scan_calls += 1
+        ordered = sorted(self.sets.get(key, set()))
+        start = int(cursor)
+        batch = ordered[start : start + count]
+        self.max_batch = max(self.max_batch, len(batch))
+        next_cursor = start + len(batch)
+        if next_cursor >= len(ordered):
+            next_cursor = 0
+        return str(next_cursor), batch
+
+    def smembers(self, key):
+        self.smembers_calls += 1
+        return super().smembers(key)
+
+
 def _manager(monkeypatch, fake):
     monkeypatch.setattr(session_module, "valkey_available", lambda: True)
     monkeypatch.setattr(session_module, "get_valkey_client", lambda: fake)
@@ -125,3 +150,24 @@ def test_cap_reserves_slot_for_incoming_member(monkeypatch):
     sm._valkey_register_connection(5, "c-new")
     assert len(fake.sets[key]) <= cap
     assert "node-B:c-new" in fake.sets[key]
+
+
+def test_registration_reads_registry_with_bounded_scan(monkeypatch):
+    """A peer-bloated registry is never materialised whole on the write path.
+
+    ``_bound_connection_registry`` used to call SMEMBERS directly, so the very
+    key this prune exists to bound was read into memory in full on every
+    registration -- the count path's paged SSCAN never applied here.
+    """
+    fake = PagedValkey()
+    sm = _manager(monkeypatch, fake)
+    key = session_module.connection_registry_key(3)
+    cap = session_module.MAX_GLOBAL_CONNECTIONS_PER_USER
+    fake.sets[key] = {f"ghost-worker:g{i}" for i in range(cap * 4)}
+
+    sm._valkey_register_connection(3, "fresh")
+
+    assert "node-B:fresh" in fake.sets[key]
+    assert fake.smembers_calls == 0
+    assert fake.scan_calls <= session_module._CONNECTION_REGISTRY_SCAN_PAGES
+    assert fake.max_batch <= session_module._CONNECTION_REGISTRY_SCAN_PAGE
