@@ -228,6 +228,7 @@ class ProfileMixin(AuthManagerProtocol):
 
         email_changed = False
         old_email = None
+        old_email_index = None
         if email:
             # M4: the registration path validates email format; profile updates
             # previously skipped it entirely and relied on the DB constraint
@@ -251,6 +252,17 @@ class ProfileMixin(AuthManagerProtocol):
                 # channel that can still reach the legitimate owner after the
                 # change (see the notification after the commit below).
                 old_email = current_for_email.email
+                # The blind index this change was authorised against. The
+                # authoritative UPDATE below re-states it as a compare-and-set:
+                # the read above happens before this request takes the write
+                # lock, so two concurrent changes can both see the same old
+                # address, and without the guard the later commit silently
+                # overwrites the address the earlier one just installed.
+                old_email_index = (
+                    self.crypto.blind_index(old_email, "user_email")
+                    if old_email
+                    else None
+                )
                 email_index = self.crypto.blind_index(email, "user_email")
                 email_encrypted = self.crypto.encrypt_data(email, context=str(user_id))
                 # M2 FIX: a changed address is unverified until the user
@@ -338,6 +350,21 @@ class ProfileMixin(AuthManagerProtocol):
             updates.append("updated_at = ?")
             params.append(self._get_timestamp())
             params.append(user_id)
+            address_guard = ""
+            if email_changed:
+                # Optimistic concurrency on the recovery address. The
+                # ``email_changed`` decision above was made from a snapshot read
+                # BEFORE this transaction acquired the write lock: a sibling
+                # request (an attacker's in-flight change, or the legitimate
+                # owner evicting one) can commit in between. Re-stating the
+                # expected blind index makes the authorisation atomic with the
+                # write -- exactly one change wins and the stale loser fails
+                # closed instead of silently overwriting the winner.
+                if old_email_index is None:
+                    address_guard = " AND email_index IS NULL"
+                else:
+                    address_guard = " AND email_index = ?"
+                    params.append(old_email_index)
             # The authoritative uniqueness write and every credential-transition
             # side effect share ONE transaction. A UNIQUE collision must leave
             # sessions, tokens, trusted devices and OAuth links untouched: a
@@ -345,8 +372,9 @@ class ProfileMixin(AuthManagerProtocol):
             self._db.begin_transaction()
             try:
                 try:
-                    self._db.execute(
-                        f"UPDATE auth_users SET {', '.join(updates)} WHERE id = ?",
+                    cursor = self._db.execute(
+                        f"UPDATE auth_users SET {', '.join(updates)} "
+                        f"WHERE id = ?{address_guard}",
                         tuple(params),
                     )
                 except Exception as e:
@@ -365,6 +393,23 @@ class ProfileMixin(AuthManagerProtocol):
                             "username" if username else "email",
                         ) from e
                     raise
+
+                if email_changed:
+                    # Fail closed when the address compare-and-set matched no
+                    # row: the snapshot this change was authorised against is
+                    # gone (a sibling change committed first), so applying the
+                    # credential-transition side effects below would destroy
+                    # the winner's just-installed credentials and reinstate
+                    # ours. An unknown rowcount is not proof of a win either.
+                    rowcount = getattr(cursor, "rowcount", None)
+                    if (
+                        not isinstance(rowcount, int)
+                        or isinstance(rowcount, bool)
+                        or rowcount < 1
+                    ):
+                        raise UserExistsError(
+                            "Email address changed concurrently; retry", "email"
+                        )
 
                 if email_changed:
                     # Recovery-token replay fix: an email token row carries only

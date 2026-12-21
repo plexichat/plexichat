@@ -92,7 +92,11 @@ def test_email_change_transition_writes_are_load_bearing(db, auth_manager):
     def vulnerable_execute(sql, params=()):
         s = " ".join(str(sql).split())
         if "UPDATE auth_users" in s and "email_verified = ?" in s:
-            return _Cursor()  # simulate no verification demotion
+            # Simulate a write that "succeeds" but skips the demotion. A zero
+            # rowcount would now be caught by the address CAS and abort the
+            # transition, which is the opposite of what this must-fail-before
+            # test wants to observe.
+            return _Cursor(rowcount=1)  # simulate no verification demotion
         if "auth_sessions SET revoked = 1" in s:
             return _Cursor()  # simulate no session revocation
         return orig_execute(sql, params)
