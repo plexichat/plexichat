@@ -9,7 +9,8 @@ notice is the product-level control that closes that silence.
 
 Covered here:
 - a successful change mails both the OLD address (notice) and the NEW one
-  (verification);
+  (verification), and the notice to the OLD address does not repeat the NEW
+  address (the old mailbox may no longer be controlled by the owner);
 - a same-address resubmission mails nothing;
 - a rejected (UNIQUE collision) change mails nothing to the old address;
 - a failing NEW-address verification mail does not suppress the notice;
@@ -62,7 +63,9 @@ class TestEmailChangeNotifiesOldAddress:
 
         subject, body = sent[old_email].args[1], sent[old_email].args[2]
         assert "changed" in subject.lower()
-        assert new_email in body
+        # The old mailbox is no longer the recovery channel: it must not learn
+        # the new address (it may be abandoned, shared or compromised).
+        assert new_email not in body
         assert "did not" in body.lower()
         assert sent[new_email].args[1] == "Verify Email"
 

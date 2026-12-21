@@ -502,6 +502,14 @@ class ProfileMixin(AuthManagerProtocol):
         # and independently of the NEW-address verification mail, so a
         # delivery failure in either message neither blocks the other nor
         # fails the already-durable change.
+        #
+        # The message deliberately does NOT repeat the NEW address. The old
+        # mailbox is no longer the account's recovery channel: it may be
+        # abandoned, shared, or already compromised (losing it is a common
+        # reason to change the address at all), so echoing the new address
+        # there hands it to whoever can still read that inbox. The owner does
+        # not need it to act -- the verification mail goes to the new address
+        # and the current address is visible after signing in.
         if updates and email_changed and old_email and self.email_sender:
             try:
                 self.email_sender.send(
@@ -509,7 +517,7 @@ class ProfileMixin(AuthManagerProtocol):
                     "Email Address Changed",
                     (
                         "The email address for your PlexiChat account was "
-                        f"changed to {email}.\n\n"
+                        "changed.\n\n"
                         "If you made this change, no action is needed.\n\n"
                         "If you did not, someone may have access to your "
                         "account. Sign in with your username and current "
