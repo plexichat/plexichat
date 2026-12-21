@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 from src.api.websocket.artifacts import (
     _MAX_SNAPSHOT_PAYLOAD_BYTES,
+    _MAX_SYNC_OPS_BYTES,
     _snapshot_payload_exceeds_budget,
     cap_snapshot_payload,
+    cap_sync_ops,
     send_artifact_sync,
 )
 
@@ -232,3 +234,61 @@ def test_send_sync_defaults_not_truncated():
     assert d["snapshot"] == {"content": "small"}
     assert d["snapshot_truncated"] is False
     assert d["ops"] == [{"seq": 1}]
+
+
+def test_cap_sync_ops_small_list_passes_through():
+    """A normal replay list is returned unchanged."""
+    ops = [
+        {"seq": 1, "op_type": "insert", "op": {"text": "hello"}},
+        {"seq": 2, "op_type": "delete", "op": {"ids": [1, 2, 3]}},
+    ]
+    assert cap_sync_ops(ops) == ops
+
+
+def test_cap_sync_ops_oversized_aggregate_is_truncated():
+    """A count-capped list of near-ceiling ops cannot sum to ~128 MB.
+
+    Each op is well under the per-op cap and the list under the count cap,
+    but the aggregate is far past the frame budget. Only the fitting prefix
+    is kept, and it stays maximal: the next op would not fit.
+    """
+    ops = [{"seq": i, "op": {"blob": "x" * 8192}} for i in range(500)]
+    kept = cap_sync_ops(ops)
+    assert kept == ops[: len(kept)]
+    assert 0 < len(kept) < len(ops)
+    # Keeping the prefix is idempotent, and the first dropped op no longer fits.
+    assert cap_sync_ops(kept) == kept
+    assert cap_sync_ops(kept + [ops[len(kept)]]) == kept
+
+
+def test_cap_sync_ops_single_oversized_op_is_dropped():
+    """One op past the aggregate budget yields no replay, not a huge frame."""
+    op = {"seq": 1, "op": {"blob": "x" * _MAX_SYNC_OPS_BYTES}}
+    assert cap_sync_ops([op]) == []
+
+
+def test_cap_sync_ops_shared_subtree_is_bounded():
+    """A DAG-shaped op is cut off at the budget instead of expanded 2**40."""
+    node: object = {"leaf": 0}
+    for _ in range(40):
+        node = {"a": node, "b": node}
+    assert cap_sync_ops([{"seq": 1, "op": node}]) == []
+
+
+def test_cap_sync_ops_non_list_fails_closed():
+    """Defensive: anything that is not a list/tuple is dropped, never walked."""
+    assert cap_sync_ops(None) == []
+    assert cap_sync_ops({"seq": 1}) == []
+
+
+def test_send_sync_truncates_oversized_ops_aggregate():
+    """The sender ships only the fitting ops prefix, not a ~128 MB frame."""
+    ops = [{"seq": i, "op": {"blob": "x" * 8192}} for i in range(500)]
+    conn = _connection()
+    sent = asyncio.run(
+        send_artifact_sync(conn, 123, {}, ops=ops, rate_limit_per_minute=1000)
+    )
+    assert sent is True
+    d = conn.send_json.call_args.args[0]["d"]
+    assert 0 < len(d["ops"]) < len(ops)
+    assert cap_sync_ops(d["ops"]) == d["ops"]

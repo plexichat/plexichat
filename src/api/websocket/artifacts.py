@@ -198,6 +198,15 @@ _MAX_SNAPSHOT_PAYLOAD_BYTES = 256 * 1024
 # let a deep list/tuple payload through the cap and then blew up the send.
 _MAX_SNAPSHOT_PAYLOAD_DEPTH = 64
 
+# Aggregate ceiling for the ops replayed to a late joiner. Each op is bounded
+# individually (``MAX_OP_PAYLOAD_BYTES``) and the list in count
+# (``MAX_OP_BATCH``), but 500 x 256 KiB is still ~128 MB in ONE frame: a
+# per-op cap says nothing about their sum. The ops go through the same
+# bounded pre-encoding walk as the snapshot; only the longest fitting prefix
+# is shipped and the client resumes the rest from its advanced ``base_seq``
+# on a later subscribe.
+_MAX_SYNC_OPS_BYTES = 256 * 1024
+
 
 def _encoded_int_chars(value: int) -> int:
     """Cheap upper bound on the decimal characters written for *value*.
@@ -210,17 +219,17 @@ def _encoded_int_chars(value: int) -> int:
     return (value.bit_length() * 30103) // 100000 + 1 + (1 if value < 0 else 0)
 
 
-def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
-    """Iteratively report whether *payload* cannot fit the snapshot caps.
+def _payload_units(payload: object, budget: int) -> Optional[int]:
+    """Return the bounded-walk unit count for *payload*, or None past *budget*.
 
     One walk enforces every shape dimension: nesting depth, expanded node
     count (total object keys + array items), string characters (keys
-    included) and, through those, the aggregate byte budget. Every visited
+    included) and, through those, an aggregate byte budget. Every visited
     node and every string character contributes at least one byte to the
     JSON encoding (quotes, separators and escapes only add more), so a
-    payload that trips the node/text budget would also be rejected by the
-    byte cap -- checking it here merely bounds the work done *before* the
-    encoding is materialised.
+    payload that trips the node/text budget would also be rejected by an
+    equivalent byte cap -- checking it here merely bounds the work done
+    *before* the encoding is materialised.
 
     Expanded occurrences are counted, not unique objects: ``json.dumps``
     encodes a shared (DAG-shaped) subtree once per reference, so it must be
@@ -228,8 +237,11 @@ def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
     budget is exceeded, which is what keeps such a payload from expanding
     exponentially; a cycle is likewise cut off by the depth and budget
     checks instead of looping forever.
+
+    The returned count is a lower bound on the encoded size of *payload*
+    (each counted unit is at least one byte), so callers can subtract it
+    from a shared budget to bound a sequence of payloads.
     """
-    budget = _MAX_SNAPSHOT_PAYLOAD_BYTES
     nodes = 0
     text = 0
     stack: list[tuple[object, int]] = [(payload, 1)]
@@ -239,14 +251,14 @@ def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
         if depth > _MAX_SNAPSHOT_PAYLOAD_DEPTH and isinstance(
             node, (dict, list, tuple)
         ):
-            return True
+            return None
         remaining = budget - nodes - text
         if isinstance(node, dict):
             # Every entry costs at least one more node in the encoding, so a
             # container wider than the remaining budget cannot fit. Checking
             # before pushing also keeps the work stack bounded.
             if len(node) > remaining:
-                return True
+                return None
             for key, child in node.items():
                 if isinstance(key, str):
                     text += len(key)
@@ -255,7 +267,7 @@ def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
                 stack.append((child, depth + 1))
         elif isinstance(node, (list, tuple)):
             if len(node) > remaining:
-                return True
+                return None
             stack.extend((child, depth + 1) for child in node)
         elif isinstance(node, str):
             text += len(node)
@@ -264,8 +276,18 @@ def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
             # written out in full by the encoder below.
             text += _encoded_int_chars(node)
         if nodes + text > budget:
-            return True
-    return False
+            return None
+    return nodes + text
+
+
+def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
+    """Iteratively report whether *payload* cannot fit the snapshot caps.
+
+    Thin wrapper over :func:`_payload_units` pinned to
+    :data:`_MAX_SNAPSHOT_PAYLOAD_BYTES`; see that helper for the shape
+    dimensions it enforces.
+    """
+    return _payload_units(payload, _MAX_SNAPSHOT_PAYLOAD_BYTES) is None
 
 
 def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
@@ -303,6 +325,35 @@ def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
     if size > _MAX_SNAPSHOT_PAYLOAD_BYTES:
         return {}, True
     return payload, False
+
+
+def cap_sync_ops(ops: object) -> list:
+    """Return the longest prefix of *ops* that fits the aggregate budget.
+
+    A per-op cap and a count cap still let ``MAX_OP_BATCH`` near-ceiling ops
+    sum to ~128 MB in one late-join frame. Walk each op with the same
+    bounded pre-encoding walk as the snapshot and stop at the first one that
+    does not fit the remaining :data:`_MAX_SYNC_OPS_BYTES`, so both the frame
+    and the recursive id-stringify walk that builds it stay bounded.
+
+    The prefix is kept in order: the replayed seq chain stays contiguous
+    from the client's ``base_seq``, and the dropped tail is re-requested by
+    a later subscribe with the advanced ``base_seq``. Non-list input
+    (defensive) yields an empty list.
+    """
+    if not isinstance(ops, (list, tuple)):
+        return []
+    # One unit is reserved for the ops array itself so the whole kept list
+    # still fits one budget walk.
+    remaining = _MAX_SYNC_OPS_BYTES - 1
+    kept: list = []
+    for op in ops:
+        units = _payload_units(op, remaining)
+        if units is None:
+            break
+        kept.append(op)
+        remaining -= units
+    return kept
 
 
 def get_artifact_subscription_registry() -> ArtifactSubscriptionRegistry:
@@ -571,7 +622,9 @@ async def send_artifact_sync(
         artifact_id: Artifact the snapshot belongs to.
         snapshot: Full snapshot payload (caller-provided).
         ops: Optional persisted ops to replay to the joiner (each entry is
-            ``{seq, op_type, actor_id, created_at, op}``).
+            ``{seq, op_type, actor_id, created_at, op}``). The aggregate size
+            is capped (see :func:`cap_sync_ops`); only the fitting prefix is
+            shipped and the client resumes from its advanced ``base_seq``.
         rate_limit_per_minute: The gateway's configured per-connection
             limit. When omitted the connection's own default is used, so a
             tighter operator-configured gateway limit is honored here too
@@ -609,6 +662,11 @@ async def send_artifact_sync(
         # (``ValueError`` from ``str()``); both used to escape past the
         # documented ``False``-on-failure contract instead of failing
         # closed here.
+        #
+        # SECURITY: bound the AGGREGATE ops size before the same walk expands
+        # them. Each op is capped on persist and the list in count, but their
+        # sum is not, so a late joiner could receive ~128 MB in one frame.
+        ops = cap_sync_ops(ops)
         payload = {
             "op": int(GatewayOpcode.ARTIFACT_SYNC),
             # The caller-provided ``snapshot`` body and replay ``ops`` carry ids
@@ -619,7 +677,7 @@ async def send_artifact_sync(
                     # String ids: see note in relay_artifact_op about 2^53.
                     "artifact_id": str(artifact_id),
                     "snapshot": snapshot,
-                    "ops": ops or [],
+                    "ops": ops,
                     # L36: True when the payload was omitted because it exceeded
                     # the snapshot cap; the client must fetch the body over REST.
                     "snapshot_truncated": bool(snapshot_truncated),
