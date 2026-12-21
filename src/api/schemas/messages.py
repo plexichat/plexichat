@@ -5,7 +5,7 @@ Message schemas - Request/response models for message endpoints.
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
-from .common import SnowflakeID, require_hex_digest
+from .common import SNOWFLAKE_MAX, SnowflakeID, require_hex_digest
 from .url_types import HttpUrl
 from .reactions import ReactionResponse
 from .polls import PollInlineCreateRequest, PollResponse, PollResultsResponse
@@ -272,13 +272,22 @@ class MessagingSettingsUpdateRequest(BaseModel):
         None, description="Whether to automatically create DM conversations"
     )
     max_message_length: Optional[int] = Field(
-        None, description="Maximum message length"
+        None,
+        ge=0,
+        le=SNOWFLAKE_MAX,
+        description="Maximum message length",
     )
     max_attachment_size: Optional[int] = Field(
-        None, description="Maximum attachment size"
+        None,
+        ge=0,
+        le=SNOWFLAKE_MAX,
+        description="Maximum attachment size",
     )
     max_attachments_per_message: Optional[int] = Field(
-        None, description="Maximum attachments per message"
+        None,
+        ge=0,
+        le=SNOWFLAKE_MAX,
+        description="Maximum attachments per message",
     )
 
 

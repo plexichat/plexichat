@@ -9,6 +9,7 @@ from ..repositories.user_settings import UserSettingsRepository
 from .base import BaseService
 from src.core.base import SnowflakeID
 from src.core.database import cached
+from src.core.security.hardening import SNOWFLAKE_MAX, bounded_int
 
 
 class UserSettingsService(BaseService):
@@ -71,6 +72,34 @@ class UserSettingsService(BaseService):
             max_attachments_per_message
             if max_attachments_per_message is not None
             else current.max_attachments_per_message
+        )
+        # These three values are persisted into signed 64-bit INTEGER columns
+        # and later used as ceilings, so they must stay within that range:
+        # a value past 2**63-1 raises at the DB bind (a 500), and a negative
+        # one inverts the ceiling check. ``None`` keeps "use the default".
+        new_length = (
+            None
+            if new_length is None
+            else bounded_int(
+                new_length, "max_message_length", minimum=0, maximum=SNOWFLAKE_MAX
+            )
+        )
+        new_att_size = (
+            None
+            if new_att_size is None
+            else bounded_int(
+                new_att_size, "max_attachment_size", minimum=0, maximum=SNOWFLAKE_MAX
+            )
+        )
+        new_att_count = (
+            None
+            if new_att_count is None
+            else bounded_int(
+                new_att_count,
+                "max_attachments_per_message",
+                minimum=0,
+                maximum=SNOWFLAKE_MAX,
+            )
         )
         new_read_receipts = (
             read_receipts_enabled

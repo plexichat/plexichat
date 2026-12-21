@@ -14,7 +14,7 @@ from ..exceptions import (
     AttachmentTooLargeError,
     AttachmentLimitError,
 )
-from .base import BaseService
+from .base import BaseService, effective_user_limit
 from .participant import ParticipantService
 from .user_settings import UserSettingsService
 from src.core.base import SnowflakeID
@@ -70,10 +70,12 @@ class AttachmentService(BaseService):
         if msg_row["author_id"] != user_id:
             raise MessageAccessDeniedError("Can only add attachments to own messages")
 
-        # Check size limit
+        # Check size limit. The per-user value is an override: it may tighten
+        # the configured ceiling but never raise it.
         user_settings = self._user_settings_svc.get_message_settings(user_id)
-        max_size = user_settings.max_attachment_size or self._get_config(
-            "max_attachment_size", 10485760
+        max_size = effective_user_limit(
+            user_settings.max_attachment_size,
+            self._get_config("max_attachment_size", 10485760),
         )
 
         if size > max_size:
@@ -86,8 +88,9 @@ class AttachmentService(BaseService):
         # read a below-cap count, so the atomic guarded INSERT below is what
         # actually enforces the cap.
         existing_count = self._repo.count_by_message(message_id)
-        max_count = user_settings.max_attachments_per_message or self._get_config(
-            "max_attachments_per_message", 10
+        max_count = effective_user_limit(
+            user_settings.max_attachments_per_message,
+            self._get_config("max_attachments_per_message", 10),
         )
 
         if existing_count >= max_count:

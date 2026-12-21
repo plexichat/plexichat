@@ -13,6 +13,11 @@ import time
 
 from src.core.base import SnowflakeID
 from src.core.database.collections import CappedDict
+from src.core.security.hardening import (
+    HardeningViolation,
+    SNOWFLAKE_MAX,
+    bounded_int,
+)
 import utils.config as config
 import utils.logger as logger
 
@@ -218,6 +223,36 @@ def decode_cached_service_value(raw: Any) -> Optional[Any]:
 #: worker A left worker B's ``is_participant`` verdict cached as True for the
 #: whole 60s shared TTL, so a removed member kept access to the conversation.
 LOCAL_CACHE_TTL_SECONDS = 1.0
+
+
+def effective_user_limit(override: Any, default: int) -> int:
+    """Resolve a per-user limit override so it can only tighten ``default``.
+
+    ``msg_user_settings.max_message_length`` / ``max_attachment_size`` /
+    ``max_attachments_per_message`` are nullable *overrides* of the deployment
+    limit, but the use sites replaced the policy value outright
+    (``override or configured``). A caller could therefore raise their own
+    message-length, attachment-size or attachment-count ceiling above the
+    configured policy -- the opposite of what an override on a limit means,
+    and inconsistent with the web client, which already takes the smallest
+    of the tier/user/hard limits.
+
+    Overrides that are absent, non-positive, fractional, non-numeric or wider
+    than a signed 64-bit integer fall back to ``default`` (fail safe: a
+    corrupt stored value must not widen the limit); a valid smaller value
+    tightens it.
+    """
+    try:
+        value = bounded_int(
+            override,
+            "user limit",
+            minimum=1,
+            maximum=SNOWFLAKE_MAX,
+            default=None,
+        )
+    except HardeningViolation:
+        return default
+    return min(value, default)
 
 
 class BaseService:

@@ -31,7 +31,12 @@ from ...exceptions import (
     ContentTooLongError,
     AttachmentLimitError,
 )
-from ..base import BaseService, _get_relationships_module, get_encrypt_messages_default
+from ..base import (
+    BaseService,
+    _get_relationships_module,
+    effective_user_limit,
+    get_encrypt_messages_default,
+)
 from .protocol import MessageServiceProtocol
 from .search_helpers import search_index_message
 
@@ -95,8 +100,12 @@ class SendMixin(BaseService, MessageServiceProtocol):
         )
 
         user_settings = self._user_settings_svc.get_message_settings(user_id)
-        max_length = user_settings.max_message_length or self._get_config(
-            "max_message_length", 4000
+        # The per-user value is an override, not a replacement: it may tighten
+        # the configured ceiling but never raise it (a caller could otherwise
+        # set max_message_length past the deployment policy).
+        max_length = effective_user_limit(
+            user_settings.max_message_length,
+            self._get_config("max_message_length", 4000),
         )
 
         user_filter = self._content_filter_svc.get_filter_settings(user_id)
@@ -127,9 +136,9 @@ class SendMixin(BaseService, MessageServiceProtocol):
                 )
 
         if attachments:
-            max_attachments = (
-                user_settings.max_attachments_per_message
-                or self._get_config("max_attachments_per_message", 10)
+            max_attachments = effective_user_limit(
+                user_settings.max_attachments_per_message,
+                self._get_config("max_attachments_per_message", 10),
             )
             if len(attachments) > max_attachments:
                 raise AttachmentLimitError(

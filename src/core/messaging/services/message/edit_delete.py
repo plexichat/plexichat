@@ -20,7 +20,7 @@ from ...exceptions import (
     MessageConflictError,
     MessageEditWindowExpiredError,
 )
-from ..base import BaseService, get_encrypt_messages_default
+from ..base import BaseService, effective_user_limit, get_encrypt_messages_default
 from .. import unread_cache
 from .protocol import MessageServiceProtocol
 from .search_helpers import search_index_message, search_remove_from_index
@@ -397,8 +397,11 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                 )
 
         user_settings = self._user_settings_svc.get_message_settings(user_id)
-        max_length = user_settings.max_message_length or self._get_config(
-            "max_message_length", 4000
+        # Override semantics: the per-user value may tighten the configured
+        # ceiling but never raise it.
+        max_length = effective_user_limit(
+            user_settings.max_message_length,
+            self._get_config("max_message_length", 4000),
         )
         user_filter = self._content_filter_svc.get_filter_settings(user_id)
 

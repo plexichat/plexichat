@@ -17,6 +17,17 @@ from src.api.routes.users.settings import SettingsMixin
 from src.api.schemas.common import SnowflakeID
 from src.api.schemas.messages import MessagingSettingsUpdateRequest
 from src.core.auth.models import AccountType
+from src.core.messaging.services.base import effective_user_limit
+from src.core.messaging.services.user_settings import UserSettingsService
+from src.core.security.hardening import SNOWFLAKE_MAX
+from pydantic import ValidationError
+
+#: Per-user messaging ceilings persisted into signed 64-bit INTEGER columns.
+_OVERRIDE_FIELDS = (
+    "max_message_length",
+    "max_attachment_size",
+    "max_attachments_per_message",
+)
 
 PRIVILEGED = {
     "is_admin": True,
@@ -75,3 +86,46 @@ def test_messaging_settings_patch_allowlist_is_explicit():
     assert "role" not in _MESSAGING_SETTINGS_UPDATE_FIELDS
     assert "permissions" not in _MESSAGING_SETTINGS_UPDATE_FIELDS
     assert "user_id" not in _MESSAGING_SETTINGS_UPDATE_FIELDS
+
+
+@pytest.mark.parametrize("field_name", _OVERRIDE_FIELDS)
+def test_messaging_settings_numeric_overrides_are_bounded(field_name):
+    """A numeric ceiling must stay inside the signed 64-bit storage range.
+
+    These values are persisted into INTEGER columns and later used as
+    ceilings. An unvalidated value past 2**63-1 raises at the DB bind (a 500)
+    and a negative one inverts the ceiling check.
+    """
+    for accepted in (None, 0, 1, SNOWFLAKE_MAX):
+        model = MessagingSettingsUpdateRequest.model_validate({field_name: accepted})
+        assert getattr(model, field_name) == accepted
+
+    for hostile in (-1, SNOWFLAKE_MAX + 1, 10**30):
+        with pytest.raises(ValidationError):
+            MessagingSettingsUpdateRequest.model_validate({field_name: hostile})
+
+
+@pytest.mark.parametrize("field_name", _OVERRIDE_FIELDS)
+def test_update_message_settings_rejects_unstorable_overrides(
+    db, test_user, field_name
+):
+    """Direct manager calls cannot persist an out-of-range ceiling either."""
+    service = UserSettingsService(db)
+
+    for hostile in (-1, SNOWFLAKE_MAX + 1, 10**30):
+        with pytest.raises(ValueError):
+            service.update_message_settings(test_user.id, **{field_name: hostile})
+
+    assert getattr(service.get_message_settings(test_user.id), field_name) is None
+
+
+def test_effective_user_limit_only_tightens():
+    """The override resolves to min(override, policy); garbage fails safe."""
+    assert effective_user_limit(None, 4000) == 4000
+    assert effective_user_limit(0, 4000) == 4000
+    assert effective_user_limit(-1, 4000) == 4000
+    assert effective_user_limit(1.5, 4000) == 4000
+    assert effective_user_limit("not-a-number", 4000) == 4000
+    assert effective_user_limit(SNOWFLAKE_MAX, 4000) == 4000
+    assert effective_user_limit(10**30, 4000) == 4000
+    assert effective_user_limit(100, 4000) == 100

@@ -92,3 +92,36 @@ def test_listing_after_a_send_returns_models_from_the_recent_cache(
 
     assert [m.id for m in messages] == [sent.id]
     assert messages[0].content == "cached payload"
+
+
+def test_user_message_length_override_cannot_raise_the_global_cap(
+    messaging_manager, two_users
+):
+    """A per-user override tightens the configured limit, never widens it.
+
+    ``msg_user_settings.max_message_length`` used to replace the configured
+    cap outright (``override or configured``), so a caller could PATCH it past
+    the deployment policy and then send messages the server was configured to
+    reject. The web client already resolves the smallest applicable limit.
+    """
+    from src.core.messaging.exceptions import ContentTooLongError
+
+    user1, user2 = two_users
+    dm = messaging_manager.create_dm(user1.id, user2.id)
+    messaging_manager.update_user_message_settings(user1.id, max_message_length=10**9)
+
+    with pytest.raises(ContentTooLongError):
+        messaging_manager.send_message(user1.id, dm.id, "x" * 4001)
+
+
+def test_user_message_length_override_still_tightens(messaging_manager, two_users):
+    """A smaller per-user override keeps working after the clamp."""
+    from src.core.messaging.exceptions import ContentTooLongError
+
+    user1, user2 = two_users
+    dm = messaging_manager.create_dm(user1.id, user2.id)
+    messaging_manager.update_user_message_settings(user1.id, max_message_length=10)
+
+    with pytest.raises(ContentTooLongError):
+        messaging_manager.send_message(user1.id, dm.id, "x" * 11)
+    assert messaging_manager.send_message(user1.id, dm.id, "x" * 10) is not None
