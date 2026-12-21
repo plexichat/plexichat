@@ -569,6 +569,26 @@ class OpcodeHandler:
             )
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
+        # ``d`` must be a JSON object for every routed opcode. The receive loop
+        # only guarantees the FRAME envelope is an object, so a truthy
+        # scalar/list ``d`` (``"d": [1, 2]``, ``"d": "x"``, ``"d": 7``) reached
+        # ``data.get`` inside a handler and raised AttributeError, tearing the
+        # socket down as an internal error instead of the documented
+        # DECODE_ERROR for an invalid payload. One guard here covers every
+        # current and future handler. HEARTBEAT is exempt: its ``d`` is a
+        # convention-only sequence scalar (or null) that the handler never
+        # reads, and the docs explicitly allow it.
+        if (
+            op is not GatewayOpcode.HEARTBEAT
+            and data is not None
+            and not isinstance(data, dict)
+        ):
+            logger.warning(
+                f"Connection {connection.connection_id}: {op.name} payload is "
+                f"not a JSON object ({type(data).__name__}); rejecting"
+            )
+            return None, None, int(GatewayCloseCode.DECODE_ERROR)
+
         # O(1) dispatch: one table lookup replaces the old linear chain that
         # compared every frame against ~21 opcodes. A missing entry fails
         # closed with UNKNOWN_OPCODE, exactly like the old ``else`` branch.
