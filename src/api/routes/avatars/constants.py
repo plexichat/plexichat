@@ -54,7 +54,11 @@ SERVER_ICON_URL_PREFIX: str = "/api/v1/avatars/servers"
 # ---------------------------------------------------------------------------
 
 _MAX_CHECKSUM_CACHE_ENTRIES: int = 4096
-_CHECKSUM_CACHE_TTL_SEC: float = 1800.0
+# Same 30s cross-node window as every other process-local media cache
+# (``DEFAULT_FILE_META_CACHE_TTL_SECONDS``): a peer node's upload/delete can
+# only evict its own checksum/absent entries, so this TTL is what bounds how
+# long a stale ETag verdict (or a stale "no avatar" verdict) may be served.
+_CHECKSUM_CACHE_TTL_SEC: float = 30.0
 
 # ---------------------------------------------------------------------------
 # Path-traversal / safe identifier guards.

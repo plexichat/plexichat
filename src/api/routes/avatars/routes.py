@@ -264,8 +264,12 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                         result = None
             if not result:
                 # Remember the negative lookup so repeat requests skip both
-                # the checksum and the binary read for this user.
-                _cache_set_checksum(_avatar_absent_cache, uid, "1")
+                # the checksum and the binary read for this user. Only a miss
+                # may prime it: re-priming on a hit restarted the TTL every
+                # request, so a hot user's "absent" verdict never expired and
+                # a peer node's upload was never observed.
+                if not avatar_absent:
+                    _cache_set_checksum(_avatar_absent_cache, uid, "1")
                 # Generate a default SVG avatar if none exists
                 cached_initials = _user_initials_cache.get(uid)
                 if cached_initials is not None:
@@ -666,8 +670,12 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                         result = None
             if not result:
                 # Remember the negative lookup so repeat requests skip both
-                # the checksum and the binary read for this server.
-                _cache_set_checksum(_icon_absent_cache, sid, "1")
+                # the checksum and the binary read for this server. Only a
+                # miss may prime it: re-priming on a hit restarted the TTL on
+                # every request, so a hot server's "absent" verdict never
+                # expired and a peer node's upload was never observed.
+                if not icon_absent:
+                    _cache_set_checksum(_icon_absent_cache, sid, "1")
                 # Generate a default SVG icon if none exists
                 initials = _server_initials_cache.get(sid)
                 if initials is None:
