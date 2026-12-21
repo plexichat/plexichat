@@ -338,8 +338,13 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
 
         avatar_data, _declared_content_type, checksum = result
 
-        # Update local checksum cache
-        if checksum:
+        # Update local checksum cache. Only a value that is not already cached
+        # may be stored: this cache is process-local, so its TTL is the whole
+        # cross-node staleness window for the ETag fast path. Re-storing an
+        # identical warm entry (this request may have been a hit on the
+        # resolved-payload cache) restarted that TTL on every serve, so a hot
+        # avatar's pre-upload ETag could outlive the payload entry it came from.
+        if checksum and _avatar_checksum_cache.get(uid) != checksum:
             _cache_set_checksum(_avatar_checksum_cache, uid, checksum)
 
         # Never echo the stored (client-supplied) type as the response MIME;
@@ -742,8 +747,10 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
 
         icon_data, _declared_content_type, checksum = result
 
-        # Update local checksum cache
-        if checksum:
+        # Update local checksum cache. See get_user_avatar: re-storing an
+        # identical warm entry would restart the TTL that bounds cross-node
+        # ETag staleness, because a warm payload hit reaches this line too.
+        if checksum and _icon_checksum_cache.get(sid) != checksum:
             _cache_set_checksum(_icon_checksum_cache, sid, checksum)
 
         # Derive the response MIME from the validated payload, never from the
