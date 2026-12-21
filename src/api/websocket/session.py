@@ -542,6 +542,13 @@ class Session:
     connection_id: Optional[str] = None
     replay_events: List[Dict[str, Any]] = field(default_factory=list)
     max_replay_events: int = 100
+    # Highest sequence that has left the replay window: evicted oldest-first
+    # once the count/byte budget overflowed, dropped as oversized, or dropped
+    # during hydration. A RESUME cursor below this can never receive a
+    # complete replay, so it is refused (INVALID_SESSION -> re-IDENTIFY)
+    # instead of resuming into a silent gap. Persisted in the shared snapshot
+    # so a sibling worker reaches the same verdict.
+    replay_floor: int = 0
     # Running serialized size of ``replay_events``, maintained by
     # ``add_replay_event`` and rebuilt in ``__post_init__`` so foreign state
     # (cross-worker hydration) cannot smuggle an oversized buffer past the
@@ -587,16 +594,44 @@ class Session:
             self.max_replay_events = bounded_batch(self.max_replay_events, default=100)
         except ValueError:
             self.max_replay_events = 100
+        # The replay floor is peer-written on the hydration path: require the
+        # plain non-negative int the writer emits instead of letting a
+        # bool/float/str install a bogus loss watermark.
+        if type(self.replay_floor) is not int or self.replay_floor < 0:
+            self.replay_floor = 0
         # Events supplied at construction never passed through
         # ``add_replay_event``. This is the cross-worker hydration path in
         # particular: apply the same guards before any of them can be replayed
         # to a resuming client. ``sanitize_replay_events`` returns a fresh list
         # so a foreign/mutable payload cannot alias the session's buffer.
         if self.replay_events:
+            supplied_events = self.replay_events
             kept, sizes = self._sanitize_with_sizes(
-                self.replay_events, self.max_replay_events
+                supplied_events, self.max_replay_events
             )
             self.replay_events = kept
+            # Frames sanitize dropped (count/byte eviction, oversized or
+            # malformed entries) can never be replayed again. Record the
+            # highest well-formed sequence among them so a cursor below it is
+            # refused instead of silently skipping those frames. A sequence
+            # still present in the kept buffer (a deduped duplicate) is not a
+            # loss.
+            kept_sequences = {
+                event["s"]
+                for event in kept
+                if isinstance(event, dict) and type(event.get("s")) is int
+            }
+            if isinstance(supplied_events, (list, tuple)):
+                for event in supplied_events:
+                    if not isinstance(event, dict):
+                        continue
+                    supplied_sequence = event.get("s")
+                    if (
+                        type(supplied_sequence) is int
+                        and supplied_sequence not in kept_sequences
+                        and supplied_sequence > self.replay_floor
+                    ):
+                        self.replay_floor = supplied_sequence
             # Build the cache from the sizes sanitize already measured: no
             # second serialization of the whole buffer (the old code did one
             # pass here after sanitize's pass).
@@ -620,6 +655,10 @@ class Session:
         # construction path passes through. Kept frames all carry a
         # plain-int ``s`` (sanitize dropped the rest).
         self._raise_sequence_to_buffered_max()
+        # The floor names frames that once existed, so the high-water mark can
+        # never sit below it (a corrupt peer snapshot could claim otherwise).
+        if self.replay_floor > self.sequence:
+            self.sequence = self.replay_floor
 
     @staticmethod
     def _sanitize_with_sizes(
@@ -801,6 +840,12 @@ class Session:
             else MAX_REPLAY_EVENT_BYTES + 1
         )
         if size > MAX_REPLAY_EVENT_BYTES:
+            # The frame was delivered live but can never be replayed, so a
+            # cursor below its sequence is just as unrecoverable as after an
+            # eviction.
+            dropped_sequence = event.get("s") if isinstance(event, dict) else None
+            if type(dropped_sequence) is int and dropped_sequence > self.replay_floor:
+                self.replay_floor = dropped_sequence
             logger.warning(
                 f"Session {self.session_id}: dropping oversized replay event "
                 f"(>{MAX_REPLAY_EVENT_BYTES} bytes)"
@@ -834,9 +879,14 @@ class Session:
             len(self.replay_events) > self.max_replay_events
             or self.replay_bytes > MAX_SESSION_REPLAY_BYTES
         ):
-            self.replay_events.pop(0)
+            dropped = self.replay_events.pop(0)
             _, dropped_size = self._replay_size_cache.pop(0)
             self.replay_bytes -= dropped_size
+            # Remember the newest sequence that left the window: a later
+            # RESUME cursor below it can no longer be replayed completely.
+            dropped_sequence = dropped.get("s") if isinstance(dropped, dict) else None
+            if type(dropped_sequence) is int and dropped_sequence > self.replay_floor:
+                self.replay_floor = dropped_sequence
             evicted = True
         if evicted and not getattr(self, "_replay_overflow_warned", False):
             self._replay_overflow_warned = True
@@ -915,6 +965,23 @@ class Session:
                 seen_sequences.add(sequence)
                 result.append(event)
         return result
+
+    def can_replay_from(self, after_sequence: int) -> bool:
+        """Whether the bounded buffer still covers every frame after a cursor.
+
+        ``replay_floor`` records the highest sequence that left the window
+        (evicted oldest-first, dropped oversized, or dropped during
+        hydration), so a cursor below it has irrecoverably missed frames and
+        a RESUME would replay a partial window.  Cursors at or above it are
+        complete.  Malformed cursors are not adjudicated here: callers bound
+        or ignore them exactly as on every other resume path.
+        """
+        if type(after_sequence) is not int or after_sequence < 0:
+            return True
+        floor = self.replay_floor
+        if type(floor) is not int or floor < 0:
+            return True
+        return after_sequence >= floor
 
     def prune_replay_events_for_intents(self, intents: int) -> None:
         """Drop buffered frames the resumed connection's mask no longer allows.
@@ -1248,6 +1315,10 @@ class SessionManager:
             # presented under a different auth session of the same user.
             "auth_session_id": session.auth_session_id,
             "sequence": session.sequence,
+            # Newest sequence lost from the replay window (see
+            # ``Session.replay_floor``): a sibling must refuse the same
+            # unrecoverable cursors this worker would.
+            "replay_floor": session.replay_floor,
             "intents": session.intents,
             "created_at_epoch": session.created_at_epoch,
             "last_activity_epoch": session.last_activity_epoch,
@@ -1754,10 +1825,17 @@ class SessionManager:
             raw_sequence = payload.get("sequence", 0)
             if type(raw_sequence) is not int or raw_sequence < 0:
                 return None
+            # Optional (legacy snapshots predate it) but peer-written: a
+            # malformed floor must not install a bogus loss watermark, so
+            # fail closed exactly like the sequence above.
+            raw_floor = payload.get("replay_floor", 0)
+            if type(raw_floor) is not int or raw_floor < 0:
+                return None
             session = Session(
                 session_id=stored_id,
                 user_id=user_id,
                 sequence=raw_sequence,
+                replay_floor=raw_floor,
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
@@ -1889,6 +1967,13 @@ class SessionManager:
         local_sequence = local.sequence
         if type(local_sequence) is int:
             shared.sequence = max(shared.sequence, local_sequence)
+        # The floor is a loss watermark, not a freshness mark: taking the max
+        # keeps a cursor refused when *either* copy already evicted frames
+        # below it. A stale shared record with a lower floor must not make
+        # frames this worker lost look replayable again.
+        local_floor = local.replay_floor
+        if type(local_floor) is int and local_floor > shared.replay_floor:
+            shared.replay_floor = local_floor
         # The appended frames above already raised the mark, but frames the
         # shared buffer already carried (folded into ``base_sequence`` as
         # the dedupe gate) were never folded into the final watermark: a
@@ -2720,6 +2805,20 @@ class SessionManager:
         if not _auth_session_binding_matches(
             session.auth_session_id, presenter_auth_session_id
         ):
+            return None
+
+        # A cursor below the replay floor cannot be served the frames that
+        # already left the window: replaying would silently skip them. Refuse
+        # so the RESUME handler answers INVALID_SESSION (d: false) and the
+        # client re-IDENTIFYs for a fresh READY instead of resuming into an
+        # incomplete event stream. Cursors at or above the floor replay
+        # completely; a cursor ahead of the mark keeps the documented
+        # lower-bound behaviour (the mark is never moved backwards).
+        if not session.can_replay_from(sequence):
+            logger.info(
+                f"Session {session_id}: refusing RESUME from seq {sequence} "
+                f"below replay floor {session.replay_floor}"
+            )
             return None
 
         # Enforce the same per-user connection cap IDENTIFY enforces. A resume

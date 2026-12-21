@@ -4,7 +4,8 @@ import pytest
 import time
 
 from src.api.websocket.opcodes import GatewayOpcode, GatewayCloseCode
-from src.api.websocket.connection import Connection
+from src.api.websocket.connection import Connection, ConnectionState
+from src.api.websocket.session import Session
 
 
 class TestResumeHandler:
@@ -1152,3 +1153,278 @@ class TestResumeAuthSessionBinding:
         assert healed.auth_session_id == "auth-session"
         assert healed.connection_id == conn2.connection_id
         assert conn2.auth_session_id == "auth-session"
+
+
+class TestResumeEdgeRecovery:
+    """RESUME edge behavior: expiry, duplicate attempts and replay gaps.
+
+    Every refusal here answers ``INVALID_SESSION`` with ``d: false`` and
+    leaves the socket open, so the client's documented recovery is a fresh
+    ``IDENTIFY`` on the same socket.
+    """
+
+    @staticmethod
+    def _fresh_connection(session_manager, mock_websocket):
+        conn = Connection(
+            websocket=mock_websocket,
+            connection_id=session_manager.generate_connection_id(),
+            heartbeat_interval_ms=45000,
+        )
+        session_manager.add_connection(conn)
+        return conn
+
+    @pytest.mark.asyncio
+    async def test_expired_session_resume_is_invalid_and_reidentify_recovers(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        sample_identify_payload,
+    ):
+        """A session past the inactivity timeout is refused and re-identified.
+
+        ``can_resume_session`` drops the timed-out session, so the RESUME
+        cannot resurrect it; the same socket must stay usable for a fresh
+        IDENTIFY (the client's ``INVALID_SESSION`` branch).
+        """
+        origin = self._fresh_connection(session_manager, mock_websocket)
+        await opcode_handler.handle(
+            origin, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = origin.session_id
+        session = session_manager.get_session(session_id)
+        assert session is not None
+        # Past the 60s inactivity timeout. Nothing refreshes activity on a
+        # failed RESUME, so the session is unrecoverable.
+        session.last_activity_epoch = time.time() - 61
+
+        resumer = self._fresh_connection(session_manager, mock_websocket)
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer,
+            GatewayOpcode.RESUME,
+            {
+                "token": sample_identify_payload["token"],
+                "session_id": session_id,
+                "seq": 0,
+            },
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data == {"d": False}
+        assert close_code is None
+        assert session_manager.get_session(session_id) is None
+        assert resumer.is_authenticated is False
+
+        # RECOVERY: the refused socket is still fresh, so IDENTIFY starts a
+        # new session instead of being rejected as already authenticated.
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data["t"] == "READY"
+        assert close_code is None
+        assert resumer.is_authenticated is True
+        assert resumer.session_id != session_id
+
+    @pytest.mark.asyncio
+    async def test_duplicate_resume_on_same_socket_is_refused(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        sample_identify_payload,
+    ):
+        """A second RESUME on an already-resumed socket changes nothing."""
+        origin = self._fresh_connection(session_manager, mock_websocket)
+        await opcode_handler.handle(
+            origin, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = origin.session_id
+
+        resumer = self._fresh_connection(session_manager, mock_websocket)
+        payload = {
+            "token": sample_identify_payload["token"],
+            "session_id": session_id,
+            "seq": origin.sequence,
+        }
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer, GatewayOpcode.RESUME, payload
+        )
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data["t"] == "RESUMED"
+        assert close_code is None
+        session = session_manager.get_session(session_id)
+        assert session.connection_id == resumer.connection_id
+
+        # Duplicate attempt: refused as ALREADY_AUTHENTICATED, without moving
+        # the session again, disconnecting its owner, or replaying anything.
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer, GatewayOpcode.RESUME, payload
+        )
+
+        assert response_op is None
+        assert response_data is None
+        assert close_code == GatewayCloseCode.ALREADY_AUTHENTICATED
+        assert resumer.is_authenticated is True
+        assert session_manager.get_session(session_id).connection_id == (
+            resumer.connection_id
+        )
+
+    @pytest.mark.asyncio
+    async def test_duplicate_resume_from_third_socket_takes_over_once(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        sample_identify_payload,
+    ):
+        """Repeated resumes leave exactly one counted slot and one owner."""
+        origin = self._fresh_connection(session_manager, mock_websocket)
+        await opcode_handler.handle(
+            origin, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        session_id = origin.session_id
+        payload = {
+            "token": sample_identify_payload["token"],
+            "session_id": session_id,
+            "seq": 0,
+        }
+
+        second = self._fresh_connection(session_manager, mock_websocket)
+        assert (await opcode_handler.handle(second, GatewayOpcode.RESUME, payload))[
+            0
+        ] == GatewayOpcode.DISPATCH
+        third = self._fresh_connection(session_manager, mock_websocket)
+        assert (await opcode_handler.handle(third, GatewayOpcode.RESUME, payload))[
+            0
+        ] == GatewayOpcode.DISPATCH
+
+        session = session_manager.get_session(session_id)
+        assert session.connection_id == third.connection_id
+        # The superseded resumer was disconnected, and the user's counted
+        # slots collapsed to the single latest socket.
+        assert second.state == ConnectionState.DISCONNECTED
+        assert session_manager._user_connections[12345] == {third.connection_id}
+
+    @pytest.mark.asyncio
+    async def test_resume_below_replay_window_is_invalid_not_partial(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        sample_identify_payload,
+    ):
+        """A cursor older than the replay window must not resume into a gap.
+
+        The buffer keeps the newest 100 frames; a client whose cursor predates
+        them has irrecoverably missed events. Answering RESUMED would replay a
+        partial window and silently skip the rest, so the gateway must refuse
+        with INVALID_SESSION (d: false) and let the client re-IDENTIFY.
+        """
+        origin = self._fresh_connection(session_manager, mock_websocket)
+        session = session_manager.create_session(origin, 12345, 513)
+        origin.set_identified(12345, session.session_id, 513)
+        for n in range(1, 151):
+            session_manager.record_event(
+                session.session_id, {"op": 0, "t": "TEST", "s": n, "d": {}}
+            )
+        assert [event["s"] for event in session.replay_events] == list(range(51, 151))
+
+        resumer = self._fresh_connection(session_manager, mock_websocket)
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer,
+            GatewayOpcode.RESUME,
+            {
+                "token": sample_identify_payload["token"],
+                "session_id": session.session_id,
+                "seq": 0,
+            },
+        )
+
+        assert response_op == GatewayOpcode.INVALID_SESSION
+        assert response_data == {"d": False}
+        assert close_code is None
+        assert resumer.is_authenticated is False
+        # The old session was neither moved nor torn down by the refusal.
+        assert session.connection_id == origin.connection_id
+        assert session_manager.get_session(session.session_id) is session
+
+        # RECOVERY: a fresh IDENTIFY on the same socket starts over.
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer, GatewayOpcode.IDENTIFY, sample_identify_payload
+        )
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data["t"] == "READY"
+        assert close_code is None
+
+    @pytest.mark.asyncio
+    async def test_resume_at_replay_window_edge_replays_complete_window(
+        self,
+        opcode_handler,
+        session_manager,
+        mock_websocket,
+        sample_identify_payload,
+    ):
+        """The oldest still-buffered cursor is served, not refused."""
+        origin = self._fresh_connection(session_manager, mock_websocket)
+        session = session_manager.create_session(origin, 12345, 513)
+        origin.set_identified(12345, session.session_id, 513)
+        for n in range(1, 151):
+            session_manager.record_event(
+                session.session_id, {"op": 0, "t": "TEST", "s": n, "d": {}}
+            )
+
+        resumer = self._fresh_connection(session_manager, mock_websocket)
+        response_op, response_data, close_code = await opcode_handler.handle(
+            resumer,
+            GatewayOpcode.RESUME,
+            {
+                "token": sample_identify_payload["token"],
+                "session_id": session.session_id,
+                "seq": 50,
+            },
+        )
+
+        assert response_op == GatewayOpcode.DISPATCH
+        assert response_data["t"] == "RESUMED"
+        assert close_code is None
+        replayed = session_manager.get_replay_events(session.session_id, 50)
+        assert [event["s"] for event in replayed] == list(range(51, 151))
+
+    def test_replay_floor_survives_shared_snapshot_round_trip(self, session_manager):
+        """A sibling worker hydrates the floor and reaches the same verdict."""
+        session = Session(session_id="deadbeefdeadbeef", user_id=4242)
+        for n in range(1, 151):
+            session.add_replay_event({"s": n, "t": "TEST"})
+        assert session.replay_floor == 50
+
+        payload = session_manager._session_to_payload(session)
+        assert payload["replay_floor"] == 50
+        hydrated = session_manager._decode_shared_session(session.session_id, payload)
+
+        assert hydrated is not None
+        assert hydrated.replay_floor == 50
+        assert hydrated.can_replay_from(50) is True
+        assert hydrated.can_replay_from(49) is False
+
+    def test_hydration_records_floor_for_sanitized_overflow(self):
+        """Frames sanitize drops at construction also raise the floor."""
+        session = Session(
+            session_id="deadbeefdeadbeef",
+            user_id=4242,
+            replay_events=[{"s": n, "t": "TEST"} for n in range(1, 151)],
+        )
+
+        assert [event["s"] for event in session.replay_events] == list(range(51, 151))
+        assert session.replay_floor == 50
+        assert session.can_replay_from(50) is True
+        assert session.can_replay_from(49) is False
+
+    def test_merge_keeps_highest_replay_floor(self, session_manager):
+        """A stale local copy cannot lower the floor the shared record set."""
+        local = Session(session_id="deadbeefdeadbeef", user_id=4242, replay_floor=70)
+        shared = Session(session_id="deadbeefdeadbeef", user_id=4242, replay_floor=10)
+
+        merged = session_manager._merge_shared_session(local, shared)
+
+        assert merged.replay_floor == 70

@@ -258,6 +258,35 @@ def test_resume_with_dead_old_connection_still_enforces_cap(monkeypatch):
     assert manager_b.resume_session(conn_b, session.session_id, 0) is None
 
 
+def test_resume_after_handoff_back_to_first_worker_moves_slot(monkeypatch):
+    """A second handoff (B -> A) still moves the one counted slot.
+
+    After the session was resumed on B, A's local copy still names its own
+    (now closed) socket.  The next RESUME landing back on A must merge the
+    fresher shared owner, treat B's member as the live slot being moved, and
+    leave exactly one registry member -- never resurrect A's stale socket or
+    duplicate the count.
+    """
+    store, manager_a, manager_b = _workers(monkeypatch)
+    conn_a = _connection(manager_a, "conn-a")
+    session = _create_session_on_a(manager_a, conn_a)
+    registry = connection_registry_key(USER_ID)
+
+    conn_b = _connection(manager_b, "conn-b")
+    assert manager_b.resume_session(conn_b, session.session_id, 0) is not None
+    assert store.sets[registry] == {"node-B:conn-b"}
+
+    # The original socket is gone by the time the client reconnects to A.
+    manager_a.remove_connection("conn-a")
+    conn_a2 = _connection(manager_a, "conn-a2")
+    resumed = manager_a.resume_session(conn_a2, session.session_id, 0)
+
+    assert resumed is not None
+    assert resumed.connection_id == "conn-a2"
+    assert store.sets[registry] == {"node-A:conn-a2"}
+    assert manager_a.get_user_connection_count(USER_ID) == 1
+
+
 def test_shared_snapshot_with_malformed_connection_id_is_rejected(monkeypatch):
     """The peer-writable snapshot's connection id is validated before use."""
     store, manager_a, _ = _workers(monkeypatch)

@@ -280,6 +280,12 @@ and 8 MiB total, and each private frame is re-checked against your current
 channel or server membership before it is sent, so a frame recorded before a
 permission loss is not replayed afterwards.
 
+If your `seq` is older than the replay window (frames after it have already
+been evicted, dropped, or pruned), the resume is refused with
+`INVALID_SESSION` and `d: false` rather than replaying a partial window; start
+over with `IDENTIFY`. A `seq` at or above the session's current sequence is
+accepted as a lower bound and never moves the session backwards.
+
 A session can be resumed while it is inactive for less than 60 seconds
 (`session_timeout_ms`) and younger than its absolute 7-day lifetime
 (`MAX_SESSION_LIFETIME_MS`). The same per-user connection cap applies to resume.
