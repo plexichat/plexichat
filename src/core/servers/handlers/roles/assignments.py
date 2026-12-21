@@ -443,6 +443,15 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             if not is_postgres:
                 self.db.begin_transaction()
 
+            # SECURITY: the ``members.manage_roles`` verdict above was resolved
+            # BEFORE this transaction acquired the shared 142 -> 143 advisory
+            # locks. A peer ``update_role`` (serialized on those same locks)
+            # can revoke it in that gap, yet the re-derivations below only
+            # cover the role/member hierarchy and ownership -- not the
+            # capability itself. Re-check it under the held lock and fail
+            # closed before the privileged revoke.
+            self.manager.require_permission(user_id, server_id, "members.manage_roles")
+
             # N840 follow-up: ``is_owner`` and the ``_guard_member_target``
             # verdict above were captured BEFORE these 142 -> 143 advisory
             # locks were taken. ``transfer_ownership`` is CAS-guarded but

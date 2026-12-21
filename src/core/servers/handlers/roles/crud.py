@@ -272,6 +272,23 @@ class RoleCrudMixin(RoleHandlerProtocol):
             fresh_editor_perms = self.get_permissions(user_id, server_id)
             check_permissions_grantable(fresh_editor_perms, permissions)
 
+            # The new role's position was clamped against the actor's rank
+            # BEFORE this transaction. A demotion in the gap leaves that clamp
+            # stale and mints a role above the actor; re-derive the rank under
+            # the held lock and re-clamp, mirroring move_role's destination
+            # ceiling.
+            fresh_server = self.manager.get_server(server_id, user_id)
+            fresh_is_owner = _is_genuine_owner(
+                fresh_server, user_id
+            ) and _is_genuine_server_owner(fresh_server, user_id)
+            if not fresh_is_owner:
+                fresh_user_roles = self.manager._get_member_role_rows(
+                    server_id, user_id
+                )
+                fresh_user_highest = get_highest_role_position(fresh_user_roles)
+                if fresh_user_highest > 0 and position >= fresh_user_highest:
+                    position = fresh_user_highest - 1
+
             cursor = self.db.execute(
                 _ATOMIC_ROLE_INSERT_SQL,
                 (
@@ -534,6 +551,22 @@ class RoleCrudMixin(RoleHandlerProtocol):
                     raise RoleHierarchyError(
                         "Cannot modify a role at or above your highest role"
                     )
+
+                # The destination ceiling for a ``position`` change was
+                # validated pre-lock only. ``move_role`` re-derives it under
+                # this same lock: a demotion in the gap can drop the actor
+                # below the requested position while the target role's *old*
+                # position still passes the hierarchy decision above. Re-assert
+                # it so the position parameter cannot bypass move_role's guard.
+                if position is not None and position != role.position:
+                    fresh_user_highest = get_highest_role_position(fresh_user_roles)
+                    fresh_is_owner = _is_genuine_owner(
+                        fresh_server, user_id
+                    ) and _is_genuine_server_owner(fresh_server, user_id)
+                    if not fresh_is_owner and position >= fresh_user_highest:
+                        raise RoleHierarchyError(
+                            "Cannot move a role to or above your highest role"
+                        )
 
                 cursor = self.db.execute(query, (*set_params, role_id, role.position))
                 rowcount = getattr(cursor, "rowcount", None)
