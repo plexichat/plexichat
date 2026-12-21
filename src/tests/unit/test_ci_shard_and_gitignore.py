@@ -529,6 +529,33 @@ def test_precommit_runs_the_shard_map_check():
     assert re.search(files, ".ci/tooling/pytest-shard-map.json")
 
 
+def test_a_ci_job_runs_the_precommit_stage():
+    """The hook only gates a push if a CI job executes .pre-commit-config.yaml.
+
+    ``pytest-shard-map`` is just a config entry; nothing runs it by itself.
+    If the lint job stopped invoking pre-commit (or the job were dropped),
+    the map could drift on a pushed commit unnoticed until the sharded suite
+    reached this module -- the late detection the hook exists to prevent.
+    Pin the job's command, not only the hook's presence.
+    """
+    pipeline = yaml.safe_load(
+        (_PROJECT_ROOT / ".ci/pipeline.yml").read_text(encoding="utf-8")
+    )
+    lint = pipeline.get("lint:pre-commit")
+    assert lint, (
+        "no lint:pre-commit job in .ci/pipeline.yml: the shard-map hook would "
+        "never run in CI, and only the sharded suite's own unit tests would "
+        "notice a drifted map"
+    )
+    script = lint.get("script") or []
+    steps = [script] if isinstance(script, str) else list(script)
+    commands = "\n".join(str(step) for step in steps)
+    assert re.search(r"(?m)^\s*pre-commit run\b", commands), (
+        "lint:pre-commit does not actually run pre-commit; the shard-map hook "
+        "is local-only"
+    )
+
+
 def test_packing_puts_the_heavy_files_on_opposite_sides():
     # Longest first: ``a`` (10s) opens shard 0, the three 1s files then fill
     # shard 1 together. The point is that a single expensive file is not left
