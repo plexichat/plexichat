@@ -20,13 +20,13 @@ docker compose version
 
 ## Step 1: Generate the environment file
 
-Generate a secure `.env` file with the [environment generator](/docs/api/deployment/env-generator), or copy `plexichat/.env.example:1`:
+From the `plexichat/` checkout root, generate a secure `.env` file with the [environment generator](/docs/api/deployment/env-generator), or copy `.env.example`:
 
 ```bash
 umask 077
-cp plexichat/.env.example plexichat/.env
-chmod 600 plexichat/.env
-# Edit plexichat/.env and set strong values for POSTGRES_PASSWORD, VALKEY_PASSWORD,
+cp .env.example .env
+chmod 600 .env
+# Edit .env and set strong values for POSTGRES_PASSWORD, VALKEY_PASSWORD,
 # S3_ACCESS_KEY, S3_SECRET_KEY, and BACKUP_RESTIC_PASSWORD.
 ```
 
@@ -38,14 +38,17 @@ From the `plexichat/` directory, set pinned release tags and run:
 
 ```bash
 export BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154
-docker compose up -d
+# The compose file lives in docker/, and .env plus the ./config and
+# ./docker/runtime mounts resolve against the project directory.
+docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required by default (compose uses `:?` and supply-chain verification refuses `latest`/`dev`/floating tags). Use audited non-production overrides only when you explicitly understand the risk:
 
 ```bash
 # NOT for production: explicit audited override
-ALLOW_UNPINNED_IMAGES=1 BACKEND_VERSION=latest CLIENT_VERSION=latest docker compose up -d
+ALLOW_UNPINNED_IMAGES=1 BACKEND_VERSION=latest CLIENT_VERSION=latest \
+  docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
 
 This command does the following:
@@ -61,7 +64,7 @@ The first run takes 2–3 minutes to download images, install dependencies, and 
 Watch the logs:
 
 ```bash
-docker compose logs -f backend
+docker compose --project-directory . -f docker/docker-compose.yml logs -f backend
 ```
 
 Look for:
@@ -73,7 +76,7 @@ backend    | INFO: Application startup complete
 Check health status:
 
 ```bash
-docker compose ps
+docker compose --project-directory . -f docker/docker-compose.yml ps
 ```
 
 Expected output (names and ports vary by Compose project name):
@@ -106,8 +109,8 @@ plexichat-client-1  gitlab.plexichat.com/plexichat/plexichat-client/nginx:1.0.0a
 For RustFS console (9001) or direct Valkey/Postgres access, use `docker compose exec`:
 
 ```bash
-docker compose exec valkey redis-cli ping
-docker compose exec db psql -U plexichat -d plexichat -c "SELECT 1;"
+docker compose --project-directory . -f docker/docker-compose.yml exec valkey redis-cli ping
+docker compose --project-directory . -f docker/docker-compose.yml exec db psql -U plexichat -d plexichat -c "SELECT 1;"
 # To expose RustFS on the host, add a ports override; see index.md.
 ```
 
@@ -138,7 +141,7 @@ Expected fields include `status`, `version`, and `cross_worker_listener` (`src/a
 Verify API endpoints:
 
 ```bash
-docker compose exec backend python main.py self-test
+docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test
 ```
 
 This command runs automated checks for authentication, messaging, and server management.
@@ -151,14 +154,14 @@ This command runs automated checks for authentication, messaging, and server man
 2. View logs:
 
    ```bash
-   docker compose logs -f backend
+   docker compose --project-directory . -f docker/docker-compose.yml logs -f backend
    ```
 
 3. Run tests (the runtime image ships no test framework, so install the dev lock first):
 
    ```bash
-   docker compose exec backend pip install --require-hashes -r requirements/dev.txt
-   docker compose exec backend pytest
+   docker compose --project-directory . -f docker/docker-compose.yml exec backend pip install --require-hashes -r requirements/dev.txt
+   docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest
    ```
 
 See [Development workflow](development-workflow.md) for details.
@@ -168,25 +171,25 @@ See [Development workflow](development-workflow.md) for details.
 Pause without deleting data:
 
 ```bash
-docker compose stop
+docker compose --project-directory . -f docker/docker-compose.yml stop
 ```
 
 Resume:
 
 ```bash
-docker compose start
+docker compose --project-directory . -f docker/docker-compose.yml start
 ```
 
 Stop and remove containers while keeping volumes:
 
 ```bash
-docker compose down
+docker compose --project-directory . -f docker/docker-compose.yml down
 ```
 
 Remove containers, networks, and all volumes (deletes all data):
 
 ```bash
-docker compose down -v
+docker compose --project-directory . -f docker/docker-compose.yml down -v
 ```
 
 ## Troubleshooting
@@ -196,7 +199,7 @@ docker compose down -v
 Check logs:
 
 ```bash
-docker compose logs backend
+docker compose --project-directory . -f docker/docker-compose.yml logs backend
 ```
 
 Common causes:
@@ -214,7 +217,7 @@ Migrations run during the first 30 seconds. Wait for `Application startup comple
 Your `.env` file contains all secrets. Keep it secure and do not commit it:
 
 ```bash
-grep -E "POSTGRES_PASSWORD|VALKEY_PASSWORD|S3_SECRET_KEY|BACKUP_RESTIC_PASSWORD" plexichat/.env
+grep -E "POSTGRES_PASSWORD|VALKEY_PASSWORD|S3_SECRET_KEY|BACKUP_RESTIC_PASSWORD" .env
 ```
 
 ### You need a full reset
@@ -222,9 +225,9 @@ grep -E "POSTGRES_PASSWORD|VALKEY_PASSWORD|S3_SECRET_KEY|BACKUP_RESTIC_PASSWORD"
 This command removes all data:
 
 ```bash
-docker compose down -v
+docker compose --project-directory . -f docker/docker-compose.yml down -v
 docker system prune -a
-docker compose up -d
+docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
 
 ## Configuration
@@ -234,8 +237,8 @@ The default stack uses:
 - PostgreSQL 18 (`postgres:18-alpine` at `plexichat/docker/docker-compose.yml`)
 - Valkey 9.1 (`valkey/valkey:9.1.1-alpine` at `plexichat/docker/docker-compose.yml`)
 - RustFS 1.0 (`rustfs/rustfs:1.0.0`) for S3-compatible storage
-- Backend on 8000/TCP and 30000–30100/UDP (`plexichat/docker/Dockerfile:80`)
-- Frontend on 80/443 (`plexichat-client/Dockerfile:79`)
+- Backend on 8000/TCP and 30000–30100/UDP (`plexichat/docker/Dockerfile:80-81`)
+- Frontend on 80/443 (`plexichat-client/Dockerfile:79-80`)
 
 To customize settings, see [Configuration](configuration.md).
 
@@ -244,7 +247,7 @@ To customize settings, see [Configuration](configuration.md).
 - Initial build: 2–3 minutes
 - Subsequent starts: 10–30 seconds
 - First request: 5–10 seconds while the backend warms up
-- Check server state: `docker compose exec backend curl -sf http://localhost:8000/api/v1/health`
+- Check server state: `docker compose --project-directory . -f docker/docker-compose.yml exec backend curl -sf http://localhost:8000/api/v1/health`
 
 ## Next sections
 

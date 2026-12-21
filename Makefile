@@ -1,4 +1,4 @@
-.PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain shard-map shard-map-check config-drift config-verify-nodes config-sha lint typecheck test large-files serve format security selftest openapi-clear client-test client-lint fmt clean version test-quiet audit deps check
+.PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain shard-map shard-map-check config-drift config-verify-nodes config-sha quickstart-check lint typecheck test large-files serve format security selftest openapi-clear client-test client-lint fmt clean version test-quiet audit deps check
 
 COMPOSE ?= docker/docker-compose.yml
 REPORTS ?= test-results-*.xml
@@ -23,6 +23,7 @@ help:
 	@echo "  config-drift         Fail if config/config.yaml structure drifts from defaults"
 	@echo "  config-verify-nodes  Fail if this node's config sha differs from the fleet snapshot"
 	@echo "  config-sha           Write the reference config sha256 sidecar (.ci/config.sha256)"
+	@echo "  quickstart-check     Fail if quickstart/README shell snippets name missing entry points"
 	@echo "  lint                 Ruff + mypy over src/"
 	@echo "  typecheck            pyright over src/"
 	@echo "  test                 pytest"
@@ -128,6 +129,9 @@ config-verify-nodes:
 
 config-sha:
 	python3 .ci/tooling/check_config_drift.py --write-sha
+
+quickstart-check:
+	python3 .ci/tooling/check_quickstart_commands.py
 
 scan-deps:
 	python3 .ci/tooling/license_audit.py

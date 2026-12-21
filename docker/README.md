@@ -40,11 +40,14 @@ By default the scripts prompt you for values. Use `--non-interactive` (or `-NonI
 
 ## Run from a clone (development)
 
+From the repository root:
+
 1. Create `.env` and `config/docker-config.yaml`, and review `docker/runtime/client-config.js`. The deploy script generates the first two and rewrites the client config to match your public URL.
 2. Start the stack:
 
    ```bash
-   BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 docker compose up -d
+   BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 \
+     docker compose --project-directory . -f docker/docker-compose.yml up -d
    ```
 
 ## Verify the deployment
@@ -58,7 +61,7 @@ curl -k https://127.0.0.1/
 curl -k https://127.0.0.1/docs
 ```
 
-The backend healthcheck is `curl -sf http://localhost:8000/api/v1/ready` (`docker-compose.yml:344`). The gateway lives at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py:443`).
+The backend healthcheck is `curl -sf http://localhost:8000/api/v1/ready` (`docker-compose.yml:351`). The gateway lives at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py:442`).
 
 ## Scale to multiple workers
 
@@ -70,7 +73,8 @@ When you run more than one backend replica, Valkey is required for cross-worker 
 4. Scale with:
 
    ```bash
-   BACKEND_REPLICAS=4 docker compose up --scale backend=4 -d
+   BACKEND_REPLICAS=4 \
+     docker compose --project-directory . -f docker/docker-compose.yml up --scale backend=4 -d
    ```
 
 The `client` Nginx at `:443` proxies to `backend:8000` and keeps WebSocket sessions sticky with `ip_hash`.
@@ -87,7 +91,7 @@ ClamAV scans uploads in parallel with compression. The `clamav` service loads si
 | `SCANNER_HOST` | `clamav` | ClamAV hostname |
 | `SCANNER_PORT` | `3310` | ClamAV port |
 
-The Compose file sets `SCANNER_ENABLED=true` and `SCANNER_HOST=clamav` for the backend (`docker-compose.yml:315`). Signature updates are automatic and persisted in the `clamav_db` volume.
+The Compose file sets `SCANNER_ENABLED=true` and `SCANNER_HOST=clamav` for the backend (`docker-compose.yml:322`). Signature updates are automatic and persisted in the `clamav_db` volume.
 
 ## Configure backups
 
@@ -147,7 +151,8 @@ Set `BACKUP_SECONDARY_REPO` to replicate snapshots off-site.
 Start with a profile:
 
 ```bash
-docker compose --profile search-meilisearch up -d
+docker compose --project-directory . -f docker/docker-compose.yml \
+  --profile search-meilisearch up -d
 ```
 
 ## Enable local AI moderation (optional)
@@ -155,7 +160,7 @@ docker compose --profile search-meilisearch up -d
 Start Shieldstral with the `ai` profile:
 
 ```bash
-docker compose --profile ai up -d
+docker compose --project-directory . -f docker/docker-compose.yml --profile ai up -d
 ```
 
 The deploy script downloads the model to `./models/shieldstral` and wires `automod.ai.shieldstral` for you. GPU acceleration uses a `docker-compose.gpu.yml` override that the deploy script generates when `nvidia-container-toolkit` is present.

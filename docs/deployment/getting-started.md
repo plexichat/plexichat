@@ -44,7 +44,7 @@ See [System requirements](requirements.md) for hardware, scaling, and bandwidth 
 
 ## Docker Compose deployment
 
-Docker Compose is the recommended production method. Run the commands below from the root of your backend checkout — the directory containing `docker/docker-compose.yml`, `docker/Dockerfile`, and `.env.example`. The checked-in Compose file is the canonical source; do not hand-write a minimal stack, because the backend waits on `db`, `valkey`, `rustfs-init`, and `clamav` before it starts.
+Docker Compose is the recommended production method. Run the commands below from the root of your backend checkout — the directory containing `docker/docker-compose.yml`, `docker/Dockerfile`, and `.env.example`. Every `docker compose` command selects the file explicitly with `--project-directory . -f docker/docker-compose.yml`: the explicit project directory keeps `.env` and the `./config` / `./docker/runtime` bind mounts resolving against the checkout rather than `docker/`. The checked-in Compose file is the canonical source; do not hand-write a minimal stack, because the backend waits on `db`, `valkey`, `rustfs-init`, and `clamav` before it starts.
 
 ### Step 1: Create the secrets file
 
@@ -68,7 +68,7 @@ The Compose file uses `${VAR:?...}` for these, so startup fails immediately rath
 ```bash
 export BACKEND_VERSION=1.0.0a252
 export CLIENT_VERSION=1.0.0a154
-docker compose up -d
+docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. `latest`, `dev`, and other floating tags are refused by default; `ALLOW_UNPINNED_IMAGES=1` is an explicit, audited override for non-production testing only. Third-party images are pinned by digest in `docker/docker-compose.yml`.
@@ -99,25 +99,25 @@ On the first start:
 3. Database initialization and pending migrations run during startup. To run or preview migrations explicitly:
 
    ```bash
-   docker compose exec backend python main.py migrate-db
-   docker compose exec backend python main.py migrate-db --dry-run
+   docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py migrate-db
+   docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py migrate-db --dry-run
    ```
 
 4. Per-installation secrets are generated. `media.signing_key` is generated with `secrets.token_hex(32)` when it is empty or still a placeholder (`CHANGE_THIS_SIGNING_KEY`, `change-me`, or `changeme`), and `applications.webhook_signature_secret` is generated when missing. Set your own values in the config before the first start if you want to control them. `python main.py rotate-secrets` rotates only `applications.webhook_signature_secret`, not `media.signing_key`.
-5. If the bootstrap admin password is lost, `docker compose exec backend python main.py reset-admin-password` deletes and recreates the admin user, prints the new password once, and writes it to `~/.plexichat/admin_credentials.txt` with mode 0600. OTP setup is required on the first login with that password.
+5. If the bootstrap admin password is lost, `docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py reset-admin-password` deletes and recreates the admin user, prints the new password once, and writes it to `~/.plexichat/admin_credentials.txt` with mode 0600. OTP setup is required on the first login with that password.
 
 Bootstrap the stack **once with a single backend** before scaling. Starting several replicas against an uninitialized config races the one-time write of `media.signing_key` and can leave replicas with different signing keys, producing broken signed media URLs.
 
 ## Verify the deployment
 
 ```bash
-docker compose ps
+docker compose --project-directory . -f docker/docker-compose.yml ps
 curl -sf http://localhost:8000/api/v1/ready
 curl -sf http://localhost:8000/api/v1/health | jq .
-docker compose exec backend python main.py self-test --status
+docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test --status
 ```
 
-`docker compose ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `backup`; the `client` container has no Docker healthcheck, so verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
+`docker compose --project-directory . -f docker/docker-compose.yml ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `backup`; the `client` container has no Docker healthcheck, so verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
 
 ```json
 {"status":"healthy","version":"1.0.0a252"}
@@ -164,14 +164,14 @@ start_period: 20s
 You can check each dependency directly. Valkey uses `REDISCLI_AUTH` so the password never appears in process arguments:
 
 ```bash
-docker compose exec db pg_isready -U plexichat -d plexichat
-docker compose exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli ping'
-docker compose exec rustfs sh -c 'curl -f http://127.0.0.1:9000/health && curl -f http://127.0.0.1:9001/rustfs/console/health'
-docker compose exec clamav sh -c 'echo PING | nc -w 2 localhost 3310 | grep PONG'
-docker exec backup /scripts/healthcheck.sh
+docker compose --project-directory . -f docker/docker-compose.yml exec db pg_isready -U plexichat -d plexichat
+docker compose --project-directory . -f docker/docker-compose.yml exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli ping'
+docker compose --project-directory . -f docker/docker-compose.yml exec rustfs sh -c 'curl -f http://127.0.0.1:9000/health && curl -f http://127.0.0.1:9001/rustfs/console/health'
+docker compose --project-directory . -f docker/docker-compose.yml exec clamav sh -c 'echo PING | nc -w 2 localhost 3310 | grep PONG'
+docker compose --project-directory . -f docker/docker-compose.yml exec backup /scripts/healthcheck.sh
 ```
 
-`docker compose logs -f <service>` and `docker compose config | grep -A 3 depends_on` are useful when a service stays in `starting` or becomes unhealthy. See [Health checks](docker/healthchecks.md) for every service's probe and failure remedies.
+`docker compose --project-directory . -f docker/docker-compose.yml logs -f <service>` and `docker compose --project-directory . -f docker/docker-compose.yml config | grep -A 3 depends_on` are useful when a service stays in `starting` or becomes unhealthy. See [Health checks](docker/healthchecks.md) for every service's probe and failure remedies.
 
 ## Configuration and file paths
 
@@ -223,7 +223,8 @@ The Compose file documents the scaling rules:
 
 ```bash
 # Bootstrap once with a single backend, then scale:
-BACKEND_REPLICAS=4 docker compose up --scale backend=4 -d
+BACKEND_REPLICAS=4 \
+  docker compose --project-directory . -f docker/docker-compose.yml up --scale backend=4 -d
 ```
 
 - Set `BACKEND_REPLICAS=N` as well as `--scale backend=N`. The backend divides its fleet-wide PostgreSQL connection budget (90 by default) by this value; leaving it at 1 with four replicas opens four times too many sockets.
@@ -246,11 +247,11 @@ For large deployments, use shared PostgreSQL, shared Valkey, and shared media st
 The `backup` service takes restic snapshots of PostgreSQL, the application home (including keyrings), and media on `BACKUP_SCHEDULE` (default `0 2 * * *`).
 
 ```bash
-docker compose exec backup /scripts/backup.sh run
-docker compose exec backup /scripts/backup.sh list
+docker compose --project-directory . -f docker/docker-compose.yml exec backup /scripts/backup.sh run
+docker compose --project-directory . -f docker/docker-compose.yml exec backup /scripts/backup.sh list
 ```
 
-Durable data lives in named volumes: `postgres_data`, `valkey_data`, `rustfs_data`, `plexichat_home`, `certs`, `backup_repo`, `clamav_db`, and the optional `meilisearch_data` / `elasticsearch_data`. Volumes survive container restarts; `docker compose down -v` deletes them. Back up your config and `.env` alongside the volumes, and protect the keyrings under `plexichat_home` — losing them makes encrypted data unrecoverable. See [Disaster recovery](disaster-recovery.md) and [Versioning and updates](versioning.md).
+Durable data lives in named volumes: `postgres_data`, `valkey_data`, `rustfs_data`, `plexichat_home`, `certs`, `backup_repo`, `clamav_db`, and the optional `meilisearch_data` / `elasticsearch_data`. Volumes survive container restarts; `docker compose --project-directory . -f docker/docker-compose.yml down -v` deletes them. Back up your config and `.env` alongside the volumes, and protect the keyrings under `plexichat_home` — losing them makes encrypted data unrecoverable. See [Disaster recovery](disaster-recovery.md) and [Versioning and updates](versioning.md).
 
 ## Run from source
 
@@ -305,13 +306,13 @@ Run `sudo systemctl daemon-reload && sudo systemctl enable --now plexichat` and 
 | Symptom | What to check |
 | --- | --- |
 | Compose exits immediately | A required variable is empty: `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `BACKUP_RESTIC_PASSWORD`, `BACKEND_VERSION`, or `CLIENT_VERSION`. |
-| `backend` is `unhealthy` | `docker compose logs --tail 100 backend`; confirm `db`, `valkey`, `rustfs-init`, and `clamav` reached their required conditions with `docker compose ps`. |
-| Database errors | `docker compose exec backend env | grep POSTGRES` and `docker compose logs db --tail 50`; verify credentials, SSL mode, and free disk space. |
-| Valkey errors | `docker compose exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli ping'`; confirm `VALKEY_PASSWORD` matches `.env`. |
+| `backend` is `unhealthy` | `docker compose --project-directory . -f docker/docker-compose.yml logs --tail 100 backend`; confirm `db`, `valkey`, `rustfs-init`, and `clamav` reached their required conditions with `docker compose --project-directory . -f docker/docker-compose.yml ps`. |
+| Database errors | `docker compose --project-directory . -f docker/docker-compose.yml exec backend env | grep POSTGRES` and `docker compose --project-directory . -f docker/docker-compose.yml logs db --tail 50`; verify credentials, SSL mode, and free disk space. |
+| Valkey errors | `docker compose --project-directory . -f docker/docker-compose.yml exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli ping'`; confirm `VALKEY_PASSWORD` matches `.env`. |
 | Config validation failure | `python main.py pre-flight`; check YAML syntax and types, and leave `NO_STRICT_CONFIG=false` in production. |
 | Port conflict | 80, 443, 8000, or UDP 30000–30100 is already in use; change the mapping in an override or stop the conflicting process. |
 | WebSocket fails | The proxy must forward `Upgrade` and `Connection: upgrade` with long timeouts, and the firewall must allow 443 (and the UDP voice range if you use voice). |
-| Lost admin password | `docker compose exec backend python main.py reset-admin-password`. |
+| Lost admin password | `docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py reset-admin-password`. |
 
 For a full list of checks and fixes, see [Docker troubleshooting](docker/troubleshooting.md) and the [Docker health checks](docker/healthchecks.md) page.
 
