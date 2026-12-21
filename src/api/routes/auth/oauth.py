@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
 
 import src.api as api
 import utils.logger as logger
@@ -761,6 +762,36 @@ def _validate_id_token_claims(
         )
 
 
+async def _validate_id_token_claims_off_loop(
+    header: Dict[str, Any],
+    claims: Dict[str, Any],
+    provider: str,
+    client_id: str,
+    id_token: str,
+    oauth_config: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Run ID-token validation where its blocking JWKS fetch cannot stall the loop.
+
+    ``_validate_id_token_claims`` starts with the pinned-JWKS signature check.
+    On a cache miss (cold start, TTL expiry, unknown ``kid``) ``PyJWKClient``
+    fetches the JWKS with blocking ``urllib`` -- DNS, connect and read, bounded
+    only by the client's 10 s timeout -- so calling it inline from the async
+    callback froze every other task on the worker for the whole fetch. Dispatch
+    it to the threadpool, the same treatment the media proxy's DNS screening
+    gets. The function touches no event-loop-bound state, and exceptions
+    (``HTTPException`` included) propagate unchanged through the threadpool.
+    """
+    await run_in_threadpool(
+        _validate_id_token_claims,
+        header,
+        claims,
+        provider,
+        client_id,
+        id_token,
+        oauth_config,
+    )
+
+
 def _normalized_positive_int_external_id(value: Any) -> Optional[str]:
     """Normalize a provider user id that must be a positive integer.
 
@@ -1413,7 +1444,7 @@ async def oauth_callback(
         # expired time claims before login.
         if id_token:
             header, claims = _decode_id_token_for_request(id_token)
-            _validate_id_token_claims(
+            await _validate_id_token_claims_off_loop(
                 header, claims, provider, client_id, id_token, oauth_config
             )
             # The subject carried by the signed ID token is now trusted; bind
