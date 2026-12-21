@@ -279,6 +279,19 @@ CREATE TABLE IF NOT EXISTS channel_ratchet_intervals (
 CREATE INDEX IF NOT EXISTS idx_msg_conversations_owner ON msg_conversations(owner_id);
 CREATE INDEX IF NOT EXISTS idx_msg_conversations_updated ON msg_conversations(updated_at);
 CREATE INDEX IF NOT EXISTS idx_msg_conversations_type ON msg_conversations(conversation_type);
+-- The conversation list (ConversationRepository.get_user_conversations, served
+-- by GET /users/@me/channels) pages a user's conversations newest-activity
+-- first: WHERE ... deleted = 0 ORDER BY COALESCE(last_message_at, created_at)
+-- DESC, id DESC. No column index can serve that expression sort, so the
+-- planner walked the whole conversation table and materialised a temporary
+-- B-tree before applying LIMIT. This expression index (partial on the only
+-- msg_conversations filter the list applies) matches the sort key exactly, so
+-- rows come out in page order and LIMIT stops the scan. Both SQLite (3.9+) and
+-- PostgreSQL support expression and partial indexes. Migration 039 adds it to
+-- existing databases.
+CREATE INDEX IF NOT EXISTS idx_msg_conversations_activity
+    ON msg_conversations(COALESCE(last_message_at, created_at) DESC, id DESC)
+    WHERE deleted = 0;
 
 CREATE INDEX IF NOT EXISTS idx_msg_participants_conv ON msg_participants(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_participants_user ON msg_participants(user_id);
