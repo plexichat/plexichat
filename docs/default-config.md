@@ -498,6 +498,14 @@ search:
   batch_size: 100
   write_time_indexing: true
   reindex_page_size: 200
+  elasticsearch:
+    hosts:
+    - http://localhost:9200
+    index_prefix: plexichat
+  meilisearch:
+    host: http://localhost:7700
+    api_key: null
+    index_prefix: plexichat
   discovery:
     enabled: true
     min_members_for_listing: 10
