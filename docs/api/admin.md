@@ -164,7 +164,7 @@ Router: `src/api/routes/admin/telemetry.py`. Reads require `metrics.read`; the r
 | `POST` | `/telemetry/reset` | `admin.telemetry.reset` | `TelemetryResetResponse`. |
 | `GET` | `/telemetry/export` | `metrics.read` | `?format=json` (also CSV and plain text), `?hours=<1..8760>`. |
 
-See the public [Telemetry API](telemetry.md) for the ingestion route (`POST /telemetry`), which has its own limits.
+See the public [Telemetry API](telemetry.md) for the ingestion route (`POST /api/v1/telemetry/response-times`), which has its own limits.
 
 ## Database and migrations
 

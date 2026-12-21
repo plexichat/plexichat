@@ -572,6 +572,10 @@ pip-licenses:
 # page still renders, it just stops being navigable. Two published admin guides
 # were linked from docs/admin/index.md and served by nobody. This fails the
 # pipeline on any in-repository docs link that resolves to no route.
+#
+# The same job checks that every ``METHOD /path`` the guides name is an
+# operation the API actually serves: a renamed or removed route leaves the
+# prose describing an endpoint that answers 404.
 docs:links:
   extends: .python_base
   stage: test
@@ -589,6 +593,7 @@ docs:links:
     - when: on_success
   script:
     - python .ci/tooling/check_docs_links.py
+    - python .ci/tooling/check_docs_api_parity.py
 
 # =========================================================
 # TEST STAGE (Unit/Integration + API Self-Test)
