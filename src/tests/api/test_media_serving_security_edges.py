@@ -192,7 +192,7 @@ def test_head_if_none_match_returns_304_without_body(
     assert revalidated.content == b""
 
 
-def test_head_unsatisfiable_range_falls_back_to_full_metadata(
+def test_head_unsatisfiable_range_returns_416_metadata(
     attachment_media_dir, test_client, db, media_manager, auth_manager
 ):
     user, _username = _register_user(auth_manager)
@@ -202,12 +202,11 @@ def test_head_unsatisfiable_range_falls_back_to_full_metadata(
 
     head = test_client.head(url, headers={"Range": f"bytes={len(payload) + 1000}-"})
 
-    # The parser deliberately clamps to a full-body 200 (mirroring the static
-    # client); HEAD must report that honestly instead of a bogus 206.
-    assert head.status_code == 200
+    # RFC 9110 s14.4: HEAD mirrors GET's 416 and the unsatisfied-range form.
+    assert head.status_code == 416
     assert head.content == b""
-    assert head.headers["content-length"] == str(len(payload))
-    assert "content-range" not in head.headers
+    assert head.headers["content-range"] == f"bytes */{len(payload)}"
+    assert head.headers["content-length"] == "0"
     assert head.headers["accept-ranges"] == "bytes"
 
 
@@ -265,7 +264,7 @@ def test_if_none_match_takes_precedence_over_range(
     assert "content-range" not in resp.headers
 
 
-@pytest.mark.parametrize("range_header", ["bytes=999999-", "bytes=0-1,4-5"])
+@pytest.mark.parametrize("range_header", ["bytes=abc", "bytes=0-1,4-5"])
 def test_unsupported_ranges_fall_back_to_full_200(
     attachment_media_dir, test_client, db, media_manager, auth_manager, range_header
 ):

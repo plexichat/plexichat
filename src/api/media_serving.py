@@ -252,17 +252,24 @@ def _admin_session_is_authoritative(token: str, admin_mod) -> bool:
     return False
 
 
-def _parse_byte_range(range_header: Optional[str], size: int) -> tuple[int, int, bool]:
-    """Parse a single ``bytes=`` Range header into ``(start, end, is_partial)``.
+def _parse_byte_range(
+    range_header: Optional[str], size: int
+) -> tuple[int, int, bool, bool]:
+    """Parse a single ``bytes=`` Range header into a 4-tuple.
 
-    ``end`` is inclusive. HTTP suffix ranges (``bytes=-N``) mean the *final* N
-    bytes, not the first N: the previous inline parser read ``bytes=-500`` as
-    ``0-500`` and served the head of the file behind a falsified
-    ``Content-Range``. Anything unsupported or malformed (multi-range,
-    unparsable) falls back to the full body so the caller answers 200,
-    mirroring :func:`src.static_client.router._parse_range`.
+    Returns ``(start, end, is_partial, unsatisfiable)`` where ``end`` is
+    inclusive. ``unsatisfiable=True`` means the caller must answer ``416`` with
+    ``Content-Range: bytes */<size>`` (RFC 9110 s14.4).
+
+    HTTP suffix ranges (``bytes=-N``) mean the *final* N bytes, not the first
+    N: the previous inline parser read ``bytes=-500`` as ``0-500`` and served
+    the head of the file behind a falsified ``Content-Range``. Multi-range
+    requests and syntactically malformed specs are ignored (full body, 200),
+    mirroring :func:`src.static_client.router._parse_range`'s unsupported-range
+    policy; a well-formed range that selects no byte is different and is
+    reported as unsatisfiable instead of being silently served in full.
     """
-    full = (0, size - 1, False)
+    full = (0, size - 1, False, False)
     if not range_header or not range_header.startswith("bytes="):
         return full
     spec = range_header[len("bytes=") :].strip()
@@ -272,18 +279,44 @@ def _parse_byte_range(range_header: Optional[str], size: int) -> tuple[int, int,
     try:
         if spec.startswith("-"):
             # Suffix range: the final ``n`` bytes (``bytes=-n``).
-            n = int(spec[1:])
-            if n <= 0 or size <= 0:
+            digits = spec[1:].strip()
+            if not digits.isdigit():
+                # ``bytes=--5`` / ``bytes=-`` is malformed, not a zero-byte
+                # selection: ignore it like any other invalid spec.
                 return full
-            return max(0, size - n), size - 1, True
+            n = int(digits)
+            if n <= 0:
+                return 0, size - 1, False, True
+            if size <= 0:
+                return full
+            return max(0, size - n), size - 1, True, False
         first, _, last = spec.partition("-")
         start = int(first) if first else 0
         end = min(int(last) if last else size - 1, size - 1)
-        if start <= end:
-            return start, end, True
-        return full
+        if start > end or start >= size:
+            return 0, size - 1, False, True
+        return start, end, True, False
     except ValueError:
         return full
+
+
+def _if_range_matches(if_range: Optional[str], etag: str) -> bool:
+    """Whether a ``Range`` may be applied under ``If-Range`` (RFC 9110 13.1.5).
+
+    ``If-Range`` lets a client resume a partial transfer only while the
+    representation is unchanged: a matching strong entity-tag keeps the Range,
+    anything else (stale tag, weak tag, or an HTTP-date) must discard it and
+    serve the full current body. This route never emits ``Last-Modified``, so
+    a date-valued ``If-Range`` can never be validated here and is treated as
+    stale -- the safe direction (a full 200 instead of a 206 for bytes that may
+    have moved).
+    """
+    if not if_range:
+        return True
+    value = if_range.strip()
+    if value.startswith("W/"):
+        return False
+    return value == etag
 
 
 def register_attachment_route(app: FastAPI) -> None:
@@ -783,7 +816,43 @@ def register_attachment_route(app: FastAPI) -> None:
 
                 is_seekable = is_seekable_stream(stream)
                 range_header = request.headers.get("Range") if is_seekable else None
-                start, end, is_partial = _parse_byte_range(range_header, size)
+                # If-Range is a precondition on the Range itself: a stale
+                # validator (or a weak tag / date we cannot validate) makes
+                # the Range meaningless, so it is discarded and the full
+                # current body is served instead of bytes from a changed
+                # representation.
+                if range_header and not _if_range_matches(
+                    request.headers.get("If-Range"), etag
+                ):
+                    range_header = None
+                start, end, is_partial, unsatisfiable = _parse_byte_range(
+                    range_header, size
+                )
+
+                if unsatisfiable:
+                    # RFC 9110 s14.4: a satisfiable-range failure is a 416
+                    # carrying the unsatisfied-range form (bytes */size), not
+                    # a silent full-body 200. Nothing downstream consumes the
+                    # stream, so close it here exactly like the 304 path.
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    return Response(
+                        status_code=416,
+                        headers={
+                            "Content-Range": f"bytes */{size}",
+                            "Accept-Ranges": "bytes",
+                            "Cache-Control": "no-store",
+                            "ETag": etag,
+                            "Vary": "Authorization, Cookie, Origin, Range",
+                            "X-Content-Type-Options": "nosniff",
+                            "Access-Control-Expose-Headers": (
+                                "Content-Range, Accept-Ranges, Content-Length, ETag"
+                            ),
+                            "Content-Length": "0",
+                        },
+                    )
 
                 content_length = end - start + 1
                 status_code = 206 if is_partial else 200

@@ -258,9 +258,11 @@ When a scan reports `infected`, the file is soft-deleted, referencing message at
 
 **Range and conditional requests**
 
-- A single `Range: bytes=start-end` request is supported on seekable streams, including suffix ranges (`bytes=-N` for the final N bytes). It returns `206 Partial Content` with `Content-Range: bytes start-end/size`. Multi-range and malformed headers fall back to the full `200` response.
-- `If-None-Match` is compared against `ETag: "<file_id>-<size>"` and returns `304 Not Modified` on a match.
-- Responses include `Cache-Control: private, max-age=3600`, `Accept-Ranges: bytes`, and `Vary: Origin, Range`, plus CORS headers when the origin is allowed.
+- A single `Range: bytes=start-end` request is supported on seekable streams, including suffix ranges (`bytes=-N` for the final N bytes) and open-ended ranges (`bytes=start-`). It returns `206 Partial Content` with `Content-Range: bytes start-end/size`. Multi-range and malformed headers are ignored and fall back to the full `200` response.
+- A well-formed range that selects no byte (start at or past EOF, an inverted range, or a zero-length suffix) returns `416 Range Not Satisfiable` with `Content-Range: bytes */size` and an empty body.
+- `If-Range` gates the Range: a matching strong `ETag` serves the range; a stale or weak validator, or an HTTP-date (the route emits no `Last-Modified`), discards it and returns the full `200` representation.
+- `If-None-Match` is compared against `ETag: "<file_id>-<size>"` and returns `304 Not Modified` on a match; it is evaluated before `Range`/`If-Range`, so a matching validator always wins.
+- Responses are `Cache-Control: no-store` with `Accept-Ranges: bytes`, `ETag`, and `Vary: Authorization, Cookie, Origin, Range`, plus CORS headers when the origin is allowed.
 
 **Content type and disposition** — the stored content type is used. `image/*`, `video/*`, and `audio/*` are served `inline` except `image/svg*`, which is forced to a download; all other types use `Content-Disposition: attachment; filename="..."`. Append `?download=1` to force an attachment for any type. Filenames are normalized to ASCII and sanitized before being placed in the header.
 
