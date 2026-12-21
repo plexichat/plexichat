@@ -178,3 +178,22 @@ def test_sanitize_log_message_masks_turn_credential_field():
 
     assert credential not in sanitized, sanitized
     assert "turn.example.org:3478" in sanitized
+
+
+def test_sanitize_log_message_masks_pwd_key_variant():
+    # ``pwd`` is the short spelling of ``password`` used by dumped connection
+    # configs (``{"pwd": ...}``). It was missing from both the keyword
+    # triggers and the key=value patterns, so the value reached the log
+    # verbatim -- including when the object was pretty-printed across lines,
+    # nested, or embedded late in a very long line.
+    value = "hunter2-" + "canary"
+    shapes = [
+        '{"pwd": "%s"}' % value,
+        "{'pwd': '%s'}" % value,
+        '{\n  "pwd":\n    "%s"\n}' % value,
+        '{"db": {"pwd": "%s"}}' % value,
+        "A" * 100_000 + ' "pwd": "%s"' % value,
+    ]
+    for message in shapes:
+        sanitized = sanitize_log_message(message)
+        assert value not in sanitized, sanitized

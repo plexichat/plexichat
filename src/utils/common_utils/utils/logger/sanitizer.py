@@ -19,6 +19,7 @@ _KEYWORD_TRIGGERS = (
     "bearer",
     "password",
     "passwd",
+    "pwd",
     "secret",
     "token",
     "key",
@@ -402,11 +403,11 @@ def sanitize_log_message(message: str) -> str:
                 r"\1\2\3 ********",
             ),
             (
-                r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
+                r"(?i)(password|passwd|pwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
                 r"\1: ********",
             ),
             (
-                r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*([^\s,]+)",
+                r"(?i)(password|passwd|pwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*([^\s,]+)",
                 r"\1: ********",
             ),
         ]
