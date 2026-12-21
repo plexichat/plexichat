@@ -370,7 +370,12 @@ async def request_join(
         try:
             validate_remote_url(remote_url)
         except RemoteURLBlockedError as e:
-            raise _error(400, str(e))
+            # The SSRF gate's message can embed the resolved internal address
+            # ("Hostname x resolves to forbidden IP 10.0.0.5"), which turns
+            # this 400 into an internal-network oracle (CWE-209). Keep the
+            # detail in the server log and return a stable client message.
+            logger.warning(f"Join request remote_url rejected: {e}")
+            raise _error(400, "remote_url is invalid or not allowed")
 
         manager = _get_manager(request)
 
