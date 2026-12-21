@@ -2,6 +2,7 @@
 QR code generation endpoints.
 """
 
+import importlib.util
 import io
 from typing import Any, Protocol, cast
 
@@ -9,12 +10,39 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from src.api.schemas.common import ErrorResponse
 import utils.logger as logger
 
+# ``qrcode`` (and its Pillow image backend) is only needed by the /qr endpoint,
+# but this module is imported whenever the API router is built -- on every
+# process start, long before anyone asks for a QR image. Probe for the package
+# cheaply here and load its symbols on first use instead. The module-level
+# names stay attributes so callers and tests can keep patching them, and the
+# loader only fills placeholders (never a patched value).
 try:
-    import qrcode
-    from qrcode.image.pure import PyPNGImage
-except ImportError:
-    qrcode = None
-    PyPNGImage = None
+    QRCODE_AVAILABLE = importlib.util.find_spec("qrcode") is not None
+except (ImportError, ValueError):
+    QRCODE_AVAILABLE = False
+
+qrcode: Any = None
+PyPNGImage: Any = None
+_qrcode_symbols_loaded = False
+
+
+def _ensure_qrcode_symbols() -> None:
+    """Import the ``qrcode`` symbols on first QR generation use."""
+    global _qrcode_symbols_loaded, QRCODE_AVAILABLE, qrcode, PyPNGImage
+
+    if _qrcode_symbols_loaded:
+        return
+    _qrcode_symbols_loaded = True
+    try:
+        import qrcode as _qrcode
+        from qrcode.image.pure import PyPNGImage as _PyPNGImage
+    except ImportError:
+        QRCODE_AVAILABLE = False
+        return
+    if qrcode is None:
+        qrcode = _qrcode
+    if PyPNGImage is None:
+        PyPNGImage = _PyPNGImage
 
 
 class _QRCode(Protocol):
@@ -88,6 +116,7 @@ async def generate_qr(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": {"code": 400, "message": "Unsupported format"}},
         )
+    _ensure_qrcode_symbols()
     if qrcode is None:
         logger.warning("QR generation unavailable: qrcode dependency missing")
         raise HTTPException(
