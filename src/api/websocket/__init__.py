@@ -15,6 +15,7 @@ Usage:
 
 import asyncio
 import math
+import random
 import threading
 from typing import Any, Optional, cast
 
@@ -581,6 +582,23 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
             )
 
 
+def _jittered_backoff(ceiling: float, rng: Any = None) -> float:
+    """Return a full-jitter reconnect delay in ``[0, ceiling]``.
+
+    Every API node runs the cross-worker listener with the same backoff
+    schedule, so a broker restart or failover dropped them all at the same
+    instant and the unjittered exponential retry brought the whole fleet back
+    on the same ticks -- the recovery itself then hammers the broker. A
+    uniform draw decorrelates the herd while the caller's exponential ceiling
+    (and its hard cap) still bounds how often one node retries.
+
+    ``rng`` is injectable so tests can pin the schedule; production uses the
+    module-level ``random``.
+    """
+    generator = rng if rng is not None else random
+    return float(generator.uniform(0.0, max(0.0, float(ceiling))))
+
+
 async def _cross_worker_poll_loop() -> None:
     """Background asyncio task: poll a **dedicated** Valkey pub/sub
     connection for cross-worker events.
@@ -614,7 +632,11 @@ async def _cross_worker_poll_loop() -> None:
         nonlocal backoff_sec, dead_recorded
         prev = backoff_sec
         _update_listener_status("reconnecting", backoff_sec=backoff_sec)
-        await asyncio.sleep(min(backoff_sec, _MAX_BACKOFF_SEC))
+        # Jitter the actual wait so sibling nodes do not retry (and
+        # resubscribe) in lockstep after a shared broker outage. The
+        # ``backoff_sec`` ceiling itself stays deterministic for health
+        # reporting and the cap checks below.
+        await asyncio.sleep(_jittered_backoff(min(backoff_sec, _MAX_BACKOFF_SEC)))
         backoff_sec = min(backoff_sec * 2, _MAX_BACKOFF_SEC)
         _update_listener_status("reconnecting", backoff_sec=backoff_sec)
         if prev >= _MAX_BACKOFF_SEC and backoff_sec >= _MAX_BACKOFF_SEC:

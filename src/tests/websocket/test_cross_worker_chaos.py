@@ -20,6 +20,18 @@ import pytest
 # ── helpers ──────────────────────────────────────────────────────────
 
 
+class _RecordingRNG:
+    """Deterministic jitter source that records the bounds it was given."""
+
+    def __init__(self, fraction: float) -> None:
+        self.fraction = fraction
+        self.bounds: list[tuple[float, float]] = []
+
+    def uniform(self, low: float, high: float) -> float:
+        self.bounds.append((low, high))
+        return low + self.fraction * (high - low)
+
+
 def _make_cross_worker_payload(
     event_type: str = "MESSAGE_CREATE",
     user_ids: list | None = None,
@@ -246,6 +258,61 @@ class TestCrossWorkerReconnection:
         assert backoff_after_reset[0] <= 1.5, (
             f"Backoff should reset to ~1.0, got {backoff_after_reset[0]}"
         )
+
+    def test_jittered_backoff_spans_the_full_ceiling(self):
+        """The draw covers [0, ceiling], not a fixed point of it."""
+        from src.api.websocket.__init__ import _jittered_backoff
+
+        rng = _RecordingRNG(0.5)
+        assert _jittered_backoff(8.0, rng) == 4.0
+        assert rng.bounds == [(0.0, 8.0)]
+
+    def test_jittered_backoff_stays_within_ceiling(self):
+        """Every draw is bounded and a non-positive ceiling clamps to zero."""
+        from src.api.websocket.__init__ import _jittered_backoff
+
+        for fraction in (0.0, 0.25, 1.0):
+            delay = _jittered_backoff(60.0, _RecordingRNG(fraction))
+            assert 0.0 <= delay <= 60.0
+        assert _jittered_backoff(-1.0, _RecordingRNG(0.5)) == 0.0
+
+    @pytest.mark.asyncio
+    async def test_reconnect_sleep_is_jittered_not_the_raw_ceiling(
+        self, cross_worker_mocks, monkeypatch
+    ):
+        """Sibling nodes must not retry in lockstep after a shared outage.
+
+        The poll loop used to sleep the exact deterministic 1, 2, 4, ... s
+        schedule, so every node reconnected (and resubscribed) on the same
+        ticks. With a stub RNG drawing the ceiling midpoint, the recorded
+        waits keep the exponential ceiling but are decorrelated from it.
+        """
+        from src.api.websocket.__init__ import _cross_worker_poll_loop
+
+        ws_mod = cross_worker_mocks["ws_mod"]
+        monkeypatch.setattr(ws_mod, "_MAX_BACKOFF_SEC", 8.0)
+        monkeypatch.setattr(ws_mod, "_create_pubsub_client", lambda _cfg: None)
+
+        rng = _RecordingRNG(0.5)
+        monkeypatch.setattr(ws_mod, "random", rng)
+
+        delays: list[float] = []
+
+        async def _record_sleep(sec: float) -> None:
+            delays.append(sec)
+            if len(delays) >= 4:
+                ws_mod._cross_worker_stop.set()
+
+        monkeypatch.setattr(ws_mod.asyncio, "sleep", _record_sleep)
+
+        await _cross_worker_poll_loop()
+
+        ceilings = [high for _, high in rng.bounds]
+        assert ceilings == [1.0, 2.0, 4.0, 8.0], f"Exponential ramp changed: {ceilings}"
+        assert all(low == 0.0 for low, _ in rng.bounds)
+        assert delays == [0.5, 1.0, 2.0, 4.0], f"Unexpected jittered waits: {delays}"
+        # Jitter is actually applied: no wait equals its raw ceiling.
+        assert all(delay != ceiling for delay, ceiling in zip(delays, ceilings))
 
     @pytest.mark.asyncio
     async def test_echo_loop_avoidance(self, cross_worker_mocks):
