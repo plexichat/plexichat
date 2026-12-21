@@ -15,6 +15,7 @@ import utils.config as global_config
 import utils.logger as logger
 from .config import get_api_config
 from .middleware.compression import CompressionMiddleware
+from .middleware.head_method import HeadMethodMiddleware
 from .json_depth_guard import JSONDepthGuardMiddleware
 from .routes import create_api_router, create_docs_router, is_docs_enabled
 from .schemas.common import APIJSONResponse
@@ -603,6 +604,14 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     # still gain security headers; Database stays outside SecurityHeaders.
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(DatabaseMiddleware)
+
+    # Serve HEAD through the GET route it mirrors (RFC 9110 s9.3.2). FastAPI
+    # 0.140 no longer adds HEAD to GET routes, so every GET endpoint outside
+    # the attachment surface answered HEAD with 405. Registered here -- inside
+    # the static client (which already answers HEAD from metadata) and outside
+    # Authentication/RateLimit -- so HEAD runs, and is charged as, exactly the
+    # GET path instead of a shortcut around its gates.
+    app.add_middleware(HeadMethodMiddleware, router=app.router)
 
     try:
         from src.static_client import install_static_client_middleware
