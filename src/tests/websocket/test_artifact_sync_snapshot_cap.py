@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from src.api.websocket.artifacts import (
     _MAX_SNAPSHOT_PAYLOAD_BYTES,
+    _snapshot_payload_exceeds_budget,
     cap_snapshot_payload,
     send_artifact_sync,
 )
@@ -107,6 +108,44 @@ def test_cap_snapshot_depth_boundary():
     assert truncated is False
     assert snapshot == wrap(64)
     snapshot, truncated = cap_snapshot_payload(wrap(65))
+    assert truncated is True
+    assert snapshot == {}
+
+
+def test_cap_snapshot_shared_subtree_expansion_is_bounded():
+    """A DAG-shaped payload is budgeted without exponential expansion.
+
+    ``json.dumps`` encodes a shared subtree once per reference, so the size
+    measurement used to expand 2**40 nodes for this payload and hang the
+    gateway long before it could compare the result to the cap -- the depth
+    walker's shared-subtree guard never got a chance to run. The bounded
+    walk stops at the byte budget, so both the helper and the cap return
+    promptly with the fail-closed result.
+    """
+    node: object = {"leaf": 0}
+    for _ in range(40):
+        node = {"a": node, "b": node}
+
+    assert _snapshot_payload_exceeds_budget({"dag": node}) is True
+    snapshot, truncated = cap_snapshot_payload({"dag": node})
+    assert truncated is True
+    assert snapshot == {}
+
+
+def test_cap_snapshot_small_shared_subtree_passes():
+    """Aliasing under the budget is not rejected: shared nodes are legal."""
+    shared = {"points": [1, 2, 3]}
+    payload = {"a": shared, "b": shared}
+    snapshot, truncated = cap_snapshot_payload(payload)
+    assert truncated is False
+    assert snapshot is payload
+
+
+def test_cap_snapshot_shared_string_expansion_is_bounded():
+    """Repeated references to one large string count once per reference."""
+    big = "x" * (_MAX_SNAPSHOT_PAYLOAD_BYTES // 2)
+    assert _snapshot_payload_exceeds_budget({"a": [big, big, big]}) is True
+    snapshot, truncated = cap_snapshot_payload({"a": [big, big, big]})
     assert truncated is True
     assert snapshot == {}
 

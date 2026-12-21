@@ -199,27 +199,72 @@ _MAX_SNAPSHOT_PAYLOAD_BYTES = 256 * 1024
 _MAX_SNAPSHOT_PAYLOAD_DEPTH = 64
 
 
-def _snapshot_payload_too_deep(payload: Dict[str, object]) -> bool:
-    """Iteratively report whether *payload* nests beyond the depth cap.
+def _encoded_int_chars(value: int) -> int:
+    """Cheap upper bound on the decimal characters written for *value*.
 
-    Only called after ``json.dumps`` has succeeded, so the structure is
-    acyclic; the seen-map still guards shared (DAG-shaped) subtrees built
-    in Python from being re-walked exponentially.
+    ``json.dumps`` emits ``len(str(value))`` digits (plus a sign). Since
+    ``log10(2) = 0.30103``, ``digits <= bits * 30103 // 100000 + 1``; the
+    bound is O(1) even for an int too large to stringify under the
+    interpreter's digit limit.
     """
-    seen: Dict[int, int] = {}
+    return (value.bit_length() * 30103) // 100000 + 1 + (1 if value < 0 else 0)
+
+
+def _snapshot_payload_exceeds_budget(payload: Dict[str, object]) -> bool:
+    """Iteratively report whether *payload* cannot fit the snapshot caps.
+
+    One walk enforces every shape dimension: nesting depth, expanded node
+    count (total object keys + array items), string characters (keys
+    included) and, through those, the aggregate byte budget. Every visited
+    node and every string character contributes at least one byte to the
+    JSON encoding (quotes, separators and escapes only add more), so a
+    payload that trips the node/text budget would also be rejected by the
+    byte cap -- checking it here merely bounds the work done *before* the
+    encoding is materialised.
+
+    Expanded occurrences are counted, not unique objects: ``json.dumps``
+    encodes a shared (DAG-shaped) subtree once per reference, so it must be
+    counted once per reference here too. The walk stops the moment the
+    budget is exceeded, which is what keeps such a payload from expanding
+    exponentially; a cycle is likewise cut off by the depth and budget
+    checks instead of looping forever.
+    """
+    budget = _MAX_SNAPSHOT_PAYLOAD_BYTES
+    nodes = 0
+    text = 0
     stack: list[tuple[object, int]] = [(payload, 1)]
     while stack:
         node, depth = stack.pop()
-        if not isinstance(node, (dict, list, tuple)):
-            continue
-        if depth > _MAX_SNAPSHOT_PAYLOAD_DEPTH:
+        nodes += 1
+        if depth > _MAX_SNAPSHOT_PAYLOAD_DEPTH and isinstance(
+            node, (dict, list, tuple)
+        ):
             return True
-        node_id = id(node)
-        if seen.get(node_id, depth + 1) <= depth:
-            continue
-        seen[node_id] = depth
-        children = node.values() if isinstance(node, dict) else node
-        stack.extend((child, depth + 1) for child in children)
+        remaining = budget - nodes - text
+        if isinstance(node, dict):
+            # Every entry costs at least one more node in the encoding, so a
+            # container wider than the remaining budget cannot fit. Checking
+            # before pushing also keeps the work stack bounded.
+            if len(node) > remaining:
+                return True
+            for key, child in node.items():
+                if isinstance(key, str):
+                    text += len(key)
+                elif isinstance(key, int) and not isinstance(key, bool):
+                    text += _encoded_int_chars(key)
+                stack.append((child, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            if len(node) > remaining:
+                return True
+            stack.extend((child, depth + 1) for child in node)
+        elif isinstance(node, str):
+            text += len(node)
+        elif isinstance(node, int) and not isinstance(node, bool):
+            # A shared DAG of huge ints is stopped here instead of being
+            # written out in full by the encoder below.
+            text += _encoded_int_chars(node)
+        if nodes + text > budget:
+            return True
     return False
 
 
@@ -232,6 +277,15 @@ def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
     A non-dict payload (defensive) is treated as oversized.
     """
     if not isinstance(payload, dict):
+        return {}, True
+    # SECURITY: bound the shape (depth, expanded nodes, string characters and
+    # so the aggregate byte budget) BEFORE measuring the byte size. Measuring
+    # with ``json.dumps`` first expanded every reference of a shared
+    # (DAG-shaped) subtree -- the exact shape the depth walk exists to guard --
+    # so a few dozen levels of aliasing hung the gateway before the size could
+    # even be compared. The walk stops at the byte budget, after which the
+    # encoding below is bounded by construction.
+    if _snapshot_payload_exceeds_budget(payload):
         return {}, True
     try:
         # SECURITY: ``allow_nan=False`` makes NaN/Infinity fail closed here
@@ -247,13 +301,6 @@ def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
     except (TypeError, ValueError, RecursionError):
         return {}, True
     if size > _MAX_SNAPSHOT_PAYLOAD_BYTES:
-        return {}, True
-    # SECURITY: the encoder check above is not a depth bound -- CPython's C
-    # encoder walks list/tuple nesting far past the Python recursion the
-    # send path's ``stringify_snowflake_ids`` uses, so a deep-but-small
-    # payload passed the cap and raised ``RecursionError`` there instead of
-    # being omitted/flagged. Reject over-deep payloads explicitly.
-    if _snapshot_payload_too_deep(payload):
         return {}, True
     return payload, False
 
