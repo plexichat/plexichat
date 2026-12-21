@@ -413,12 +413,17 @@ class FileValidator:
         if not signatures:
             return True, None
 
-        # Check if file matches any valid signature (case-insensitive for text-based formats)
-        file_data_lower = file_data.lower()
+        # Check if file matches any valid signature (case-insensitive for
+        # text-based formats). Only the signature window is ever compared, so
+        # lower-case just that slice: the old ``file_data.lower()`` copied the
+        # whole body (6.45 ms per 8 MiB, 90 ms per 50 MiB) for a comparison
+        # that never reads past the last signature offset. ``bytes.lower`` is
+        # ASCII per byte, so slicing first is exactly equivalent to lowering
+        # first.
         for offset, sig in signatures:
-            if len(file_data) >= offset + len(sig):
-                if file_data_lower[offset : offset + len(sig)] == sig.lower():
-                    return True, None
+            end = offset + len(sig)
+            if len(file_data) >= end and file_data[offset:end].lower() == sig.lower():
+                return True, None
 
         # No container fallbacks past this point: ``video/mp4`` /
         # ``video/quicktime`` are matched by their offset-4 ``ftyp``
