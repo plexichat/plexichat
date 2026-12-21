@@ -1253,3 +1253,296 @@ class TestRealValkeyLuaCoordinationScripts:
         # atomic script, so parallel registrations cannot overshoot it.
         assert len(valkey_client.smembers(index)) <= cap
         assert len(valkey_client.smembers(index)) >= 1
+
+
+class TestRealValkeyLuaFailureModes:
+    """Failure-mode invariants of the coordination scripts on a real server.
+
+    EVAL is atomic against other clients but it is NOT transactional: a Lua
+    runtime error keeps every write issued before it -- the server has no
+    rollback. The scripts are therefore written so an error can only happen
+    before the first mutation, and the teardown repairs the peer-writable
+    auxiliaries instead of aborting after it deleted the authoritative info
+    hash. These cases pin that by corrupting exactly the keys a peer could
+    have corrupted, and cross-check the in-process double at the TTL boundary.
+    """
+
+    @staticmethod
+    def _seed_connection(
+        client: Any, connection_id: str = "failure", user_id: int = 7
+    ) -> tuple:
+        """Write the three shared keys a live connection registration owns."""
+        from src.api.websocket.session import (
+            TOTAL_CONNECTIONS_COUNTER_KEY,
+            connection_info_key,
+            connection_registry_key,
+        )
+
+        info = connection_info_key(connection_id)
+        registry = connection_registry_key(user_id)
+        client.hset(info, "worker", "w1")
+        client.hset(info, "expires_at", "5000")
+        client.expire(info, 3600)
+        client.sadd(registry, f"w1:{connection_id}")
+        client.expire(registry, 86400)
+        client.incr(TOTAL_CONNECTIONS_COUNTER_KEY)
+        client.expire(TOTAL_CONNECTIONS_COUNTER_KEY, 86400)
+        return info, TOTAL_CONNECTIONS_COUNTER_KEY, registry
+
+    def test_unregister_repairs_a_corrupt_gauge_and_finishes_the_teardown(
+        self, valkey_client
+    ):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, counter, registry = self._seed_connection(valkey_client)
+        # A peer-written gauge can be corrupt: a wrong type, or a string that
+        # is not an integer. DECR raises INSIDE the script and EVAL does not
+        # roll back -- when the info hash was deleted first, no retry could
+        # ever pass the owner guard again.
+        valkey_client.delete(counter)
+        valkey_client.hset(counter, "corrupt", "1")
+
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:failure", "w1"],
+        )
+
+        assert int(verdict) == 1
+        assert valkey_client.exists(info) is False
+        # The unusable gauge is rebuilt at the honest baseline and keeps the
+        # bounded safety TTL instead of pinning a permanent key.
+        assert valkey_client.get(counter) == "0"
+        assert 0 < valkey_client.ttl(counter) <= 86400
+        assert valkey_client.smembers(registry) == set()
+
+        # A non-integer string is the same failure and gets the same repair.
+        info, counter, registry = self._seed_connection(valkey_client, "failure-2")
+        valkey_client.set(counter, "not-a-number")
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:failure-2", "w1"],
+        )
+        assert int(verdict) == 1
+        assert valkey_client.exists(info) is False
+        assert valkey_client.get(counter) == "0"
+        assert 0 < valkey_client.ttl(counter) <= 86400
+
+    def test_unregister_completes_when_the_registry_is_corrupt(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, counter, registry = self._seed_connection(valkey_client, "registry")
+        valkey_client.delete(registry)
+        valkey_client.set(registry, "corrupt")
+
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:registry", "w1"],
+        )
+
+        assert int(verdict) == 1
+        assert valkey_client.exists(info) is False
+        assert valkey_client.get(counter) == "0"
+        assert 0 < valkey_client.ttl(counter) <= 86400
+        # SREM cannot mutate a wrong-typed key; the corrupt peer value is left
+        # alone (it is already unusable) but never aborts the teardown.
+        assert valkey_client.get(registry) == "corrupt"
+
+    def test_unregister_unreadable_info_errors_before_any_mutation(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+        from src.core.database.valkey_client import ValkeyOperationError
+
+        info, counter, registry = self._seed_connection(valkey_client, "unreadable")
+        valkey_client.delete(info)
+        valkey_client.set(info, "corrupt")
+
+        with pytest.raises(ValkeyOperationError):
+            valkey_client.eval_lua(
+                _UNREGISTER_CONNECTION_LUA,
+                [info, counter, registry],
+                ["w1:unreadable", "w1"],
+            )
+
+        # HGET is the first command: the guard cannot run, and nothing else
+        # may have been touched.
+        assert valkey_client.get(info) == "corrupt"
+        assert valkey_client.get(counter) == "1"
+        assert valkey_client.smembers(registry) == {"w1:unreadable"}
+        assert 0 < valkey_client.ttl(counter) <= 86400
+
+    def test_session_cas_unreadable_record_errors_before_any_write(self, valkey_client):
+        from src.api.websocket.session import _SESSION_CAS_SCRIPT
+        from src.core.database.valkey_client import ValkeyOperationError
+
+        key = "gateway:session:unreadable"
+        valkey_client.hset(key, "field", "value")
+
+        with pytest.raises(ValkeyOperationError):
+            valkey_client.eval_lua(_SESSION_CAS_SCRIPT, [key], [-1, 0, '{"v":0}', 60])
+
+        # GET is the first command: no SET/EXPIRE may follow a failed read.
+        assert valkey_client.hget(key, "field") == "value"
+        assert valkey_client.ttl(key) == -1
+
+    def test_owner_scan_unreadable_member_aborts_instead_of_shifting(
+        self, valkey_client
+    ):
+        from src.api.websocket.dispatcher import _CONNECTION_OWNERS_LUA
+        from src.api.websocket.session import connection_info_key
+        from src.core.database.valkey_client import ValkeyOperationError
+
+        first = connection_info_key("owner-live-a")
+        unreadable = connection_info_key("owner-unreadable")
+        last = connection_info_key("owner-live-b")
+        valkey_client.hset(first, "worker", "w1")
+        valkey_client.set(unreadable, "corrupt")
+        valkey_client.hset(last, "worker", "w2")
+
+        # A hole in the middle cannot be represented positionally: the whole
+        # batch fails so the caller falls back to per-connection checks
+        # instead of attributing the last owner to the middle connection.
+        with pytest.raises(ValkeyOperationError):
+            valkey_client.eval_lua(_CONNECTION_OWNERS_LUA, [first, unreadable, last])
+        assert valkey_client.get(unreadable) == "corrupt"
+
+    def test_session_index_stale_and_unreadable_members_match_the_double(
+        self, valkey_client
+    ):
+        from glide_sync import Script
+
+        from src.core.database.cache.session import _USER_SESSION_INDEX_ADD_SCRIPT
+        from src.tests.test_valkey import FakeGlideClient
+
+        prefix = valkey_client.key_prefix
+        index = "user_sessions:compare"
+        valkey_client.set("session:live", "payload", ttl=60)
+        valkey_client.set("session:garbage", "not-a-session", ttl=60)
+        valkey_client.hset("session:unreadable", "field", "value")
+        valkey_client.set("session:expired", "payload")
+        valkey_client.expire("session:expired", 0)
+        valkey_client.sadd(index, "live", "garbage", "unreadable", "stale", "expired")
+
+        verdict = valkey_client.eval_lua(
+            _USER_SESSION_INDEX_ADD_SCRIPT,
+            [index],
+            ["incoming", 100, 100, 60, prefix],
+        )
+        live_members = set(valkey_client.smembers(index))
+
+        # Same seed on the in-process double the unit suite uses.
+        double = FakeGlideClient()
+        double._data[prefix + "session:live"] = b"payload"
+        double._data[prefix + "session:garbage"] = b"not-a-session"
+        double._data[prefix + "session:unreadable"] = {b"field": b"value"}
+        double._data[prefix + "session:expired"] = b"payload"
+        double._expiry[prefix + "session:expired"] = time.time() - 1.0
+        double._data[prefix + index] = {
+            member.encode()
+            for member in ("live", "garbage", "unreadable", "stale", "expired")
+        }
+        double_verdict = double.invoke_script(
+            Script(_USER_SESSION_INDEX_ADD_SCRIPT),
+            keys=[prefix + index],
+            args=["incoming", 100, 100, 60, prefix],
+        )
+        double_members = {m.decode() for m in double.smembers(prefix + index)}
+
+        assert int(verdict) == 1
+        assert int(double_verdict) == 1
+        # Stale (no payload) and expired members are pruned; an
+        # existing-but-unreadable payload is kept because the script only
+        # checks existence -- and the double must agree member for member.
+        expected = {"live", "garbage", "unreadable", "incoming"}
+        assert live_members == expected
+        assert double_members == expected
+
+    def test_session_index_expiry_boundary_agrees_with_the_double(self, valkey_client):
+        from glide_sync import Script
+
+        from src.core.database.cache.session import _USER_SESSION_INDEX_ADD_SCRIPT
+        from src.tests.test_valkey import FakeGlideClient
+
+        prefix = valkey_client.key_prefix
+        index = "user_sessions:boundary"
+        valkey_client.set("session:boundary", "payload")
+        # A TTL of exactly zero is the expiry boundary: the server drops the
+        # payload immediately, so the member is stale.
+        valkey_client.expire("session:boundary", 0)
+        assert valkey_client.exists("session:boundary") is False
+        valkey_client.sadd(index, "boundary")
+
+        valkey_client.eval_lua(
+            _USER_SESSION_INDEX_ADD_SCRIPT,
+            [index],
+            ["incoming", 100, 100, 60, prefix],
+        )
+
+        double = FakeGlideClient()
+        double._data[prefix + "session:boundary"] = b"payload"
+        # The double's deadline check is inclusive (`expires_at <= now`): a
+        # deadline exactly at the current instant counts as expired, matching
+        # the server's zero-TTL verdict instead of keeping the member alive.
+        double._expiry[prefix + "session:boundary"] = time.time()
+        double._data[prefix + index] = {b"boundary"}
+        double.invoke_script(
+            Script(_USER_SESSION_INDEX_ADD_SCRIPT),
+            keys=[prefix + index],
+            args=["incoming", 100, 100, 60, prefix],
+        )
+
+        assert valkey_client.smembers(index) == {"incoming"}
+        assert double.smembers(prefix + index) == {b"incoming"}
+        assert prefix + "session:boundary" not in double._data
+
+    def test_lease_refresh_plausibility_ceiling_is_inclusive(self, valkey_client):
+        from src.api.websocket.session import (
+            _REFRESH_CONNECTION_LEASE_LUA,
+            connection_info_key,
+        )
+
+        at_ceiling = connection_info_key("lease-at-ceiling")
+        valkey_client.hset(at_ceiling, "worker", "w1")
+        valkey_client.hset(at_ceiling, "expires_at", "7000")
+        valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA,
+            [at_ceiling],
+            ["w1", "2000", 3600, "7000"],
+        )
+        # `existing <= ceiling` is inclusive: a stamp exactly at the horizon
+        # is plausible and kept as the shared high-water mark.
+        assert valkey_client.hget(at_ceiling, "expires_at") == "7000"
+        assert 0 < valkey_client.ttl(at_ceiling) <= 3600
+
+        beyond = connection_info_key("lease-beyond-ceiling")
+        valkey_client.hset(beyond, "worker", "w1")
+        valkey_client.hset(beyond, "expires_at", "7001")
+        valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA,
+            [beyond],
+            ["w1", "2000", 3600, "7000"],
+        )
+        # One millisecond past the horizon is corrupt and replaced.
+        assert valkey_client.hget(beyond, "expires_at") == "2000"
+        assert 0 < valkey_client.ttl(beyond) <= 3600
+
+    def test_unregister_gauge_at_exactly_zero_is_not_reclamped(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, counter, registry = self._seed_connection(valkey_client, "zero")
+        valkey_client.set(counter, "0")
+        valkey_client.expire(counter, 5)
+
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:zero", "w1"],
+        )
+
+        assert int(verdict) == 1
+        # `remaining < 0` is strict: exactly zero is a valid gauge, and the
+        # near-dead 5s expiry is still re-armed to the full safety window.
+        assert valkey_client.get(counter) == "0"
+        assert valkey_client.ttl(counter) > 5
+        assert valkey_client.ttl(counter) <= 86400

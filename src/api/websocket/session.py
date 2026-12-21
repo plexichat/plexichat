@@ -117,9 +117,20 @@ local owner = redis.call('HGET', KEYS[1], 'worker')
 if not owner or owner ~= ARGV[2] then
     return 0
 end
-redis.call('DEL', KEYS[1])
-local remaining = redis.call('DECR', KEYS[2])
-if remaining < 0 then
+-- EVAL is atomic against other clients but NOT transactional: a command
+-- error keeps every write issued before it. The gauge and the registry
+-- member are peer-written auxiliaries that can be corrupt (wrong type, a
+-- gauge that is not an integer), and an error after the info hash was
+-- deleted would strand the connection -- the owner guard can never pass
+-- again, so no retry can finish the teardown. Repair the gauge in place
+-- and treat the registry removal as best-effort instead of aborting.
+local gauge_ok, remaining = pcall(redis.call, 'DECR', KEYS[2])
+if not gauge_ok then
+    -- Unusable value: rebuild the gauge at the same honest baseline as
+    -- the negative clamp below.
+    redis.call('DEL', KEYS[2])
+    redis.call('SET', KEYS[2], '0')
+elseif remaining < 0 then
     -- A gauge of live sockets can never be negative: DECR just re-created a
     -- missing counter (expired/evicted), or a ghost member was pruned without
     -- its matching decrement. Clamp to an honest baseline for the next INCR.
@@ -135,7 +146,10 @@ redis.call('EXPIRE', KEYS[2], %d)
 -- ownership forever (the info hash is gone, so no retry can ever pass the
 -- guard): the worker's ``_connections`` registry then grew until it hit the
 -- total-connection ceiling. The guard passing means the release is complete.
-redis.call('SREM', KEYS[3], ARGV[1])
+-- A corrupt registry set is left untouched (it is already unusable) rather
+-- than letting SREM abort the teardown.
+pcall(redis.call, 'SREM', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[1])
 return 1
 """
     % TOTAL_CONNECTIONS_STATS_TTL_S
