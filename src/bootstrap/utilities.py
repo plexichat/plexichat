@@ -127,11 +127,7 @@ def setup_utilities() -> None:
     encryption.setup(
         worker_id=_resolve_snowflake_id(snowflake_config.get("worker_id")),
         datacenter_id=_resolve_snowflake_id(snowflake_config.get("datacenter_id")),
-        argon2_time_cost=encryption_config.get("argon2", {}).get("time_cost", 3),
-        argon2_memory_cost=encryption_config.get("argon2", {}).get(
-            "memory_cost", 65536
-        ),
-        argon2_parallelism=encryption_config.get("argon2", {}).get("parallelism", 2),
+        **encryption.argon2_params_from_config(encryption_config),
     )
 
     try:

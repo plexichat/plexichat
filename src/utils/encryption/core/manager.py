@@ -59,6 +59,14 @@ class EncryptionManager(
             raise RuntimeError("argon2 is required for password hashing")
         self._argon2_hash_length = int(argon2_hash_length)
         self._argon2_salt_length = int(argon2_salt_length)
+        # Argon2 needs at least an 8-byte salt and a 4-byte tag; reject the
+        # clearly-unusable values here instead of failing inside the C library
+        # on the first hash. The defaults (16/32) are the RFC 9106 / OWASP
+        # recommendations.
+        if self._argon2_salt_length < 8:
+            raise ValueError("argon2 salt length must be at least 8 bytes")
+        if self._argon2_hash_length < 16:
+            raise ValueError("argon2 hash length must be at least 16 bytes")
         self.password_hasher = PasswordHasher(
             time_cost=argon2_time_cost,
             memory_cost=argon2_memory_cost,

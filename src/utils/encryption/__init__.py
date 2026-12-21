@@ -54,6 +54,25 @@ _setup_called = False
 _snowflake_node_id_explicit = False
 
 
+def argon2_params_from_config(
+    encryption_config: Optional[dict] = None,
+) -> dict:
+    """Map the ``encryption.argon2`` config block to hasher keyword arguments.
+
+    Single source of truth for the config -> hasher wiring. Every parameter
+    declared in the defaults is forwarded, so a key cannot be silently dropped
+    by one of the call sites (``hash_length`` and ``salt_length`` used to be).
+    """
+    argon2 = (encryption_config or {}).get("argon2", {}) or {}
+    return {
+        "argon2_time_cost": argon2.get("time_cost", 3),
+        "argon2_memory_cost": argon2.get("memory_cost", 65536),
+        "argon2_parallelism": argon2.get("parallelism", 2),
+        "argon2_hash_length": argon2.get("hash_length", 32),
+        "argon2_salt_length": argon2.get("salt_length", 16),
+    }
+
+
 def setup(
     worker_id: Optional[int] = None,
     datacenter_id: Optional[int] = None,
@@ -61,6 +80,8 @@ def setup(
     argon2_time_cost: int = 3,
     argon2_memory_cost: int = 65536,
     argon2_parallelism: int = 2,
+    argon2_hash_length: int = 32,
+    argon2_salt_length: int = 16,
 ):
     """
     Setup the encryption utilities. Optional - uses defaults if not called.
@@ -76,6 +97,8 @@ def setup(
         argon2_time_cost (int): Time cost for Argon2 (iterations).
         argon2_memory_cost (int): Memory cost for Argon2 in KiB.
         argon2_parallelism (int): Parallelism factor for Argon2.
+        argon2_hash_length (int): Argon2 output (tag) length in bytes.
+        argon2_salt_length (int): Argon2 salt length in bytes.
     """
     global _encryption_manager, _snowflake_generator, _setup_called
     global _snowflake_node_id_explicit
@@ -91,6 +114,8 @@ def setup(
         argon2_time_cost=argon2_time_cost,
         argon2_memory_cost=argon2_memory_cost,
         argon2_parallelism=argon2_parallelism,
+        argon2_hash_length=argon2_hash_length,
+        argon2_salt_length=argon2_salt_length,
     )
 
     _snowflake_generator = SnowflakeGenerator(

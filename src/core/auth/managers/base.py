@@ -7,7 +7,7 @@ import utils.logger as logger
 
 from src.core.auth.ip_canonical import canonicalize_ip_address
 from src.core.base import BaseManager
-from src.utils.encryption import EncryptionManager
+from src.utils.encryption import EncryptionManager, argon2_params_from_config
 
 from ..blacklist import BlacklistManager
 from ..models import (
@@ -101,12 +101,8 @@ class AuthManager(
     def __init__(self, db, email_sender=None):
         super().__init__(db)
         self.email_sender = email_sender
-        encryption_cfg = config.get("encryption", {}).get("argon2", {})
-        self.crypto = EncryptionManager(
-            argon2_time_cost=encryption_cfg.get("time_cost", 3),
-            argon2_memory_cost=encryption_cfg.get("memory_cost", 65536),
-            argon2_parallelism=encryption_cfg.get("parallelism", 2),
-        )
+        encryption_cfg = config.get("encryption", {})
+        self.crypto = EncryptionManager(**argon2_params_from_config(encryption_cfg))
         self._config = config.get("authentication", {})
         # Precomputed dummy Argon2id hash used to equalize response timing on the
         # user-not-found path, preventing account-enumeration timing side channels.
