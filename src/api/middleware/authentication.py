@@ -45,6 +45,14 @@ _CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # ``request.headers`` would hide duplicates and is not needed here.
 _METHOD_OVERRIDE_HEADERS = frozenset({b"x-http-method-override", b"x-method-override"})
 
+# The attachment-serving route is registered directly on the app at this fixed
+# path (``src/api/media_serving.py``): media URLs handed to clients are absolute
+# and always use it, so it does not move with ``api.api_prefix``. It is still an
+# API product endpoint, so the access-token gate (and the fast path that skips
+# non-API traffic) must recognise it explicitly even when the configured prefix
+# points elsewhere.
+_FIXED_ATTACHMENT_PATH_PREFIX = "/api/v1/media/attachments"
+
 # ``re.fullmatch(pattern_string, ...)`` rebuilds the cache key and routes
 # through the module-level wrapper on every call. Keep the compiled pattern
 # once; the restrictive Bearer/Bot grammar itself still lives inside
@@ -167,13 +175,17 @@ class AuthenticationMiddleware:
             # resolved here because they may be patched at runtime.
             policy = get_static_policy()
             api_prefix = policy.api_prefix
+            is_access_token_gated_path = path.startswith(api_prefix) or path.startswith(
+                _FIXED_ATTACHMENT_PATH_PREFIX
+            )
 
             # Fast path: every gate below is scoped to the API prefix (the
             # access-token gate, bearer verification and the cookie fallback
             # all require it), so a non-API route that presents no credentials
             # cannot be authenticated here. Skip the admin/docs/config work
-            # for static assets and other non-API traffic.
-            if not path.startswith(api_prefix) and not request.headers.get(
+            # for static assets and other non-API traffic. The fixed attachment
+            # route counts as an API surface even under a custom prefix.
+            if not is_access_token_gated_path and not request.headers.get(
                 "Authorization"
             ):
                 await self.app(scope, receive, send)
@@ -240,7 +252,7 @@ class AuthenticationMiddleware:
                 not is_admin_path
                 and not is_public_endpoint
                 and not path.startswith(f"{api_prefix}/avatars/")
-                and path.startswith(api_prefix)
+                and is_access_token_gated_path
             ):
                 auth = api.get_auth()
                 if auth:

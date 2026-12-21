@@ -195,7 +195,14 @@ class TestCsrfSecFetchSite:
 class TestAuthPrefixScoping:
     """M3: public endpoints and gates must follow the configurable prefix."""
 
-    def _run(self, path, api_prefix="/custom"):
+    def _run(
+        self,
+        path,
+        api_prefix="/custom",
+        access_required=False,
+        extra_headers=None,
+        access_valid=True,
+    ):
         from src.api.middleware.authentication import AuthenticationMiddleware
         from src.api.middleware.policy_cache import clear_static_policy_cache
 
@@ -211,11 +218,13 @@ class TestAuthPrefixScoping:
             await send_({"type": "http.response.start", "status": 200, "headers": []})
             await send_({"type": "http.response.body", "body": b"ok"})
 
+        headers = [(b"host", b"testserver")]
+        headers.extend(extra_headers or [])
         scope = {
             "type": "http",
             "method": "GET",
             "path": path,
-            "headers": [(b"host", b"testserver")],
+            "headers": headers,
             "query_string": b"",
             "client": ("testclient", 50000),
             "scheme": "http",
@@ -223,7 +232,8 @@ class TestAuthPrefixScoping:
         }
         config_obj = SimpleNamespace(api_prefix=api_prefix)
         auth_mock = MagicMock()
-        auth_mock.is_api_access_token_required.return_value = False
+        auth_mock.is_api_access_token_required.return_value = access_required
+        auth_mock.verify_api_access_token.return_value = access_valid
         # The policy snapshot throttles its version check, so a prefix patched
         # by a previous test would otherwise be served from cache here.
         clear_static_policy_cache()
@@ -256,6 +266,59 @@ class TestAuthPrefixScoping:
         scope, _, auth_mock = self._run("/custom/users/@me")
         auth_mock.is_api_access_token_required.assert_called_once()
         assert scope["state"].get("auth_error") is None
+
+    def test_fixed_attachment_route_stays_gated_on_custom_prefix(self):
+        # The attachment-serving route is registered directly on the app at
+        # /api/v1/media/attachments (src/api/media_serving.py), outside the
+        # configurable API prefix, and media URLs handed to clients are always
+        # absolute on that path. It is still a product endpoint: a scoped
+        # X-API-Access-Token must not be bypassable by downloading media on the
+        # fixed path while api.api_prefix points elsewhere. No Authorization
+        # header is present, so this also pins the middleware fast path.
+        _, messages, auth_mock = self._run(
+            "/api/v1/media/attachments/secret.bin", access_required=True
+        )
+        auth_mock.is_api_access_token_required.assert_called_once()
+        starts = [m for m in messages if m["type"] == "http.response.start"]
+        assert starts[0]["status"] == 401
+
+    def test_fixed_attachment_route_verifies_presented_access_token(self):
+        _, messages, auth_mock = self._run(
+            "/api/v1/media/attachments/secret.bin",
+            access_required=True,
+            extra_headers=[(b"x-api-access-token", b"scoped-token")],
+        )
+        auth_mock.verify_api_access_token.assert_called_once()
+        args, kwargs = auth_mock.verify_api_access_token.call_args
+        assert args[0] == "scoped-token"
+        assert kwargs["path"] == "/api/v1/media/attachments/secret.bin"
+        assert kwargs["method"] == "GET"
+        starts = [m for m in messages if m["type"] == "http.response.start"]
+        assert starts[0]["status"] == 200
+
+    def test_avatar_image_read_stays_exempt_from_access_token_gate(self):
+        # The avatar exemption exists so <img> loads work without the header;
+        # it is scoped to the routes mounted under the configured prefix and
+        # must stay in place for them.
+        _, _, auth_mock = self._run("/custom/avatars/users/123", access_required=True)
+        auth_mock.is_api_access_token_required.assert_not_called()
+
+    def test_fixed_attachment_route_denies_out_of_scope_access_token(self):
+        # The IP/CIDR scope verdict is computed by verify_api_access_token
+        # (False for a source outside every scope); the middleware must turn
+        # that into the same 401 on the fixed attachment path as elsewhere
+        # instead of serving the file.
+        _, messages, auth_mock = self._run(
+            "/api/v1/media/attachments/secret.bin",
+            access_required=True,
+            extra_headers=[(b"x-api-access-token", b"out-of-scope")],
+            access_valid=False,
+        )
+        auth_mock.verify_api_access_token.assert_called_once()
+        starts = [m for m in messages if m["type"] == "http.response.start"]
+        bodies = [m for m in messages if m["type"] == "http.response.body"]
+        assert starts[0]["status"] == 401
+        assert b"Invalid API access token" in bodies[0]["body"]
 
 
 class TestExceptionMessageLeakage:
