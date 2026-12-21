@@ -879,7 +879,12 @@ class ChunkedUploadManager:
                 error=f"Invalid chunk index: {chunk_index}",
             )
 
-        checksum = hashlib.sha256()
+        # Hash only when there is an expected digest to verify against. The
+        # streamed path used to run SHA-256 over every chunk unconditionally and
+        # then discard the digest unless ``chunk_checksum`` was supplied: on a
+        # 50 MiB probe that was 0.048 s of 0.081 s (59%) burned on a value nobody
+        # read. The buffered ``upload_chunk`` path already hashes only to verify.
+        checksum = hashlib.sha256() if chunk_checksum else None
         bytes_written = 0
 
         # SECURITY: cap this chunk at its allowed length (chunk size, bounded
@@ -924,7 +929,8 @@ class ChunkedUploadManager:
                         exceeded = True
                         break
                     f.write(chunk)
-                    checksum.update(chunk)
+                    if checksum is not None:
+                        checksum.update(chunk)
         except Exception as e:
             logger.error(f"Failed to write chunk stream: {e}")
             return ChunkUploadResult(
@@ -952,6 +958,7 @@ class ChunkedUploadManager:
 
         if chunk_checksum:
             expected = chunk_checksum.strip().lower()
+            assert checksum is not None  # created above iff chunk_checksum
             actual_checksum = checksum.hexdigest()
             if actual_checksum != expected:
                 return ChunkUploadResult(

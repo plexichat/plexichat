@@ -104,6 +104,70 @@ class TestChunkedSessions:
         # No expired sessions; the helper must simply return 0.
         assert chunked.cleanup_expired() == 0
 
+    def test_stream_upload_hashes_only_when_a_checksum_is_verified(
+        self, chunked, test_user, monkeypatch
+    ):
+        # upload_chunk_stream hashed every chunk unconditionally and discarded
+        # the digest unless the client supplied one: 59% of the chunk-write
+        # time in a 50 MiB probe was spent on an unread SHA-256. The buffered
+        # upload_chunk path already hashes only to verify; pin the streamed
+        # path to the same policy (and keep real verification working).
+        import hashlib
+        import io
+
+        from src.core.media import chunked as chunked_module
+
+        chunked._config["chunk_size"] = 1024
+        payload = b"P" * 1024
+        expected = hashlib.sha256(payload).hexdigest()
+
+        real_sha256 = hashlib.sha256
+        constructed = []
+
+        def counting_sha256(*args, **kwargs):
+            constructed.append(1)
+            return real_sha256(*args, **kwargs)
+
+        monkeypatch.setattr(chunked_module.hashlib, "sha256", counting_sha256)
+
+        def session(name):
+            created = chunked.create_session(
+                user_id=test_user.id,
+                filename=name,
+                content_type="application/octet-stream",
+                total_size=len(payload),
+            )
+            assert created is not None
+            return created
+
+        unverified = chunked.upload_chunk_stream(
+            session("no-checksum.bin").id, test_user.id, 0, io.BytesIO(payload)
+        )
+        assert unverified.success is True
+        # Nothing to compare against: no digest was ever built.
+        assert constructed == []
+
+        verified = chunked.upload_chunk_stream(
+            session("checksum.bin").id,
+            test_user.id,
+            0,
+            io.BytesIO(payload),
+            chunk_checksum=expected,
+        )
+        assert verified.success is True
+        assert len(constructed) == 1
+
+        mismatch = chunked.upload_chunk_stream(
+            session("mismatch.bin").id,
+            test_user.id,
+            0,
+            io.BytesIO(payload),
+            chunk_checksum="0" * 64,
+        )
+        assert mismatch.success is False
+        assert "checksum" in (mismatch.error or "").lower()
+        assert len(constructed) == 2
+
     def test_duplicate_chunk_index_does_not_complete(self, chunked, test_user):
         # M7 fix: resending the same chunk index repeatedly must NOT mark the
         # session complete (that would leave the rest of the file as
