@@ -1,3 +1,5 @@
+import pytest
+
 from utils.logger.sanitizer import sanitize_data, sanitize_log_message
 
 
@@ -197,3 +199,120 @@ def test_sanitize_log_message_masks_pwd_key_variant():
     for message in shapes:
         sanitized = sanitize_log_message(message)
         assert value not in sanitized, sanitized
+
+
+# --- Consolidated secret-shape pins --------------------------------------
+# Every secret-bearing shape hardened in the shared sink so far, in one table:
+# ids are the shape's name, so a future regression fails by name instead of
+# hiding inside a single multi-assert test. The canary is assembled at runtime
+# so the fixtures stay readable without looking like live credentials, and each
+# case also pins the framing that must stay readable for diagnostics.
+_CANARY = "canary-" + "Secret-9x8y7z"
+_TURN_HOST = "turn.example.org:3478"
+
+_SECRET_SHAPE_CASES = [
+    # key=value, both separators the keyword pass accepts.
+    pytest.param(f"password={_CANARY}", _CANARY, "password:", id="key-value-space"),
+    pytest.param(f"token: {_CANARY}", _CANARY, "token:", id="key-value-colon"),
+    # JSON object, flat and nested.
+    pytest.param('{"api_key": "%s"}' % _CANARY, _CANARY, "api_key", id="json-flat"),
+    pytest.param(
+        '{"outer": {"client_secret": "%s"}}' % _CANARY,
+        _CANARY,
+        "client_secret",
+        id="json-nested",
+    ),
+    # dict repr(), flat and nested.
+    pytest.param("{'password': '%s'}" % _CANARY, _CANARY, "password", id="repr-flat"),
+    pytest.param(
+        "{'cfg': {'secret': '%s'}}" % _CANARY, _CANARY, "secret", id="repr-nested"
+    ),
+    # Pretty-printed multiline JSON (key and value on different lines).
+    pytest.param(
+        '{\n  "password":\n    "%s"\n}' % _CANARY,
+        _CANARY,
+        "password",
+        id="multiline-pretty-json",
+    ),
+    # URL authority userinfo: password, single-label host, IP host, user only.
+    pytest.param(
+        f"postgres://svc:{_CANARY}@db:5432/plexichat",
+        _CANARY,
+        "db:5432/plexichat",
+        id="url-userinfo-password",
+    ),
+    pytest.param(
+        f"https://svc:{_CANARY}@singlelabelhost/secure",
+        _CANARY,
+        "singlelabelhost/secure",
+        id="url-userinfo-single-label-host",
+    ),
+    pytest.param(
+        f"redis://:{_CANARY}@10.0.0.5:6379/0",
+        _CANARY,
+        "10.0.0.5:6379",
+        id="url-userinfo-ip-no-user",
+    ),
+    pytest.param(
+        f"http://{_CANARY}@example.test/path",
+        _CANARY,
+        "example.test/path",
+        id="url-userinfo-user-only",
+    ),
+    # SDP ICE credentials, raw and as an escaped repr().
+    pytest.param(
+        f"a=ice-ufrag:{_CANARY}\r\na=ice-pwd:{_CANARY}\r\n",
+        _CANARY,
+        "a=ice-ufrag",
+        id="ice-ufrag-pwd-sdp",
+    ),
+    pytest.param(
+        f"'a=ice-pwd:{_CANARY}\\r\\n'",
+        _CANARY,
+        "a=ice-pwd",
+        id="ice-pwd-escaped-repr",
+    ),
+    # TURN credentials: URL userinfo (no ``//``) and the credential field.
+    pytest.param(
+        f"turn:turnuser:{_CANARY}@{_TURN_HOST}?transport=udp",
+        _CANARY,
+        _TURN_HOST,
+        id="turn-url-userinfo",
+    ),
+    pytest.param(
+        f"turns:turnuser:{_CANARY}@192.0.2.10:5349?transport=tcp",
+        _CANARY,
+        "192.0.2.10:5349",
+        id="turns-url-userinfo-ip",
+    ),
+    pytest.param(
+        str({"ice_servers": [{"urls": f"turn:{_TURN_HOST}", "credential": _CANARY}]}),
+        _CANARY,
+        _TURN_HOST,
+        id="turn-credential-field",
+    ),
+    # ``pwd`` short key in every representation it was seen in.
+    pytest.param(f"pwd={_CANARY}", _CANARY, "pwd:", id="pwd-key-value"),
+    pytest.param('{"pwd": "%s"}' % _CANARY, _CANARY, "pwd", id="pwd-json"),
+    pytest.param("{'pwd': '%s'}" % _CANARY, _CANARY, "pwd", id="pwd-repr"),
+    pytest.param(
+        '{\n  "pwd":\n    "%s"\n}' % _CANARY, _CANARY, "pwd", id="pwd-multiline"
+    ),
+    pytest.param(
+        "A" * 100_000 + ' "pwd": "%s"' % _CANARY,
+        _CANARY,
+        "pwd",
+        id="pwd-late-in-long-line",
+    ),
+]
+
+
+@pytest.mark.parametrize("message, secret, keep_readable", _SECRET_SHAPE_CASES)
+def test_secret_shape_never_reaches_the_log_sink(message, secret, keep_readable):
+    # Non-vacuity: the shape really carries the secret before sanitizing.
+    assert secret in message
+
+    sanitized = sanitize_log_message(message)
+
+    assert secret not in sanitized, sanitized
+    assert keep_readable in sanitized, sanitized
