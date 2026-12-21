@@ -67,6 +67,7 @@ class _StubDb(DatabaseExecutionMixin):
     _pool = None
     monitor = _Monitor()
     _slow_query_threshold_ms = 10**9
+    _alert_on_slow_queries = True
     transaction_depth = 0
     in_transaction = False
 

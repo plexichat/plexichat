@@ -17,7 +17,11 @@ from src.core.security.hardening import bounded_int
 from ..engines.base import BaseEngine
 from ..engines.sqlite import SqliteEngine
 from ..engines.postgres import PostgresEngine
-from ..monitoring import DatabaseMonitor
+from ..monitoring import (
+    DatabaseMonitor,
+    resolve_alert_on_slow_queries,
+    resolve_slow_query_threshold_ms,
+)
 from ..pool_budget import resolve_max_connection_age_seconds
 from ..builder.composer import QueryBuilder
 from .connection import DatabaseConnectionMixin
@@ -97,18 +101,13 @@ class Database(
 
         self.monitor = DatabaseMonitor(self.config, self.type)
 
-        monitoring_config = config.get("monitoring", {})
-        alert_thresholds = monitoring_config.get("alert_thresholds", {})
-        # These values drive monitor timers and per-connection validation.
-        # A negative interval makes the monitor poll on every tick and an
-        # enormous idle time keeps dead connections alive indefinitely, so
-        # constrain them to sane ranges at the config boundary.
-        self._slow_query_threshold_ms = bounded_int(
-            alert_thresholds.get("query_time_ms", 5000),
-            "query_time_ms",
-            minimum=1,
-            maximum=3_600_000,
-        )
+        # ``database.monitoring`` is the documented database-specific gate
+        # (docs/performance.md): the request-side
+        # ``monitoring.alert_thresholds.query_time_ms`` is only a fallback for
+        # installs that predate it. Both values are bounded at the config
+        # boundary by the resolvers.
+        self._slow_query_threshold_ms = resolve_slow_query_threshold_ms(self.config)
+        self._alert_on_slow_queries = resolve_alert_on_slow_queries(self.config)
 
         pool_config = self.config.get("connection_pool", {})
         self._enable_validation = pool_config.get("enable_validation", True)

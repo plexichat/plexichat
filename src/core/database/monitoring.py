@@ -5,7 +5,70 @@ from datetime import datetime, timezone
 import utils.config as config
 import utils.logger as logger
 
+from src.core.security.hardening import bounded_int
+
 from .pool_budget import resolve_max_connection_age_seconds
+
+#: Slow-query threshold used when neither the database-specific block nor the
+#: request-side monitoring block supplies one.
+DEFAULT_SLOW_QUERY_THRESHOLD_MS = 5000
+#: Bounds for the resolved slow-query threshold: below 1 ms every query warns,
+#: and an enormous value can never fire. These mirror the bounds the value was
+#: previously clamped to inline in ``Database._init_once``.
+MIN_SLOW_QUERY_THRESHOLD_MS = 1
+MAX_SLOW_QUERY_THRESHOLD_MS = 3_600_000
+
+
+def database_monitoring_block(db_config: Any) -> Dict[str, Any]:
+    """Return ``database.monitoring`` as a dict, or ``{}`` when absent/malformed."""
+    if not isinstance(db_config, dict):
+        return {}
+    block = db_config.get("monitoring", {})
+    return block if isinstance(block, dict) else {}
+
+
+def resolve_slow_query_threshold_ms(db_config: Any) -> int:
+    """Resolve the database slow-query gate in milliseconds.
+
+    ``database.monitoring.slow_query_threshold_ms`` is the documented
+    database-specific switch (docs/performance.md and
+    docs/deployment/configuration/config-database.md). The request-side
+    ``monitoring.alert_thresholds.query_time_ms`` is only a fallback for
+    installs that predate the database block -- it is not a database setting.
+
+    The value is bounded at the config boundary so a malformed or out-of-range
+    entry cannot make every query warn (0/negative) or disable the gate.
+    """
+    block = database_monitoring_block(db_config)
+    value = block.get("slow_query_threshold_ms")
+    if value is None:
+        monitoring_config = config.get("monitoring", {})
+        if not isinstance(monitoring_config, dict):
+            monitoring_config = {}
+        thresholds = monitoring_config.get("alert_thresholds", {})
+        if not isinstance(thresholds, dict):
+            thresholds = {}
+        value = thresholds.get("query_time_ms", DEFAULT_SLOW_QUERY_THRESHOLD_MS)
+    return bounded_int(
+        value,
+        "slow_query_threshold_ms",
+        minimum=MIN_SLOW_QUERY_THRESHOLD_MS,
+        maximum=MAX_SLOW_QUERY_THRESHOLD_MS,
+    )
+
+
+def resolve_alert_on_slow_queries(db_config: Any) -> bool:
+    """Whether slow queries should be logged.
+
+    ``database.monitoring.alert_on_slow_queries`` is the documented switch.
+    Only an explicit boolean ``False`` disables it: an absent key, a missing
+    block or a malformed value keeps the documented default (enabled), so a
+    bad config cannot silently turn the gate off.
+    """
+    return (
+        database_monitoring_block(db_config).get("alert_on_slow_queries", True)
+        is not False
+    )
 
 
 class DatabaseMonitor:
@@ -44,7 +107,8 @@ class DatabaseMonitor:
         self._periodic_log_interval = monitoring_config.get(
             "log_interval", monitoring_config.get("log_interval_seconds", 30)
         )
-        self._slow_query_threshold_ms = alert_thresholds.get("query_time_ms", 5000)
+        self._slow_query_threshold_ms = resolve_slow_query_threshold_ms(self.db_config)
+        self._alert_on_slow_queries = resolve_alert_on_slow_queries(self.db_config)
         self._error_rate_window_seconds = 60
         self._error_rate_threshold = alert_thresholds.get("db_errors_per_minute", 10)
         self._pool_saturation_threshold_percent = alert_thresholds.get(

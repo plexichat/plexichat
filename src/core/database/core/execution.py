@@ -1039,6 +1039,7 @@ class _DatabaseExecutionProtocol(Protocol):
     monitor: Any
     type: str
     _slow_query_threshold_ms: float
+    _alert_on_slow_queries: bool
 
     @property
     def transaction_depth(self) -> int: ...
@@ -1303,7 +1304,10 @@ class DatabaseExecutionMixin:
 
                 logger.debug(f"Executed query ({duration_ms:.2f}ms): {query[:100]}")
 
-                if duration_ms > self._slow_query_threshold_ms:
+                if (
+                    self._alert_on_slow_queries
+                    and duration_ms > self._slow_query_threshold_ms
+                ):
                     logger.warning(
                         f"Slow query detected ({duration_ms:.2f}ms): {query[:100]}"
                     )
