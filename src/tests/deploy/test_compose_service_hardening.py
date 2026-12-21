@@ -6,6 +6,11 @@ scaled-out deployment from starting a consumer before its stateful dependency
 is actually usable. They fail closed if a healthcheck is dropped or weakened,
 or if a dependent service is reverted to a bare ``service_started`` gate.
 
+It also pins the drain-aware HAProxy example (``docker/haproxy.cfg``) that
+fronts a scaled fleet: its health-check budget must fit the backend's shutdown
+grace, and its sticky-cookie directive must be valid for dynamic
+``server-template`` members.
+
 Note: these are structural checks. They cannot prove that ``curl``/``nc`` are
 installed inside a third-party image; they pin the compose-side contract that
 was hardened here.
@@ -524,3 +529,174 @@ def test_scaling_notes_cover_pool_budget_and_first_boot() -> None:
         "PER REPLICA",
     ):
         assert marker in text, f"scaling guidance lost its {marker!r} note"
+
+
+# --- Drain-aware load balancer example (docker/haproxy.cfg) ------------------
+
+HAPROXY = REPO_ROOT / "docker" / "haproxy.cfg"
+LIFECYCLE = REPO_ROOT / "src" / "server" / "lifecycle.py"
+
+# Server/default-server keywords that can follow a server address. ``cookie``
+# takes a value, so finding one of these right after it means the token was
+# bare: HAProxy then uses the keyword as the cookie value and chokes on the
+# token after that (``cookie resolvers docker`` -> unknown keyword 'docker').
+_SERVER_KEYWORDS = frozenset(
+    {
+        "backup",
+        "check",
+        "cookie",
+        "disabled",
+        "downinter",
+        "enabled",
+        "error-limit",
+        "fastinter",
+        "init-addr",
+        "inter",
+        "maxconn",
+        "maxqueue",
+        "no-check",
+        "no-ssl",
+        "no-ssl-reuse",
+        "non-stick",
+        "observe",
+        "on-error",
+        "on-marked-down",
+        "on-marked-up",
+        "pool-low-conn",
+        "pool-max-conn",
+        "pool-purge-delay",
+        "proto",
+        "redir",
+        "resolvers",
+        "rise",
+        "send-proxy",
+        "send-proxy-v2",
+        "slowstart",
+        "sni",
+        "source",
+        "ssl",
+        "ssl-reuse",
+        "stick",
+        "tcp-ut",
+        "track",
+        "verify",
+        "weight",
+        "ws",
+    }
+)
+_SECTION_KEYWORDS = ("global", "defaults", "frontend", "backend", "listen", "resolvers")
+
+
+def _haproxy_block(text: str, header: str) -> list[str]:
+    """Return the directive lines of one HAProxy block, e.g. ``backend plexi``."""
+    lines: list[str] = []
+    inside = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.split()[0] in _SECTION_KEYWORDS:
+            inside = stripped == header
+            continue
+        if inside:
+            lines.append(stripped)
+    assert lines, f"empty or missing HAProxy block: {header}"
+    return lines
+
+
+def _haproxy_seconds(value: str) -> float:
+    """Parse a HAProxy duration (``500ms``/``2s``/``1m``) into seconds."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(us|ms|s|m|h|d)?", value)
+    assert match, f"unparseable HAProxy duration: {value!r}"
+    # HAProxy's default unit is milliseconds.
+    factors = {"us": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    return float(match.group(1)) * factors[match.group(2) or "ms"]
+
+
+def _server_template_params(lines: list[str]) -> list[str]:
+    """Return the options after ``server-template <prefix> <count> <addr>``."""
+    templates = [line for line in lines if line.split()[0] == "server-template"]
+    assert len(templates) == 1, f"expected one server-template line: {templates}"
+    tokens = templates[0].split()
+    assert len(tokens) >= 4, f"malformed server-template line: {templates[0]}"
+    return tokens[4:]
+
+
+def _param(params: list[str], name: str) -> str | None:
+    """Return the value of a value-carrying server parameter, if present."""
+    if name not in params:
+        return None
+    index = params.index(name)
+    assert index + 1 < len(params), f"{name} is missing its value: {params}"
+    return params[index + 1]
+
+
+def _drain_grace_seconds() -> float:
+    match = re.search(
+        r"(?m)^DRAIN_GRACE_SECONDS\s*=\s*([0-9.]+)\s*$",
+        LIFECYCLE.read_text(encoding="utf-8"),
+    )
+    assert match, "DRAIN_GRACE_SECONDS not found in src/server/lifecycle.py"
+    return float(match.group(1))
+
+
+def test_haproxy_detects_a_draining_node_within_the_drain_grace() -> None:
+    """``inter x fall`` must fit inside the shutdown grace the backend allows.
+
+    ``/api/v1/ready`` answers 503 as soon as a worker starts draining, and the
+    process stops ``DRAIN_GRACE_SECONDS`` later. A health check that needs
+    longer than that to mark the node DOWN keeps the LB handing new (sticky)
+    sessions to a socket that is about to close; the old ``inter 10s fall 3``
+    allowed 30s against a 2s grace.
+    """
+    lines = _haproxy_block(HAPROXY.read_text(encoding="utf-8"), "backend plexi")
+    assert "option httpchk GET /api/v1/ready" in lines, (
+        "the health check must probe readiness, which is what flips to 503 on drain"
+    )
+    assert "http-check expect status 200" in lines, (
+        "a 503 from a draining node must count as a failed check"
+    )
+    params = _server_template_params(lines)
+    inter = _haproxy_seconds(_param(params, "inter") or "2s")  # HAProxy default
+    fall = int(_param(params, "fall") or "3")  # HAProxy default
+    grace = _drain_grace_seconds()
+    assert inter * fall <= grace, (
+        f"health checks take up to {inter * fall:g}s to evict a draining node "
+        f"(inter {inter:g}s x fall {fall}), longer than the {grace:g}s drain grace"
+    )
+    fastinter = _param(params, "fastinter")
+    if fastinter is not None:
+        assert _haproxy_seconds(fastinter) <= inter, (
+            "fastinter must shorten, not stretch, the transition checks"
+        )
+
+
+def test_haproxy_cookie_directive_is_valid_for_dynamic_servers() -> None:
+    """``server-template`` members are dynamic: they have no per-server value.
+
+    HAProxy's server ``cookie`` parameter requires ``cookie <value>``. The old
+    line ended in ``cookie resolvers docker ...``, so ``resolvers`` became the
+    cookie value and ``docker`` was parsed as an unknown server keyword
+    (``haproxy -c``: "unknown keyword 'docker'"). A dynamic backend cookie
+    derives each server's value from its address and ``dynamic-cookie-key``,
+    so the per-server token must be absent (or carry a real value).
+    """
+    lines = _haproxy_block(HAPROXY.read_text(encoding="utf-8"), "backend plexi")
+    cookie = next(line for line in lines if line.split()[0] == "cookie")
+    cookie_tokens = cookie.split()
+    assert "insert" in cookie_tokens, "the LB must insert the sticky cookie"
+    assert "dynamic" in cookie_tokens, (
+        "server-template members need a dynamic cookie: one static value "
+        "shared by every replica would pin all clients to one server"
+    )
+    key = next(line for line in lines if line.split()[0] == "dynamic-cookie-key")
+    assert len(key.split()) >= 2, "dynamic-cookie-key requires a secret value"
+    params = _server_template_params(lines)
+    if "cookie" in params:
+        index = params.index("cookie")
+        assert index + 1 < len(params), f"bare server cookie token: {params}"
+        value = params[index + 1]
+        assert value not in _SERVER_KEYWORDS, (
+            f"bare server cookie token: HAProxy would read {value!r} as the "
+            "cookie value and fail on the keyword after it"
+        )
