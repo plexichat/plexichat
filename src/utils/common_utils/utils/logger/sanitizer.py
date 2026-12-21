@@ -25,6 +25,7 @@ _KEYWORD_TRIGGERS = (
     "auth",
     "api_key",
     "client_secret",
+    "credential",
     "session_id",
     "cookie",
 )
@@ -301,10 +302,56 @@ def _redact_query_secrets(message: str) -> str:
 # quantifier: the scan stays linear-time.
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)([^\s/?#]+)@")
 
+# ICE endpoints (STUN/TURN) are written ``scheme:host`` with no ``//``
+# authority, so the rule above never sees them. TURN credentials may be
+# embedded in the URL itself (``turn:user:credential@host:3478``), and an
+# operator-assembled URL can carry a raw ``@`` inside the userinfo (an
+# email-style TURN account or a password containing ``@``). A host cannot
+# contain ``@``, so mask up to the LAST one and keep host/port/query readable.
+_ICE_URL_USERINFO_RE = re.compile(r"(?i)\b((?:turn|turns|stun|stuns):)([^\s/?#]+)@")
+
 
 def _mask_url_userinfo(message: str) -> str:
     """Mask userinfo (embedded credentials) in URL authorities."""
     return _URL_USERINFO_RE.sub(r"\1***@", message)
+
+
+def _mask_ice_url_userinfo(message: str) -> str:
+    """Mask userinfo in ICE URLs, whose authority has no ``//`` delimiter."""
+    return _ICE_URL_USERINFO_RE.sub(r"\1***@", message)
+
+
+# SDP bodies and ICE candidates reach log lines through error paths (an
+# exception that embeds the rejected description, a dump of a rejected gateway
+# frame). They carry the short-lived ICE/TURN credentials (``a=ice-ufrag`` /
+# ``a=ice-pwd``, the same credentials a TURN allocation authenticates with),
+# every peer address in an ``a=candidate`` line, its ``raddr`` (the related
+# base address) and its ``ufrag`` extension. Mask only the values: attribute
+# names, candidate shape and ports stay readable for diagnostics. The value
+# classes exclude backslash as well as whitespace so the escaped text of a
+# repr()'d SDP (``a=ice-pwd:secret\r\n``) masks the secret alone and leaves the
+# escape sequence for the next rule; bounded classes with no nested
+# quantifier keep every scan linear-time.
+_SDP_ICE_CREDENTIAL_RE = re.compile(
+    r"(?i)\b((?:a=)?ice-(?:ufrag|pwd)[ \t]*:[ \t]*)([^\s\r\n\\]+)"
+)
+_ICE_CANDIDATE_ADDRESS_RE = re.compile(
+    r"(?i)(\bcandidate:\S+[ \t]+\d+[ \t]+\S+[ \t]+\d+[ \t]+)(\S+)"
+)
+_ICE_CANDIDATE_RADDR_RE = re.compile(r"(?i)\b(raddr[ \t]+)(\S+)")
+_ICE_CANDIDATE_UFRAG_RE = re.compile(r"(?i)\b(ufrag[ \t]+)(\S+)")
+
+
+def _mask_sdp_ice_values(message: str) -> str:
+    """Mask ICE credentials and peer addresses inside SDP/ICE text."""
+    lowered = message.lower()
+    if "ice-ufrag" in lowered or "ice-pwd" in lowered:
+        message = _SDP_ICE_CREDENTIAL_RE.sub(r"\1********", message)
+    if "candidate:" in lowered:
+        message = _ICE_CANDIDATE_ADDRESS_RE.sub(r"\1[REDACTED]", message)
+        message = _ICE_CANDIDATE_RADDR_RE.sub(r"\1[REDACTED]", message)
+        message = _ICE_CANDIDATE_UFRAG_RE.sub(r"\1[REDACTED]", message)
+    return message
 
 
 def sanitize_log_message(message: str) -> str:
@@ -316,8 +363,14 @@ def sanitize_log_message(message: str) -> str:
     # an explicit ``user:password``), so mask it BEFORE the email pass: the
     # email mask would otherwise rewrite ``password@dotted.host`` and leave
     # the credential partially readable with no way to recognise it later.
-    if "://" in message and "@" in message:
-        message = _mask_url_userinfo(message)
+    if "@" in message:
+        if "://" in message:
+            message = _mask_url_userinfo(message)
+        # ICE endpoints use ``scheme:host`` (no ``//``), so they need their
+        # own pass; gate it on a scheme literal to keep ordinary lines cheap.
+        lowered = message.lower()
+        if any(scheme in lowered for scheme in ("turn:", "turns:", "stun:", "stuns:")):
+            message = _mask_ice_url_userinfo(message)
 
     # Mask emails — skipped entirely when no '@' can match (keeps long
     # non-matching lines linear-time).
@@ -349,11 +402,11 @@ def sanitize_log_message(message: str) -> str:
                 r"\1\2\3 ********",
             ),
             (
-                r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
+                r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
                 r"\1: ********",
             ),
             (
-                r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|session_id|cookie)[\"'\s]*[:=]\s*([^\s,]+)",
+                r"(?i)(password|passwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*([^\s,]+)",
                 r"\1: ********",
             ),
         ]
@@ -367,6 +420,11 @@ def sanitize_log_message(message: str) -> str:
     # all of ``code``/``sig``/``state`` without over-matching ordinary text.
     if "=" in message:
         message = _redact_query_secrets(message)
+
+    # Voice signaling payloads (SDP bodies, ICE candidates) are the last
+    # credential shape: mask their ICE/TURN secrets and peer addresses before
+    # the presentation guard renders any embedded control byte.
+    message = _mask_sdp_ice_values(message)
 
     # Final step: no matter what the redaction passes produced, never let raw
     # control characters or escape sequences reach a log sink where they could
