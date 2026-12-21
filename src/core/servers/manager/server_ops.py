@@ -804,29 +804,78 @@ class ServerOpsMixin(ServerProtocol):
         if not self._is_member(server_id, new_owner_id):
             raise MemberNotFoundError("New owner must be a member of the server")
 
-        # Ownership and target membership can both change between the checks
-        # above and this write. Bind the transfer to the authoritative
-        # conditions so a former owner cannot reassign a server that has since
-        # moved, and a kicked target cannot be made owner. Fail closed on a
-        # lost race. (Mirrors ``get_server``'s deleted = 0 visibility gate.)
-        cursor = self._db.execute(
-            "UPDATE srv_servers SET owner_id = ?, updated_at = ? "
-            "WHERE id = ? AND deleted = 0 AND owner_id = ? "
-            "AND EXISTS (SELECT 1 FROM srv_members "
-            "WHERE server_id = srv_servers.id AND user_id = ?)",
-            (
-                new_owner_id,
-                self._get_timestamp(),
-                server_id,
-                int(user_id),
-                int(new_owner_id),
-            ),
-        )
-        if getattr(cursor, "rowcount", 0) == 0:
-            raise ServerAccessDeniedError(
-                "Server owner or target membership changed concurrently; "
-                "refusing to transfer ownership"
+        # Ownership is the mutation behind every owner shortcut in the RBAC
+        # and moderation verdicts: ``get_permissions`` returns the full
+        # permission set while ``owner_id`` matches, and the role/member/
+        # override writers hold the shared 142 -> 143 advisory locks across
+        # their under-lock owner re-derivation. A transfer that takes neither
+        # lock can commit inside such a section, leaving the pre-transfer
+        # owner verdict in force for the write that follows (7aefc695 patched
+        # one reader; the window is inherent to every reader that re-checks
+        # before writing). Join the same guard in the fixed 142 -> 143 order so
+        # a transfer is ordered before or after every cooperative gated write,
+        # never inside it. SQLite serialises writers with its own write lock.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (142, int(server_id) & 0x3FFFFFFF),
+                )
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            # Ownership and target membership can both change between the
+            # checks above and this write. Bind the transfer to the
+            # authoritative conditions so a former owner cannot reassign a
+            # server that has since moved, and a kicked target cannot be made
+            # owner. Fail closed on a lost race. (Mirrors ``get_server``'s
+            # deleted = 0 visibility gate.) The advisory guard above serialises
+            # this with the gated writers; this predicate is what makes the
+            # transfer itself safe against a concurrent transfer/delete/kick.
+            cursor = self._db.execute(
+                "UPDATE srv_servers SET owner_id = ?, updated_at = ? "
+                "WHERE id = ? AND deleted = 0 AND owner_id = ? "
+                "AND EXISTS (SELECT 1 FROM srv_members "
+                "WHERE server_id = srv_servers.id AND user_id = ?)",
+                (
+                    new_owner_id,
+                    self._get_timestamp(),
+                    server_id,
+                    int(user_id),
+                    int(new_owner_id),
+                ),
             )
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise ServerAccessDeniedError(
+                    "Server owner or target membership changed concurrently; "
+                    "refusing to transfer ownership"
+                )
+
+            self._log_audit(
+                server_id,
+                user_id,
+                AuditLogAction.SERVER_UPDATE,
+                "server",
+                server_id,
+                {"owner_id": {"old": user_id, "new": new_owner_id}},
+            )
+            # Only PostgreSQL opened a transaction (for the advisory guard).
+            # SQLite keeps its historical autocommit path: its write lock
+            # already serialises this statement, and a failed CAS must not
+            # roll back a transaction the caller owns.
+            if is_postgres:
+                self._db.commit()
+        except Exception:
+            if is_postgres:
+                self._db.rollback()
+            raise
 
         # Ownership feeds several caches; clear them all so the transfer takes
         # effect immediately rather than after the relevant TTL. In particular
@@ -849,15 +898,6 @@ class ServerOpsMixin(ServerProtocol):
         invalidate_pattern(f"member_data:*{new_owner_id}*")
         invalidate_pattern("server_members_api:*")
         self._invalidate_roster_caches(server_id)
-
-        self._log_audit(
-            server_id,
-            user_id,
-            AuditLogAction.SERVER_UPDATE,
-            "server",
-            server_id,
-            {"owner_id": {"old": user_id, "new": new_owner_id}},
-        )
 
         updated_server = self.get_server(server_id, new_owner_id)
         assert updated_server is not None

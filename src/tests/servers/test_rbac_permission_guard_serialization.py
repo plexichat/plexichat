@@ -10,6 +10,9 @@ These tests model PostgreSQL advisory locks over the SQLite test database: the
 simulator hands out (namespace, server_id) locks to a named owner and refuses a
 second owner's acquisition while the first holds it. This makes the serialization
 interleaving deterministic and fails if a mutation forgets to take the locks.
+
+``transfer_ownership`` is one of those mutations: it flips the owner shortcut
+every RBAC/moderation verdict derives from, so it must take the same guard.
 """
 
 import time
@@ -246,4 +249,71 @@ def test_rbac_mutations_acquire_shared_locks_in_order(
 
     assert calls == expected, (
         f"{mutation} did not acquire both permission-guard locks in fixed order"
+    )
+
+
+def test_transfer_ownership_acquires_shared_locks_in_order(server_manager, two_users):
+    """The ownership mutation itself must join the permission guard.
+
+    Every owner-dependent verdict is re-derived under namespaces 142/143, but
+    those re-checks are only authoritative if the mutation that invalidates
+    them cannot commit inside the locked section. ``transfer_ownership`` used
+    to take neither lock, so it could land between a gated write's re-check
+    and its write. It must acquire both in the fixed 142 -> 143 order.
+    """
+    owner, member = two_users
+    server = server_manager.create_server(owner.id, "Ownership lock server")
+    server_manager.add_member(server.id, member.id)
+    expected = [
+        ("acquired", "transfer", (142, int(server.id) & 0x3FFFFFFF)),
+        ("acquired", "transfer", (143, int(server.id) & 0x3FFFFFFF)),
+    ]
+
+    with _pg_advisory_sim(server_manager._db) as sim:
+        state, calls, _WouldBlock = sim
+        state["owner"] = "transfer"
+        server_manager.transfer_ownership(owner.id, server.id, member.id)
+
+    assert calls == expected, (
+        "transfer_ownership did not acquire both permission-guard locks in fixed order"
+    )
+
+
+def test_transfer_ownership_serializes_with_gated_write(server_manager, two_users):
+    """A transfer cannot commit inside a gated write's locked section.
+
+    ``delete_scheduled_event`` holds namespace 142 across its authoritative
+    ``events.manage`` re-check and its DELETE. Inject an ownership transfer at
+    the DELETE (the last instant before the write): with the transfer taking
+    the same guard it blocks until the gated write commits; without it, it
+    lands inside the section and the pre-transfer owner verdict stays in
+    force.
+    """
+    server, owner, actor, _role = _setup_manager_with_actor_role(
+        server_manager, two_users
+    )
+    event = _make_event(server_manager, owner, server, "Guarded event")
+    assert server_manager.has_permission(actor.id, server.id, "events.manage") is True
+
+    transfer = {"blocked": False}
+
+    with _pg_advisory_sim(server_manager._db) as sim:
+        state, _calls, WouldBlock = sim
+        state["owner"] = "writer"
+
+        def inject_transfer():
+            previous = state["owner"]
+            state["owner"] = "transfer"
+            try:
+                server_manager.transfer_ownership(owner.id, server.id, actor.id)
+            except WouldBlock:
+                transfer["blocked"] = True
+            finally:
+                state["owner"] = previous
+
+        state["on_delete"] = inject_transfer
+        assert server_manager.delete_scheduled_event(actor.id, event.id) is True
+
+    assert transfer["blocked"] is True, (
+        "ownership transfer was not serialized behind the gated write"
     )

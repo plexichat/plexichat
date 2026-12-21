@@ -124,6 +124,7 @@ _SHARED_PERMISSION_NAMESPACES = {142, 143}
 _SHARED_LOCK_PATHS = {
     142: {
         "core/servers/manager/scheduled_event_ops.py",  # delete_event re-check
+        "core/servers/manager/server_ops.py",  # transfer_ownership
         "core/servers/handlers/roles/crud.py",  # update_role / delete_role
         "core/servers/handlers/roles/assignments.py",  # role grants / revokes
         # Permission-based check-then-write sites added after the guard: they
