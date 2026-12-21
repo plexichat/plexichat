@@ -426,12 +426,6 @@ ALLOWED_DYNAMIC_ERROR_MESSAGES: dict[tuple[str, str, str, str], str] = {
         "str(exc)",
     ): "line 270: set_server_retention_days raises a bounded ValueError about an out-of-range retention-day count; no path, credential or stack text.",
     (
-        "src/api/routes/admin/data_export.py",
-        "_handle_value_error",
-        "400",
-        "str(exc)",
-    ): "line 103 (message built at 105): shared DSAR mapper whose ValueError param comes from the route's except block; the DSAR core message is fixed ('DSAR request <id> not found') with only a caller-supplied numeric id -- no path, secret or stack frame.",
-    (
         "src/api/routes/admin/moderation.py",
         "get_message_reports",
         "400",

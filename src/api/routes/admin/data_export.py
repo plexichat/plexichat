@@ -140,9 +140,20 @@ def _canonical_admin_id(admin_id) -> int:
 
 
 def _handle_value_error(exc: ValueError) -> HTTPException:
+    """Map a DSAR ValueError to a static 400 body.
+
+    The core's message is deliberately NOT echoed. ``ExportIncompleteError``
+    aggregates the raw text of every failed per-category collector (a DB,
+    filesystem or upstream read can put SQL fragments, absolute paths or a
+    remote response in it) and quota errors describe internal category counts.
+    Keep that detail in the server log; the client gets a stable message.
+    ``_handle_mutation_error`` keeps the documented 404 contract for a missing
+    request before delegating here.
+    """
+    logger.warning(f"DSAR admin mutation failed: {exc}")
     return HTTPException(
         status_code=400,
-        detail={"error": {"code": 400, "message": str(exc)}},
+        detail={"error": {"code": 400, "message": "Data export request failed"}},
     )
 
 
