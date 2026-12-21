@@ -65,8 +65,10 @@ def verify_otp(
     return _get_auth().verify_otp(admin_id, code, challenge_token)
 
 
-def create_session(db: Any, admin_id: int, expires_hours: int = 8) -> str:
-    """Create admin session."""
+def create_session(
+    db: Any, admin_id: int, expires_hours: Optional[float] = None
+) -> str:
+    """Create admin session, honouring ``admin_ui.session_timeout_minutes``."""
     if _auth_instance is None or _auth_instance._db is not db:
         init_auth(db)
     return _get_auth().create_session(admin_id, expires_hours)

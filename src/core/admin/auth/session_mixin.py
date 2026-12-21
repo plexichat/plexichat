@@ -26,13 +26,52 @@ def _row_value(row, key: str, index: int, default=None):
     return default if value is None else value
 
 
+#: Documented fallback for the admin session lifetime
+#: (``admin_ui.session_timeout_minutes``) when it is missing or malformed.
+DEFAULT_SESSION_TIMEOUT_MINUTES = 480
+
+
+def _configured_session_timeout_minutes() -> int:
+    """Admin session lifetime in minutes (``admin_ui.session_timeout_minutes``).
+
+    The knob is declared in the config defaults and documented as the admin
+    session timeout, but this mint point used to ignore it and always issued
+    an eight-hour session. A missing or malformed value falls back to the
+    documented default instead of minting an immortal session (0/negative) or
+    failing login.
+    """
+    try:
+        import utils.config as config
+
+        admin_ui = config.get("admin_ui", {}) or {}
+        raw = admin_ui.get("session_timeout_minutes", DEFAULT_SESSION_TIMEOUT_MINUTES)
+    except Exception:
+        return DEFAULT_SESSION_TIMEOUT_MINUTES
+    # bool is an int subclass and a float timeout would be silently
+    # truncated; neither is a meaningful minute count.
+    if isinstance(raw, (bool, float)):
+        return DEFAULT_SESSION_TIMEOUT_MINUTES
+    try:
+        minutes = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SESSION_TIMEOUT_MINUTES
+    return minutes if minutes > 0 else DEFAULT_SESSION_TIMEOUT_MINUTES
+
+
 class SessionMixin:
     _db: Any
 
     """Session lifecycle management."""
 
-    def create_session(self, admin_id: int, expires_hours: int = 8) -> str:
-        """Create admin session."""
+    def create_session(
+        self, admin_id: int, expires_hours: Optional[float] = None
+    ) -> str:
+        """Create admin session.
+
+        ``expires_hours`` is an explicit override for callers that need a
+        fixed budget; when omitted the documented
+        ``admin_ui.session_timeout_minutes`` decides the lifetime.
+        """
         from src.core.auth.exceptions import AccountLockedError
         from src.utils.encryption import generate_snowflake_id
 
@@ -72,7 +111,12 @@ class SessionMixin:
         # Admin session timestamps are stored and compared in seconds.
         # Keep the expiry in the same unit; multiplying by 1000 made an
         # eight-hour session valid for roughly 333 days.
-        expires = now + (expires_hours * 3600)
+        ttl_seconds = (
+            _configured_session_timeout_minutes() * 60
+            if expires_hours is None
+            else int(expires_hours * 3600)
+        )
+        expires = now + ttl_seconds
         sid = generate_snowflake_id()
         self._db.execute(
             "INSERT INTO admin_sessions (id, admin_id, token, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
