@@ -201,6 +201,85 @@ def test_sanitize_log_message_masks_pwd_key_variant():
         assert value not in sanitized, sanitized
 
 
+# --- Residual credential shapes -------------------------------------------
+# PEM private-key blocks, ``auth_header: Basic`` base64, the plural
+# ``credentials`` key and ``passphrase`` were still written verbatim by the
+# keyword pass. Values are assembled at runtime so the samples stay readable
+# without looking like live credentials.
+
+_PEM_BEGIN = "-----BEGIN RSA " + "PRIVATE KEY-----"
+_PEM_END = "-----END RSA " + "PRIVATE KEY-----"
+_PEM_BODY = "MIIEow" + "IBAAKCAQEA" + "PEMCANARY7Qm2Lp9X"
+
+
+def test_sanitize_log_message_masks_pem_private_key_block():
+    # Multiline block (config-file dump) and the repr-escaped single-line form
+    # (exception text or a JSON value embeds the newlines as ``\n``).
+    shapes = [
+        f"failed to load key:\n{_PEM_BEGIN}\n{_PEM_BODY}\n{_PEM_END}\n",
+        f'{{"private_key": "{_PEM_BEGIN}\\n{_PEM_BODY}\\n{_PEM_END}\\n"}}',
+    ]
+    for message in shapes:
+        sanitized = sanitize_log_message(message)
+        assert _PEM_BODY not in sanitized, sanitized
+
+
+def test_sanitize_log_message_masks_unterminated_pem_private_key():
+    # A truncated block (line cut by the sink, parse error) has no END marker;
+    # the key material must not survive just because the block is incomplete.
+    message = "parse error near:\n" + _PEM_BEGIN + "\n" + _PEM_BODY
+    sanitized = sanitize_log_message(message)
+    assert _PEM_BODY not in sanitized, sanitized
+
+
+def test_sanitize_log_message_masks_pem_private_key_late_in_long_line():
+    message = "A" * 100_000 + "\n" + _PEM_BEGIN + "\n" + _PEM_BODY
+    sanitized = sanitize_log_message(message)
+    assert _PEM_BODY not in sanitized, sanitized[-200:]
+
+
+def test_sanitize_log_message_masks_auth_header_basic_base64():
+    basic_cred = "dXNlcjpw" + "YXNzd29yZA=="
+    for message in (
+        f"auth_header: Basic {basic_cred}",
+        f"auth_header=Basic {basic_cred}",
+        f"'auth_header': 'Basic {basic_cred}'",
+    ):
+        sanitized = sanitize_log_message(message)
+        assert basic_cred not in sanitized, sanitized
+        assert "********" in sanitized, sanitized
+
+
+def test_sanitize_log_message_masks_plural_credentials():
+    value = "hunter2-" + "canary"
+    basic_cred = "dXNlcjpw" + "YXNzd29yZA=="
+    shapes = [
+        f"credentials={value}",
+        f'{{"credentials": "{value}"}}',
+        f"GET /cb?credentials={value}&page=2",
+        f"credentials: Basic {basic_cred}",
+        f"credentials={basic_cred}",
+    ]
+    for message in shapes:
+        sanitized = sanitize_log_message(message)
+        for secret in (value, basic_cred):
+            if secret in message:
+                assert secret not in sanitized, sanitized
+
+
+def test_sanitize_log_message_masks_passphrase_keys():
+    value = "correct-horse-" + "battery"
+    shapes = [
+        f"passphrase={value}",
+        f'{{"passphrase": "{value}"}}',
+        f"GET /unlock?passphrase={value}&page=2",
+        f"key passphrase: {value}",
+    ]
+    for message in shapes:
+        sanitized = sanitize_log_message(message)
+        assert value not in sanitized, sanitized
+
+
 # --- Consolidated secret-shape pins --------------------------------------
 # Every secret-bearing shape hardened in the shared sink so far, in one table:
 # ids are the shape's name, so a future regression fails by name instead of

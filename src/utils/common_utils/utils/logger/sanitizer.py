@@ -20,6 +20,7 @@ _KEYWORD_TRIGGERS = (
     "password",
     "passwd",
     "pwd",
+    "passphrase",
     "secret",
     "token",
     "key",
@@ -36,6 +37,7 @@ EMAIL_ALLOWLIST_DOMAINS = {"plexichat.com", "plexichat.internal"}
 SENSITIVE_KEYS = {
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "auth",
@@ -109,6 +111,7 @@ def sanitize_value(key: str, value: Any) -> Any:
 # logs. These are the values that must never be written verbatim.
 _CREDENTIAL_KEY_PARTS = (
     "password",
+    "passphrase",
     "token",
     "secret",
     "api_key",
@@ -236,10 +239,12 @@ _QUERY_SECRET_KEYS = frozenset(
         "access_token",
         "refresh_token",
         "password",
+        "passphrase",
         "secret",
         "api_key",
         "key",
         "auth",
+        "credentials",
         # Unambiguous aliases already covered by the keyword pass; included so
         # a query context is redacted even when no keyword trigger is present.
         "authorization",
@@ -343,6 +348,48 @@ _ICE_CANDIDATE_RADDR_RE = re.compile(r"(?i)\b(raddr[ \t]+)(\S+)")
 _ICE_CANDIDATE_UFRAG_RE = re.compile(r"(?i)\b(ufrag[ \t]+)(\S+)")
 
 
+# PEM-encoded private keys span multiple lines (the base64 body is wrapped) and
+# reach log lines through config dumps, exception text and JSON values (where
+# the newlines may be escaped as literal ``\n``). The keyword patterns below
+# cannot mask them: the BEGIN line carries no ``key: value`` pair, the material
+# continues on later lines, and for a JSON dump the key itself may be
+# ``private_key``. Pair each BEGIN marker with the next END marker by hand so
+# the scan stays linear whatever the body length or wrapping: bounded label
+# classes and no backtracking ``.*``.
+_PEM_BEGIN_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]{0,64})?PRIVATE KEY(?: BLOCK)?-----", re.IGNORECASE
+)
+_PEM_END_RE = re.compile(
+    r"-----END (?:[A-Z0-9 ]{0,64})?PRIVATE KEY(?: BLOCK)?-----", re.IGNORECASE
+)
+_PEM_MASK = "[REDACTED PRIVATE KEY]"
+
+
+def _mask_pem_private_keys(message: str) -> str:
+    """Mask PEM private-key blocks, terminated or truncated.
+
+    A BEGIN marker without a matching END marker (a line cut by the sink, a
+    parse error) masks the remainder of the message: incomplete key material is
+    still key material.
+    """
+    if "PRIVATE KEY-----" not in message.upper():
+        return message
+    pieces: List[str] = []
+    position = 0
+    while True:
+        begin = _PEM_BEGIN_RE.search(message, position)
+        if begin is None:
+            break
+        end = _PEM_END_RE.search(message, begin.end())
+        pieces.append(message[position : begin.start()])
+        pieces.append(_PEM_MASK)
+        position = end.end() if end is not None else len(message)
+    if not pieces:
+        return message
+    pieces.append(message[position:])
+    return "".join(pieces)
+
+
 def _mask_sdp_ice_values(message: str) -> str:
     """Mask ICE credentials and peer addresses inside SDP/ICE text."""
     lowered = message.lower()
@@ -359,6 +406,12 @@ def sanitize_log_message(message: str) -> str:
     """Sanitizes sensitive information from a log message string."""
     if not isinstance(message, str):
         return _scrub_log_control_characters(message)
+
+    # PEM private-key blocks are multiline (or carry escaped newlines), and a
+    # JSON dump may key them ``private_key``: the keyword pass would mask the
+    # BEGIN line's tail and leave the key body readable. Mask whole blocks
+    # first, while the markers are still intact.
+    message = _mask_pem_private_keys(message)
 
     # URL userinfo is not always email-shaped (single-label host, IP host, or
     # an explicit ``user:password``), so mask it BEFORE the email pass: the
@@ -397,17 +450,18 @@ def sanitize_log_message(message: str) -> str:
             # the PAT. Match a bounded set of real auth schemes so ordinary
             # prose (``authorization: granted access``) is not over-masked.
             (
-                r"(?i)\b((?:proxy-)?authorization)([\"'\s]*[:=]\s*[\"']?)"
+                r"(?i)\b((?:proxy-)?authorization|auth[_-]?header|credentials?)"
+                r"([\"'\s]*[:=]\s*[\"']?)"
                 r"(bearer|basic|token|digest|negotiate|ntlm|jwt|oauth|"
                 r"apikey|api-key|sso-key)\s+([^\s\"',}]{4,})",
                 r"\1\2\3 ********",
             ),
             (
-                r"(?i)(password|passwd|pwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
+                r"(?i)(password|passwd|pwd|passphrase|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credentials?|session_id|cookie)[\"'\s]*[:=]\s*[\"']([^\"\\]+)[\"\\]",
                 r"\1: ********",
             ),
             (
-                r"(?i)(password|passwd|pwd|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credential|session_id|cookie)[\"'\s]*[:=]\s*([^\s,]+)",
+                r"(?i)(password|passwd|pwd|passphrase|secret|token|key|auth|authorization|access_token|refresh_token|api_key|client_secret|credentials?|session_id|cookie)[\"'\s]*[:=]\s*([^\s,]+)",
                 r"\1: ********",
             ),
         ]
