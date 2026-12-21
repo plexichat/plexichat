@@ -39,6 +39,14 @@ _MAX_OAUTH_IDENTITY_LENGTH = 512
 _MALFORMED_IDENTITY_LITERALS = frozenset({"none", "true", "false", "null"})
 
 
+class _OAuthIdentityStale(Exception):
+    """The link/address binding this login was authorised against is gone."""
+
+
+class _OAuthTwoFactorEnabled(Exception):
+    """2FA was enabled after this login's snapshot: no session may be minted."""
+
+
 def _is_well_formed_oauth_identity(value: object) -> bool:
     """True only for a bounded opaque-string identity (provider/external id).
 
@@ -131,8 +139,14 @@ class OAuthMixin(AuthManagerProtocol):
         )
 
         user_id = None
+        # The identity binding this login decision rests on, re-validated
+        # under the write lock before the session is minted:
+        #   ("link", None)   -- an existing (provider, external_id) link
+        #   ("email", index) -- an auto-link by the asserted verified address
+        identity_guard = None
         if row:
             user_id = row["user_id"]
+            identity_guard = ("link", None)
         else:
             # SECURITY: an unverified address or an untrusted/unknown provider
             # must never silently link to an existing account. Without this
@@ -147,28 +161,12 @@ class OAuthMixin(AuthManagerProtocol):
                 )
                 if user_row:
                     user_id = user_row["id"]
-                    external_id_encrypted = self._encrypt_external_id(external_id)
-                    self._db.insert_or_ignore(
-                        "auth_external_accounts",
-                        [
-                            "id",
-                            "user_id",
-                            "provider",
-                            "external_id",
-                            "external_id_encrypted",
-                            "email_index",
-                            "created_at",
-                        ],
-                        (
-                            self._generate_id(),
-                            user_id,
-                            provider,
-                            external_id,
-                            external_id_encrypted,
-                            email_index,
-                            self._get_timestamp(),
-                        ),
-                    )
+                    # The link is planted inside the guarded transaction
+                    # below, after this address binding is re-validated. It
+                    # must not be written from this pre-lock snapshot: a
+                    # concurrent address change deletes every link and would
+                    # otherwise be followed by the stale one being re-planted.
+                    identity_guard = ("email", email_index)
 
         if not user_id:
             accounts_config = self._config.get("accounts", {})
@@ -298,17 +296,127 @@ class OAuthMixin(AuthManagerProtocol):
                 expires_in=300,
             )
 
-        session = self._create_session(user_id, None, ip_address, user_agent)
+        # SECURITY: every decision above -- the existing OAuth link, the
+        # auto-link by address, and the 2FA state -- came from snapshot reads
+        # taken BEFORE this write lock. A sibling request can change the
+        # recovery address (which deletes every external link and revokes every
+        # session), unlink the identity, or enable 2FA between that read and the
+        # writes below. Re-validate the decision under the lock and mint the
+        # session in the SAME transaction: a change that committed first is
+        # observed here and refused, while one that commits afterwards
+        # serialises behind us and its revoke-all / link delete covers the
+        # session / link we just wrote. On PostgreSQL the auth_users row lock
+        # provides that serialisation; SQLite's BEGIN IMMEDIATE takes the
+        # database write lock.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            owner_row = self._db.fetch_one(
+                "SELECT email_index, totp_enabled FROM auth_users WHERE id = ?"
+                + (
+                    " FOR UPDATE" if getattr(self._db, "type", "") == "postgres" else ""
+                ),
+                (user_id,),
+            )
+            if not owner_row:
+                raise _OAuthIdentityStale
+            if identity_guard is not None:
+                guard_kind, guard_email_index = identity_guard
+                if guard_kind == "link":
+                    still_bound = self._db.fetch_one(
+                        "SELECT 1 FROM auth_external_accounts "
+                        "WHERE provider = ? AND external_id = ? AND user_id = ?",
+                        (provider, external_id, user_id),
+                    )
+                else:
+                    still_bound = self._db.fetch_one(
+                        "SELECT 1 FROM auth_users WHERE id = ? AND email_index = ?",
+                        (user_id, guard_email_index),
+                    )
+                if not still_bound:
+                    raise _OAuthIdentityStale
+            if owner_row.get("totp_enabled"):
+                # The snapshot above saw 2FA disabled and skipped the
+                # challenge; a sibling confirm_2fa() has enabled it and
+                # revoked the sessions existing at its commit. Minting here
+                # would hand out a password-only session that survives that
+                # revocation, so demand the second factor instead.
+                raise _OAuthTwoFactorEnabled
+            if identity_guard is not None and identity_guard[0] == "email":
+                # Plant the auto-link under the held lock, bound to the
+                # address verified above. If an address change had committed
+                # first, still_bound would have been empty and we would not
+                # be here.
+                self._db.insert_or_ignore(
+                    "auth_external_accounts",
+                    [
+                        "id",
+                        "user_id",
+                        "provider",
+                        "external_id",
+                        "external_id_encrypted",
+                        "email_index",
+                        "created_at",
+                    ],
+                    (
+                        self._generate_id(),
+                        user_id,
+                        provider,
+                        external_id,
+                        self._encrypt_external_id(external_id),
+                        guard_email_index,
+                        self._get_timestamp(),
+                    ),
+                )
+            session = self._create_session(user_id, None, ip_address, user_agent)
 
-        now = self._get_timestamp()
-        self._db.execute(
-            "UPDATE auth_users SET last_login_at = ?, failed_login_attempts = 0 WHERE id = ?",
-            (now, user_id),
-        )
-        self._db.execute(
-            "UPDATE auth_external_accounts SET last_login_at = ? WHERE user_id = ? AND provider = ?",
-            (now, user_id, provider),
-        )
+            now = self._get_timestamp()
+            self._db.execute(
+                "UPDATE auth_users SET last_login_at = ?, failed_login_attempts = 0 WHERE id = ?",
+                (now, user_id),
+            )
+            self._db.execute(
+                "UPDATE auth_external_accounts SET last_login_at = ? WHERE user_id = ? AND provider = ?",
+                (now, user_id, provider),
+            )
+            if supports_txn:
+                self._db.commit()
+        except _OAuthIdentityStale:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception:
+                    pass
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_identity_changed"
+            )
+            return AuthResult(
+                status=AuthStatus.FAILED, message="OAuth identity changed; retry"
+            )
+        except _OAuthTwoFactorEnabled:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception:
+                    pass
+            challenge = self._create_2fa_challenge(
+                user_id, None, ip_address, user_agent
+            )
+            return AuthResult(
+                status=AuthStatus.TWO_FACTOR_REQUIRED,
+                challenge_token=challenge.token,
+                methods=["totp", "backup_code"],
+                expires_in=300,
+            )
+        except Exception:
+            if supports_txn and getattr(self._db, "in_transaction", False):
+                self._db.rollback()
+            raise
 
         self._log_audit(
             AuditEventType.LOGIN_SUCCESS,

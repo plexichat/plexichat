@@ -683,6 +683,7 @@
     "src/tests/auth/test_oauth_id_token_azp_binding.py": 0,
     "src/tests/auth/test_oauth_id_token_decode_single_parse.py": 0,
     "src/tests/auth/test_oauth_link_retired_on_email_change.py": 0,
+    "src/tests/auth/test_oauth_login_identity_snapshot_race.py": 1,
     "src/tests/auth/test_oauth_login_refusal_failed_audit.py": 0,
     "src/tests/auth/test_oauth_malformed_external_id_core_fail_closed.py": 0,
     "src/tests/auth/test_oauth_nonce_binding.py": 1,
