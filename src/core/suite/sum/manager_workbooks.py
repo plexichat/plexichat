@@ -264,7 +264,10 @@ class SumManagerWorkbooks(SumManagerProtocol):
                 str(row["operation_id"]),
                 int(row["result_revision"]),
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # SQLite is dynamically typed: a crafted import can store REAL
+            # infinity in a key column, and int(inf) raises OverflowError.
+            # That is malformed input like any other, not a crash.
             return None
 
     def _known_operation_keys(self, workbook_id: int) -> set[Tuple[int, str, int]]:
