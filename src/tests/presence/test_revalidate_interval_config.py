@@ -154,8 +154,16 @@ def test_bounds_are_explicit_module_constants():
 
 
 class _FakeValkey:
+    """SSCAN-only double: the revalidation pass must never read the set whole."""
+
     def __init__(self):
+        self.scan_calls = 0
         self.smembers_calls = 0
+
+    def sscan(self, key, cursor=0, count=None, match=None):
+        self.scan_calls += 1
+        # Empty set: the first page is the whole (empty) walk.
+        return "0", []
 
     def smembers(self, key):
         self.smembers_calls += 1
@@ -179,8 +187,10 @@ class _Harness(StatusMixin):
 @pytest.fixture(autouse=True)
 def _reset_throttle():
     status_module.StatusMixin._online_set_revalidated_at = 0
+    status_module.StatusMixin._online_set_scan_cursor = b"0"
     yield
     status_module.StatusMixin._online_set_revalidated_at = 0
+    status_module.StatusMixin._online_set_scan_cursor = b"0"
 
 
 def _passes(monkeypatch, interval, deltas):
@@ -191,11 +201,13 @@ def _passes(monkeypatch, interval, deltas):
     pm = _Harness(interval)
     counts = []
     pm._revalidate_online_users_set()
-    counts.append(fake.smembers_calls)
+    counts.append(fake.scan_calls)
     for delta in deltas:
         pm._now += delta
         pm._revalidate_online_users_set()
-        counts.append(fake.smembers_calls)
+        counts.append(fake.scan_calls)
+    # The pass reads the shared SET through bounded SSCAN pages only.
+    assert fake.smembers_calls == 0
     return counts
 
 

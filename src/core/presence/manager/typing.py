@@ -176,8 +176,12 @@ class TypingMixin(PresenceManagerBase):
         6s typing timeout). A member with no backing row or an expired lease
         has no proof of life and is SREM'd from both shared sets on read.
         Inspection is capped at MAX_TYPING_ORPHANS_PER_CHECK members per call;
-        members beyond the cap are left untouched so one read cannot be
-        forced to scan an unbounded set.
+        members beyond the cap are not SREM'd so one read cannot be forced to
+        scan an unbounded set. They are still only reported when the lease
+        already fetched for them proves them live: ``expires_at`` comes from
+        the same bounded per-id query for every member, so an expired tail
+        entry (a crashed worker's ghost on a busy channel) must not render as
+        a typist merely because the prune cap skipped it.
         """
         client = get_valkey_client()
         if client is None:
@@ -195,7 +199,7 @@ class TypingMixin(PresenceManagerBase):
                 client.srem(f"typing:user:{uid}", str(channel_id))
             except Exception as e:
                 logger.debug(f"Valkey stale typing member prune failed: {e}")
-        live.extend(ids[limit:])
+        live.extend(uid for uid in ids[limit:] if expiry_by_user.get(uid, 0) > now)
         return live
 
     def get_typing_users(self, channel_id: int) -> List[TypingIndicator]:
