@@ -142,6 +142,14 @@ CREATE INDEX IF NOT EXISTS idx_search_msg_source_updated ON search_message_index
 CREATE INDEX IF NOT EXISTS idx_search_listings_category ON search_server_listings(category);
 CREATE INDEX IF NOT EXISTS idx_search_listings_bumped ON search_server_listings(bumped_at DESC);
 CREATE INDEX IF NOT EXISTS idx_search_listings_members ON search_server_listings(member_count DESC);
+-- The discovery browse filters one category and orders by member count
+-- (DiscoveryManager.list_public_servers). The single-column category and
+-- member_count indexes serve only one half each, so the planner seeks the
+-- category rows and then temp-sorts them. This composite serves the equality
+-- filter and the order in one scan (read backwards for the DESC order).
+-- Migration 038 adds it to existing databases.
+CREATE INDEX IF NOT EXISTS idx_search_listings_category_members
+    ON search_server_listings(category, member_count);
 CREATE INDEX IF NOT EXISTS idx_search_bump_server ON search_bump_history(server_id);
 CREATE INDEX IF NOT EXISTS idx_search_bump_user ON search_bump_history(user_id);
 CREATE INDEX IF NOT EXISTS idx_search_history_user ON search_history(user_id);

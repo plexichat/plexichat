@@ -13,6 +13,10 @@ stays bounded as hits/pages grow. They use lightweight fakes so they run as
 fast unit tests without the full application bootstrap.
 """
 
+import importlib.util
+import sqlite3
+from pathlib import Path
+
 import pytest
 
 from src.core.search.indexer.postgres import PostgresIndexer, _escape_like
@@ -207,3 +211,197 @@ def test_acl_memo_still_fails_closed():
     ]
     mgr = _ACLManager()
     assert [r.id for r in mgr._verify_results_visible(1, hits, {})] == [5]
+
+
+# --- discovery listing query plan -----------------------------------------
+#
+# DiscoveryManager.list_public_servers browses one category ordered by
+# popularity. The table carried single-column indexes on ``category`` and
+# ``member_count DESC``, so the planner could seek the category rows but had
+# to temp-sort them on every category tab. Migration 038 adds the composite
+# ``(category, member_count)`` index; these tests pin its plan and parity.
+
+_LISTINGS_INDEX_NAME = "idx_search_listings_category_members"
+
+_LISTINGS_TABLE_DDL = (
+    "CREATE TABLE search_server_listings ("
+    "id INTEGER PRIMARY KEY, server_id INTEGER NOT NULL UNIQUE, "
+    "category TEXT NOT NULL, description TEXT, tags TEXT, "
+    "member_count INTEGER NOT NULL DEFAULT 0, "
+    "online_count INTEGER NOT NULL DEFAULT 0, "
+    "verification_level TEXT NOT NULL DEFAULT 'none', "
+    "is_verified INTEGER NOT NULL DEFAULT 0, "
+    "is_partnered INTEGER NOT NULL DEFAULT 0, "
+    "listed_at INTEGER NOT NULL, bumped_at INTEGER NOT NULL, "
+    "bump_count INTEGER NOT NULL DEFAULT 0, listed_by INTEGER NOT NULL)"
+)
+
+# The "before" state: the listing indexes the search schema defines apart
+# from the new composite one.
+_LISTINGS_BASELINE_INDEX_DDL = (
+    "CREATE INDEX idx_search_listings_category ON search_server_listings(category)",
+    "CREATE INDEX idx_search_listings_bumped ON search_server_listings(bumped_at DESC)",
+    "CREATE INDEX idx_search_listings_members ON search_server_listings(member_count DESC)",
+)
+
+# DiscoveryManager.list_public_servers: optional category filter, default
+# member_count sort, offset page.
+_DISCOVERY_SELECT = (
+    "SELECT l.*, s.name as server_name, s.icon_url as server_icon "
+    "FROM search_server_listings l "
+    "LEFT JOIN srv_servers s ON l.server_id = s.id "
+)
+_DISCOVERY_QUERY = (
+    _DISCOVERY_SELECT
+    + "WHERE l.category = ? ORDER BY member_count DESC LIMIT ? OFFSET ?"
+)
+_DISCOVERY_PARAMS = ("gaming", 25, 0)
+_MEMBER_SORT_QUERY = _DISCOVERY_SELECT + "ORDER BY member_count DESC LIMIT ? OFFSET ?"
+
+
+def _load_discovery_index_migration():
+    import src.core.migrations.migrations as pkg
+
+    path = Path(pkg.__file__).parent / "038_search_listings_category_members_index.py"
+    spec = importlib.util.spec_from_file_location(
+        "migration_038_search_listings_category_members_index", path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _ListingsDb:
+    """Minimal db facade: the migration only calls ``execute``."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=None):
+        return self.conn.execute(sql)
+
+
+def _make_listings_db(with_index):
+    conn = sqlite3.connect(":memory:")
+    conn.execute(_LISTINGS_TABLE_DDL)
+    conn.execute(
+        "CREATE TABLE srv_servers (id INTEGER PRIMARY KEY, name TEXT, icon_url TEXT)"
+    )
+    for ddl in _LISTINGS_BASELINE_INDEX_DDL:
+        conn.execute(ddl)
+    if with_index:
+        _load_discovery_index_migration().up(_ListingsDb(conn))
+    return conn
+
+
+@pytest.fixture
+def listings_db():
+    conn = _make_listings_db(with_index=True)
+    yield conn
+    conn.close()
+
+
+def _plan(conn, query, params):
+    return "\n".join(
+        row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params)
+    )
+
+
+def _seed_listings(conn):
+    """Populate categories and member counts so the planner keeps the index.
+
+    A realistically populated table is needed: on a handful of rows a full
+    scan plus sort is legitimately cheaper and the plan assertions would be
+    flaky.
+    """
+    categories = ("gaming", "music", "social", "other")
+    conn.executemany(
+        "INSERT INTO search_server_listings "
+        "(id, server_id, category, member_count, bumped_at, listed_at, listed_by) "
+        "VALUES (?, ?, ?, ?, ?, ?, 0)",
+        # Unique member counts keep the popularity order deterministic, so the
+        # parity check compares an actual order and not tie-breaking noise.
+        [(i, i + 1, categories[i % 4], i, i * 7, i) for i in range(1, 2001)],
+    )
+    conn.execute("ANALYZE")
+    conn.commit()
+
+
+class TestDiscoveryListingIndexPlan:
+    def test_index_definitions_are_static_identifiers(self):
+        from src.core.security.hardening import require_identifier
+
+        migration = _load_discovery_index_migration()
+        covered = {(name, table, cols) for name, table, cols in migration.INDEXES}
+        assert len(covered) == len(migration.INDEXES)
+        for name, table, columns in migration.INDEXES:
+            require_identifier(name, "index name")
+            require_identifier(table, "table name")
+            assert columns, f"{name} must define at least one column"
+            for col in columns:
+                require_identifier(col, "column name")
+
+    def test_migration_matches_schema_definition(self):
+        # The migration that retrofits existing databases must not drift from
+        # the authoritative schema definition used for fresh installs.
+        from src.core.search.schema import SCHEMA
+
+        migration = _load_discovery_index_migration()
+        for name, table, columns in migration.INDEXES:
+            definition = f"{table}({', '.join(columns)})"
+            assert (
+                f"CREATE INDEX IF NOT EXISTS {name}\n    ON {definition}" in SCHEMA
+                or f"CREATE INDEX IF NOT EXISTS {name} ON {definition}" in SCHEMA
+            )
+
+    def test_up_is_idempotent(self, listings_db):
+        _load_discovery_index_migration().up(_ListingsDb(listings_db))
+
+    def test_plan_uses_composite_index(self, listings_db):
+        _seed_listings(listings_db)
+        plan = _plan(listings_db, _DISCOVERY_QUERY, _DISCOVERY_PARAMS)
+        assert _LISTINGS_INDEX_NAME in plan, f"plan:\n{plan}"
+        assert "SCAN search_server_listings" not in plan, f"plan:\n{plan}"
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan, (
+            f"category discovery regressed to a temporary sort:\n{plan}"
+        )
+
+    def test_baseline_sorts_without_composite_index(self):
+        # Must-fail-before: without migration 038 the category index finds the
+        # rows and the planner temp-sorts them.
+        conn = _make_listings_db(with_index=False)
+        try:
+            _seed_listings(conn)
+            plan = _plan(conn, _DISCOVERY_QUERY, _DISCOVERY_PARAMS)
+            assert "USE TEMP B-TREE FOR ORDER BY" in plan, f"plan:\n{plan}"
+            assert _LISTINGS_INDEX_NAME not in plan
+        finally:
+            conn.close()
+
+    def test_unfiltered_member_sort_keeps_its_index(self, listings_db):
+        _seed_listings(listings_db)
+        plan = _plan(listings_db, _MEMBER_SORT_QUERY, (25, 0))
+        assert "idx_search_listings_members" in plan, f"plan:\n{plan}"
+        assert _LISTINGS_INDEX_NAME not in plan, (
+            f"new index stole the unfiltered member sort:\n{plan}"
+        )
+
+    def test_results_parity(self):
+        # Adding an index must not change which rows come back or their order.
+        baseline = _make_listings_db(with_index=False)
+        indexed = _make_listings_db(with_index=True)
+        try:
+            _seed_listings(baseline)
+            _seed_listings(indexed)
+            before = [
+                tuple(r) for r in baseline.execute(_DISCOVERY_QUERY, _DISCOVERY_PARAMS)
+            ]
+            after = [
+                tuple(r) for r in indexed.execute(_DISCOVERY_QUERY, _DISCOVERY_PARAMS)
+            ]
+            assert before == after
+            assert before, "parity check needs at least one row to be meaningful"
+        finally:
+            baseline.close()
+            indexed.close()
