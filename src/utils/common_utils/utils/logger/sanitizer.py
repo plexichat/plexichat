@@ -422,11 +422,36 @@ _CONTINUATION_SECRET_KEY_RE = re.compile(
 )
 _BLOCK_SCALAR_INDICATOR_RE = re.compile(r"^[|>][-+]?\d*$")
 _CONTAINER_SCALAR_RE = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'|[^\s\[\]{},]+")
+# A quoted scalar can hold a multi-line value with the breaks escaped as
+# literal ``\n``/``\r`` (JSON dumps, reprs): one physical line, several
+# logical ones. The keyword pass stops at the first whitespace after the
+# key, so the tail would survive unless the whole remainder is masked.
+_ESCAPED_LINE_BREAK_RE = re.compile(r"\\[rn]")
 _CONTINUATION_MASK = "********"
 
 
-def _indent_width(line: str) -> int:
+def _indent_chars(line: str) -> int:
+    """Number of leading whitespace characters (used for slicing)."""
     return len(line) - len(line.lstrip(" \t"))
+
+
+def _indent_width(line: str) -> int:
+    """Leading indentation in columns, expanding tabs to 8-column stops.
+
+    Tabs are ambiguous indentation (YAML forbids them there, but reprs and
+    captured bodies carry them anyway), so compare visual columns instead of
+    character counts: a tab-indented body under a space-indented key is still
+    a continuation.
+    """
+    width = 0
+    for char in line:
+        if char == " ":
+            width += 1
+        elif char == "\t":
+            width += 8 - width % 8
+        else:
+            break
+    return width
 
 
 def _bracket_depth_delta(text: str) -> int:
@@ -453,7 +478,7 @@ def _bracket_depth_delta(text: str) -> int:
 
 def _mask_continuation_line(line: str, container: bool) -> str:
     """Mask the value part of a line that continues a secret, keeping framing."""
-    indent = _indent_width(line)
+    indent = _indent_chars(line)
     body = line[indent:]
     if container:
         return line[:indent] + _CONTAINER_SCALAR_RE.sub(_CONTINUATION_MASK, body)
@@ -468,6 +493,7 @@ def _mask_continuation_secrets(message: str) -> str:
     masked: List[str] = []
     pending = ""  # "", "block" (indent-delimited) or "container" (brackets)
     key_indent = 0
+    key_tabbed = False
     depth = 0
     for line in lines:
         stripped = line.strip()
@@ -476,7 +502,13 @@ def _mask_continuation_secrets(message: str) -> str:
                 # Blank lines can sit inside a block scalar; keep the state.
                 masked.append(line)
                 continue
-            if _indent_width(line) > key_indent:
+            line_indent = _indent_width(line)
+            if line_indent > key_indent or (
+                line_indent == key_indent
+                and (key_tabbed or "\t" in line[: _indent_chars(line)])
+            ):
+                # Tabs are ambiguous indentation: on an equal column count,
+                # fail closed (keep masking) instead of guessing a dedent.
                 masked.append(_mask_continuation_line(line, container=False))
                 continue
             # Dedented: the block ended, process the line normally below.
@@ -507,8 +539,15 @@ def _mask_continuation_secrets(message: str) -> str:
                 )
             ):
                 pending, key_indent = "block", indent
+                key_tabbed = "\t" in line[: _indent_chars(line)]
                 if rest:
                     line = line[: match.start("rest")] + _CONTINUATION_MASK
+            elif _ESCAPED_LINE_BREAK_RE.search(rest):
+                # Escaped line breaks mean the value is logically multi-line
+                # even though it is physically one line (JSON dumps, reprs):
+                # the keyword pass stops at the first whitespace after the
+                # key, so mask the whole tail here.
+                line = line[: match.start("rest")] + _CONTINUATION_MASK
         masked.append(line)
     return "\n".join(masked)
 
@@ -527,8 +566,12 @@ def sanitize_log_message(message: str) -> str:
     # Continuation-line secrets have to be masked before the line-oriented
     # keyword pass: that pass rewrites the key line (``token: |`` becomes
     # ``token: ********``), which would hide the block/container opener the
-    # state machine needs to know the value continues below.
-    if "\n" in message and any(kw in message.lower() for kw in _KEYWORD_TRIGGERS):
+    # state machine needs to know the value continues below. Escaped line
+    # breaks (literal ``\n`` in a JSON dump or repr) are a continuation on one
+    # physical line, so they run the same scan.
+    if any(kw in message.lower() for kw in _KEYWORD_TRIGGERS) and (
+        "\n" in message or _ESCAPED_LINE_BREAK_RE.search(message)
+    ):
         message = _mask_continuation_secrets(message)
 
     # URL userinfo is not always email-shaped (single-label host, IP host, or

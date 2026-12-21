@@ -463,3 +463,84 @@ def test_sanitize_log_message_bounds_continuation_scan():
     sanitized = sanitize_log_message(message)
     assert canary not in sanitized, sanitized[-200:]
     assert "next: ok" in sanitized, sanitized[-200:]
+
+
+# --- Continuation-line adversarial coverage ------------------------------
+# Shapes that real log lines carry but that a naive "one more space" walk
+# gets wrong: tab (or mixed tab/space) indentation, escaped line breaks
+# inside a quoted value, blank lines inside a block, CRLF endings and a
+# container truncated by the sink. Every case carries the canary; it must
+# never reach the sanitized output.
+_ADVERSARIAL_CANARY = "canary-" + "Secret-7Tb2"
+
+_CONTINUATION_ADVERSARIAL_CASES = [
+    # Tab-indented block bodies (reprs and dumps mix tabs and spaces).
+    pytest.param(f"token: |\n\t{_ADVERSARIAL_CANARY}", id="tab-block-scalar"),
+    pytest.param(f"password:\n\t\t{_ADVERSARIAL_CANARY}", id="tab-bare-key"),
+    pytest.param(f"  token: |\n\t{_ADVERSARIAL_CANARY}", id="tab-mixed-indent"),
+    pytest.param(f"\ttoken: |\n\t{_ADVERSARIAL_CANARY}", id="tab-key-same-indent"),
+    pytest.param(
+        '{\n  "token": [\n\t"%s"\n  ]\n}' % _ADVERSARIAL_CANARY,
+        id="tab-container",
+    ),
+    # Quoted multi-line values whose line breaks are escaped: a JSON dump or
+    # repr keeps them on one physical line as literal ``\n``/``\r``.
+    pytest.param(f'token: "prefix\\n  {_ADVERSARIAL_CANARY}"', id="quoted-escaped-nl"),
+    pytest.param(
+        f"token: 'prefix\\n  {_ADVERSARIAL_CANARY}'", id="quoted-escaped-nl-single"
+    ),
+    pytest.param(
+        '{"token": "prefix\\n  %s"}' % _ADVERSARIAL_CANARY, id="json-escaped-nl"
+    ),
+    pytest.param(
+        "{'token': 'prefix\\n  %s'}" % _ADVERSARIAL_CANARY, id="repr-escaped-nl"
+    ),
+    # Secret after an empty line inside a block scalar or container.
+    pytest.param(f"token: |\n\n  {_ADVERSARIAL_CANARY}", id="block-empty-line"),
+    pytest.param(
+        f"token: |\n  first\n\n  {_ADVERSARIAL_CANARY}",
+        id="block-empty-line-mid",
+    ),
+    pytest.param(
+        f"token: |\n  first\n   \n  {_ADVERSARIAL_CANARY}",
+        id="block-blank-ws-line",
+    ),
+    pytest.param(f"password:\n\n    {_ADVERSARIAL_CANARY}", id="bare-key-empty-line"),
+    pytest.param(
+        '{\n  "token": [\n\n    "%s"\n  ]\n}' % _ADVERSARIAL_CANARY,
+        id="container-empty-line",
+    ),
+    # CRLF endings (captured HTTP bodies, Windows config dumps).
+    pytest.param(f"token: |\r\n  {_ADVERSARIAL_CANARY}\r\n", id="crlf-block"),
+    pytest.param(f"password:\r\n    {_ADVERSARIAL_CANARY}\r\n", id="crlf-bare-key"),
+    pytest.param(
+        '{\r\n  "token": [\r\n    "%s"\r\n  ]\r\n}' % _ADVERSARIAL_CANARY,
+        id="crlf-container",
+    ),
+    pytest.param(f'token: "prefix\r\n  {_ADVERSARIAL_CANARY}"\r\n', id="crlf-quoted"),
+    pytest.param(f"token: |\r\n\r\n  {_ADVERSARIAL_CANARY}\r\n", id="crlf-empty-line"),
+    pytest.param(
+        f'token: "prefix\\n  {_ADVERSARIAL_CANARY}"\r\n', id="crlf-escaped-nl"
+    ),
+    # A container truncated by the sink: the closing bracket never arrives,
+    # so masking must continue to the end of the message.
+    pytest.param(
+        '{\n  "token": [\n    "%s"' % _ADVERSARIAL_CANARY,
+        id="unclosed-container-list",
+    ),
+    pytest.param(
+        'token: {\n  "nested": {\n    "value": "%s"' % _ADVERSARIAL_CANARY,
+        id="unclosed-container-nested",
+    ),
+]
+
+
+@pytest.mark.parametrize("message", _CONTINUATION_ADVERSARIAL_CASES)
+def test_continuation_masking_survives_adversarial_shapes(message):
+    # Non-vacuity: the shape really carries the secret before sanitizing.
+    assert _ADVERSARIAL_CANARY in message
+
+    sanitized = sanitize_log_message(message)
+
+    assert _ADVERSARIAL_CANARY not in sanitized, sanitized
+    assert "********" in sanitized, sanitized
