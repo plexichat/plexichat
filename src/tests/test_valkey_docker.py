@@ -13,7 +13,9 @@ server can be reached, so the suite is safe to run anywhere.
 """
 
 import asyncio
+import threading
 import time
+from typing import Any
 
 import pytest
 
@@ -482,3 +484,319 @@ class TestRealValkeyRateLimitStorage:
         )
         assert allowed is True
         assert remaining == 2
+
+
+class TestRealValkeyLuaInvariants:
+    """Numeric invariants of the production Lua scripts on a real server.
+
+    The unit suite models the scripts in Python or asserts on their source
+    text, so a branch that only exists once the server evaluates the script
+    (cjson round trips, float coercion, the ``skew`` clamp) can violate an
+    invariant without any unit test noticing. Each case seeds shared bucket
+    state exactly as a peer worker could have written it, then checks what the
+    server actually stored.
+    """
+
+    CAPACITY = 5
+
+    @staticmethod
+    def _storage():
+        from src.core.ratelimit.storage.valkey import ValkeyStorage
+
+        storage = ValkeyStorage()
+        storage.clear_all()
+        return storage
+
+    def test_negative_peer_balance_is_clamped_to_zero(self, valkey_client):
+        storage = self._storage()
+        storage.set_bucket("neg", {"tokens": -1e9, "last_update": time.time()})
+        allowed, remaining, _reset = storage.eval_token_bucket(
+            "neg", capacity=self.CAPACITY, refill_rate=0.0, cost=1
+        )
+        # A negative balance can never afford a token, but it must be REPAIRED
+        # (not preserved), or the bucket denies forever even after a refill.
+        assert allowed is False
+        assert remaining == 0
+        assert storage.get_bucket("neg")["tokens"] == 0.0
+
+    def test_oversized_peer_balance_is_clamped_to_capacity(self, valkey_client):
+        storage = self._storage()
+        storage.set_bucket("big", {"tokens": 1e9, "last_update": time.time()})
+        allowed, remaining, _reset = storage.eval_token_bucket(
+            "big", capacity=self.CAPACITY, refill_rate=0.0, cost=1
+        )
+        assert allowed is True
+        assert remaining == self.CAPACITY - 1
+        assert storage.get_bucket("big")["tokens"] == self.CAPACITY - 1
+
+    def test_refill_cannot_exceed_capacity(self, valkey_client):
+        storage = self._storage()
+        storage.set_bucket(
+            "refill", {"tokens": 0.0, "last_update": time.time() - 3600.0}
+        )
+        allowed, remaining, _reset = storage.eval_token_bucket(
+            "refill", capacity=self.CAPACITY, refill_rate=1e6, cost=1
+        )
+        assert allowed is True
+        # An hour at a huge refill rate is still capped at ``capacity``.
+        assert remaining == self.CAPACITY - 1
+        assert storage.get_bucket("refill")["tokens"] <= self.CAPACITY
+
+    def test_refill_clock_never_moves_backwards(self, valkey_client):
+        storage = self._storage()
+        ahead = time.time() + 30.0
+        storage.set_bucket("clock", {"tokens": 5.0, "last_update": ahead})
+        storage.eval_token_bucket(
+            "clock", capacity=self.CAPACITY, refill_rate=0.0, cost=1
+        )
+        # A worker whose wall clock lags the stored stamp must not rewind it:
+        # the next request would re-accrue the same elapsed time as tokens.
+        assert storage.get_bucket("clock")["last_update"] == pytest.approx(ahead)
+
+    def test_stale_refill_clock_is_lifted_to_now(self, valkey_client):
+        storage = self._storage()
+        wall = time.time()
+        storage.set_bucket("clock-old", {"tokens": 0.0, "last_update": wall - 1000.0})
+        storage.eval_token_bucket(
+            "clock-old", capacity=self.CAPACITY, refill_rate=0.0, cost=1
+        )
+        assert storage.get_bucket("clock-old")["last_update"] >= wall
+
+    def test_fused_spend_bounds_peer_written_state(self, valkey_client):
+        storage = self._storage()
+        wall = time.time()
+        storage.set_bucket(
+            "fused-bounds",
+            {
+                "tokens": 1e9,
+                "last_update": wall,
+                # Negative quota counter: repaired to zero, then one admitted.
+                "hourly_count": -1e9,
+                "hourly_reset": wall + 1e9,
+                # Oversized quota counter: clamped to the limit, so it DENIES
+                # instead of letting the request through.
+                "daily_count": 1e9,
+                "daily_reset": wall + 1e9,
+            },
+        )
+        allowed, _remaining, _reset, applied = storage.eval_token_bucket_with_secondary(
+            "fused-bounds",
+            capacity=self.CAPACITY,
+            refill_rate=0.0,
+            cost=1,
+            hourly_limit=10,
+            daily_limit=10,
+            unix_now=wall,
+            effective_limit=self.CAPACITY,
+            ttl=60,
+        )
+        assert applied is True
+        assert allowed is False
+        state = storage.get_bucket("fused-bounds")
+        # The refused request rolled its primary token back, never past the
+        # capacity, and never left a negative balance behind.
+        assert state["tokens"] == self.CAPACITY
+        assert state["hourly_count"] == 1
+        assert state["daily_count"] == 10
+        # Corrupt future deadlines are bounded by the skew horizon.
+        assert state["hourly_reset"] <= wall + 60.0 + 3600.0
+        assert state["daily_reset"] <= wall + 60.0 + 86400.0
+
+    def test_fused_quota_deadlines_do_not_rewind_for_a_lagging_worker(
+        self, valkey_client
+    ):
+        storage = self._storage()
+        high = time.time()
+        lag = high - 30.0
+        storage.set_bucket(
+            "quota-clock",
+            {
+                "tokens": 2.0,
+                "last_update": high,
+                "hourly_reset": high - 1000.0,
+                "hourly_count": 5,
+                "daily_reset": high - 1000.0,
+                "daily_count": 20,
+            },
+        )
+        kwargs: dict[str, Any] = {
+            "capacity": 2,
+            "refill_rate": 1.0,
+            "cost": 1,
+            "hourly_limit": 5,
+            "daily_limit": 20,
+            "effective_limit": 2,
+            "ttl": 60,
+        }
+        _allowed, _remaining, _reset, applied = (
+            storage.eval_token_bucket_with_secondary(
+                "quota-clock", unix_now=lag, **kwargs
+            )
+        )
+        assert applied is True
+        first = storage.get_bucket("quota-clock")
+        # cjson keeps ~14 significant digits, so compare with a small epsilon.
+        assert first["last_update"] == pytest.approx(high)
+        # Expired windows restart from the shared high-water clock, not from
+        # the lagging worker's wall clock (which would shorten the window).
+        assert first["hourly_reset"] == pytest.approx(high + 3600.0)
+        assert first["daily_reset"] == pytest.approx(high + 86400.0)
+        assert first["hourly_count"] == 1
+        assert first["daily_count"] == 1
+
+        # A later worker with an ahead clock must not shorten them either.
+        storage.eval_token_bucket_with_secondary(
+            "quota-clock", unix_now=high + 10.0, **kwargs
+        )
+        second = storage.get_bucket("quota-clock")
+        assert second["hourly_reset"] >= first["hourly_reset"]
+        assert second["daily_reset"] >= first["daily_reset"]
+
+    def test_fused_quota_deadlines_are_bounded_by_the_skew_horizon(self, valkey_client):
+        storage = self._storage()
+        wall = time.time()
+        poison = wall + 1e9
+        storage.set_bucket(
+            "quota-skew",
+            {
+                "tokens": 2.0,
+                "last_update": poison,
+                "hourly_reset": poison,
+                "hourly_count": 1,
+                "daily_reset": poison,
+                "daily_count": 1,
+            },
+        )
+        _allowed, _remaining, _reset, applied = (
+            storage.eval_token_bucket_with_secondary(
+                "quota-skew",
+                capacity=2,
+                refill_rate=1.0,
+                cost=1,
+                hourly_limit=5,
+                daily_limit=20,
+                unix_now=wall,
+                effective_limit=2,
+                ttl=60,
+            )
+        )
+        assert applied is True
+        state = storage.get_bucket("quota-skew")
+        # A corrupt stamp may not pin the quota windows for a billion seconds
+        # (the epsilon absorbs cjson's ~14-significant-digit round trip).
+        assert state["hourly_reset"] <= wall + 60.0 + 3600.0 + 0.01
+        assert state["daily_reset"] <= wall + 60.0 + 86400.0 + 0.01
+        # The refill clock itself is never rewound: a future stamp can only
+        # delay refill (fail closed), never mint tokens.
+        assert state["last_update"] == pytest.approx(poison)
+
+    def test_concurrent_increments_under_one_key_are_not_lost(self, valkey_client):
+        storage = self._storage()
+        workers, per_worker = 8, 25
+        barrier = threading.Barrier(workers)
+        observed: list[int] = []
+        errors: list[Exception] = []
+        collect = threading.Lock()
+
+        def _bump() -> None:
+            try:
+                barrier.wait(timeout=30)
+                for _ in range(per_worker):
+                    value = storage.increment("shared-counter", "hits")
+                    with collect:
+                        observed.append(value)
+            except Exception as exc:  # surfaced by the assertions below
+                with collect:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_bump) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        # Every read-modify-write saw the previous one: no lost updates.
+        assert sorted(observed) == list(range(1, workers * per_worker + 1))
+        assert storage.get_bucket("shared-counter")["hits"] == workers * per_worker
+
+    def test_concurrent_token_spends_never_over_admit(self, valkey_client):
+        storage = self._storage()
+        workers = 12
+        barrier = threading.Barrier(workers)
+        outcomes: list[Any] = [None] * workers
+        errors: list[Exception] = []
+
+        def _spend(index: int) -> None:
+            try:
+                barrier.wait(timeout=30)
+                outcomes[index] = storage.eval_token_bucket(
+                    "race-bucket", capacity=self.CAPACITY, refill_rate=0.0, cost=1
+                )
+            except Exception as exc:  # surfaced by the assertions below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_spend, args=(index,)) for index in range(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        allowed = sum(
+            1 for outcome in outcomes if outcome is not None and outcome[0] is True
+        )
+        assert allowed <= self.CAPACITY
+        # Token conservation: every admit decremented the shared balance once.
+        assert storage.get_bucket("race-bucket")["tokens"] == self.CAPACITY - allowed
+
+    def test_concurrent_fused_spends_keep_the_quota_atomic(self, valkey_client):
+        storage = self._storage()
+        workers = 10
+        hourly = 3
+        now = time.time()
+        barrier = threading.Barrier(workers)
+        outcomes: list[Any] = [None] * workers
+        errors: list[Exception] = []
+
+        def _spend(index: int) -> None:
+            try:
+                barrier.wait(timeout=30)
+                outcomes[index] = storage.eval_token_bucket_with_secondary(
+                    "race-quota",
+                    capacity=10,
+                    refill_rate=0.0,
+                    cost=1,
+                    hourly_limit=hourly,
+                    daily_limit=0,
+                    unix_now=now,
+                    effective_limit=10,
+                    ttl=60,
+                )
+            except Exception as exc:  # surfaced by the assertions below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_spend, args=(index,)) for index in range(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        allowed = sum(
+            1 for outcome in outcomes if outcome is not None and outcome[0] is True
+        )
+        state = storage.get_bucket("race-quota")
+        # The shared quota and the token balance agree with the admits: a
+        # concurrent check can neither overrun the hourly budget nor leave a
+        # token burned by a request the quota refused.
+        assert allowed <= hourly
+        assert state["hourly_count"] == allowed
+        assert state["tokens"] == 10 - allowed
