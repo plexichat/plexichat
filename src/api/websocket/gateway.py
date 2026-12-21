@@ -477,6 +477,28 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
 
     await websocket.accept()
 
+    # A draining worker is about to close every gateway socket and exit (see
+    # ``PlexichatServer._drain_and_stop``). Readiness already answers 503 so a
+    # load balancer can take this node out of rotation, but a sticky session
+    # (or a health check that has not failed yet) can still land a reconnect
+    # here -- and a RESUME would migrate the session's ownership onto a
+    # process that exits moments later. Refuse the socket before it is
+    # registered, with the retry-able SERVER_SHUTDOWN code the drain uses for
+    # existing connections, so the client reconnects (and resumes) on a
+    # healthy sibling.
+    from src.server.drain import is_draining
+
+    if is_draining():
+        logger.info("Gateway draining; refusing new connection")
+        try:
+            await websocket.close(
+                code=int(GatewayCloseCode.SERVER_SHUTDOWN),
+                reason=get_close_message(GatewayCloseCode.SERVER_SHUTDOWN),
+            )
+        except Exception as close_error:
+            logger.debug(f"draining gateway rejection close failed: {close_error}")
+        return
+
     session_manager, dispatcher, auth_module, presence_module, servers_module = (
         _get_modules()
     )

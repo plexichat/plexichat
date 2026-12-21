@@ -16,9 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import src.api as api
+from src.api.websocket import gateway as gateway_mod
+from src.api.websocket import handshake as handshake_mod
+from src.api.websocket.session import SessionManager
 from src.server import drain
 from src.server.lifecycle import (
     DRAIN_GRACE_SECONDS,
@@ -145,3 +151,45 @@ async def test_drain_still_exits_when_gateway_close_fails(monkeypatch):
 
     # A failed drain must never leave the process hanging forever.
     assert server.should_exit is True
+
+
+@pytest.mark.asyncio
+async def test_gateway_refuses_new_connection_while_draining(monkeypatch):
+    """A draining node must not accept (and migrate) new gateway sockets.
+
+    Readiness 503 only removes the node once the load balancer notices; with a
+    sticky session a reconnect can still land here during that window. A
+    RESUME would then move the session's ownership onto a process that is
+    about to exit, forcing another disconnect and a second handoff. The socket
+    is refused before it is registered, with the retry-able SERVER_SHUTDOWN
+    code the drain already uses for existing connections.
+    """
+    drain.mark_draining()
+
+    manager = SessionManager()
+    websocket = MagicMock()
+    websocket.client = SimpleNamespace(host="203.0.113.9")
+    websocket.headers = {}
+    websocket.accept = AsyncMock()
+    websocket.close = AsyncMock()
+
+    monkeypatch.setattr(api, "is_self_test_request", lambda ws: False)
+    monkeypatch.setattr(handshake_mod, "validate_handshake", lambda ws, **kw: None)
+    dispatcher = MagicMock()
+    dispatcher.send_hello = AsyncMock()
+    monkeypatch.setattr(
+        gateway_mod,
+        "_get_modules",
+        lambda: (manager, dispatcher, None, None, None),
+    )
+
+    await gateway_mod.gateway_endpoint(websocket)
+
+    websocket.accept.assert_awaited_once()
+    websocket.close.assert_awaited_once()
+    assert websocket.close.await_args.kwargs["code"] == int(
+        gateway_mod.GatewayCloseCode.SERVER_SHUTDOWN
+    )
+    # No registry entry, HELLO or heartbeat task for a refused socket.
+    assert manager._connections == {}
+    dispatcher.send_hello.assert_not_awaited()
