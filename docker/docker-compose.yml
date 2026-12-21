@@ -304,6 +304,13 @@ services:
     # Reap orphaned children (ffmpeg, websocket workers) that PID 1 would
     # otherwise leave as zombies for the lifetime of the container.
     init: true
+    # SIGTERM starts a drain (DRAIN_GRACE_SECONDS in src/server/lifecycle.py,
+    # then a bounded gateway notify/close using the timeouts in
+    # src/api/websocket/batching.py) before uvicorn exits and cleanup() runs.
+    # Docker waits this long before SIGKILL; its 10s default is shorter than
+    # the bounded drain, and a SIGKILL skips the Snowflake node-id lease
+    # release and the documented SERVER_SHUTDOWN socket close.
+    stop_grace_period: 30s
     image: ${CI_REGISTRY_IMAGE:-gitlab.plexichat.com/plexichat/plexichat}/backend:${BACKEND_VERSION:?BACKEND_VERSION must be set to a pinned release tag/digest}
     env_file:
       - .env

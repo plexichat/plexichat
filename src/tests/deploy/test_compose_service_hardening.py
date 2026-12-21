@@ -700,3 +700,55 @@ def test_haproxy_cookie_directive_is_valid_for_dynamic_servers() -> None:
             f"bare server cookie token: HAProxy would read {value!r} as the "
             "cookie value and fail on the keyword after it"
         )
+
+
+# --- Backend shutdown budget vs Docker's stop grace -------------------------
+
+BATCHING = REPO_ROOT / "src" / "api" / "websocket" / "batching.py"
+
+#: Docker's implicit stop timeout when compose sets none (SIGKILL after this).
+DOCKER_DEFAULT_STOP_GRACE_S = 10
+
+
+def _constant_seconds(path: Path, name: str) -> float:
+    """Read a numeric module constant (e.g. ``DEFAULT_DRAIN_TIMEOUT_S``)."""
+    match = re.search(
+        rf"(?m)^{re.escape(name)}\s*(?::\s*float)?\s*=\s*([0-9.]+)\s*$",
+        path.read_text(encoding="utf-8"),
+    )
+    assert match, f"{name} not found in {path}"
+    return float(match.group(1))
+
+
+def test_backend_stop_grace_outlasts_the_bounded_drain(
+    services: dict[str, dict[str, Any]],
+) -> None:
+    """Docker must not SIGKILL the worker while it is still draining.
+
+    On SIGTERM the worker flips readiness to 503, notifies the gateway (one
+    send per socket, bounded by ``DEFAULT_SEND_TIMEOUT_S``), waits
+    ``DRAIN_GRACE_SECONDS`` and then flushes/closes every socket (bounded by
+    ``DEFAULT_DRAIN_TIMEOUT_S``). Only after that does uvicorn shut down and
+    ``cleanup()`` run (it releases the Snowflake node-id lease). Docker waits
+    ``stop_grace_period`` and then SIGKILLs; its 10s default is shorter than the
+    bounded worst case above, so the backend must pin a value that covers it.
+    """
+    backend = services["backend"]
+    stop = backend.get("stop_grace_period")
+    assert stop is not None, (
+        "backend must pin stop_grace_period; Docker's 10s default can SIGKILL "
+        "the drain before it completes"
+    )
+    bounded_drain = (
+        _drain_grace_seconds()
+        + _constant_seconds(BATCHING, "DEFAULT_SEND_TIMEOUT_S")
+        + _constant_seconds(BATCHING, "DEFAULT_DRAIN_TIMEOUT_S")
+    )
+    assert bounded_drain > DOCKER_DEFAULT_STOP_GRACE_S, (
+        "census premise changed: the bounded drain now fits Docker's default, "
+        "so the explicit stop grace could be revisited"
+    )
+    assert _duration_seconds(stop) > bounded_drain, (
+        f"stop_grace_period {stop!r} does not cover the bounded drain "
+        f"({bounded_drain:g}s = drain grace + notify send + close flush)"
+    )
