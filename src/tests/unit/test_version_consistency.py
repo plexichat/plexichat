@@ -25,9 +25,25 @@ from pathlib import Path
 import pytest
 
 import utils.version as version_util
+from src.api.routes.health import HealthResponse
 from src.server.lifecycle import VERSION
 
 VERSION_TAG = r"\d+\.\d+\.\d+(?:[abrc]\d+)?"
+
+#: Every field ``/health`` can return (``HealthResponse``). A sample that
+#: advertises anything else describes an endpoint that does not exist.
+HEALTH_FIELDS = frozenset(HealthResponse.model_fields)
+
+#: ``/health`` always answers 200 with this status; a degraded subsystem only
+#: nulls its advisory field, it never changes ``status``.
+HEALTH_STATUS = "healthy"
+
+#: The health-check section of the disaster-recovery guide, up to the next
+#: level-3 heading. Pinned by name so the source-of-version claim cannot move
+#: out from under the check silently.
+HEALTH_SECTION = re.compile(
+    r"^### Health checks$\n(.*?)(?=^### )", re.DOTALL | re.MULTILINE
+)
 
 # A serialized ``VersionInfo`` (``src/api/schemas/version.py``): the structured
 # fields plus the canonical string they are supposed to describe.
@@ -321,4 +337,59 @@ def test_server_version_samples_match_the_running_server() -> None:
     assert not stale, (
         f"docs samples advertise a server version other than {VERSION}:\n"
         + "\n".join(stale)
+    )
+
+
+def test_health_json_samples_only_use_fields_the_endpoint_returns() -> None:
+    """A /health sample must describe ``HealthResponse``, not an imagined payload.
+
+    ``/health`` reports the API's own status and version plus advisory
+    metrics; it never probes PostgreSQL or Valkey. The disaster-recovery guide
+    advertised ``database``/``valkey`` connection fields that the endpoint has
+    never returned, so validate every sample shaped like a health response
+    against the response model.
+    """
+    problems: list[str] = []
+    for path, line, payload in _json_samples():
+        for location, node in _walk_json(payload):
+            if not (isinstance(node, dict) and "status" in node and "version" in node):
+                continue
+            where = _where(path, line, location)
+            unknown = sorted(set(node) - HEALTH_FIELDS)
+            if unknown:
+                problems.append(f"{where}: not in HealthResponse: {unknown}")
+            if node["status"] != HEALTH_STATUS:
+                problems.append(
+                    f"{where}: status={node['status']!r}, expected {HEALTH_STATUS!r}"
+                )
+    assert not problems, (
+        "health samples disagree with src/api/routes/health.py:\n" + "\n".join(problems)
+    )
+
+
+def test_health_version_source_names_lifecycle_not_config_defaults() -> None:
+    """The reported version is ``lifecycle.VERSION``, not a config default.
+
+    ``src/config_defaults.py`` only imports ``VERSION`` to stamp a generated
+    config; the running process reports what ``version.setup()`` installed
+    (``src/bootstrap/utilities.py``). The disaster-recovery guide used to
+    credit ``config_defaults``, sending operators chasing a version mismatch
+    to the wrong file.
+    """
+    content = Path("docs/deployment/disaster-recovery.md").read_text(encoding="utf-8")
+    match = HEALTH_SECTION.search(content)
+    assert match, "the health-check section moved; update HEALTH_SECTION"
+    section = match.group(1)
+
+    assert "src/server/lifecycle.py" in section, (
+        "the health-check section must name src/server/lifecycle.py as the "
+        "source of the reported version"
+    )
+    misattributed = re.search(
+        r"[Tt]he version[^.\n]*(?:comes? from|is)[^.\n]*`[^`]*config_defaults[^`]*`",
+        section,
+    )
+    assert not misattributed, (
+        "the health-check section attributes the version to "
+        f"config_defaults: {misattributed.group(0)!r}"
     )

@@ -36,12 +36,12 @@ The Docker Compose stack includes a `restic`-based backup container (`backup` se
 
 ### What Plexichat backs up
 
-Each run creates one encrypted restic snapshot that contains:
+Each run creates one encrypted restic snapshot per repository (the primary, plus the secondary when configured) containing:
 
 | Path in snapshot | Source | Contents |
 | --- | --- | --- |
 | `tmp/backup/db/plexichat.sql.gz` | PostgreSQL via `pg_dump` | All database tables |
-| `plexichat-home/` | `~/.plexichat` volume | `config.yaml`, keyrings, `.machine_key` |
+| `plexichat-home/` | `plexichat_home` volume (`~/.plexichat`) | `config/`, keyrings, `.machine_key`, `admin_credentials.txt` |
 | `rustfs-data/` | RustFS data volume | Uploaded media, avatars, attachments |
 
 The default schedule is daily at 2 AM. You can change the schedule with `BACKUP_SCHEDULE`.
@@ -69,25 +69,25 @@ BACKUP_SECONDARY_PASSWORD=
 #### List available snapshots
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh list
+docker compose exec backup /scripts/backup.sh list
 ```
 
 #### Restore the database
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh restore-db latest
+docker compose exec backup /scripts/backup.sh restore-db latest
 ```
 
 To restore a specific snapshot:
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh restore-db <snapshot-id>
+docker compose exec backup /scripts/backup.sh restore-db <snapshot-id>
 ```
 
 #### Restore files (config, keyrings, and media)
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore
+docker compose exec backup /scripts/backup.sh restore latest /tmp/restore
 ```
 
 This restores the entire snapshot to `/tmp/restore` inside the container. Use `docker cp` to copy files out or mount a host path into the container.
@@ -95,13 +95,13 @@ This restores the entire snapshot to `/tmp/restore` inside the container. Use `d
 To restore only specific paths:
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore --include /plexichat-home
+docker compose exec backup /scripts/backup.sh restore latest /tmp/restore --include /plexichat-home
 ```
 
 #### Run an ad-hoc backup
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh run
+docker compose exec backup /scripts/backup.sh run
 ```
 
 ### Secondary and off-site storage
@@ -132,7 +132,7 @@ BACKUP_FAILURE_HOOK="curl -sf https://hooks.slack.com/... -d'{\"text\":\"Backup 
 
 ### KEK and keyring considerations
 
-The backup container includes `~/.plexichat/` in every snapshot, which contains `.machine_key` and keyring files. However:
+When `BACKUP_INCLUDE_HOME=true` (the default), the backup container includes the `plexichat_home` volume (`~/.plexichat/`) in every snapshot; it holds `.machine_key`, keyring files, and the generated admin credentials. However:
 
 *   KEKs that you store as environment variables (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY`) are not inside the restic snapshot. Store them separately in a password manager or secrets manager.
 *   For production, use `PLEXICHAT_SYSTEM_KEY` instead of `.machine_key`. See the [security guide](../security.md).
@@ -186,17 +186,24 @@ If you lose the primary host, use this procedure:
 
 **Recovery procedure**
 
-1.  Stop Plexichat:
+1.  Stop the API:
 
     ```bash
+    # Docker Compose deployment
+    docker compose stop backend
+
+    # Source install
     sudo systemctl stop plexichat
     ```
 
 2.  Identify corruption:
 
     ```bash
-    # PostgreSQL
-    psql -U plexichat -d plexichat -c "SELECT * FROM pg_stat_database WHERE datname = 'plexichat';"
+    # PostgreSQL: a full read pass fails loudly on a corrupt page, and the
+    # server log carries the details
+    pg_isready -U plexichat -d plexichat
+    pg_dump -U plexichat -d plexichat > /dev/null && echo "dump OK"
+    grep -E "invalid page|could not read block|checksum failure" /var/log/postgresql/*.log
 
     # SQLite (development; legacy installs: ~/.plexichat/data/plexichat.db)
     sqlite3 $XDG_DATA_HOME/plexichat/plexichat.db "PRAGMA integrity_check;"
@@ -205,7 +212,7 @@ If you lose the primary host, use this procedure:
 3.  Restore from the restic backup. Prefer the restic `restore-db` command:
 
     ```bash
-    docker exec plexichat-backup-1 /scripts/backup.sh restore-db latest
+    docker compose exec backup /scripts/backup.sh restore-db latest
     ```
 
     For manual restores from a legacy file backup:
@@ -221,12 +228,20 @@ If you lose the primary host, use this procedure:
 4.  Verify integrity:
 
     ```bash
-    psql -U plexichat -d plexichat -c "SELECT * FROM pg_stat_database WHERE datname = 'plexichat';"
+    # PostgreSQL: the restored database must dump cleanly
+    pg_dump -U plexichat -d plexichat > /dev/null && echo "dump OK"
+
+    # SQLite
+    sqlite3 $XDG_DATA_HOME/plexichat/plexichat.db "PRAGMA integrity_check;"
     ```
 
-5.  Start Plexichat:
+5.  Start the API:
 
     ```bash
+    # Docker Compose deployment
+    docker compose start backend
+
+    # Source install
     sudo systemctl start plexichat
     ```
 
@@ -243,17 +258,25 @@ If you lose the primary host, use this procedure:
 
     ```bash
     # List snapshots and pick one before the loss
-    docker exec plexichat-backup-1 /scripts/backup.sh list
+    docker compose exec backup /scripts/backup.sh list
 
     # Restore that snapshot
-    docker exec plexichat-backup-1 /scripts/backup.sh restore-db <snapshot-id>
+    docker compose exec backup /scripts/backup.sh restore-db <snapshot-id>
     ```
 
-3.  For PostgreSQL point-in-time recovery with WAL:
+3.  For PostgreSQL point-in-time recovery with WAL, restore the base backup and let PostgreSQL replay WAL up to the target time. `pg_restore` has no recovery-target option; this is server recovery, not a dump restore:
 
     ```bash
-    pg_restore -U plexichat -d plexichat --recovery-target-time="2024-01-01 12:30:00" /backups/plexichat-backup
+    # PostgreSQL 12+: server stopped, base backup in place
+    touch /var/lib/postgresql/data/recovery.signal
+    cat >> /var/lib/postgresql/data/postgresql.conf <<'EOF'
+    restore_command = 'cp /backups/wal/%f %p'
+    recovery_target_time = '2024-01-01 12:30:00'
+    EOF
+    pg_ctl -D /var/lib/postgresql/data start
     ```
+
+    The restic snapshots in this guide are periodic dumps, not a WAL archive. Point-in-time recovery requires archiving WAL separately (`archive_mode` and `archive_command`).
 
 4.  Verify data and test application functionality.
 
@@ -296,6 +319,7 @@ Update Plexichat configuration:
 ```yaml
 # config/config.yaml
 database:
+  type: postgres
   postgres:
     host: standby-server-ip
     port: 5432
@@ -347,9 +371,10 @@ For manual failover, update DNS to point to the standby or update the load balan
 #!/bin/bash
 # validate-backup.sh
 
-# Restore backup to a test database
+# Restore the latest restic snapshot's database dump into a test database
 createdb plexichat_test
-gunzip < /backups/plexichat-latest.sql.gz | psql -U plexichat plexichat_test
+docker compose exec -T backup restic dump latest tmp/backup/db/plexichat.sql.gz \
+  | gunzip | psql -U plexichat plexichat_test
 
 # Run integrity checks
 psql -U plexichat -d plexichat_test -c "SELECT COUNT(*) FROM users;"
@@ -462,18 +487,27 @@ Run a drill every quarter:
 curl https://api.plexichat.com/health
 ```
 
-Expected response:
+Expected response (abridged; the advisory fields can be `null` while a subsystem is unavailable):
 
 ```json
 {
   "status": "healthy",
-  "database": "connected",
-  "valkey": "connected",
-  "version": "1.0.0a252"
+  "version": "1.0.0a252",
+  "events_metrics": {
+    "dropped_events": 0,
+    "evicted_subscribers": 0,
+    "cross_worker_drops": 0,
+    "subscribers": 12,
+    "critical_subscribers": 2,
+    "queue": {"size": 0, "max": 1000}
+  },
+  "is_queue_recreate_pending": false,
+  "cross_worker_listener": {"enabled": true, "status": "connected", "running": true},
+  "config_sha": "5e8d…"
 }
 ```
 
-The version comes from `src/config_defaults.py`.
+`/health` reports the API's own status and version; it does not probe PostgreSQL or Valkey (use `/api/v1/ready` for a dependency-free liveness probe, and the Docker healthchecks for the datastores). The version is `utils.version.current_string()`, backed by the `VERSION` constant in `src/server/lifecycle.py` and installed by `version.setup()` in `src/bootstrap/utilities.py`. `src/config_defaults.py` is not the source; it only imports `VERSION` when it generates a default config.
 
 ### Monitoring metrics
 
