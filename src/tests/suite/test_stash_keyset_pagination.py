@@ -8,6 +8,8 @@ LIMIT+1 lookahead. These tests pin result parity with the legacy offset path,
 the shared authorization filters, and the bounded (OFFSET-free) page query.
 """
 
+import base64
+
 import pytest
 
 from src.core.suite.stash import StashManager
@@ -248,3 +250,64 @@ def test_keyset_cursor_roundtrip_and_malformed_tokens_fail_closed():
         ItemKeysetCursor.decode("k1.not-base64!!")
     with pytest.raises(StashValidationError):
         ItemKeysetCursor.decode("k1." + "A" * 200)
+
+
+def test_keyset_limit_is_clamped(db, two_users, server_manager, media_manager):
+    owner, _ = two_users
+    manager = _new_manager(db, server_manager, media_manager)
+    _seed_items(db, manager, owner.id, 130)
+
+    page, total, cursor = manager.list_items_keyset(owner.id, limit=10_000)
+    assert total == 130
+    assert len(page) == 100  # the ceiling, not the raw limit
+    assert ItemKeysetCursor.is_keyset_token(cursor)
+
+    # A non-positive limit is clamped up to the documented minimum of one,
+    # never passed through as SQLite's "LIMIT -1 = unlimited".
+    page, total, _ = manager.list_items_keyset(owner.id, limit=0)
+    assert total == 130
+    assert len(page) == 1
+
+
+def test_deleted_anchor_item_does_not_break_the_next_page(
+    db, two_users, server_manager, media_manager
+):
+    owner, _ = two_users
+    manager = _new_manager(db, server_manager, media_manager)
+    _seed_items(db, manager, owner.id, 12)
+
+    first, total, cursor = manager.list_items_keyset(owner.id, limit=4)
+    assert total == 12
+    assert len(first) == 4
+    anchor = ItemKeysetCursor.decode(cursor)[2]
+    manager.delete_item(owner.id, anchor)
+
+    # The seek predicate compares against the anchor *values*, so the row
+    # being gone must not error or restart the listing.
+    second, total, _ = manager.list_items_keyset(owner.id, limit=4, cursor=cursor)
+    second_ids = [int(item["id"]) for item in second]
+    assert total == 11
+    assert len(second_ids) == 4
+    assert anchor not in second_ids
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "2:1:1",  # pinned outside {0, 1}
+        "1:1:0",  # ids are positive snowflakes
+        "1:-1:5",
+        "1:1:-5",
+        f"1:1:{1 << 64}",  # past the snowflake ceiling
+        "1:1",  # wrong arity
+        "1:1:1:1",
+        "a:1:2",
+        "",
+    ],
+)
+def test_forged_keyset_payloads_fail_closed(payload):
+    token = "k1." + base64.urlsafe_b64encode(payload.encode("ascii")).decode(
+        "ascii"
+    ).rstrip("=")
+    with pytest.raises(StashValidationError):
+        ItemKeysetCursor.decode(token)
