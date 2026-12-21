@@ -173,6 +173,62 @@ def test_hostile_oplog_row_values_are_never_adopted(
     )
 
 
+# A genuine log row always stores (INTEGER actor, TEXT nonce, INTEGER
+# revision). Each case below stores another SQLite storage class in one key
+# column and picks the target nonce so that the old int()/str() coercion
+# projected the forged row onto a key the target already knew: int(1.0),
+# int("1"), str(b"known"), str(None), str(-0.0), str(2**63 as REAL).
+_HUGE_REAL = float(2**63)
+
+_HOSTILE_STORAGE_ROWS = [
+    # actor_id -- the INTEGER column
+    pytest.param("known", lambda actor: ("known", str(actor), 0, 1), id="actor-text"),
+    pytest.param("known", lambda actor: ("known", float("nan"), 0, 1), id="actor-nan"),
+    pytest.param("known", lambda actor: ("known", -0.0, 0, 1), id="actor-negative-zero"),
+    pytest.param("known", lambda actor: ("known", _HUGE_REAL, 0, 1), id="actor-beyond-2^63"),
+    pytest.param("known", lambda actor: ("known", b"1", 0, 1), id="actor-blob"),
+    pytest.param("known", lambda actor: ("known", '{"id": 1}', 0, 1), id="actor-json-object"),
+    # operation_id -- the TEXT column
+    pytest.param("b'known'", lambda actor: (b"known", actor, 0, 1), id="nonce-blob"),
+    pytest.param("None", lambda actor: (None, actor, 0, 1), id="nonce-null"),
+    pytest.param("-0.0", lambda actor: (-0.0, actor, 0, 1), id="nonce-negative-zero"),
+    pytest.param(str(_HUGE_REAL), lambda actor: (_HUGE_REAL, actor, 0, 1), id="nonce-beyond-2^63"),
+    pytest.param("known", lambda actor: ('["known"]', actor, 0, 1), id="nonce-json-list"),
+    # result_revision -- the INTEGER column
+    pytest.param("known", lambda actor: ("known", actor, 0, "1"), id="revision-text"),
+    pytest.param("known", lambda actor: ("known", actor, 0, 1.0), id="revision-real"),
+    pytest.param("known", lambda actor: ("known", actor, 0, float("nan")), id="revision-nan"),
+    pytest.param("known", lambda actor: ("known", actor, 0, -0.0), id="revision-negative-zero"),
+    pytest.param("known", lambda actor: ("known", actor, 0, _HUGE_REAL), id="revision-beyond-2^63"),
+    pytest.param("known", lambda actor: ("known", actor, 0, b"1"), id="revision-blob"),
+    pytest.param("known", lambda actor: ("known", actor, 0, "[1]"), id="revision-json-array"),
+]
+
+
+@pytest.mark.parametrize("known_nonce, hostile_row", _HOSTILE_STORAGE_ROWS)
+def test_hostile_oplog_storage_classes_are_never_adopted(
+    db, two_users, server_manager, known_nonce, hostile_row
+):
+    owner, _other = two_users
+    manager = _manager(db, server_manager)
+    target_id, target_sheet = _target(manager, owner)
+    manager.apply_operation(
+        owner.id, target_id, target_sheet, known_nonce, "set_cell", 0, _cells(0, 3)
+    )
+    source_id, source_sheet = _source_with_nonce(manager, owner)
+
+    def forge(connection):
+        _claim_workbook_id(connection, target_id)
+        _replace_operations(connection, [hostile_row(owner.id)])
+
+    manager.upload_file(owner.id, target_id, _rewrite_file(manager, source_id, forge))
+
+    # The foreign row is not this workbook's history under any storage class.
+    assert _file_operation_rows(manager, target_id) == []
+    assert _file_workbook_ids(manager, target_id) == [str(target_id)]
+    _assert_nonce_applies_fresh(manager, owner.id, target_id, source_sheet, known_nonce)
+
+
 def test_valid_row_before_an_invalid_row_is_not_partially_adopted(
     db, two_users, server_manager
 ):

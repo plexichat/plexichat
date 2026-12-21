@@ -257,18 +257,28 @@ class SumManagerWorkbooks(SumManagerProtocol):
 
     @staticmethod
     def _operation_key(row: Any) -> Optional[Tuple[int, str, int]]:
-        """Parse an oplog row into its dedupe key, or None when malformed."""
-        try:
-            return (
-                int(row["actor_id"]),
-                str(row["operation_id"]),
-                int(row["result_revision"]),
-            )
-        except (TypeError, ValueError, OverflowError):
-            # SQLite is dynamically typed: a crafted import can store REAL
-            # infinity in a key column, and int(inf) raises OverflowError.
-            # That is malformed input like any other, not a crash.
+        """Parse an oplog row into its dedupe key, or None when malformed.
+
+        Only the exact storage classes a genuine log row produces are
+        accepted: INTEGER actor/revision and TEXT nonce. SQLite is
+        dynamically typed, so a crafted import can store REAL (NaN, -0.0,
+        infinity, values beyond 2^63), BLOB, NULL or JSON text in any
+        column. Coercing those with ``int()``/``str()`` projects them onto
+        keys this workbook may already know -- ``int(1.0) == 1``,
+        ``int("1") == 1``, ``str(b"x") == "b'x'"``, ``str(None) == "None"``
+        -- and the foreign row would then be adopted as this workbook's
+        history. Any other storage class is malformed input, never a crash.
+        """
+        actor_id = row["actor_id"]
+        operation_id = row["operation_id"]
+        result_revision = row["result_revision"]
+        if (
+            type(actor_id) is not int
+            or type(operation_id) is not str
+            or type(result_revision) is not int
+        ):
             return None
+        return (actor_id, operation_id, result_revision)
 
     def _known_operation_keys(self, workbook_id: int) -> set[Tuple[int, str, int]]:
         """Every oplog key this workbook's current generation has produced.
