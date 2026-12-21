@@ -120,7 +120,7 @@ docker compose exec backend python main.py self-test --status
 `docker compose ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `backup`; the `client` container has no Docker healthcheck, so verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
 
 ```json
-{"status":"ok","version":"1.0.0a252"}
+{"status":"healthy","version":"1.0.0a252"}
 ```
  `self-test --status` is a read-only set of liveness checks that is safe to run against a live deployment.
 

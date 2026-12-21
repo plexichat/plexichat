@@ -18,14 +18,35 @@ pattern matches the wrong version, the bump missed that file.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 import pytest
 
+import utils.version as version_util
 from src.server.lifecycle import VERSION
 
 VERSION_TAG = r"\d+\.\d+\.\d+(?:[abrc]\d+)?"
+
+# A serialized ``VersionInfo`` (``src/api/schemas/version.py``): the structured
+# fields plus the canonical string they are supposed to describe.
+VERSION_INFO_KEYS = frozenset({"release", "pre", "post", "dev", "local", "string"})
+
+# Version-bearing keys that legitimately describe something other than the
+# running server: the client's own release train, the configured minimum client
+# version, and the client versions echoed by a negotiate request. Any sample
+# nested under one of these is exempt from the "must equal VERSION" check.
+NON_SERVER_VERSION_KEYS = frozenset(
+    {"client_version", "min_supported_version", "min_version", "supported_versions"}
+)
+
+JSON_FENCE = re.compile(r"```json[ \t]*\r?\n(.*?)```", re.DOTALL)
+
+# Docs whose JSON samples are illustrative shapes rather than claims about the
+# running build. They still have to be internally consistent, but may show any
+# version (e.g. the generic /version example in versioning.md).
+ILLUSTRATIVE_SAMPLE_FILES = frozenset({"docs/deployment/versioning.md"})
 
 # (path, pattern, note). The pattern must match the file's claim about the
 # CURRENT server build; historical or illustrative versions are deliberately
@@ -102,12 +123,82 @@ PUBLISHED_CLAIMS: list[tuple[str, str, str]] = [
         rf"e.g\. `({VERSION_TAG})`",
         "version format example",
     ),
+    (
+        "docs/api/system.md",
+        rf"A newer version \(({VERSION_TAG})\) is available",
+        "version-negotiate 'update recommended' message",
+    ),
+    (
+        "docs/client-development/building-a-client.md",
+        rf'version: "({VERSION_TAG})"',
+        "runtime client config.js sample",
+    ),
+    (
+        "docs/deployment/docker/healthchecks.md",
+        rf'#\s+"version": "({VERSION_TAG})",',
+        "docker healthcheck expected excerpt",
+    ),
+    (
+        "docs/deployment/versioning.md",
+        rf"git tag -a ({VERSION_TAG}) -m",
+        "release-flow tag command",
+    ),
 ]
 
 
 def _matches(path: str, pattern: str) -> list[str]:
     content = Path(path).read_text(encoding="utf-8")
     return re.findall(pattern, content, flags=re.MULTILINE)
+
+
+def _walk_json(node: object, location: tuple = ()):
+    """Yield every value in a parsed JSON document with its key/index trail."""
+    yield location, node
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _walk_json(value, location + (key,))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _walk_json(value, location + (index,))
+
+
+def _json_samples() -> list[tuple[str, int, object]]:
+    """Every fenced ``json`` block under docs/, with its 1-based start line.
+
+    ``jsonc`` fences (comments allowed) are deliberately not matched: they are
+    not strict JSON and cannot be validated structurally.
+    """
+    samples: list[tuple[str, int, object]] = []
+    for path in sorted(Path("docs").rglob("*.md")):
+        content = path.read_text(encoding="utf-8")
+        for match in JSON_FENCE.finditer(content):
+            line = content[: match.start()].count("\n") + 1
+            try:
+                payload = json.loads(match.group(1))
+            except json.JSONDecodeError as exc:
+                raise AssertionError(
+                    f"{path}:{line}: fenced json block is not valid JSON: {exc}"
+                ) from exc
+            samples.append((str(path), line, payload))
+    return samples
+
+
+def _where(path: str, line: int, location: tuple) -> str:
+    trail = ".".join(str(part) for part in location) or "<root>"
+    return f"{path}:{line} ({trail})"
+
+
+def _version_info_expected(info: dict) -> dict:
+    """What a VersionInfo's fields must be, derived from its own string."""
+    parsed = version_util.parse(info["string"])
+    return {
+        "release": list(parsed.release),
+        "pre": list(parsed.pre) if parsed.pre else None,
+        "post": parsed.post,
+        "dev": parsed.dev,
+        "local": parsed.local,
+        "string": version_util.format_version(parsed),
+    }
 
 
 @pytest.mark.parametrize(
@@ -163,5 +254,71 @@ def test_deployment_docs_do_not_advertise_a_stale_backend_tag() -> None:
                 stale.append(f"{path}: BACKEND_VERSION={tag}")
     assert not stale, (
         "deployment docs advertise a backend tag the server does not report:\n"
+        + "\n".join(stale)
+    )
+
+
+def test_version_info_json_samples_agree_with_their_own_string() -> None:
+    """A VersionInfo sample must not contradict its own canonical string.
+
+    Release bumps have repeatedly rewritten only the ``string`` field: the
+    /version samples kept ``"pre": ["a", 242]`` next to ``1.0.0a252`` until
+    cd260cd1. Comparing through the API's own parser keeps every structured
+    field honest, wherever a VersionInfo sample appears.
+    """
+    mismatches: list[str] = []
+    for path, line, payload in _json_samples():
+        for location, node in _walk_json(payload):
+            if not (isinstance(node, dict) and VERSION_INFO_KEYS <= node.keys()):
+                continue
+            where = _where(path, line, location)
+            for field, expected in _version_info_expected(node).items():
+                actual = node[field]
+                if field == "pre" and actual is not None:
+                    actual = list(actual)
+                if actual != expected:
+                    mismatches.append(
+                        f"{where}: {field}={actual!r} but {node['string']!r} "
+                        f"implies {expected!r}"
+                    )
+    assert not mismatches, (
+        "VersionInfo samples disagree with their own canonical string:\n"
+        + "\n".join(mismatches)
+    )
+
+
+def test_server_version_samples_match_the_running_server() -> None:
+    """Current-build docs must not advertise a server version other than VERSION.
+
+    The self-consistency check above proves a sample is internally coherent;
+    this proves it is *current*. Client and minimum-supported versions are
+    excluded: they belong to other release trains and are configured
+    independently of the running server. Purely illustrative samples
+    (``ILLUSTRATIVE_SAMPLE_FILES``) are exempt for the same reason.
+    """
+    claim_files = {path for path, _, _ in PUBLISHED_CLAIMS} - ILLUSTRATIVE_SAMPLE_FILES
+    stale: list[str] = []
+    for path, line, payload in _json_samples():
+        if path not in claim_files:
+            continue
+        for location, node in _walk_json(payload):
+            if any(
+                isinstance(part, str) and part in NON_SERVER_VERSION_KEYS
+                for part in location
+            ):
+                continue
+            where = _where(path, line, location)
+            if isinstance(node, dict) and VERSION_INFO_KEYS <= node.keys():
+                if node["string"] != VERSION:
+                    stale.append(f"{where}: {node['string']!r}")
+            elif (
+                isinstance(node, str)
+                and location
+                and location[-1] in {"version", "server_version"}
+                and node != VERSION
+            ):
+                stale.append(f"{where}: {node!r}")
+    assert not stale, (
+        f"docs samples advertise a server version other than {VERSION}:\n"
         + "\n".join(stale)
     )
