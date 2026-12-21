@@ -541,12 +541,23 @@ class RoleCrudMixin(RoleHandlerProtocol):
                     role.server_id, user_id
                 )
                 fresh_server = self.manager.get_server(role.server_id, user_id)
+                fresh_is_owner = _is_genuine_owner(fresh_server, user_id)
+                # The owner-only @everyone gate above also ran before the lock.
+                # ``transfer_ownership`` is CAS-guarded but takes none of these
+                # advisory locks, so ownership can move in the check->write gap
+                # and the former owner would keep rewriting the permission bits
+                # every member inherits from the default role. Re-assert the
+                # gate against the fresh owner verdict and fail closed.
+                if role.is_default and not fresh_is_owner:
+                    raise DefaultRoleError(
+                        "Only the server owner may modify the default role"
+                    )
                 if not role_edit_decision(
                     user_id=user_id,
                     user_roles=fresh_user_roles,
                     target_position=role.position,
                     permissions=fresh_editor_perms,
-                    is_owner=_is_genuine_owner(fresh_server, user_id),
+                    is_owner=fresh_is_owner,
                 ):
                     raise RoleHierarchyError(
                         "Cannot modify a role at or above your highest role"
@@ -560,9 +571,6 @@ class RoleCrudMixin(RoleHandlerProtocol):
                 # it so the position parameter cannot bypass move_role's guard.
                 if position is not None and position != role.position:
                     fresh_user_highest = get_highest_role_position(fresh_user_roles)
-                    fresh_is_owner = _is_genuine_owner(
-                        fresh_server, user_id
-                    ) and _is_genuine_server_owner(fresh_server, user_id)
                     if not fresh_is_owner and position >= fresh_user_highest:
                         raise RoleHierarchyError(
                             "Cannot move a role to or above your highest role"
