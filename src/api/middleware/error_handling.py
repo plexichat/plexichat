@@ -170,6 +170,17 @@ def _debug_detail_allowed(request: Any) -> bool:
         return False
 
 
+# Messages the API itself curates are already client-safe. A 5xx status must
+# not replace them with the generic text: ``ChannelFullError`` is documented as
+# 507 "Channel is full" (docs/errors.md), and the blanket ``>= 500`` redaction
+# previously turned it into "Internal server error" on every path.
+_CURATED_ERROR_MESSAGES = (
+    frozenset(GENERIC_ERROR_MESSAGES.values())
+    | frozenset(_FALLBACK_MESSAGE_BY_STATUS.values())
+    | {"Internal server error", "Request validation failed"}
+)
+
+
 def _sanitize_error_message(
     code: int, message: str, debug: bool, debug_detail: Optional[bool] = None
 ) -> str:
@@ -180,7 +191,7 @@ def _sanitize_error_message(
     effective_debug = debug if debug_detail is None else debug_detail
     if effective_debug:
         return safe_message
-    if code >= 500:
+    if code >= 500 and safe_message not in _CURATED_ERROR_MESSAGES:
         return "Internal server error"
     if re.search(
         r"\b(select|insert|update|delete|from|where|join)\b", safe_message, re.I
@@ -256,6 +267,76 @@ def format_error_response(code: int, message: str, debug: bool = False) -> dict:
     """Format error response in standard format."""
     safe_message = _sanitize_error_message(code, message, debug)
     return {"error": {"code": code, "message": safe_message}}
+
+
+def _detail_message(status_code: int, detail: Any) -> str:
+    """Return a client-safe message for a non-envelope exception detail.
+
+    Never falls back to ``str(detail)`` for containers: that is a Python
+    ``repr`` (``"{'message': 'x'}"``, ``"['a', 'b']"``), not a message.
+    """
+    if isinstance(detail, str) and detail:
+        return detail
+    if isinstance(detail, Mapping):
+        message = detail.get("message")
+        if isinstance(message, str) and message:
+            return message
+    if status_code >= 500:
+        return "Internal server error"
+    return _FALLBACK_MESSAGE_BY_STATUS.get(status_code, "Invalid request")
+
+
+def _normalise_error_object(
+    status_code: int, error: Mapping[str, Any], debug_detail: bool
+) -> Optional[Dict[str, Any]]:
+    """Return a documented ``error`` object, or ``None`` if it is unusable.
+
+    Extra keys are preserved (version errors carry client/server version
+    fields, SecurityRejection carries ``reason``/``field``). ``code`` is
+    always present; an *integer* code must equal the HTTP status
+    (docs/errors.md: "error.code | integer | HTTP status code of the
+    response"), while string codes are the documented version variants.
+    """
+    message = error.get("message")
+    if not isinstance(message, str) or not message:
+        return None
+    code = error.get("code")
+    if isinstance(code, bool) or not isinstance(code, (int, str)):
+        code = status_code
+    elif isinstance(code, int) and code != status_code:
+        code = status_code
+    return {
+        **error,
+        "code": code,
+        "message": _sanitize_error_message(
+            status_code, message, debug_detail, debug_detail
+        ),
+    }
+
+
+def _http_exception_body(
+    status_code: int, detail: Any, debug_detail: bool
+) -> Dict[str, Any]:
+    """Build the documented body for an ``HTTPException`` detail.
+
+    A detail dict carrying an ``error`` object is a documented envelope
+    variant (version negotiation uses string codes plus update fields;
+    SecurityRejection and /Join add their own keys). Extra keys are kept, but
+    the error object is normalised so a route can never emit a bare string
+    ``error``, a missing ``code``, or an integer code that disagrees with the
+    status. Anything else becomes the standard envelope instead of a repr.
+    """
+    if isinstance(detail, dict) and "error" in detail:
+        error = detail.get("error")
+        if isinstance(error, Mapping):
+            normalised = _normalise_error_object(status_code, error, debug_detail)
+            if normalised is not None:
+                body = dict(detail)
+                body["error"] = normalised
+                return body
+    return format_error_response(
+        status_code, _detail_message(status_code, detail), debug_detail
+    )
 
 
 # Mirrors the safe fallback in ``src.api.config.get_api_config``: an omitted
@@ -403,30 +484,10 @@ class ErrorHandlingMiddleware:
 
                 debug_detail = _debug_detail_allowed(request)
 
-                detail = http_exc.detail
-                if isinstance(detail, dict) and "error" in detail:
-                    detail_dict = cast(Dict[str, Any], detail)
-                    error = detail_dict.get("error")
-                    if isinstance(error, dict):
-                        msg = error.get("message")
-                        if msg and isinstance(msg, str):
-                            error["message"] = _sanitize_error_message(
-                                http_exc.status_code, msg, debug_detail, debug_detail
-                            )
-                        detail_dict["error"] = error
-
-                    response = JSONResponse(
-                        status_code=http_exc.status_code,
-                        content=detail_dict,
-                        headers=headers,
-                    )
-                    await response(scope, receive, send)
-                    return
-
                 response = JSONResponse(
                     status_code=http_exc.status_code,
-                    content=format_error_response(
-                        http_exc.status_code, str(detail), debug_detail
+                    content=_http_exception_body(
+                        http_exc.status_code, http_exc.detail, debug_detail
                     ),
                     headers=headers,
                 )
@@ -532,53 +593,22 @@ def setup_exception_handlers(app: FastAPI):
 
         debug_detail = _debug_detail_allowed(request)
 
-        if isinstance(exc.detail, dict) and "error" in exc.detail:
-            detail_dict = cast(Dict[str, Any], exc.detail)
-            error = detail_dict.get("error")
-            if isinstance(error, dict):
-                msg = error.get("message")
-                if msg and isinstance(msg, str):
-                    error["message"] = _sanitize_error_message(
-                        exc.status_code, msg, debug_detail, debug_detail
-                    )
-                detail_dict["error"] = error
-            return JSONResponse(
-                status_code=exc.status_code, content=detail_dict, headers=headers
-            )
-
         return JSONResponse(
             status_code=exc.status_code,
-            content=format_error_response(
-                exc.status_code, str(exc.detail), debug_detail
-            ),
+            content=_http_exception_body(exc.status_code, exc.detail, debug_detail),
             headers=headers,
         )
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         """Handle HTTP exceptions."""
-        detail = exc.detail
         headers = _merge_error_headers(_get_cors_headers(request), exc.headers)
 
         debug_detail = _debug_detail_allowed(request)
 
-        if isinstance(detail, dict) and "error" in detail:
-            detail_dict = cast(Dict[str, Any], detail)
-            error = detail_dict.get("error")
-            if isinstance(error, dict):
-                msg = error.get("message")
-                if msg and isinstance(msg, str):
-                    error["message"] = _sanitize_error_message(
-                        exc.status_code, msg, debug_detail, debug_detail
-                    )
-                detail_dict["error"] = error
-            return JSONResponse(
-                status_code=exc.status_code, content=detail_dict, headers=headers
-            )
-
         return JSONResponse(
             status_code=exc.status_code,
-            content=format_error_response(exc.status_code, str(detail), debug_detail),
+            content=_http_exception_body(exc.status_code, exc.detail, debug_detail),
             headers=headers,
         )
 
