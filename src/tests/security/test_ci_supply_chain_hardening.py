@@ -17,6 +17,7 @@ These tests fail if either regression is reintroduced.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -32,6 +33,14 @@ def _load_ci() -> dict:
     with _CI_PATH.open("r", encoding="utf-8") as fh:
         parsed = yaml.safe_load(fh)
     assert isinstance(parsed, dict), "CI config did not parse to a mapping"
+    return parsed
+
+
+def _load_yaml(path: Path) -> dict:
+    assert path.is_file(), f"missing config at {path}"
+    with path.open("r", encoding="utf-8") as fh:
+        parsed = yaml.safe_load(fh)
+    assert isinstance(parsed, dict), f"{path} did not parse to a mapping"
     return parsed
 
 
@@ -134,3 +143,61 @@ def test_the_live_smoke_gate_is_a_pipeline_of_its_own():
     assert "live_smoke:" not in _CI_PATH.read_text(encoding="utf-8"), (
         "live_smoke must not be a job of the commit pipeline any more"
     )
+
+
+def test_the_migration_version_gate_stays_wired_into_both_entry_points():
+    """A duplicate migration version wedges every install that applied either one.
+
+    The migration tracker keys applied history and the startup checksum by the
+    filename prefix, so two files sharing a number mean the second can never
+    apply and the first blocks startup with "Migration NNN is BLOCKED: checksum
+    mismatch". That reached dev once already (two ``015_*`` migrations). Two
+    independent gates exist to stop it: the blocking
+    ``supplychain:migration_versions`` job, which runs on every pipeline, and
+    the ``migration-versions`` pre-commit hook, which runs on changed migration
+    files locally and in ``lint:pre-commit``. Nothing else asserts either is
+    still wired -- the gate's own regression test is not part of any CI job --
+    so deleting one, or making the job manual, would leave a green test suite
+    and only the other line of defense.
+    """
+    root_ci = _load_yaml(_REPO_ROOT / ".gitlab-ci.yml")
+    job = root_ci.get("supplychain:migration_versions")
+    assert isinstance(job, dict), (
+        "supplychain:migration_versions is gone from .gitlab-ci.yml: a duplicate "
+        "migration version would ship and wedge every install that applied the "
+        "other one"
+    )
+    script = job.get("script") or []
+    steps = [script] if isinstance(script, str) else list(script)
+    commands = "\n".join(str(step) for step in steps)
+    assert ".ci/tooling/check_migration_versions.py" in commands, (
+        "the migration gate no longer runs the version checker"
+    )
+    assert job.get("allow_failure") is False, (
+        "the migration gate must be blocking: a duplicate version is a broken "
+        "install, not a warning"
+    )
+    assert not [
+        rule
+        for rule in (job.get("rules") or [])
+        if str(rule.get("when", "")) in ("manual", "never")
+    ], "the migration gate must run in an ordinary pipeline, not on demand"
+
+    config = _load_yaml(_REPO_ROOT / ".pre-commit-config.yaml")
+    hooks = {
+        hook["id"]: hook
+        for repo in (config.get("repos") or [])
+        for hook in (repo.get("hooks") or [])
+    }
+    hook = hooks.get("migration-versions")
+    assert hook is not None, (
+        "no migration-versions hook in .pre-commit-config.yaml: a duplicate "
+        "version would only be caught after it is pushed"
+    )
+    assert "check_migration_versions.py" in str(hook.get("entry", "")), (
+        "the migration hook no longer runs the version checker"
+    )
+    files = str(hook.get("files") or "")
+    assert files and re.search(
+        files, "src/core/migrations/migrations/037_srv_invites_live_count_indexes.py"
+    ), "the migration hook must run when a migration file changes"
