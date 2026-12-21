@@ -169,6 +169,8 @@ class ConnectionPool:
 
             token: Any = None
             wait_started: Optional[float] = None
+            create_slot = False
+            conn: Any = None
             try:
                 while True:
                     if self._closed:
@@ -217,8 +219,16 @@ class ConnectionPool:
                 if self._available:
                     conn = self._available.pop()
                 else:
-                    conn = self._create_conn()
+                    # Reserve the slot while the lock is held, but open the
+                    # connection OUTSIDE it: ``_create_conn`` can block for a
+                    # full connect timeout, and holding the pool lock across
+                    # it stalls every ``return_connection``/``close``/reap in
+                    # other threads (measured: a 0.5s connect delayed a
+                    # return_connection by ~500ms). The reservation keeps
+                    # ``_total_created`` accurate so concurrent callers still
+                    # cannot over-create past ``_max_size``.
                     self._total_created += 1
+                    create_slot = True
 
                 # A newly created connection may leave free slots for the
                 # waiters still queued behind this one; let them re-check.
@@ -235,16 +245,60 @@ class ConnectionPool:
                     # Hand the turn to the next waiter in FIFO order.
                     self._condition.notify_all()
 
-            conn_id = id(conn)
-            self._in_use.add(conn_id)
-            self._by_id[conn_id] = conn
-            self._checked_out[conn_id] = (
-                time.monotonic(),
-                threading.current_thread().ident,
-                False,
-                False,
+            if not create_slot:
+                self._register_unlocked(conn)
+                return conn
+        # The reserved connection must be opened with the lock released: a
+        # slow connect would otherwise block every return_connection().
+        return self._open_reserved_connection()
+
+    def _register_unlocked(self, conn: Any) -> None:
+        """Track ``conn`` as checked out. Caller holds ``self._condition``."""
+        conn_id = id(conn)
+        self._in_use.add(conn_id)
+        self._by_id[conn_id] = conn
+        self._checked_out[conn_id] = (
+            time.monotonic(),
+            threading.current_thread().ident,
+            False,
+            False,
+        )
+
+    def _open_reserved_connection(self) -> Any:
+        """Open and register the connection for a reserved slot.
+
+        Runs outside the pool lock (``get_connection`` reserved the slot in
+        ``_total_created`` and released it before calling here) so a slow
+        database connect cannot block ``return_connection``/``close``/reap in
+        other threads. The reservation keeps the capacity accounting exact,
+        so concurrent callers still cannot exceed ``max_size``. On failure
+        the reservation is released; if the pool was closed while connecting,
+        the fresh handle is closed instead of resurrecting the drained pool.
+        """
+        try:
+            conn = self._create_conn()
+        except BaseException:
+            with self._condition:
+                if not self._closed:
+                    # close() already zeroed the counters if it ran.
+                    self._total_created -= 1
+                    self._condition.notify_all()
+            raise
+        with self._condition:
+            if not self._closed:
+                self._register_unlocked(conn)
+                return conn
+        # close() drained the pool while we were connecting: drop the handle
+        # instead of resurrecting a pool the operator believes is closed.
+        try:
+            conn.close()
+        except Exception as close_error:
+            import utils.logger as logger
+
+            logger.debug(
+                f"pool: connection close after pool close failed: {close_error}"
             )
-            return conn
+        raise RuntimeError(f"{self._label} connection pool is closed")
 
     def touch(self, conn: Any, in_transaction: bool = False) -> None:
         """Record that ``conn`` was just used (called per query by the DB layer).

@@ -215,6 +215,84 @@ class TestFairAcquisition:
         assert stats["wait_queue_depth"] == 0
 
 
+class TestCreateOutsidePoolLock:
+    """Connection creation must not run while the pool lock is held.
+
+    Measured residual after the checkout lock was narrowed: with a 0.5s
+    ``create_conn``, another thread's ``return_connection`` stalled ~500ms
+    waiting for the pool lock. ``get_connection`` now reserves the capacity
+    slot under the lock and opens the connection outside it.
+    """
+
+    def test_return_connection_is_not_blocked_by_slow_creation(self):
+        create_started = threading.Event()
+        release_create = threading.Event()
+        hold_seconds = 1.0
+        calls = []
+
+        def create():
+            calls.append(1)
+            if len(calls) > 1:  # skip the eager warm connection
+                create_started.set()
+                release_create.wait(hold_seconds)
+            return _Conn()
+
+        pool = ConnectionPool(create, min_size=1, max_size=2, label="test")
+        held = pool.get_connection(timeout=1)
+
+        def creator():
+            conn = pool.get_connection(timeout=5)
+            pool.return_connection(conn)
+
+        thread = threading.Thread(target=creator)
+        try:
+            thread.start()
+            assert create_started.wait(2), "creator never entered create_conn()"
+            started = time.monotonic()
+            pool.return_connection(held)
+            elapsed = time.monotonic() - started
+            assert elapsed < hold_seconds / 2, (
+                f"return_connection stalled {elapsed:.3f}s behind a slow "
+                "connection creation holding the pool lock"
+            )
+        finally:
+            release_create.set()
+            thread.join(timeout=5)
+            pool.close()
+
+    def test_creation_in_flight_still_counts_against_max_size(self):
+        create_started = threading.Event()
+        release_create = threading.Event()
+        calls = []
+
+        def create():
+            calls.append(1)
+            create_started.set()
+            release_create.wait(0.5)
+            return _Conn()
+
+        pool = ConnectionPool(create, min_size=0, max_size=1, label="test")
+
+        def creator():
+            conn = pool.get_connection(timeout=5)
+            pool.return_connection(conn)
+
+        thread = threading.Thread(target=creator)
+        try:
+            thread.start()
+            assert create_started.wait(2), "creator never entered create_conn()"
+            # The in-flight creation already owns the only slot: a second
+            # caller must wait (and time out), not open another connection.
+            with pytest.raises(TimeoutError):
+                pool.get_connection(timeout=0.1)
+            assert len(calls) == 1, "a second caller created past max_size"
+            assert pool.get_stats()["total_connections"] == 1
+        finally:
+            release_create.set()
+            thread.join(timeout=5)
+            pool.close()
+
+
 class TestMonitorWaitIntegration:
     def test_monitor_receives_pool_wait_duration(self, tmp_path):
         Database.reset()
