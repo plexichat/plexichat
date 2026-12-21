@@ -166,6 +166,265 @@ def test_collect_files_counts_an_unmerged_path_once(tmp_path, monkeypatch):
     assert paths.count("src/tests/test_conflict.py") == 1
 
 
+def _init_repo(repo):
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "tests@example.com")
+    _git(repo, "config", "user.name", "Tests")
+
+
+def _git_lines(repo, *args):
+    completed = subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+    )
+    return completed.stdout.splitlines()
+
+
+def _gitlink_repo(tmp_path):
+    """A superproject with a submodule entry under the test root.
+
+    A checked-out submodule is a gitlink (mode 160000) in the superproject:
+    its path is in the tree, but the commit it names lives in the submodule's
+    object store, not ours. ``update-index --cacheinfo`` writes that entry
+    without needing a real second repository.
+    """
+    repo = tmp_path / "super"
+    (repo / "src/tests").mkdir(parents=True)
+    (repo / "src/tests/test_real.py").write_text("", encoding="utf-8")
+    _init_repo(repo)
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "superproject")
+    _git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"160000,{'1' * 40},src/tests/vendor",
+    )
+    _git(repo, "commit", "-qm", "submodule")
+    return repo
+
+
+def test_collect_files_does_not_deal_a_submodule_gitlink(tmp_path, monkeypatch):
+    """A gitlink is a tree entry, not a test file to shard.
+
+    ``git ls-tree``/``ls-files`` list the submodule path like any other entry;
+    the shard map must cover only the superproject's real files, or it carries
+    an entry no shard job can collect and drifts from git's file count.
+    """
+    repo = _gitlink_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    roots = ("src/tests",)
+    assert shards.collect_files(roots, source=shards.SOURCE_HEAD) == [
+        "src/tests/test_real.py"
+    ]
+    assert shards.collect_files(roots, source=shards.SOURCE_INDEX) == [
+        "src/tests/test_real.py"
+    ]
+    # git does see the gitlink in both snapshots: it is the filter, not git,
+    # that keeps it out of the map.
+    assert "src/tests/vendor" in _git_lines(
+        repo, "ls-tree", "-r", "--name-only", "HEAD", "--", "src/tests"
+    )
+    assert "src/tests/vendor" in _git_lines(
+        repo, "ls-files", "--cached", "--", "src/tests"
+    )
+
+
+def _symlink_repo(tmp_path):
+    """A tree holding every symlink shape git can record.
+
+    The symlinks themselves are tree entries (mode 120000): one points at a
+    file, one at a directory, one at nothing. The directory link's target also
+    exists under its real name.
+    """
+    repo = tmp_path / "links"
+    (repo / "src/tests/real").mkdir(parents=True)
+    (repo / "src/tests/real/test_inner.py").write_text("", encoding="utf-8")
+    (repo / "src/tests/test_target.py").write_text("", encoding="utf-8")
+    (repo / "src/tests/test_link.py").symlink_to("test_target.py")
+    (repo / "src/tests/test_linkdir").symlink_to("real")
+    (repo / "src/tests/test_dangling.py").symlink_to("missing.py")
+    _init_repo(repo)
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "links")
+    return repo
+
+
+def test_collect_files_counts_symlinks_once(tmp_path, monkeypatch):
+    """Symlinks resolve to no duplicates and a directory link is not a module.
+
+    git records each link by its own path, so the file, dangling and inner
+    entries are each shardable exactly once. The link to a directory is listed
+    by git too, but its name is not a test module; walking it would count the
+    target's files a second time under the link path.
+    """
+    repo = _symlink_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    expected = [
+        "src/tests/real/test_inner.py",
+        "src/tests/test_dangling.py",
+        "src/tests/test_link.py",
+        "src/tests/test_target.py",
+    ]
+    for source in (shards.SOURCE_HEAD, shards.SOURCE_INDEX, shards.SOURCE_WORKTREE):
+        paths = shards.collect_files(("src/tests",), source=source)
+        assert paths == expected
+        assert len(paths) == len(set(paths))
+    assert "src/tests/test_linkdir" in _git_lines(
+        repo, "ls-tree", "-r", "--name-only", "HEAD", "--", "src/tests"
+    )
+
+
+def _case_collision_repo(tmp_path):
+    """Two committed test modules whose names differ only by case."""
+    repo = tmp_path / "case"
+    (repo / "src/tests").mkdir(parents=True)
+    upper = repo / "src/tests/test_Alpha.py"
+    lower = repo / "src/tests/test_alpha.py"
+    upper.write_text("upper", encoding="utf-8")
+    lower.write_text("lower", encoding="utf-8")
+    if upper.read_text(encoding="utf-8") != "upper":
+        pytest.skip("case-insensitive filesystem cannot hold both spellings")
+    _init_repo(repo)
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "colliding spellings")
+    return repo
+
+
+def test_collect_files_keeps_case_colliding_spellings(tmp_path, monkeypatch):
+    """Paths are keys, not filenames: both spellings stay in the map.
+
+    On a case-sensitive checkout git commits both files, and each runs its own
+    tests. Deduplicating by ``casefold()`` would silently drop one module's
+    tests from both shards; on a case-insensitive checkout both names resolve
+    to the one materialised file, so the extra entry is harmless there.
+    """
+    repo = _case_collision_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    expected = ["src/tests/test_Alpha.py", "src/tests/test_alpha.py"]
+    for source in (shards.SOURCE_HEAD, shards.SOURCE_INDEX, shards.SOURCE_WORKTREE):
+        paths = shards.collect_files(("src/tests",), source=source)
+        assert paths == expected
+        # They really do collide when a filesystem folds case...
+        assert len({path.casefold() for path in paths}) == 1
+    # ...but packing still treats them as two files with two weights.
+    assert len(shards.pack(expected, {}, 2)) == 2
+
+
+def _ignored_but_committed_repo(tmp_path):
+    """A test module that .gitignore matches but git tracks anyway."""
+    repo = tmp_path / "ignored"
+    (repo / "src/tests/ignored").mkdir(parents=True)
+    (repo / ".gitignore").write_text("src/tests/ignored/\n", encoding="utf-8")
+    (repo / "src/tests/ignored/test_hidden.py").write_text("", encoding="utf-8")
+    (repo / "src/tests/ignored/test_untracked.py").write_text("", encoding="utf-8")
+    _init_repo(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "add", "-f", "src/tests/ignored/test_hidden.py")
+    _git(repo, "commit", "-qm", "tracked despite the ignore rule")
+    return repo
+
+
+def test_collect_files_keeps_ignored_but_committed_tests(tmp_path, monkeypatch):
+    """The ignore rules decide what git adds, not what the map covers.
+
+    ``git add -f`` (and files committed before a rule appeared) put a module in
+    the tree even though ``.gitignore`` matches its path; a generator that
+    filtered by ignore rules would drop a file the shard job still collects.
+    The untracked neighbour stays out because git does not have it, not
+    because of the pattern.
+    """
+    repo = _ignored_but_committed_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    hidden = "src/tests/ignored/test_hidden.py"
+    # --no-index: the path is ignored by the rules even though it is tracked.
+    _git(repo, "check-ignore", "--no-index", hidden)
+    _git(repo, "check-ignore", "src/tests/ignored/test_untracked.py")
+    for source in (shards.SOURCE_HEAD, shards.SOURCE_INDEX):
+        assert shards.collect_files(("src/tests",), source=source) == [hidden]
+
+
+def _rename_repo(tmp_path):
+    repo = tmp_path / "renames"
+    (repo / "src/tests").mkdir(parents=True)
+    for name in ("test_old.py", "test_a.py", "test_b.py", "test_c.py"):
+        (repo / "src/tests" / name).write_text("", encoding="utf-8")
+    _init_repo(repo)
+    _git(repo, "add", "src/tests")
+    _git(repo, "commit", "-qm", "before rename")
+    return repo
+
+
+def _balanced_map(path, paths):
+    """A map that covers ``paths`` and splits them evenly between shards."""
+    assignment = {test: i % 2 for i, test in enumerate(sorted(paths))}
+    path.write_text(json.dumps({"shards": 2, "files": assignment}), encoding="utf-8")
+
+
+def test_check_reports_a_rename_the_map_has_not_seen(tmp_path, monkeypatch):
+    """A stale map names the old path and misses the new one; --check says so.
+
+    ``git mv`` is a delete plus an add in the index. Until the map is
+    regenerated it covers a path that no longer exists and not the one that
+    does, so the drift is reported for both directions.
+    """
+    repo = _rename_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    map_path = tmp_path / "map.json"
+    _balanced_map(
+        map_path, shards.collect_files(("src/tests",), source=shards.SOURCE_INDEX)
+    )
+    assert shards.check(str(map_path), source=shards.SOURCE_INDEX) == 0
+    _git(repo, "mv", "src/tests/test_old.py", "src/tests/test_new.py")
+    assert shards.check(str(map_path), source=shards.SOURCE_INDEX) == 1
+    _balanced_map(
+        map_path, shards.collect_files(("src/tests",), source=shards.SOURCE_INDEX)
+    )
+    assert shards.check(str(map_path), source=shards.SOURCE_INDEX) == 0
+    _git(repo, "commit", "-qm", "rename")
+    assert shards.check(str(map_path), source=shards.SOURCE_HEAD) == 0
+
+
+def _equal_weight_report(tmp_path, paths):
+    cases = "".join(
+        f'<testcase classname="{test[:-3].replace("/", ".")}" name="case" time="1" />'
+        for test in paths
+    )
+    report = tmp_path / "report.xml"
+    report.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+    return report
+
+
+def test_check_reports_a_rename_that_lands_between_collect_and_pack(
+    tmp_path, monkeypatch
+):
+    """Generation is not atomic; the next --check must catch the race.
+
+    If a rename is staged after ``collect_files`` read the tree and before
+    ``pack`` wrote the map, the map is already stale the moment it exists.
+    That is acceptable only because --check re-reads the tree and fails.
+    """
+    repo = _rename_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    paths = shards.collect_files(("src/tests",), source=shards.SOURCE_INDEX)
+    report = _equal_weight_report(tmp_path, paths)
+    real_collect = shards.collect_files
+
+    def racing_collect(*args, **kwargs):
+        collected = real_collect(*args, **kwargs)
+        _git(repo, "mv", "src/tests/test_old.py", "src/tests/test_new.py")
+        return collected
+
+    monkeypatch.setattr(shards, "collect_files", racing_collect)
+    data = shards.build([str(report)], 2, source=shards.SOURCE_INDEX)
+    monkeypatch.setattr(shards, "collect_files", real_collect)
+    assert "src/tests/test_old.py" in data["files"]
+    assert "src/tests/test_new.py" not in data["files"]
+    map_path = tmp_path / "map.json"
+    map_path.write_text(json.dumps(data), encoding="utf-8")
+    assert shards.check(str(map_path), source=shards.SOURCE_INDEX) == 1
+
+
 def test_check_reads_the_requested_source(tmp_path, monkeypatch):
     """--source index answers for the commit being prepared, not just HEAD."""
     repo = _snapshot_repo(tmp_path)
