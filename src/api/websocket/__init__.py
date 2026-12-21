@@ -785,6 +785,7 @@ def _create_pubsub_client(valkey_cfg: dict) -> Any | None:
     except (TypeError, ValueError):
         db = 0
 
+    client = None
     try:
         kwargs: dict = {
             "addresses": [NodeAddress(host, port)],
@@ -801,6 +802,12 @@ def _create_pubsub_client(valkey_cfg: dict) -> Any | None:
         return client
     except Exception as e:
         logger.warning("Cross-worker listener: dedicated client failed: %s", e)
+        # A handle that was created but never passed its liveness probe still
+        # owns sockets and driver threads. The poll loop retries indefinitely
+        # during a broker outage, so dropping it here leaked one client per
+        # attempt; release it before backing off.
+        if client is not None:
+            _close_pubsub_client(client)
         return None
 
 
