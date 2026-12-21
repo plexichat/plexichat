@@ -122,6 +122,29 @@ class TestRepeatedCheckReduction:
         assert len(calls) == 4, calls
         assert _cache().stats()["misses"] == 4
 
+    def test_same_channel_id_in_two_guilds_never_shares_a_decision(self):
+        """The guild is part of the decision identity, not just the channel.
+
+        The decision version is ``(server_epoch, user_epoch)`` drawn from one
+        process-wide high-water mark, so two servers that never bumped resolve
+        to the SAME version. A key built from
+        ``(user, channel, permission, version)`` alone would then replay one
+        guild's verdict for another whenever the channel id matches -- a
+        caller that pairs a channel with the wrong server id, or an imported
+        id space, is enough. Pin the collision precondition and prove the
+        verdict does not cross the guild boundary.
+        """
+        from src.core.servers.channel_access_cache import _LocalOnlySharedEpochStore
+
+        cache = ChannelAccessCache(shared_epochs=_LocalOnlySharedEpochStore())
+        # Precondition: versions coincide, so only the server id can separate.
+        assert cache.version(1, 7) == cache.version(2, 7)
+
+        cache.put(1, 7, 100, "channels.view", True)
+
+        assert cache.get(1, 7, 100, "channels.view") is True
+        assert cache.get(2, 7, 100, "channels.view") is None
+
 
 class TestNoStaleGrant:
     def test_channel_override_revocation_is_immediate(self, server_with_channels):

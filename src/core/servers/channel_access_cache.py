@@ -24,9 +24,10 @@ override or ownership mutation. Consequences:
 * **Immediately invalidated** — a role/override/membership change bumps the
   relevant epoch, so every decision computed under the old permissions becomes
   unreachable at once (no stale grant can survive a revocation).
-* **Keyed by the complete identity** — user, channel, permission and version are
-  all in the key; a decision for one user/channel/permission can never be served
-  for another, and a stale version can never be served for a fresh one.
+* **Keyed by the complete identity** — user, server, channel, permission and
+  version are all in the key; a decision for one user/server/channel/permission
+  can never be served for another, and a stale version can never be served for
+  a fresh one.
 * **Fail-closed** — only explicit booleans produced by the authoritative
   resolver are stored. A miss, an expired entry, or any cache error returns
   ``None`` so the caller recomputes from the source of truth. Cache failures
@@ -67,10 +68,15 @@ DEFAULT_MAX_EPOCH_ENTRIES = 4096
 
 _MISSING = object()
 
-# (user_id, channel_id, permission, role_version)
-# role_version is (server_epoch, user_epoch); a channel id is globally unique
-# and implies its server, so no separate server component is needed in the key.
-_Key = Tuple[int, int, str, Tuple[int, int]]
+# (server_id, user_id, channel_id, permission, role_version)
+# role_version is (server_epoch, user_epoch) -- two values drawn from one
+# process-wide high-water mark, so the SAME pair can describe two different
+# servers (every scope that never bumped binds to the same high-water). The
+# server id is therefore part of the decision identity: relying on channel ids
+# being globally unique would let a caller that pairs a channel with the wrong
+# server id (or a restored/imported id space) replay one guild's verdict for
+# another whenever the versions coincide.
+_Key = Tuple[int, int, int, str, Tuple[int, int]]
 
 
 # -- shared cross-node RBAC epochs -----------------------------------------
@@ -453,7 +459,7 @@ class ChannelAccessCache:
         the caller recomputes from the authoritative source.
         """
         version = self.version(server_id, user_id)
-        key = (int(user_id), int(channel_id), str(permission), version)
+        key = (int(server_id), int(user_id), int(channel_id), str(permission), version)
         now = self._clock()
         with self._lock:
             value = self._entries.get(key, _MISSING)
@@ -496,7 +502,7 @@ class ChannelAccessCache:
             version = self.version(server_id, user_id)
         else:
             version = (int(version[0]), int(version[1]))
-        key = (int(user_id), int(channel_id), str(permission), version)
+        key = (int(server_id), int(user_id), int(channel_id), str(permission), version)
         stored = bool(decision)
         expiry = self._clock() + self._ttl
         with self._lock:
