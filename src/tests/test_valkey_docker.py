@@ -13,6 +13,7 @@ server can be reached, so the suite is safe to run anywhere.
 """
 
 import asyncio
+import json
 import threading
 import time
 from typing import Any
@@ -800,3 +801,455 @@ class TestRealValkeyLuaInvariants:
         assert allowed <= hourly
         assert state["hourly_count"] == allowed
         assert state["tokens"] == 10 - allowed
+
+
+class TestRealValkeyLuaCoordinationScripts:
+    """Live execution of the presence, session, replay and quota scripts.
+
+    ``TestRealValkeyLuaInvariants`` above pins the rate-limit scripts. Every
+    other production Lua script is still only exercised against a Python
+    double or by grepping its source, so server-only semantics -- cjson
+    decoding, Lua truthiness (``0`` is truthy, ``false`` is not), ``tonumber``
+    coercion, TTL re-arming and the all-or-nothing atomicity of one EVAL --
+    never run. Each case below invokes the EXACT production script string on
+    a real server, seeds keys exactly as its caller does, and asserts on what
+    the server actually stored.
+    """
+
+    @staticmethod
+    def _race(workers: int, action: Any) -> list:
+        """Run ``action(index)`` in ``workers`` threads released together."""
+        barrier = threading.Barrier(workers)
+        results: list = [None] * workers
+        errors: list = []
+
+        def _run(index: int) -> None:
+            try:
+                barrier.wait(timeout=30)
+                results[index] = action(index)
+            except Exception as exc:  # surfaced by the assertions below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_run, args=(i,)) for i in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        return results
+
+    @staticmethod
+    def _seed_connection(
+        client: Any,
+        connection_id: str,
+        user_id: int = 7,
+        worker: str = "w1",
+    ) -> tuple:
+        """Write the three shared keys a live connection registration owns."""
+        from src.api.websocket.session import (
+            TOTAL_CONNECTIONS_COUNTER_KEY,
+            connection_info_key,
+            connection_registry_key,
+        )
+
+        info_key = connection_info_key(connection_id)
+        registry_key = connection_registry_key(user_id)
+        client.hset(info_key, "worker", worker)
+        client.hset(info_key, "user_id", str(user_id))
+        client.hset(info_key, "expires_at", "5000")
+        client.expire(info_key, 3600)
+        client.sadd(registry_key, f"{worker}:{connection_id}")
+        client.expire(registry_key, 86400)
+        client.incr(TOTAL_CONNECTIONS_COUNTER_KEY)
+        client.expire(TOTAL_CONNECTIONS_COUNTER_KEY, 86400)
+        return info_key, registry_key, TOTAL_CONNECTIONS_COUNTER_KEY
+
+    # -- presence: atomic connection teardown ------------------------------
+
+    def test_unregister_owner_mismatch_mutates_nothing(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, registry, counter = self._seed_connection(valkey_client, "stale")
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:stale", "w2"],
+        )
+        # A worker that lost the lease may not tear down its successor.
+        assert int(verdict) == 0
+        assert valkey_client.hgetall(info)["worker"] == "w1"
+        assert valkey_client.get(counter) == "1"
+        assert valkey_client.smembers(registry) == {"w1:stale"}
+        assert valkey_client.ttl(info) > 0
+
+    def test_unregister_releases_info_counter_and_member(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, registry, counter = self._seed_connection(valkey_client, "live")
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:live", "w1"],
+        )
+        assert int(verdict) == 1
+        assert valkey_client.exists(info) is False
+        assert valkey_client.get(counter) == "0"
+        assert valkey_client.smembers(registry) == set()
+        # The gauge keeps a bounded safety TTL: never a permanent key.
+        assert 0 < valkey_client.ttl(counter) <= 86400
+
+    def test_unregister_clamps_a_recreated_counter_and_rearms_ttl(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, registry, counter = self._seed_connection(valkey_client, "orphan")
+        # The counter expired (safety TTL, eviction, restart): a bare DECR
+        # would recreate it at -1 with NO expiry -- a permanent negative key.
+        valkey_client.delete(counter)
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:orphan", "w1"],
+        )
+        assert int(verdict) == 1
+        assert valkey_client.get(counter) == "0"
+        assert 0 < valkey_client.ttl(counter) <= 86400
+
+    def test_unregister_succeeds_when_the_member_is_already_gone(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, registry, counter = self._seed_connection(valkey_client, "moved")
+        # A cross-worker RESUME (or the registry write cap) already dropped it.
+        valkey_client.srem(registry, "w1:moved")
+        verdict = valkey_client.eval_lua(
+            _UNREGISTER_CONNECTION_LUA,
+            [info, counter, registry],
+            ["w1:moved", "w1"],
+        )
+        # The SREM count is not the success signal: the owner guard passed,
+        # so claiming failure would retain local ownership forever.
+        assert int(verdict) == 1
+        assert valkey_client.exists(info) is False
+        assert valkey_client.get(counter) == "0"
+
+    def test_unregister_has_exactly_one_winner(self, valkey_client):
+        from src.api.websocket.session import _UNREGISTER_CONNECTION_LUA
+
+        info, registry, counter = self._seed_connection(valkey_client, "race")
+
+        def _release(_index: int) -> int:
+            return int(
+                valkey_client.eval_lua(
+                    _UNREGISTER_CONNECTION_LUA,
+                    [info, counter, registry],
+                    ["w1:race", "w1"],
+                )
+            )
+
+        verdicts = self._race(8, _release)
+        # EVAL is atomic: one caller sees the owner, the rest see it gone.
+        assert sorted(verdicts) == [0] * 7 + [1]
+        assert valkey_client.get(counter) == "0"
+        assert valkey_client.exists(info) is False
+
+    # -- presence: owner-guarded lease refresh -----------------------------
+
+    def test_lease_refresh_owner_mismatch_mutates_nothing(self, valkey_client):
+        from src.api.websocket.session import (
+            _REFRESH_CONNECTION_LEASE_LUA,
+            connection_info_key,
+        )
+
+        info = connection_info_key("lease-stale")
+        valkey_client.hset(info, "worker", "w1")
+        valkey_client.hset(info, "expires_at", "1000")
+        verdict = valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA, [info], ["w2", "2000", 3600, "10000"]
+        )
+        assert int(verdict) == 0
+        assert valkey_client.hgetall(info) == {"worker": "w1", "expires_at": "1000"}
+        assert valkey_client.ttl(info) == -1
+
+    def test_lease_refresh_extends_and_arms_the_hash_ttl(self, valkey_client):
+        from src.api.websocket.session import (
+            _REFRESH_CONNECTION_LEASE_LUA,
+            connection_info_key,
+        )
+
+        info = connection_info_key("lease-live")
+        valkey_client.hset(info, "worker", "w1")
+        valkey_client.hset(info, "expires_at", "1000")
+        verdict = valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA, [info], ["w1", "2000", 3600, "10000"]
+        )
+        assert int(verdict) == 1
+        assert valkey_client.hget(info, "expires_at") == "2000"
+        assert 0 < valkey_client.ttl(info) <= 3600
+
+    def test_lease_refresh_keeps_a_plausible_peer_high_water(self, valkey_client):
+        from src.api.websocket.session import (
+            _REFRESH_CONNECTION_LEASE_LUA,
+            connection_info_key,
+        )
+
+        info = connection_info_key("lease-ahead")
+        valkey_client.hset(info, "worker", "w1")
+        valkey_client.hset(info, "expires_at", "5000")
+        # A lagging worker's shorter candidate must not rewind the shared stamp.
+        valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA, [info], ["w1", "2000", 3600, "10000"]
+        )
+        assert valkey_client.hget(info, "expires_at") == "5000"
+
+    def test_lease_refresh_replaces_implausible_stamps(self, valkey_client):
+        from src.api.websocket.session import (
+            _REFRESH_CONNECTION_LEASE_LUA,
+            connection_info_key,
+        )
+
+        # Beyond the plausibility ceiling: corrupt, must not pin the lease.
+        poison = connection_info_key("lease-poison")
+        valkey_client.hset(poison, "worker", "w1")
+        valkey_client.hset(poison, "expires_at", "999999999")
+        valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA, [poison], ["w1", "2000", 3600, "10000"]
+        )
+        assert valkey_client.hget(poison, "expires_at") == "2000"
+
+        # Unparseable: tonumber() yields nil, treated as absent.
+        garbage = connection_info_key("lease-garbage")
+        valkey_client.hset(garbage, "worker", "w1")
+        valkey_client.hset(garbage, "expires_at", "not-a-number")
+        valkey_client.eval_lua(
+            _REFRESH_CONNECTION_LEASE_LUA, [garbage], ["w1", "2000", 3600, "10000"]
+        )
+        assert valkey_client.hget(garbage, "expires_at") == "2000"
+
+    # -- presence: batched owner scan --------------------------------------
+
+    def test_owner_scan_returns_one_positional_verdict_per_key(self, valkey_client):
+        from src.api.websocket.dispatcher import _CONNECTION_OWNERS_LUA
+        from src.api.websocket.session import connection_info_key
+
+        first = connection_info_key("owner-a")
+        missing = connection_info_key("owner-missing")
+        second = connection_info_key("owner-b")
+        valkey_client.hset(first, "worker", "w1")
+        valkey_client.hset(second, "worker", "w2")
+        owners = valkey_client.eval_lua(
+            _CONNECTION_OWNERS_LUA, [first, missing, second]
+        )
+
+        def _normalize(value: Any) -> Any:
+            return value.decode() if isinstance(value, bytes) else value
+
+        # The caller zips connections with owners by position: a missing hash
+        # must be an in-place false (None), never a hole that shifts the rest.
+        assert [_normalize(owner) for owner in owners] == ["w1", None, "w2"]
+
+    # -- session: compare-and-set snapshot writes --------------------------
+
+    def test_session_cas_creates_only_from_an_absent_record(self, valkey_client):
+        from src.api.websocket.session import _SESSION_CAS_SCRIPT
+
+        key = "gateway:session:cas-new"
+        payload = '{"v":0,"sequence":7}'
+        verdict = valkey_client.eval_lua(
+            _SESSION_CAS_SCRIPT, [key], [-1, 0, payload, 60]
+        )
+        assert int(verdict) == 1
+        assert valkey_client.get(key) == payload
+        assert 0 < valkey_client.ttl(key) <= 60
+
+        # The record now exists at v0: a second create at the same base is a
+        # stale write and must be refused without touching the stored value.
+        assert (
+            int(
+                valkey_client.eval_lua(
+                    _SESSION_CAS_SCRIPT, [key], [-1, 0, '{"v":0,"sequence":8}', 60]
+                )
+            )
+            == 0
+        )
+        assert valkey_client.get(key) == payload
+
+    def test_session_cas_refuses_stale_and_unreadable_peer_records(self, valkey_client):
+        from src.api.websocket.session import _SESSION_CAS_SCRIPT
+
+        key = "gateway:session:cas-peer"
+        valkey_client.set(key, '{"v":2,"sequence":2}', ttl=60)
+        assert (
+            int(
+                valkey_client.eval_lua(
+                    _SESSION_CAS_SCRIPT, [key], [1, 2, '{"v":2}', 60]
+                )
+            )
+            == 0
+        )
+        assert valkey_client.get(key) == '{"v":2,"sequence":2}'
+
+        # An unparseable peer value fails closed: never overwrite it.
+        valkey_client.set(key, "not-json")
+        assert (
+            int(
+                valkey_client.eval_lua(
+                    _SESSION_CAS_SCRIPT, [key], [2, 3, '{"v":3}', 60]
+                )
+            )
+            == 0
+        )
+        assert valkey_client.get(key) == "not-json"
+
+        # A record without a version field is equally unreadable.
+        valkey_client.set(key, '{"sequence":3}')
+        assert (
+            int(
+                valkey_client.eval_lua(
+                    _SESSION_CAS_SCRIPT, [key], [-1, 0, '{"v":0}', 60]
+                )
+            )
+            == 0
+        )
+        assert valkey_client.get(key) == '{"sequence":3}'
+
+    def test_session_cas_has_exactly_one_writer_per_version(self, valkey_client):
+        from src.api.websocket.session import _SESSION_CAS_SCRIPT
+
+        key = "gateway:session:cas-race"
+        valkey_client.set(key, '{"v":0}', ttl=60)
+
+        def _write(index: int) -> int:
+            payload = json.dumps({"v": 1, "writer": index})
+            return int(
+                valkey_client.eval_lua(_SESSION_CAS_SCRIPT, [key], [0, 1, payload, 60])
+            )
+
+        verdicts = self._race(8, _write)
+        assert sorted(verdicts) == [0] * 7 + [1]
+        stored = json.loads(valkey_client.get(key))
+        assert stored == {"v": 1, "writer": verdicts.index(1)}
+
+    def test_session_delete_cas_is_version_guarded_and_idempotent(self, valkey_client):
+        from src.api.websocket.session import _DELETE_SESSION_CAS_SCRIPT
+
+        key = "gateway:session:delete-cas"
+        # A missing key is already gone and counts as success.
+        assert int(valkey_client.eval_lua(_DELETE_SESSION_CAS_SCRIPT, [key], [0])) == 1
+
+        valkey_client.set(key, '{"v":2}', ttl=60)
+        # A worker holding v1 must not delete the successor's v2 record.
+        assert int(valkey_client.eval_lua(_DELETE_SESSION_CAS_SCRIPT, [key], [1])) == 0
+        assert valkey_client.exists(key) is True
+
+        # Unreadable peer value: fail closed, keep it.
+        valkey_client.set(key, "not-json")
+        assert int(valkey_client.eval_lua(_DELETE_SESSION_CAS_SCRIPT, [key], [2])) == 0
+        assert valkey_client.exists(key) is True
+
+        valkey_client.set(key, '{"v":2}', ttl=60)
+        assert int(valkey_client.eval_lua(_DELETE_SESSION_CAS_SCRIPT, [key], [2])) == 1
+        assert valkey_client.exists(key) is False
+
+    # -- replay: single-use license nonces ---------------------------------
+
+    def test_nonce_consume_is_single_use(self, valkey_client):
+        from src.api.routes.public_license import _CONSUME_LUA
+
+        key = "lic_nonce:single"
+        valkey_client.set(key, "1", ttl=60)
+        assert int(valkey_client.eval_lua(_CONSUME_LUA, [key], [])) == 1
+        assert valkey_client.exists(key) is False
+        # A replayed nonce is refused, as is one that never existed.
+        assert int(valkey_client.eval_lua(_CONSUME_LUA, [key], [])) == 0
+        assert int(valkey_client.eval_lua(_CONSUME_LUA, ["lic_nonce:never"], [])) == 0
+
+    def test_nonce_consume_has_exactly_one_winner(self, valkey_client):
+        from src.api.routes.public_license import _CONSUME_LUA
+
+        key = "lic_nonce:race"
+        valkey_client.set(key, "1", ttl=60)
+        verdicts = self._race(
+            8, lambda _i: int(valkey_client.eval_lua(_CONSUME_LUA, [key], []))
+        )
+        # GET-and-DEL is one atomic step: a nonce can be redeemed exactly once.
+        assert sorted(verdicts) == [0] * 7 + [1]
+
+    # -- quota: bounded per-user session index -----------------------------
+
+    def test_session_index_prunes_stale_members_and_keeps_the_incoming(
+        self, valkey_client
+    ):
+        from src.core.database.cache.session import _USER_SESSION_INDEX_ADD_SCRIPT
+
+        index = "user_sessions:prune"
+        for sid in ("live-a", "live-b"):
+            valkey_client.set(f"session:{sid}", "payload", ttl=60)
+        valkey_client.sadd(index, "live-a", "live-b", "stale")
+        verdict = valkey_client.eval_lua(
+            _USER_SESSION_INDEX_ADD_SCRIPT,
+            [index],
+            ["incoming", 10, 100, 60, valkey_client.key_prefix],
+        )
+        assert int(verdict) == 1
+        # The member whose payload expired is pruned in the same atomic step.
+        assert valkey_client.smembers(index) == {"live-a", "live-b", "incoming"}
+        assert 0 < valkey_client.ttl(index) <= 60
+
+    def test_session_index_enforces_the_member_cap(self, valkey_client):
+        from src.core.database.cache.session import _USER_SESSION_INDEX_ADD_SCRIPT
+
+        index = "user_sessions:cap"
+        seeded = [f"cap-{i}" for i in range(6)]
+        for sid in seeded:
+            valkey_client.set(f"session:{sid}", "payload", ttl=60)
+        valkey_client.sadd(index, *seeded)
+        verdict = valkey_client.eval_lua(
+            _USER_SESSION_INDEX_ADD_SCRIPT,
+            [index],
+            ["incoming", 3, 100, 60, valkey_client.key_prefix],
+        )
+        assert int(verdict) == 1
+        members = valkey_client.smembers(index)
+        # Cap decided against the authoritative post-add size; the incoming
+        # member is never the one dropped.
+        assert len(members) <= 3
+        assert "incoming" in members
+
+    def test_session_index_presumes_uninspected_members_live(self, valkey_client):
+        from src.core.database.cache.session import _USER_SESSION_INDEX_ADD_SCRIPT
+
+        index = "user_sessions:inspect"
+        # Five members with no payload: every INSPECTED one looks stale.
+        valkey_client.sadd(index, *[f"ghost-{i}" for i in range(5)])
+        verdict = valkey_client.eval_lua(
+            _USER_SESSION_INDEX_ADD_SCRIPT,
+            [index],
+            ["incoming", 100, 2, 60, valkey_client.key_prefix],
+        )
+        assert int(verdict) == 1
+        # Only the two inspected members may be pruned: the rest were never
+        # checked and must not be evicted on suspicion.
+        assert len(valkey_client.smembers(index)) == 5 - 2 + 1
+
+    def test_session_index_cap_holds_under_concurrent_adds(self, valkey_client):
+        from src.core.database.cache.session import _USER_SESSION_INDEX_ADD_SCRIPT
+
+        index = "user_sessions:race"
+        cap = 4
+        for i in range(8):
+            valkey_client.set(f"session:race-{i}", "payload", ttl=60)
+
+        def _add(i: int) -> int:
+            return int(
+                valkey_client.eval_lua(
+                    _USER_SESSION_INDEX_ADD_SCRIPT,
+                    [index],
+                    [f"race-{i}", cap, 100, 60, valkey_client.key_prefix],
+                )
+            )
+
+        assert self._race(8, _add) == [1] * 8
+        # Each add decides the cap from the authoritative size inside its own
+        # atomic script, so parallel registrations cannot overshoot it.
+        assert len(valkey_client.smembers(index)) <= cap
+        assert len(valkey_client.smembers(index)) >= 1
