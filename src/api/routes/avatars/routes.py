@@ -179,6 +179,28 @@ def _default_svg(seed: object, initials: str) -> tuple[str, str]:
     return result
 
 
+def _not_modified(etag: str) -> Response:
+    """Build a 304 that keeps the identity and policy of the 200 response.
+
+    RFC 9110 requires a 304 to repeat the ETag and every cache control the 200
+    would have carried. These surfaces serve user-controlled bytes that may
+    embed credentials, so their 200 is ``Cache-Control: no-store``: a bare 304
+    leaves any previously stored policy (and its freshness) untouched, so a
+    cache could treat the private body as freshly validated and keep replaying
+    it. The response hardening headers are repeated as well so a revalidation
+    never downgrades what a stored copy already had.
+    """
+    return Response(
+        status_code=304,
+        headers={
+            "Cache-Control": "no-store",
+            "ETag": etag,
+            "Cross-Origin-Resource-Policy": "cross-origin",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.get(
     "/users/{user_id}",
     summary="Get user avatar",
@@ -239,7 +261,7 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                     or etag_client == f'"{checksum}"'
                     or etag_client == f'W/"{checksum}"'
                 ):
-                    return Response(status_code=304)
+                    return _not_modified(f'"{checksum}"')
 
         # 2. Fetch full data (no threadpool - the module handles caching
         # internally). Resolved-payload cache first: an entry is only stored
@@ -304,7 +326,7 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                 svg_content, svg_etag = _default_svg(username or str(uid), initials)
 
                 if etag_client == f'"{svg_etag}"':
-                    return Response(status_code=304)
+                    return _not_modified(f'"{svg_etag}"')
 
                 return Response(
                     content=svg_content,
@@ -652,7 +674,7 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                     )
 
             if checksum and etag_client == f'"{checksum}"':
-                return Response(status_code=304)
+                return _not_modified(f'"{checksum}"')
 
         # 2. Fetch full data (resolved-payload cache first). An entry is only
         # stored after the serve-safety verdict below has passed, and uploads/
@@ -710,7 +732,7 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                     svg_content, svg_etag = _default_svg(sid, initials)
 
                     if etag_client == f'"{svg_etag}"':
-                        return Response(status_code=304)
+                        return _not_modified(f'"{svg_etag}"')
 
                     return Response(
                         content=svg_content,
