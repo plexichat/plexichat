@@ -111,6 +111,36 @@ _MIN_RENEW_INTERVAL_MS = 250
 _MAX_LEASE_RENEWALS = 12
 
 
+def _lease_client(client: Any) -> Any:
+    """Client to use for a held lease, following a broker failover.
+
+    ``ValkeyClient`` marks itself broken on a broker/connection error and the
+    process-wide singleton swaps in a fresh client on the next access. A lease
+    captures the client when it is acquired, so after a failover every renewal
+    kept calling the retired object, which raises before it can reach the
+    broker: the lease could never be renewed even though a healthy replacement
+    was already installed, aborting a long critical section as "lost".
+    Adopt the replacement only when the held client is unusable -- a healthy
+    client (or a lightweight test double without the broker's marker) is never
+    swapped for unrelated process state. The original client is returned while
+    the broker is still down so the caller keeps failing closed and retries on
+    a later tick instead of adopting another dead handle.
+    """
+    if not getattr(client, "_broken", False):
+        return client
+    try:
+        from src.core.database import get_valkey_client
+
+        replacement = get_valkey_client()
+    except Exception:
+        return client
+    if replacement is None or replacement is client:
+        return client
+    if getattr(replacement, "_broken", False):
+        return client
+    return replacement
+
+
 class LeaseLostError(RuntimeError):
     """A held distributed lease was reclaimed or could not be refreshed."""
 
@@ -175,6 +205,7 @@ class RenewingLease:
         if self._renewals >= self._max_renewals:
             self._lost = True
             return False
+        self.client = _lease_client(self.client)
         renewer = getattr(self.client, "renew_lock", None)
         if not callable(renewer) or not self.token or self.ttl_ms == 0:
             self._lost = True
