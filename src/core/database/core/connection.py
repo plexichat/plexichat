@@ -287,102 +287,120 @@ class DatabaseConnectionMixin:
             except Exception as touch_error:
                 logger.debug(f"connection touch hook failed: {touch_error}")
 
-    def connect(self: _DatabaseConnectionProtocol) -> Optional[DbConnection]:
+    def _ensure_pool(self: _DatabaseConnectionProtocol) -> Optional[Any]:
+        """Return the engine pool, creating it once under ``self._lock``.
+
+        Pool creation opens ``min_connections`` warm connections eagerly, so
+        it is serialized. The blocking *acquire* is deliberately left to
+        ``connect()`` outside this lock: see the comment there.
+        """
+        pool = self._pool
+        if pool is not None:
+            return pool
         with self._lock:
-            if hasattr(self._local, "connection") and self._local.connection:
-                try:
-                    self.engine.close_connection(
-                        self._local.connection, self._pool, {"close": True}
-                    )
-                except Exception as close_error:
-                    logger.debug(f"connection close failed: {close_error}")
-                self._local.connection = None
-
-            logger.debug("Acquiring new database connection")
-
-            start_time = time.time()
+            if self._pool is not None:  # another thread won the race
+                return self._pool
             if self.type == "postgres" and isinstance(self.engine, PostgresEngine):
-                if not self._pool:
-                    pool_config = self.config.get("connection_pool", {})
-                    min_conn = pool_config.get("min_connections", 20)
-                    self._pool = self.engine.create_pool(
-                        min_conn, pool_config.get("max_connections", 300)
-                    )
-                    _wire_pool_wait_observer(self._pool, self.monitor)
                 pool_config = self.config.get("connection_pool", {})
-                connect_timeout = pool_config.get("connect_timeout", 10)
-                try:
-                    conn = self.engine.connect(self._pool)
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if _is_pool_exhausted(e, err_str):
-                        logger.error(
-                            "Connection pool exhausted: no available connections"
-                        )
-                    elif "timeout" in err_str:
-                        logger.error(f"Connection timeout ({connect_timeout}s): {e}")
-                    else:
-                        logger.error(f"Failed to acquire PostgreSQL connection: {e}")
-                    raise
+                min_conn = pool_config.get("min_connections", 20)
+                self._pool = self.engine.create_pool(
+                    min_conn, pool_config.get("max_connections", 300)
+                )
             elif self.type == "sqlite":
-                if not self._pool:
-                    pool_config = self.config.get("connection_pool", {})
-                    min_conn = pool_config.get("min_connections", 2)
-                    # Cores-sized default: one reader per core plus one for
-                    # the writer. WAL mode allows many concurrent readers
-                    # while writes serialize via the busy_timeout pragma, and
-                    # per-statement checkout/release (_release_conn) means
-                    # this pool serves any number of request threads.
-                    default_max = max(2, os.cpu_count() or 4) + 1
-                    max_conn = pool_config.get("max_connections", default_max)
-                    self._pool = self.engine.create_pool(min_conn, max_conn)
-                    _wire_pool_wait_observer(self._pool, self.monitor)
                 pool_config = self.config.get("connection_pool", {})
-                connect_timeout = pool_config.get("connect_timeout", 10)
-                try:
-                    conn = self.engine.connect(self._pool)
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if _is_pool_exhausted(e, err_str):
-                        logger.error(
-                            "SQLite connection pool exhausted: no available connections"
-                        )
-                    elif "timeout" in err_str:
-                        logger.error(f"Connection timeout: {e}")
-                    else:
-                        logger.error(f"Failed to acquire SQLite connection: {e}")
-                    raise
+                min_conn = pool_config.get("min_connections", 2)
+                # Cores-sized default: one reader per core plus one for
+                # the writer. WAL mode allows many concurrent readers
+                # while writes serialize via the busy_timeout pragma, and
+                # per-statement checkout/release (_release_conn) means
+                # this pool serves any number of request threads.
+                default_max = max(2, os.cpu_count() or 4) + 1
+                max_conn = pool_config.get("max_connections", default_max)
+                self._pool = self.engine.create_pool(min_conn, max_conn)
             else:
-                conn = self.engine.connect()
+                return None
+            _wire_pool_wait_observer(self._pool, self.monitor)
+            return self._pool
 
-            duration = time.time() - start_time
-            self.monitor.record_acquisition(duration)
+    def connect(self: _DatabaseConnectionProtocol) -> Optional[DbConnection]:
+        # This thread's previous handle is thread-local: no other thread can
+        # observe it, so discarding it does not need the instance lock.
+        if hasattr(self._local, "connection") and self._local.connection:
+            try:
+                self.engine.close_connection(
+                    self._local.connection, self._pool, {"close": True}
+                )
+            except Exception as close_error:
+                logger.debug(f"connection close failed: {close_error}")
+            self._local.connection = None
 
-            acquired_at = time.time()
+        logger.debug("Acquiring new database connection")
+
+        pool = self._ensure_pool()
+        start_time = time.time()
+        if self.type == "postgres" and isinstance(self.engine, PostgresEngine):
+            pool_config = self.config.get("connection_pool", {})
+            connect_timeout = pool_config.get("connect_timeout", 10)
+            try:
+                conn = self.engine.connect(pool)
+            except Exception as e:
+                err_str = str(e).lower()
+                if _is_pool_exhausted(e, err_str):
+                    logger.error("Connection pool exhausted: no available connections")
+                elif "timeout" in err_str:
+                    logger.error(f"Connection timeout ({connect_timeout}s): {e}")
+                else:
+                    logger.error(f"Failed to acquire PostgreSQL connection: {e}")
+                raise
+        elif self.type == "sqlite":
+            pool_config = self.config.get("connection_pool", {})
+            connect_timeout = pool_config.get("connect_timeout", 10)
+            try:
+                conn = self.engine.connect(pool)
+            except Exception as e:
+                err_str = str(e).lower()
+                if _is_pool_exhausted(e, err_str):
+                    logger.error(
+                        "SQLite connection pool exhausted: no available connections"
+                    )
+                elif "timeout" in err_str:
+                    logger.error(f"Connection timeout: {e}")
+                else:
+                    logger.error(f"Failed to acquire SQLite connection: {e}")
+                raise
+        else:
+            conn = self.engine.connect()
+
+        duration = time.time() - start_time
+        self.monitor.record_acquisition(duration)
+
+        acquired_at = time.time()
+        # Only this thread can see ``self._local``; the lock here keeps the
+        # shared ``_in_transaction`` mirror write serialized as before.
+        with self._lock:
             self._local.connection = conn
             self._local.last_valid_check = acquired_at
             self.transaction_depth = 0
             self.in_transaction = False
 
-            conn_id = id(conn)
-            self.monitor.add_connection_metadata(
-                conn_id,
-                {
-                    "connection": conn,
-                    "created_at": acquired_at,
-                    "last_used": acquired_at,
-                    "thread_id": threading.current_thread().ident,
-                    "acquired_at": acquired_at,
-                },
-            )
-            self._touch_pool(conn, in_transaction=bool(self.in_transaction))
+        conn_id = id(conn)
+        self.monitor.add_connection_metadata(
+            conn_id,
+            {
+                "connection": conn,
+                "created_at": acquired_at,
+                "last_used": acquired_at,
+                "thread_id": threading.current_thread().ident,
+                "acquired_at": acquired_at,
+            },
+        )
+        self._touch_pool(conn, in_transaction=bool(self.in_transaction))
 
-            logger.debug(
-                "Connected to "
-                + ("PostgreSQL" if self.type == "postgres" else "SQLite")
-            )
+        logger.debug(
+            "Connected to " + ("PostgreSQL" if self.type == "postgres" else "SQLite")
+        )
 
-            return conn
+        return conn
 
     def close_connection(
         self: _DatabaseConnectionProtocol,
