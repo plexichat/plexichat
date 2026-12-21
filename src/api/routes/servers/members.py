@@ -113,6 +113,24 @@ def _resolve_member_user_id(db, server_id: int, member_or_user_id: int):
     )
 
 
+def _require_server_member(servers_mod, server_id: int, user_id: int) -> None:
+    """Refuse a non-member before any target-member id is resolved.
+
+    ``_resolve_member_user_id`` answers ``404`` for an id that is not a member
+    of the server, while the core handlers answer ``403`` for a real member the
+    caller is not allowed to moderate. Without this gate a caller outside the
+    server could use the difference as a membership oracle -- and the roster,
+    the only place membership is listed, is readable by members only. Deny up
+    front so an existing and a missing target are indistinguishable to a
+    non-member.
+    """
+    if servers_mod.get_member(server_id, user_id) is None:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": 403, "message": "Access denied"}},
+        )
+
+
 def _unique_member_user_ids(members) -> list:
     """Collect distinct user ids from member rows, preserving first-seen order.
 
@@ -452,6 +470,7 @@ async def update_server_member(
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Database not available"}},
             )
+        _require_server_member(servers_mod, sid, current_user.user_id)
         row = _resolve_member_user_id(db, sid, mid)
         if not row:
             raise HTTPException(status_code=404, detail="Member not found")
@@ -559,6 +578,7 @@ async def kick_member(
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Database not available"}},
             )
+        _require_server_member(servers_mod, sid, current_user.user_id)
         row = _resolve_member_user_id(db, sid, mid)
         if not row:
             raise HTTPException(status_code=404, detail="Member not found")
@@ -641,6 +661,7 @@ async def assign_role_to_member(
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Database not available"}},
             )
+        _require_server_member(servers_mod, sid, current_user.user_id)
         row = _resolve_member_user_id(db, sid, mid)
         if not row:
             raise HTTPException(status_code=404, detail="Member not found")
@@ -737,6 +758,7 @@ async def remove_role_from_member(
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Database not available"}},
             )
+        _require_server_member(servers_mod, sid, current_user.user_id)
         row = _resolve_member_user_id(db, sid, mid)
         if not row:
             raise HTTPException(status_code=404, detail="Member not found")
