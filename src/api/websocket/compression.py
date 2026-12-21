@@ -28,6 +28,32 @@ ZLIB_SUFFIX = b"\x00\x00\xff\xff"
 DEFAULT_MAX_MESSAGE_SIZE = 65536  # 64KB max compressed message
 DEFAULT_MAX_DECOMPRESSED_SIZE = 262144  # 256KB max decompressed (4:1 ratio protection)
 
+#: Default for ``websocket.compression_enabled`` (src/config_defaults.py).
+DEFAULT_COMPRESSION_ENABLED = True
+
+
+def compression_enabled() -> bool:
+    """Whether outbound gateway compression may be enabled for a connection.
+
+    IDENTIFY's ``compress`` flag is a client preference; the
+    ``websocket.compression_enabled`` setting is the deployment policy.
+    Compression is the main per-connection CPU/memory cost on the gateway (one
+    zlib context per socket, plus a deflate per recipient frame on every
+    fan-out), and operators are told to turn it off first when that cost shows
+    up -- so a disabled flag must actually win over the client's request. Only
+    an explicit boolean ``False`` disables it: an absent section, an unreadable
+    value or a malformed config keeps the documented default (enabled).
+    """
+    try:
+        ws_config = config.get("websocket", {})
+    except RuntimeError:
+        # Config not set up (e.g. embedded/test import): keep the default.
+        return DEFAULT_COMPRESSION_ENABLED
+    if not isinstance(ws_config, dict):
+        return DEFAULT_COMPRESSION_ENABLED
+    value = ws_config.get("compression_enabled", DEFAULT_COMPRESSION_ENABLED)
+    return value if isinstance(value, bool) else DEFAULT_COMPRESSION_ENABLED
+
 
 # The inbound frame guard calls ``_get_limits()`` on *every* gateway frame
 # (``enforce_frame_size`` -> ``frames.inbound_frame_limit``), as does the

@@ -17,6 +17,7 @@ from src.api.websocket.boundaries import (
 )
 from src.api.websocket.opcodes import GatewayOpcode, GatewayCloseCode
 from src.api.websocket.connection import Connection, ConnectionState
+from src.api.websocket.compression import compression_enabled
 from src.api.websocket.session import SessionManager
 from src.api.websocket.intents import DEFAULT_INTENTS, has_privileged_intents
 from src.core.auth.models import TokenInfo
@@ -313,8 +314,18 @@ class ConnectionHandler:
             return None, None, int(GatewayCloseCode.ALREADY_AUTHENTICATED)
 
         compress = data.get("compress", False)
-        if compress:
+        # The client's ``compress`` flag is a preference; the operator's
+        # ``websocket.compression_enabled`` is the CPU/memory policy. Honouring
+        # it here is what makes the documented switch real: without the gate a
+        # deployment that disabled compression still paid a zlib context per
+        # socket and a deflate per recipient frame on every fan-out.
+        if compress and compression_enabled():
             connection.enable_compression()
+        elif compress:
+            logger.debug(
+                "Client requested gateway compression but "
+                "websocket.compression_enabled is false; sending plain frames"
+            )
 
         # Record this attempt's verified snapshot as the gateway session's
         # originating login, not whatever is live on the connection when
