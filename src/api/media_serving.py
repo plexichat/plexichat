@@ -764,7 +764,22 @@ def register_attachment_route(app: FastAPI) -> None:
                         stream.close()
                     except Exception:
                         pass
-                    return Response(status_code=304)
+                    # A 304 is still a response from this bearer-gated
+                    # surface. Without the same no-store + identity Vary
+                    # policy as the 200, a cache that already holds a copy
+                    # (from before the no-store policy, or one that ignores
+                    # it) treats the body as freshly validated and keeps
+                    # replaying it: past the signed URL's lifetime, or to
+                    # another user of a shared cache. ETag is repeated as
+                    # RFC 9110 requires of a 304.
+                    return Response(
+                        status_code=304,
+                        headers={
+                            "Cache-Control": "no-store",
+                            "ETag": etag,
+                            "Vary": "Authorization, Cookie, Origin, Range",
+                        },
+                    )
 
                 is_seekable = is_seekable_stream(stream)
                 range_header = request.headers.get("Range") if is_seekable else None

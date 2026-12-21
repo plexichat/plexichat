@@ -439,6 +439,30 @@ def test_head_and_partial_responses_keep_no_store_and_identity_vary(
     _assert_private_cache_key(head)
 
 
+def test_304_revalidation_keeps_the_private_cache_policy(
+    attachment_media_dir, test_client, db, media_manager, auth_manager
+):
+    """A 304 is still a bearer-gated response and must not refresh a stored copy.
+
+    The 200/206/HEAD responses are pinned ``no-store`` with an identity
+    ``Vary``; the revalidation path answered a bare 304 instead. A cache that
+    held an older copy (from before the no-store policy, or one that ignores
+    it) was therefore free to treat the private body as freshly validated and
+    keep replaying it -- past the signed URL's lifetime, or to another user of
+    a shared cache. The 304 must carry the same fail-closed policy.
+    """
+    user, _username = _register_user(auth_manager)
+    filename, file_id = _upload(media_manager, db, user.id, _png_payload())
+    url = _sign(media_manager, file_id, filename, expires_in=600)
+    etag = test_client.get(url).headers["etag"]
+
+    for method in (test_client.get, test_client.head):
+        revalidated = method(url, headers={"If-None-Match": etag})
+        assert revalidated.status_code == 304
+        assert revalidated.content == b""
+        _assert_private_cache_key(revalidated)
+
+
 def test_soft_deleted_file_is_not_served_from_warm_metadata_cache(
     attachment_media_dir, test_client, db, media_manager, auth_manager
 ):
