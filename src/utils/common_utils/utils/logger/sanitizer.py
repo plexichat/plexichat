@@ -402,6 +402,117 @@ def _mask_sdp_ice_values(message: str) -> str:
     return message
 
 
+# The keyword patterns below only see one line at a time. A sensitive key
+# whose value starts on the NEXT line -- a YAML block scalar (``token: |``), a
+# container (``"token": [``), a sequence (``token:`` then ``- value``) or a bare
+# key (``pwd:``) -- therefore escaped masking: the key line was masked (or had
+# nothing to mask) and every indented value line that followed reached the
+# sink verbatim. Pretty-printed config dumps, wrapped reprs and response
+# bodies embedded in exception text all produce that shape. Scan the message
+# once, line by line, carrying O(1) state (pending kind, the key line's
+# indentation, container bracket depth): a line is masked only while it
+# continues a secret value, so the running cost stays linear in the message
+# length and the state does not grow with the input.
+_CONTINUATION_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:^|[\s\"'{,(\[_-])"
+    r"(?:password|passwd|pwd|passphrase|secret|token|key|auth|"
+    r"authorization|access_token|refresh_token|api_key|client_secret|"
+    r"credentials?|session_id|cookie)"
+    r"[\"']?\s*[:=]\s*(?P<rest>[^\n]*)"
+)
+_BLOCK_SCALAR_INDICATOR_RE = re.compile(r"^[|>][-+]?\d*$")
+_CONTAINER_SCALAR_RE = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'|[^\s\[\]{},]+")
+_CONTINUATION_MASK = "********"
+
+
+def _indent_width(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _bracket_depth_delta(text: str) -> int:
+    """Net ``[``/``{`` nesting of one line, ignoring brackets inside quotes."""
+    depth = 0
+    quote = ""
+    escaped = False
+    for char in text:
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+    return depth
+
+
+def _mask_continuation_line(line: str, container: bool) -> str:
+    """Mask the value part of a line that continues a secret, keeping framing."""
+    indent = _indent_width(line)
+    body = line[indent:]
+    if container:
+        return line[:indent] + _CONTAINER_SCALAR_RE.sub(_CONTINUATION_MASK, body)
+    if body.startswith("- "):
+        return line[:indent] + "- " + _CONTINUATION_MASK
+    return line[:indent] + _CONTINUATION_MASK
+
+
+def _mask_continuation_secrets(message: str) -> str:
+    """Mask secret values printed on the lines after their key line."""
+    lines = message.split("\n")
+    masked: List[str] = []
+    pending = ""  # "", "block" (indent-delimited) or "container" (brackets)
+    key_indent = 0
+    depth = 0
+    for line in lines:
+        stripped = line.strip()
+        if pending == "block":
+            if not stripped:
+                # Blank lines can sit inside a block scalar; keep the state.
+                masked.append(line)
+                continue
+            if _indent_width(line) > key_indent:
+                masked.append(_mask_continuation_line(line, container=False))
+                continue
+            # Dedented: the block ended, process the line normally below.
+            pending = ""
+        elif pending == "container":
+            masked.append(_mask_continuation_line(line, container=True))
+            depth += _bracket_depth_delta(line)
+            if depth <= 0:
+                pending = ""
+            continue
+
+        match = _CONTINUATION_SECRET_KEY_RE.search(line)
+        if match is not None:
+            rest = match.group("rest").strip()
+            indent = _indent_width(line)
+            if rest[:1] in ("[", "{"):
+                depth = _bracket_depth_delta(rest)
+                pending = "container" if depth > 0 else ""
+                line = line[: match.start("rest")] + _CONTINUATION_MASK
+            elif (
+                not rest
+                or _BLOCK_SCALAR_INDICATOR_RE.match(rest)
+                or rest == "-"
+                or rest.startswith("- ")
+                or (
+                    rest[:1] in ('"', "'")
+                    and (len(rest) == 1 or not rest.endswith(rest[0]))
+                )
+            ):
+                pending, key_indent = "block", indent
+                if rest:
+                    line = line[: match.start("rest")] + _CONTINUATION_MASK
+        masked.append(line)
+    return "\n".join(masked)
+
+
 def sanitize_log_message(message: str) -> str:
     """Sanitizes sensitive information from a log message string."""
     if not isinstance(message, str):
@@ -412,6 +523,13 @@ def sanitize_log_message(message: str) -> str:
     # BEGIN line's tail and leave the key body readable. Mask whole blocks
     # first, while the markers are still intact.
     message = _mask_pem_private_keys(message)
+
+    # Continuation-line secrets have to be masked before the line-oriented
+    # keyword pass: that pass rewrites the key line (``token: |`` becomes
+    # ``token: ********``), which would hide the block/container opener the
+    # state machine needs to know the value continues below.
+    if "\n" in message and any(kw in message.lower() for kw in _KEYWORD_TRIGGERS):
+        message = _mask_continuation_secrets(message)
 
     # URL userinfo is not always email-shaped (single-label host, IP host, or
     # an explicit ``user:password``), so mask it BEFORE the email pass: the

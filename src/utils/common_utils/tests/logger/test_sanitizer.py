@@ -395,3 +395,71 @@ def test_secret_shape_never_reaches_the_log_sink(message, secret, keep_readable)
 
     assert secret not in sanitized, sanitized
     assert keep_readable in sanitized, sanitized
+
+
+# --- Continuation-line secrets -------------------------------------------
+# A sensitive key whose value is not on the key line -- a YAML block scalar
+# (``token: |``), a container (``"token": [``), or a bare key (``pwd:``) --
+# leaves the real value on the following, indented lines. The keyword pass
+# only sees the key line, so the value reached the sink verbatim once the
+# message was pretty-printed across lines (a config dump, a wrapped repr, a
+# response body embedded in exception text). Values are assembled at runtime
+# so the samples stay readable without looking like live credentials.
+
+_CONTINUATION_CANARY = "canary-" + "Secret-4Kp9"
+
+
+def test_sanitize_log_message_masks_continuation_line_values():
+    canary = _CONTINUATION_CANARY
+    shapes = [
+        # YAML block scalars: literal, folded and with chomping indicators.
+        f"token: |\n  {canary}",
+        f"pwd: >-\n  {canary}",
+        f"secret: |+\n  {canary}\n",
+        # Bare key, value indented on the next line.
+        f"password:\n    {canary}",
+        # Sequence under the key.
+        f"token:\n  - {canary}",
+        # Container values in pretty-printed JSON / repr.
+        '{\n  "token": [\n    "%s"\n  ]\n}' % canary,
+        '{\n  "api_key": {\n    "value": "%s"\n  }\n}' % canary,
+        # CRLF line endings from a captured HTTP body.
+        f"token: |\r\n  {canary}\r\n",
+    ]
+    for message in shapes:
+        # Non-vacuity: the shape really carries the secret before sanitizing.
+        assert canary in message
+        sanitized = sanitize_log_message(message)
+        assert canary not in sanitized, sanitized
+        # The masked key line stays readable for diagnostics.
+        assert "********" in sanitized
+
+
+def test_sanitize_log_message_ends_continuation_at_dedent():
+    # Masking a block scalar must stop at the next line that is not part of
+    # it, so ordinary diagnostics after a secret keep their values.
+    canary = _CONTINUATION_CANARY
+    message = f"token: |\n  {canary}\nnext: ok"
+    sanitized = sanitize_log_message(message)
+    assert canary not in sanitized, sanitized
+    assert "next: ok" in sanitized, sanitized
+
+
+def test_sanitize_log_message_leaves_non_secret_multiline_alone():
+    # A multiline message with no sensitive key keeps its continuation lines
+    # (the final presentation guard still renders the newlines visibly).
+    message = "error code=500\n  retry after 5s\n  trace: abc"
+    sanitized = sanitize_log_message(message)
+    assert "retry after 5s" in sanitized, sanitized
+    assert "trace: abc" in sanitized, sanitized
+
+
+def test_sanitize_log_message_bounds_continuation_scan():
+    # The state machine masks an arbitrarily long block body in one linear
+    # pass; the canary at the end must still be masked and the trailing
+    # dedented line must survive.
+    canary = _CONTINUATION_CANARY
+    message = "token: |\n" + "  filler\n" * 5000 + f"  {canary}\nnext: ok"
+    sanitized = sanitize_log_message(message)
+    assert canary not in sanitized, sanitized[-200:]
+    assert "next: ok" in sanitized, sanitized[-200:]
