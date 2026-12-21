@@ -9,7 +9,7 @@ stamping middleware applies to *every* HTTP response:
 * HSTS / Permissions-Policy / the path-appropriate CSP are forced to canonical
   values so a handler cannot downgrade a browser security decision;
 * credential-bearing responses (the auth surface and anything that sets a
-  cookie) are forced to ``Cache-Control: no-store``; and
+  cookie) and file downloads are forced to ``Cache-Control: no-store``; and
 * CORS response headers are removed unless the reflected origin is on the
   configured allowlist (a handler must never be able to turn an arbitrary
   ``Origin`` into an allowed cross-origin response).
@@ -95,22 +95,42 @@ def _is_credential_path(path: str, prefix: str) -> bool:
     return path == auth_prefix or path.startswith(f"{auth_prefix}/")
 
 
+def _is_attachment_download(headers: Iterable[Header]) -> bool:
+    """Whether the response hands the caller a file to save.
+
+    ``Content-Disposition: attachment`` marks every download surface on this
+    API: message transcripts, artifact exports, DSAR archives, admin audit and
+    telemetry dumps, and attachment downloads. Their bodies are the private
+    content itself, so they must not be retained by a browser or intermediary
+    cache after the response -- a shared machine or a later session would
+    otherwise replay the file from cache.
+    """
+    return any(
+        name.lower() == b"content-disposition"
+        and value.strip().lower().startswith(b"attachment")
+        for name, value in headers
+    )
+
+
 def _enforce_cache_policy(
     headers: Iterable[Header], *, path: str, prefix: str
 ) -> List[Header]:
-    """Force credential-bearing responses to ``Cache-Control: no-store``.
+    """Force credential-bearing and file-download responses to ``no-store``.
 
-    Two independent triggers, because either alone misses real responses: the
+    Three independent triggers, because each alone misses real responses: the
     auth surface (whose bodies carry tokens and account data even when no
-    cookie is set) and any response that sets or clears a cookie (admin login
-    lives outside ``/auth``). A handler-supplied ``public``/``max-age`` value
-    is replaced: RFC 9111 would otherwise let a shared cache retain the
-    credential response, and even ``private`` leaves it in the browser cache
-    past the point where the secret is useful.
+    cookie is set), any response that sets or clears a cookie (admin login
+    lives outside ``/auth``), and any attachment download (private content
+    streamed out as a file). A handler-supplied ``public``/``max-age`` value is
+    replaced: RFC 9111 would otherwise let a shared cache retain the response,
+    and even ``private`` leaves it in the browser cache past the point where
+    the secret is useful.
     """
     entries = list(headers)
-    if not _is_credential_path(path, prefix) and not any(
-        name.lower() == b"set-cookie" for name, _ in entries
+    if (
+        not _is_credential_path(path, prefix)
+        and not _is_attachment_download(entries)
+        and not any(name.lower() == b"set-cookie" for name, _ in entries)
     ):
         return entries
     return _replace_header(entries, b"cache-control", b"Cache-Control", NO_STORE)
