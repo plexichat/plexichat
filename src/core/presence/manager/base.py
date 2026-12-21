@@ -37,12 +37,24 @@ _MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000
 _DEFAULT_TYPING_TIMEOUT_MS = 6000
 _DEFAULT_PRESENCE_TIMEOUT_MS = 300000
 
+# Bounds (milliseconds) for ``presence.update_interval_ms``, the throttle on
+# the shared online-set revalidation pass. Unlike the TTLs above this is a
+# rate limit: every pass reads the cross-worker ``presence:online_users``
+# index and runs DB lease queries, so a zero/negative/tiny value would repeat
+# that work on every heartbeat of every worker. The floor allows at most one
+# pass per second per worker; the ceiling keeps an absurd value from parking
+# revalidation for a deployment's lifetime. Malformed input keeps the
+# documented 60000 ms default.
+_MIN_UPDATE_INTERVAL_MS = 1000
+_MAX_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000
+_DEFAULT_UPDATE_INTERVAL_MS = 60000
 
-def _bounded_timeout_ms(value: Any, default: int) -> int:
-    """Coerce a config-supplied timeout (ms) into ``[MIN, MAX]``.
+
+def _bounded_ms(value: Any, default: int, minimum: int, maximum: int) -> int:
+    """Coerce a config-supplied millisecond value into ``[minimum, maximum]``.
 
     Fails closed to ``default`` for malformed input (non-numeric, bool,
-    NaN/inf). Valid numbers are clamped to the explicit module bounds.
+    NaN/inf). Valid numbers are clamped to the explicit bounds.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
@@ -52,7 +64,22 @@ def _bounded_timeout_ms(value: Any, default: int) -> int:
         numeric = int(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    return max(_MIN_TIMEOUT_MS, min(numeric, _MAX_TIMEOUT_MS))
+    return max(minimum, min(numeric, maximum))
+
+
+def _bounded_timeout_ms(value: Any, default: int) -> int:
+    """Coerce a config-supplied timeout (ms) into the timeout bounds."""
+    return _bounded_ms(value, default, _MIN_TIMEOUT_MS, _MAX_TIMEOUT_MS)
+
+
+def _bounded_update_interval_ms(value: Any) -> int:
+    """Coerce ``presence.update_interval_ms`` into the revalidation bounds."""
+    return _bounded_ms(
+        value,
+        _DEFAULT_UPDATE_INTERVAL_MS,
+        _MIN_UPDATE_INTERVAL_MS,
+        _MAX_UPDATE_INTERVAL_MS,
+    )
 
 
 #: Bounded tolerance for wall-clock skew between workers when a shared
@@ -97,6 +124,7 @@ class PresenceManagerBase(BaseManager):
     _config: Dict[str, Any]
     _typing_timeout_ms: int
     _presence_timeout_ms: int
+    _update_interval_ms: int
 
     UserStatus = UserStatus
     ActivityType = ActivityType
@@ -146,6 +174,9 @@ class PresenceManagerBase(BaseManager):
         )
         self._presence_timeout_ms = _bounded_timeout_ms(
             self._config.get("timeout_ms"), _DEFAULT_PRESENCE_TIMEOUT_MS
+        )
+        self._update_interval_ms = _bounded_update_interval_ms(
+            self._config.get("update_interval_ms")
         )
 
         logger.info("Presence module initialized")

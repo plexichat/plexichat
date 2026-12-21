@@ -20,7 +20,11 @@ from src.core.database.valkey_client.lock import (
 
 from src.core.security.hardening import HardeningViolation
 
-from .base import PresenceManagerBase, PRESENCE_MAX_CLOCK_SKEW_MS
+from .base import (
+    PresenceManagerBase,
+    PRESENCE_MAX_CLOCK_SKEW_MS,
+    _DEFAULT_UPDATE_INTERVAL_MS,
+)
 from ..models import Presence, UserStatus
 from ..exceptions import InvalidStatusError
 from ..validation import validate_status
@@ -50,6 +54,12 @@ class StatusMixin(PresenceManagerBase):
     # Timestamp (ms) of the last ghost-entry revalidation of the Valkey
     # online-users set. Class-level so it throttles once per process.
     _online_set_revalidated_at: int = 0
+
+    #: Revalidation throttle (ms) resolved from ``presence.update_interval_ms``
+    #: by ``PresenceManagerBase.__init__``. The class-level default keeps
+    #: hand-built harnesses (which skip the constructor) on the documented
+    #: default instead of crashing.
+    _update_interval_ms: int = _DEFAULT_UPDATE_INTERVAL_MS
 
     #: Statuses that make a user discoverable through the shared online index.
     _ONLINE_INDEX_STATUSES = (UserStatus.ONLINE, UserStatus.IDLE, UserStatus.DND)
@@ -140,12 +150,13 @@ class StatusMixin(PresenceManagerBase):
         heartbeats, so stale member IDs could survive indefinitely as long as
         one user stayed online and every reader trusted the set exclusively.
         Piggybacked on the heartbeat/update path, this revalidates members at
-        most once per minute against the persisted presence rows: a member is
+        most once per ``presence.update_interval_ms`` (bounded in ``base.py``;
+        60000 ms by default) against the persisted presence rows: a member is
         only kept when its status is live AND its last_seen is within the
         presence timeout. Everything else is SREM'd.
         """
         now = self._get_timestamp()
-        if now - StatusMixin._online_set_revalidated_at < 60000:
+        if now - StatusMixin._online_set_revalidated_at < self._update_interval_ms:
             return
 
         if not valkey_available():
