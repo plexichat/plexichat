@@ -2,12 +2,74 @@
 IP Blocking Middleware - Intercepts requests from blacklisted IPs.
 """
 
+from functools import lru_cache
+from typing import Any, Dict, Tuple, cast
+
 from starlette.types import ASGIApp, Receive, Send, Scope
-from typing import Any, Dict, cast
 
 import utils.logger as logger
 
+from .ip_validation import IPRuleError, ip_in_rules, parse_ip_entry
 from .request_context import cached_client_ip
+
+
+def _configured_blocked_entries() -> Tuple[str, ...]:
+    """The operator-declared static denylist (``admin_ui.blocked_ips``).
+
+    The runtime IP-block API writes rows to the shared blacklist that this
+    middleware enforces, so the config-file list is the same perimeter
+    control and is enforced here too. A non-list value (or non-string entry)
+    is ignored instead of being iterated as characters.
+    """
+    try:
+        import utils.config as config
+
+        raw = (config.get("admin_ui", {}) or {}).get("blocked_ips", [])
+    except Exception:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(
+        entry.strip() for entry in raw if isinstance(entry, str) and entry.strip()
+    )
+
+
+@lru_cache(maxsize=8)
+def _compiled_blocked_entries(entries: Tuple[str, ...]):
+    """Parse a denylist once per distinct configured value.
+
+    A malformed entry is skipped with a warning: one typo must neither disable
+    every other entry nor block every request. ``maxsize`` bounds the cache so
+    a stream of distinct configs (reloads, tests) cannot grow it without limit.
+    """
+    rules = []
+    for entry in entries:
+        try:
+            rules.append(parse_ip_entry(entry, field="admin_ui.blocked_ips"))
+        except IPRuleError as exc:
+            logger.warning(f"Ignoring invalid admin_ui.blocked_ips entry: {exc}")
+    return tuple(rules)
+
+
+def is_statically_blocked(client_ip: Any, entries: Any = None) -> bool:
+    """Whether ``client_ip`` matches the configured static denylist.
+
+    ``entries`` defaults to the current ``admin_ui.blocked_ips`` config value;
+    tests and callers with an already-resolved list may pass it explicitly.
+    IPv4-mapped IPv6 spellings match their IPv4 rule (see ``ip_in_rules``).
+    """
+    if not client_ip:
+        return False
+    if entries is None:
+        entries = _configured_blocked_entries()
+    if not isinstance(entries, (list, tuple)):
+        return False
+    normalized = tuple(
+        entry.strip() for entry in entries if isinstance(entry, str) and entry.strip()
+    )
+    if not normalized:
+        return False
+    return ip_in_rules(client_ip, _compiled_blocked_entries(normalized))
 
 
 class IPBlockingMiddleware:
@@ -29,6 +91,19 @@ class IPBlockingMiddleware:
         client_ip = cached_client_ip(
             cast(Dict[str, Any], scope), resolver=get_client_ip
         )
+
+        # Static operator denylist first: it needs no DB/auth and must hold
+        # even when the auth module is not available yet.
+        if is_statically_blocked(client_ip):
+            logger.warning(
+                f"Blocked {scope['type']} request from admin_ui.blocked_ips: {client_ip}"
+            )
+
+            if scope["type"] == "websocket":
+                await self._send_websocket_forbidden(send)
+            else:
+                await self._send_forbidden(scope.get("path", ""), send)
+            return
 
         # Check if IP is blacklisted
         auth = api.get_auth()

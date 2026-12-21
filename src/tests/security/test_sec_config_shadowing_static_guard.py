@@ -697,3 +697,108 @@ def test_forwarding_guard_flags_the_historical_filter_omission():
         ["user_id", "profanity_filter", "filter_action"],
     )
     assert gaps == ["missing filter_action"]
+
+
+# ---------------------------------------------------------------------------
+# Declared IP access-control lists must be consumed by runtime source
+# ---------------------------------------------------------------------------
+
+#: Leaf names that denote IP allow / deny / trust lists. A list declared under
+#: one of these names is an access-control decision, so some runtime module
+#: must reference it: a key that only exists in ``config_defaults`` is a
+#: control that silently does nothing. ``admin_ui.blocked_ips`` was documented
+#: in docs/admin/security.md as a working block list while no code read it.
+_IP_LIST_KEYS = (
+    "allowed_hosts",
+    "allowed_ips",
+    "blocked_ips",
+    "denied_ips",
+    "trusted_proxies",
+)
+
+
+def _declared_ip_lists(document: Mapping[str, Any]) -> Dict[str, Any]:
+    """Every declared IP-list leaf, keyed by its dotted config path."""
+    found: Dict[str, Any] = {}
+
+    def walk(node: Mapping[str, Any], prefix: str) -> None:
+        for key, value in node.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if isinstance(value, dict):
+                walk(value, path)
+            elif key in _IP_LIST_KEYS:
+                found[path] = value
+
+    walk(document, "")
+    return found
+
+
+def _runtime_source_texts() -> Dict[str, str]:
+    """Runtime Python sources: no tests, no config defaults themselves."""
+    sources: Dict[str, str] = {}
+    for path in sorted((REPO_ROOT / "src").rglob("*.py")):
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        if "/tests/" in relative or path.name.startswith("config_defaults"):
+            continue
+        sources[relative] = path.read_text(encoding="utf-8")
+    return sources
+
+
+def _consumed_key_literals(sources: Mapping[str, str]) -> Set[str]:
+    """String keys handed to calls anywhere in the runtime sources.
+
+    Using call arguments (not raw substrings) keeps comments and prose from
+    counting as consumption: a key mentioned only in a docstring is still dead.
+    """
+    consumed: Set[str] = set()
+    for source in sources.values():
+        consumed |= _key_arguments(ast.parse(source))
+    return consumed
+
+
+def _unconsumed_ip_lists(
+    document: Mapping[str, Any], sources: Mapping[str, str]
+) -> List[str]:
+    consumed = _consumed_key_literals(sources)
+    return [
+        path
+        for path in sorted(_declared_ip_lists(document))
+        if path.rsplit(".", 1)[-1] not in consumed
+    ]
+
+
+def test_every_declared_ip_access_list_is_consumed():
+    """No IP allow/deny/trust list may exist in the defaults unread."""
+    unconsumed = _unconsumed_ip_lists(
+        get_default_config(version="static-guard"), _runtime_source_texts()
+    )
+    assert not unconsumed, (
+        "declared IP access-control lists that no runtime source reads: "
+        f"{unconsumed}"
+    )
+
+
+def test_admin_blocked_ips_is_consumed_by_the_perimeter_middleware():
+    """The documented block list is enforced where the runtime blacklist is."""
+    source = (REPO_ROOT / "src/api/middleware/ip_blocking.py").read_text(
+        encoding="utf-8"
+    )
+    assert "blocked_ips" in _key_arguments(ast.parse(source))
+
+
+_PRE_FIX_IP_LISTS = {"admin_ui": {"blocked_ips": []}}
+_PRE_FIX_SOURCE = {"src/api/app.py": "config = get_api_config()"}
+
+
+def test_ip_list_guard_flags_the_historical_unread_blocklist():
+    """Non-vacuity: the pre-fix shape (declared, never read) must be flagged."""
+    assert _unconsumed_ip_lists(_PRE_FIX_IP_LISTS, _PRE_FIX_SOURCE) == [
+        "admin_ui.blocked_ips"
+    ]
+
+
+def test_ip_list_guard_accepts_a_consumed_blocklist():
+    source = {
+        "src/api/middleware/ip_blocking.py": 'entries = cfg.get("blocked_ips", [])'
+    }
+    assert _unconsumed_ip_lists(_PRE_FIX_IP_LISTS, source) == []
