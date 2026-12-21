@@ -4,7 +4,7 @@ Handles setting, getting, and clearing user online status
 with Valkey caching for high-speed lookups.
 """
 
-from typing import List, Union
+from typing import Any, List, Union
 
 import utils.logger as logger
 from src.core.database import (
@@ -36,16 +36,56 @@ from ..validation import validate_status
 #: pushing the TTL out. Reading/pruning every member in one pass turned one
 #: large shared set into an O(all users) worker scan and a single broker command
 #: that grew with the whole deployment. Capping inspection keeps a pass
-#: O(bounded); members past the cap are left for a later pass (SMEMBERS order is
-#: not stable across calls, so every member is eventually inspected).
+#: O(bounded); members past the cap are left for a later pass, and the SSCAN
+#: cursor carried across passes covers the set incrementally.
 MAX_ONLINE_REVALIDATION_MEMBERS = 256
 #: Maximum ids packed into one SREM command. Keeps the broker command bounded
 #: even if the inspection cap above is raised for a larger deployment.
 _ONLINE_REVALIDATION_SREM_CHUNK = 100
+#: Members requested per bounded SSCAN page over ``presence:online_users``.
+#: SCAN ``count`` is a hint, so this bounds the requested page rather than the
+#: broker's exact reply; the inspection cap above still bounds DB work.
+_ONLINE_REVALIDATION_SCAN_PAGE = 128
+#: SSCAN pages walked per revalidation pass. The cursor is carried across
+#: passes, so a deployment-wide SET is covered incrementally instead of being
+#: transferred whole on every pass.
+_ONLINE_REVALIDATION_SCAN_PAGES = 2
 #: Ids bound per chunk by the startup sweep's stale-row SELECT/UPDATE. Keeps
 #: every statement under the backend placeholder ceiling on a large shared
 #: table; the sweep re-selects until no stale rows remain.
 _STARTUP_SWEEP_CHUNK_SIZE = 500
+
+
+def _bounded_online_members(client: Any) -> set:
+    """Return one bounded SSCAN walk of the shared ``presence:online_users`` SET.
+
+    The SET holds every online user in the deployment, so a full SMEMBERS on
+    the heartbeat path transfers and allocates the whole index on every
+    worker. Walk it with SSCAN instead, a bounded number of pages per pass;
+    the cursor lives on :class:`StatusMixin` so the next pass resumes where
+    this one stopped and every member is eventually inspected.
+
+    A client with no SSCAN surface yields an empty set: the whole-set
+    SMEMBERS read this replaces is exactly the unbounded transfer the bound
+    exists to prevent, so there is deliberately no legacy fallback to it.
+    """
+    scan = getattr(client, "sscan", None)
+    if not callable(scan):
+        return set()
+    members: set = set()
+    cursor = StatusMixin._online_set_scan_cursor
+    for _ in range(_ONLINE_REVALIDATION_SCAN_PAGES):
+        raw_cursor, batch = scan(
+            "presence:online_users", cursor, count=_ONLINE_REVALIDATION_SCAN_PAGE
+        )
+        for member in batch or ():
+            members.add(str(member))
+        done = raw_cursor in (0, "0", b"0")
+        cursor = b"0" if done else raw_cursor
+        if done:
+            break
+    StatusMixin._online_set_scan_cursor = cursor
+    return members
 
 
 class StatusMixin(PresenceManagerBase):
@@ -60,6 +100,10 @@ class StatusMixin(PresenceManagerBase):
     #: hand-built harnesses (which skip the constructor) on the documented
     #: default instead of crashing.
     _update_interval_ms: int = _DEFAULT_UPDATE_INTERVAL_MS
+
+    #: Cursor of the incremental bounded SSCAN over the shared online SET.
+    #: Class-level so consecutive revalidation passes resume the same walk.
+    _online_set_scan_cursor: object = b"0"
 
     #: Statuses that make a user discoverable through the shared online index.
     _ONLINE_INDEX_STATUSES = (UserStatus.ONLINE, UserStatus.IDLE, UserStatus.DND)
@@ -154,6 +198,11 @@ class StatusMixin(PresenceManagerBase):
         60000 ms by default) against the persisted presence rows: a member is
         only kept when its status is live AND its last_seen is within the
         presence timeout. Everything else is SREM'd.
+
+        The SET is read through a bounded SSCAN walk
+        (``_bounded_online_members``), never a whole-set SMEMBERS: the shared
+        index holds every online user in the deployment and this runs on
+        every worker.
         """
         now = self._get_timestamp()
         if now - StatusMixin._online_set_revalidated_at < self._update_interval_ms:
@@ -169,7 +218,7 @@ class StatusMixin(PresenceManagerBase):
         StatusMixin._online_set_revalidated_at = now
 
         try:
-            members = client.smembers("presence:online_users")
+            members = _bounded_online_members(client)
             if not members:
                 return
 

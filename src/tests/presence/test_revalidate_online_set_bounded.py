@@ -23,16 +23,49 @@ class FakeValkey:
     """In-process double for the shared online-users SET."""
 
     def __init__(self, members):
-        self.sets = {SET_KEY: set(str(m) for m in members)}
+        self.order = [str(m) for m in members]
+        self.sets = {SET_KEY: set(self.order)}
         self.srem_calls = []
+        self.scan_calls = []
+        self.smembers_calls = 0
+
+    def sscan(self, key, cursor=0, count=None, match=None):
+        self.scan_calls.append((key, cursor, count))
+        live = [m for m in self.order if m in self.sets.get(key, set())]
+        start = int(cursor)
+        batch = live[start : start + (count or 10)]
+        nxt = start + len(batch)
+        if nxt >= len(live):
+            nxt = 0
+        return str(nxt), batch
 
     def smembers(self, key):
+        self.smembers_calls += 1
         return set(self.sets.get(key, set()))
 
     def srem(self, key, *values):
         bucket = self.sets.setdefault(key, set())
         for value in values:
             bucket.discard(value)
+        self.srem_calls.append((key, tuple(values)))
+        return len(values)
+
+
+class LegacySetValkey:
+    """Client with no SSCAN surface: the online SET must not be read whole."""
+
+    def __init__(self, members):
+        self.members = set(str(m) for m in members)
+        self.srem_calls = []
+        self.smembers_calls = 0
+
+    def smembers(self, key):
+        self.smembers_calls += 1
+        return set(self.members)
+
+    def srem(self, key, *values):
+        for value in values:
+            self.members.discard(value)
         self.srem_calls.append((key, tuple(values)))
         return len(values)
 
@@ -81,8 +114,10 @@ class _Harness(StatusMixin):
 @pytest.fixture(autouse=True)
 def _reset_throttle():
     status_module.StatusMixin._online_set_revalidated_at = 0
+    status_module.StatusMixin._online_set_scan_cursor = b"0"
     yield
     status_module.StatusMixin._online_set_revalidated_at = 0
+    status_module.StatusMixin._online_set_scan_cursor = b"0"
 
 
 def _harness(monkeypatch, fake, now, rows, timeout=5000):
@@ -127,6 +162,70 @@ def test_live_members_survive_revalidation(monkeypatch):
 
     assert fake.srem_calls == [(SET_KEY, ("2",))]
     assert fake.sets[SET_KEY] == {"1"}
+
+
+def test_revalidation_walks_pages_instead_of_materialising_the_set(monkeypatch):
+    total = status_module._ONLINE_REVALIDATION_SCAN_PAGE * 8
+    fake = FakeValkey(str(i) for i in range(total))
+    pm = _harness(monkeypatch, fake, [120_000], {})
+
+    pm._revalidate_online_users_set()
+
+    # Only a bounded number of SSCAN pages were requested: the deployment-wide
+    # SET was never materialised with SMEMBERS.
+    assert fake.smembers_calls == 0
+    assert len(fake.scan_calls) <= status_module._ONLINE_REVALIDATION_SCAN_PAGES
+    assert all(
+        count == status_module._ONLINE_REVALIDATION_SCAN_PAGE
+        for _key, _cursor, count in fake.scan_calls
+    )
+    pruned = sum(len(values) for _key, values in fake.srem_calls)
+    assert pruned <= status_module.MAX_ONLINE_REVALIDATION_MEMBERS
+    assert len(fake.sets[SET_KEY]) == total - pruned
+
+
+def test_scan_cursor_resumes_across_revalidation_passes(monkeypatch):
+    total = status_module._ONLINE_REVALIDATION_SCAN_PAGE * 8
+    fake = FakeValkey(str(i) for i in range(total))
+    pm = _harness(monkeypatch, fake, [120_000], {})
+
+    pm._revalidate_online_users_set()
+    resume = status_module.StatusMixin._online_set_scan_cursor
+    assert resume != b"0"
+
+    status_module.StatusMixin._online_set_revalidated_at = 0
+    fake.scan_calls.clear()
+    pm._revalidate_online_users_set()
+
+    # The next pass continues the walk instead of restarting from zero.
+    assert fake.scan_calls[0][1] == resume
+    assert fake.smembers_calls == 0
+
+
+def test_completed_walk_restarts_at_zero(monkeypatch):
+    fake = FakeValkey({"1", "2"})
+    pm = _harness(
+        monkeypatch,
+        fake,
+        [120_000],
+        {1: ("online", 119_000), 2: ("online", 119_000)},
+    )
+
+    pm._revalidate_online_users_set()
+
+    assert status_module.StatusMixin._online_set_scan_cursor == b"0"
+
+
+def test_client_without_sscan_is_never_read_with_smembers(monkeypatch):
+    fake = LegacySetValkey({"1", "2", "3"})
+    pm = _harness(monkeypatch, fake, [120_000], {})
+
+    pm._revalidate_online_users_set()
+
+    # No fallback to the whole-set read: without a scan nothing is pruned.
+    assert fake.smembers_calls == 0
+    assert fake.srem_calls == []
+    assert fake.members == {"1", "2", "3"}
 
 
 def test_far_future_lease_is_not_proof_of_life(monkeypatch):
