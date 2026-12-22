@@ -1,6 +1,7 @@
 import os
 import logging
 import glob
+import threading
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Optional, List, Union
@@ -14,6 +15,10 @@ _LOG_COMPRESSION_WINDOW_LOG = 24
 _LOG_COMPRESSION_CHUNK_SIZE = 1024 * 1024
 _LOG_ARCHIVE_SUFFIX = ".log.zst"
 _LEGACY_ARCHIVE_SUFFIX = ".log.zip"
+# Serializes background archive maintenance when several Logger instances
+# share a process (tests rotate the global logger); the compression pass is
+# not re-entrant over the same directory.
+_ARCHIVE_MAINTENANCE_LOCK = threading.Lock()
 
 
 # Reused to pre-render exception tracebacks so their text can be sanitized
@@ -184,9 +189,9 @@ class Logger:
         # Setup logger before zipping so we can use it to log any issues
         self.logger: logging.Logger = self._setup_logger()
 
+        self._archive_thread: Optional[threading.Thread] = None
         if self.zip_logs:
-            self._compress_old_logs()
-            self._cleanup_old_archives()
+            self._start_archive_maintenance()
 
     def _setup_log_dir(self) -> None:
         """Creates the log directory if it doesn't exist."""
@@ -288,6 +293,40 @@ class Logger:
                         os.remove(filepath)
                     except OSError:
                         pass
+
+    def _start_archive_maintenance(self) -> None:
+        """Compress old logs and prune archives off the startup path.
+
+        Zstd level 19 over a full log directory costs seconds on a real
+        deployment, and nothing in startup needs the result: this process
+        appends only to its own dated file and ``latest.log``. The work is
+        serialized per process (``_ARCHIVE_MAINTENANCE_LOCK``) and the thread
+        is kept joinable through :meth:`wait_for_archive_maintenance` so
+        callers that need the archives can wait for them.
+        """
+        self._archive_thread = threading.Thread(
+            target=self._run_archive_maintenance,
+            name="plexichat-log-archive-maintenance",
+            daemon=True,
+        )
+        self._archive_thread.start()
+
+    def _run_archive_maintenance(self) -> None:
+        try:
+            with _ARCHIVE_MAINTENANCE_LOCK:
+                self._compress_old_logs()
+                self._cleanup_old_archives()
+        except Exception as e:  # pragma: no cover - best effort, never fatal
+            try:
+                self.logger.warning(f"Log archive maintenance failed: {e}")
+            except Exception:
+                pass
+
+    def wait_for_archive_maintenance(self, timeout: Optional[float] = None) -> None:
+        """Block until the background archive maintenance finishes."""
+        thread = self._archive_thread
+        if thread is not None:
+            thread.join(timeout)
 
     def _setup_logger(self) -> logging.Logger:
         """Sets up the python logger with dual file output."""

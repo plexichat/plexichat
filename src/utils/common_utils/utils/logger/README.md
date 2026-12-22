@@ -73,7 +73,7 @@ logger.info("Application started")
 | `max_bytes`       | Max size before rotation            | `10MB`                        |
 | `backup_count`    | Number of backups to keep           | `5`                           |
 | `level`           | Logging level                       | `logging.INFO`                |
-| `zip_logs`        | Zstd-compress old logs on startup   | `True`                        |
+| `zip_logs`        | Zstd-compress old logs in the background at startup | `True`          |
 | `rotate`          | Enable rotation                     | `True`                        |
 | `max_zip_age_days`| Delete compressed logs older than X days | `30`                     |
 
@@ -89,4 +89,4 @@ print(files)
 ## Notes
 
 - The `latest.log` file in the log directory will always contain the logs from the current session.
-- Old `.log` files are compressed into `.log.zst` files with zstd level 19 and a 24-bit (16 MiB) window if `zip_logs` is enabled. The name is retained for configuration compatibility.
+- Old `.log` files are compressed into `.log.zst` files with zstd level 19 and a 24-bit (16 MiB) window if `zip_logs` is enabled. The name is retained for configuration compatibility. Compression runs on a background thread so it never blocks startup; `Logger.wait_for_archive_maintenance()` joins it when the archives are needed.
