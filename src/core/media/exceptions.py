@@ -11,6 +11,19 @@ class MediaError(Exception):
     pass
 
 
+class MediaRateLimitError(MediaError):
+    """An upload/thumbnail budget is exhausted.
+
+    Carries the retry hint so the HTTP layer can answer with a real ``429``
+    (plus ``Retry-After``) instead of the generic ``500`` an unclassified
+    ``MediaError`` produced.
+    """
+
+    def __init__(self, message: str, retry_after_seconds: float = 60.0):
+        super().__init__(message)
+        self.retry_after_seconds = float(retry_after_seconds)
+
+
 class FileNotFoundError(MediaError):
     """File does not exist."""
 

@@ -8,7 +8,7 @@ from typing import Dict, Any
 
 from src.core import ratelimit
 from src.core.ratelimit.manager.validation import MAX_AMOUNT as MAX_COUNTER_INCREMENT
-from .exceptions import MediaError
+from .exceptions import MediaRateLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -102,18 +102,22 @@ class _RateLimitMixin:
 
         if uploads_minute >= max_per_minute:
             retry_after = 60 - (now_seconds % 60)
-            raise MediaError(
-                f"Upload rate limit exceeded. Please try again in {int(retry_after)}s"
+            raise MediaRateLimitError(
+                f"Upload rate limit exceeded. Please try again in {int(retry_after)}s",
+                retry_after_seconds=retry_after,
             )
         if uploads_hour >= max_per_hour:
             retry_after = 3600 - (now_seconds % 3600)
-            raise MediaError(
-                f"Upload rate limit exceeded. Please try again in {int(retry_after)}s"
+            raise MediaRateLimitError(
+                f"Upload rate limit exceeded. Please try again in {int(retry_after)}s",
+                retry_after_seconds=retry_after,
             )
         if day_size + file_size > max_daily_size:
             remaining = max(0, max_daily_size - day_size)
-            raise MediaError(
-                f"Daily upload limit exceeded. Remaining: {remaining // (1024 * 1024)}MB"
+            retry_after = 86400 - (now_seconds % 86400)
+            raise MediaRateLimitError(
+                f"Daily upload limit exceeded. Remaining: {remaining // (1024 * 1024)}MB",
+                retry_after_seconds=retry_after,
             )
 
     def _update_rate_limit(self, user_id: int, file_size: int) -> None:
@@ -196,8 +200,9 @@ class _RateLimitMixin:
         count = manager.increment_custom_usage(key, "count", 0, ttl=120)
         if count >= max_per_minute:
             retry_after = 60 - (now_seconds % 60)
-            raise MediaError(
-                f"Thumbnail rate limit exceeded. Please try again in {int(retry_after)}s"
+            raise MediaRateLimitError(
+                f"Thumbnail rate limit exceeded. Please try again in {int(retry_after)}s",
+                retry_after_seconds=retry_after,
             )
 
     def _update_thumbnail_rate_limit(self, user_id: int) -> None:

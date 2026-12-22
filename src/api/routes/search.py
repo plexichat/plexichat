@@ -23,7 +23,11 @@ from src.api.schemas.search import (
     ServerSearchPageResponse,
 )
 from src.api.schemas.common import ErrorResponse
-from src.core.search.exceptions import SearchError, SearchBackendError
+from src.core.search.exceptions import (
+    SearchError,
+    SearchBackendError,
+    SearchRateLimitError,
+)
 from src.core.search.services.saved_searches import (
     SavedSearchLimitError,
     SavedSearchesService,
@@ -38,6 +42,26 @@ router = APIRouter(prefix="/search", tags=["Search"])
 #: Opaque pagination cursors are short signed tokens; never accept an
 #: unbounded blob as a cursor key.
 MAX_SEARCH_CURSOR_LENGTH = 512
+
+
+def _search_rate_limited(exc: SearchRateLimitError) -> HTTPException:
+    """Render the per-user search budget as the ``429`` it is.
+
+    ``SearchRateLimitError`` subclasses ``SearchError``; catching the base
+    class first turned an exhausted budget into a ``400`` "Invalid request"
+    with no retry hint, so clients could not tell a malformed query from a
+    temporary denial and had no reason to back off.
+    """
+    retry_after = exc.retry_after_seconds
+    if not isinstance(retry_after, int) or isinstance(retry_after, bool):
+        retry_after = 60
+    retry_after = max(1, retry_after)
+    return HTTPException(
+        status_code=429,
+        detail={"error": {"code": 429, "message": "Too many search requests"}},
+        headers={"Retry-After": str(retry_after)},
+    )
+
 
 #: Snowflake ids are at most 19 decimal digits. Bounding the raw text first
 #: stops a hostile query parameter from making ``int`` churn on a huge blob.
@@ -288,6 +312,8 @@ async def search_messages(
                 "message": "Internal server error",
             },
         )
+    except SearchRateLimitError as exc:
+        raise _search_rate_limited(exc)
     except SearchError:
         raise HTTPException(
             status_code=400,
@@ -376,6 +402,8 @@ async def search_users(
                 "message": "Internal server error",
             },
         )
+    except SearchRateLimitError as exc:
+        raise _search_rate_limited(exc)
     except SearchError:
         raise HTTPException(
             status_code=400,
@@ -428,6 +456,8 @@ async def search_servers(
                 "message": "Internal server error",
             },
         )
+    except SearchRateLimitError as exc:
+        raise _search_rate_limited(exc)
     except SearchError:
         raise HTTPException(
             status_code=400,

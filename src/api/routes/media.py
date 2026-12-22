@@ -21,6 +21,8 @@ from typing import Any, Dict, Optional
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 
+import math
+
 import utils.logger as logger
 import src.api as api
 from src.api.lru_cache import LRUCache
@@ -42,6 +44,7 @@ from src.api.schemas.media import (
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.media.exceptions import (
     MediaError,
+    MediaRateLimitError,
     ProxyError,
     ProxyFetchError,
     StorageQuotaExceededError,
@@ -644,6 +647,18 @@ async def complete_upload_session(
         )
     except HTTPException:
         raise
+    except MediaRateLimitError as e:
+        # See the attachment route: an exhausted upload budget is a 429 with
+        # a retry hint, never an internal error.
+        retry_after = max(1, math.ceil(e.retry_after_seconds))
+        logger.warning(
+            f"Upload rate limited for user {user.user_id} completing {session_id}: {e}"
+        )
+        raise HTTPException(
+            status_code=429,
+            detail={"error": {"code": 429, "message": "Upload rate limit exceeded"}},
+            headers={"Retry-After": str(retry_after)},
+        )
     except Exception as e:
         logger.error(
             f"Failed to complete upload session {session_id} for user {user.user_id}: {e}",

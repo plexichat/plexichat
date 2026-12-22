@@ -208,6 +208,14 @@ COMMON_ROUTES = {
     "/api/v1/relationships/block": "POST /relationships/block",
     "/api/v1/media/upload": "POST /media/upload",
     "/api/v1/feedback": "POST /feedback",
+    # Admin pages/APIs: their caps live under prefix-relative keys
+    # ("GET /admin/ui-dashboard", ...). An unknown path keeps the "/api/v1"
+    # prefix, so without these entries the lookup misses and the looser
+    # generic default silently replaces the configured cap -- the same
+    # failure mode the /qr entry above documents.
+    "/api/v1/admin/ui-dashboard": "GET /admin/ui-dashboard",
+    "/api/v1/admin/telemetry/stats": "GET /admin/telemetry/stats",
+    "/api/v1/admin/database/pool-health": "GET /admin/database/pool-health",
 }
 
 ROUTE_PATTERNS = [

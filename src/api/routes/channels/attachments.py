@@ -3,6 +3,8 @@ from src.core.security.hardening import parse_id
 from fastapi import HTTPException, UploadFile, Depends
 from starlette.concurrency import run_in_threadpool
 
+import math
+
 import src.api as api
 from src.api.routes.channels.helpers import _get_upload_limit
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -13,6 +15,7 @@ from src.core.media.exceptions import (
     FileTypeError,
     FileUploadError,
     MalwareDetectedError,
+    MediaRateLimitError,
     ScannerUnavailableError,
     StorageQuotaExceededError,
 )
@@ -342,6 +345,24 @@ class ChannelAttachmentsMixin(ChannelBase):
                 )
             except HTTPException:
                 raise
+            except MediaRateLimitError as e:
+                # An exhausted upload budget is a temporary denial, not a
+                # server fault: answer 429 with the retry hint instead of
+                # letting the generic handler turn it into a 500.
+                retry_after = max(1, math.ceil(e.retry_after_seconds))
+                logger.warning(
+                    f"Attachment upload rate limited for user {current_user.user_id}: {e}"
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": {
+                            "code": 429,
+                            "message": "Upload rate limit exceeded",
+                        }
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
             except StorageQuotaExceededError as e:
                 logger.warning(
                     f"Storage quota blocked attachment for user {current_user.user_id}: {e}"
