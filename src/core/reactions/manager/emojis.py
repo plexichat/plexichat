@@ -1,7 +1,6 @@
 from typing import Optional, List, Dict
 from dataclasses import replace
 from io import BytesIO
-from PIL import Image
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from .emoji_lookup_cache import (
@@ -22,6 +21,30 @@ from ..exceptions import (
 
 
 from .protocol import ReactionProtocol
+
+
+# Pillow is only needed when a custom emoji image is validated, so it is not
+# imported at module load. ``Image`` stays readable as ``emojis.Image`` through
+# the PEP 562 ``__getattr__`` (tests patch ``emojis.Image.open``), and internal
+# uses go through ``_pillow_image`` so a patched attribute is never replaced.
+
+
+def _pillow_image():
+    """Import Pillow's Image module once on first use."""
+    image = globals().get("Image")
+    if image is None:
+        from PIL import Image
+
+        globals()["Image"] = Image
+        image = Image
+    return image
+
+
+def __getattr__(name: str):
+    """Resolve ``Image`` lazily (PEP 562) instead of importing Pillow at load."""
+    if name == "Image":
+        return _pillow_image()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # One statement re-checks the per-server emoji cap at the instant of the
@@ -218,7 +241,7 @@ class EmojiOpsMixin(ReactionProtocol):
             )
 
         try:
-            img = Image.open(BytesIO(image_data))
+            img = _pillow_image().open(BytesIO(image_data))
             img.verify()
             width_hint = img.width
             height_hint = img.height

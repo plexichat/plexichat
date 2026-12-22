@@ -22,11 +22,28 @@ from src.core.avatars.manager.upload_guard import (
     check_image_decode_limits,
 )
 
-# Hoisted out of ImageProcessor.get_metadata's per-EXIF-tag loop. TAGS is an
-# immutable Pillow lookup table with no project-module dependencies, so binding
-# it once at import time removes one import dispatch per tag with no behavior
-# change and no circular-import surface.
-from PIL.ExifTags import TAGS
+# Pillow is only needed when an image is actually processed, so it is not
+# imported at module load. ``TAGS`` is an immutable Pillow lookup table used by
+# ImageProcessor.get_metadata; it is resolved once on first use by
+# ``_exif_tags`` below and stays readable as ``images.TAGS`` through the PEP 562
+# ``__getattr__`` (tests compare it to ``PIL.ExifTags.TAGS`` by identity).
+
+
+def _exif_tags():
+    """Import Pillow's EXIF tag table once on first use."""
+    tags = globals().get("TAGS")
+    if tags is None:
+        from PIL.ExifTags import TAGS as tags
+
+        globals()["TAGS"] = tags
+    return tags
+
+
+def __getattr__(name: str):
+    """Resolve ``TAGS`` lazily (PEP 562) instead of importing Pillow at load."""
+    if name == "TAGS":
+        return _exif_tags()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Default security limits
@@ -239,9 +256,10 @@ class ImageProcessor:
                 raw_exif = getattr(img, "_getexif")()
                 if raw_exif:
                     exif_data = {}
+                    tags = _exif_tags()
                     for tag_id, value in raw_exif.items():
                         try:
-                            tag = TAGS.get(tag_id, tag_id)
+                            tag = tags.get(tag_id, tag_id)
                             if isinstance(value, bytes):
                                 continue
                             exif_data[tag] = value
