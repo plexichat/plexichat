@@ -392,6 +392,18 @@ def _replay_event_allowed(payload: Any, intents: int) -> bool:
     if server_id is None:
         server_id = _as_id(data.get("guild_id"))
     channel_id = _as_id(data.get("channel_id"))
+    # The recorded frame carries the authoritative routing scope stamped at
+    # dispatch time (``REPLAY_SCOPE_KEY``; stripped again before the wire).
+    # ``d`` does not carry it for every producer -- a guild TYPING_START has
+    # only ``channel_id`` -- so classifying from ``d`` alone treated a guild
+    # typing frame as a DM one: it was pruned for a client holding exactly
+    # GUILD_MESSAGE_TYPING, and could be delivered to a DM-typing-only client
+    # that never requested the guild intent. Prefer the stamped scope; fall
+    # back to ``d`` for frames recorded before it existed.
+    scope = payload.get(REPLAY_SCOPE_KEY)
+    if isinstance(scope, (list, tuple)) and len(scope) == 2:
+        server_id = _as_id(scope[0])
+        channel_id = _as_id(scope[1])
     event = Event(
         event_type=event_type,
         data=data,
@@ -673,15 +685,21 @@ class Session:
         # ``kept.pop(0)`` / ``sizes.pop(0)`` shifted every surviving entry on
         # each eviction, making a wide hydration O(n^2) in the event count.
         # Convert back to lists at the boundary so callers keep the exact same
-        # return type and FIFO order.
-        kept: deque = deque()
-        sizes: deque = deque()
-        total = 0
+        # return type.
         limit = max(1, int(max_events))
-        seen_sequences: set = set()
         if not isinstance(events, (list, tuple)):
-            return list(kept), list(sizes)
-        for event in events:
+            return [], []
+
+        # First pass: drop every frame the replay read can neither order nor
+        # safely send, and measure each survivor once. The sort below happens
+        # BEFORE the bounded window: a peer-written snapshot may list frames
+        # out of sequence order, and evicting "oldest-first" from source order
+        # would then discard the newest frames while keeping stale ones (and
+        # leave the replay floor pointing at a frame still in the window).
+        # ``index`` keeps the sort stable, so duplicate sequences still
+        # collapse to their first source copy, exactly as before.
+        candidates: List[tuple] = []
+        for index, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
             # A replay frame can only be ordered against the client's acked
@@ -689,16 +707,13 @@ class Session:
             # carries a plain-int ``s``. A peer-written snapshot may carry a
             # missing/string/float/bool ``s``: comparing it against an int
             # raises TypeError on the resume path, and treating bool as 1
-            # silently mis-orders the buffer. Drop such frames fail-closed,
-            # and collapse duplicate sequences (the same frame recorded on
-            # two workers, or merged twice) to the first copy, so RESUME
-            # never puts one ``s`` on the wire twice.
+            # silently mis-orders the buffer. Drop such frames fail-closed.
             sequence = event.get("s")
             # ``type(...) is int``, not ``isinstance``: an int subclass
             # passes ``isinstance`` yet is not the plain int every ``s``
             # consumer (dispatcher ceiling included) requires, and its
             # comparisons cannot be trusted. Drop it like bool/float/str.
-            if type(sequence) is not int or sequence in seen_sequences:
+            if type(sequence) is not int:
                 continue
             size = payload_size(event)
             if size > MAX_REPLAY_EVENT_BYTES:
@@ -706,6 +721,19 @@ class Session:
                     f"Dropping oversized replay event during session hydration "
                     f"(>{MAX_REPLAY_EVENT_BYTES} bytes)"
                 )
+                continue
+            candidates.append((sequence, index, event, size))
+        candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
+
+        kept: deque = deque()
+        sizes: deque = deque()
+        total = 0
+        seen_sequences: set = set()
+        for sequence, _index, event, size in candidates:
+            # Collapse duplicate sequences (the same frame recorded on two
+            # workers, or merged twice) to the first copy, so RESUME never
+            # puts one ``s`` on the wire twice.
+            if sequence in seen_sequences:
                 continue
             while kept and (
                 len(kept) >= limit or total + size > MAX_SESSION_REPLAY_BYTES
@@ -964,6 +992,12 @@ class Session:
             if size <= MAX_REPLAY_EVENT_BYTES:
                 seen_sequences.add(sequence)
                 result.append(event)
+        # Emit in sequence order even when the buffer was assembled out of
+        # order (a legacy/peer-written snapshot that bypassed hydration, or a
+        # caller mutating ``replay_events`` directly). ``s`` is the only
+        # ordering key and the client applies frames in arrival order; every
+        # entry here is a deduped plain-int sequence, so the sort is total.
+        result.sort(key=lambda replay_event: replay_event["s"])
         return result
 
     def can_replay_from(self, after_sequence: int) -> bool:
