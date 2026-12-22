@@ -6,6 +6,7 @@ Files are encrypted before upload and decrypted after download.
 """
 
 import io
+import tempfile
 from typing import BinaryIO, Tuple, Optional, Iterator, cast
 
 import utils.logger as logger
@@ -202,17 +203,24 @@ class EncryptedStorage(StorageBackendBase):
 
         try:
             aad = self._get_aad(path)
-            output = io.BytesIO()
-
-            self._streaming_encryptor.encrypt_stream(stream, output, size, aad)
-
-            output.seek(0)
             enc_path = path + ".enc"
-            encrypted_size = output.getbuffer().nbytes
 
-            self._backend.store_stream(
-                output, enc_path, "application/octet-stream", encrypted_size
-            )
+            # Encrypt into a disk-backed spool, never an in-memory buffer.
+            # The encrypted payload is as large as the input, so the old
+            # ``io.BytesIO`` output pinned the whole file in memory before
+            # the backend ever saw a byte: a 200 MiB chunked upload peaked at
+            # ~219 MiB RSS here while the plaintext path peaked at ~21 MiB.
+            # A temporary file keeps exactly one encryption chunk resident
+            # and hands the backend a seekable stream with the same bytes.
+            with tempfile.TemporaryFile() as output:
+                self._streaming_encryptor.encrypt_stream(stream, output, size, aad)
+
+                encrypted_size = output.tell()
+                output.seek(0)
+
+                self._backend.store_stream(
+                    output, enc_path, "application/octet-stream", encrypted_size
+                )
 
             logger.debug(
                 f"Stored encrypted stream: {path} ({size} -> {encrypted_size} bytes)"
