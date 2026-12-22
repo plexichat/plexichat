@@ -214,7 +214,23 @@ class ConnectionPool:
                         self._wait_queue.append(token)
                         wait_started = time.monotonic()
                         continue
-                    self._condition.wait(remaining)
+                    # Park in bounded slices while the pool is exhausted. The
+                    # exhaustion-time reap above runs only once, on entry: a
+                    # waiter that arrives while a leaked connection is still
+                    # "fresh" used to sleep until its acquire timeout even
+                    # though that connection became reclaimable a moment
+                    # later -- under sustained fan-out every leaked slot
+                    # turned into a burst of spurious TimeoutErrors. Waking at
+                    # the reclaim threshold (the earliest moment any parked
+                    # connection can become eligible) and re-running the reap
+                    # closes that gap without polling faster than the policy
+                    # can act.
+                    wait_for = remaining
+                    if not self._available and self._total_created >= self._max_size:
+                        wait_for = min(remaining, max(0.05, self._idle_reclaim_seconds))
+                    self._condition.wait(wait_for)
+                    if not self._available and self._total_created >= self._max_size:
+                        self._reap_idle_unlocked()
 
                 if self._available:
                     conn = self._available.pop()

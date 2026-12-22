@@ -95,6 +95,32 @@ def test_exhausted_pool_reclaims_idle_leaked_connections(setup_logging, tmp_path
             thread.join(timeout=5)
 
 
+def test_parked_waiter_reclaims_connection_that_goes_idle(setup_logging, tmp_path):
+    """A checkout that parks before the leak is idle still reclaims it.
+
+    The exhaustion-time reap used to run only once, on entry: a waiter that
+    arrived while the leaked connections were still "fresh" slept until its
+    acquire timeout even though they became reclaimable a moment later. Under
+    sustained fan-out every leaked slot turned into a burst of spurious
+    TimeoutErrors instead of a short wait. Parking in reclaim-threshold slices
+    and re-running the reap fixes that.
+    """
+    pool = _make_pool(tmp_path, max_connections=2, idle_reclaim_seconds=0.1)
+    release = threading.Event()
+    _, threads = _leak_connections(pool, 2, release)
+    try:
+        start = time.monotonic()
+        conn = pool.get_connection(timeout=2)
+        elapsed = time.monotonic() - start
+        # Reclaimed once the leaks went idle (~0.1s), not at the 2s timeout.
+        assert elapsed < 1.0, f"waiter slept {elapsed:.3f}s instead of reclaiming"
+        pool.return_connection(conn, force_close=True)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+
 def test_exhaustion_still_blocks_when_connections_are_active(setup_logging, tmp_path):
     """Genuinely busy connections (touched recently) are NOT reclaimed."""
     pool = _make_pool(tmp_path, max_connections=4, idle_reclaim_seconds=60)
