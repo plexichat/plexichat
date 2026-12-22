@@ -4,7 +4,7 @@ Read receipt routes - Message acknowledgment and unread counts.
 
 from src.core.security.hardening import parse_id
 
-from typing import Any, Optional, Dict, NoReturn
+from typing import Any, Optional, Dict, List, NoReturn
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from starlette.concurrency import run_in_threadpool
 
@@ -294,39 +294,108 @@ def _bulk_unread_channel_bindings(servers, conversation_ids):
                 except (TypeError, ValueError, KeyError):
                     bindings[conv] = False  # fail closed
                     continue
-                bindings[conv] = (channel_id, server_id)
+                # Keep the authoritative row alongside the ids: the per-row
+                # gate can then prove membership/view without re-reading the
+                # same srv_channels row (see _viewer_can_read_channel).
+                bindings[conv] = (channel_id, server_id, row)
     except Exception as exc:
         logger.debug(f"unread-count channel binding batch failed: {exc}")
         return None
     return bindings
 
 
-def _viewer_can_read_channel(user_id: int, channel_id, server_id, servers_mod) -> bool:
+def _warm_unread_permissions(servers, user_id, bindings):
+    """Resolve the page's channel permission maps once per server.
+
+    ``_viewer_can_read_channel`` asks a channel-scoped question per row, and a
+    cold channel re-runs the whole server/member context (owner, member, role
+    rows, channel overrides) for every channel of the page. The batch resolver
+    used by the channel listing does that context once per server and applies
+    each channel's overrides with set-based queries, warming the exact
+    per-channel entries the per-row gate reads back. This is best-effort
+    warming only: the per-row gate below stays authoritative and fails
+    closed, so a batch failure or refusal can cost queries but never widen
+    access.
+    """
+    if servers is None or not bindings:
+        return
+    try:
+        manager = servers._get_manager()
+    except Exception:
+        manager = servers
+    # The public facade delegates to the internal ServerManager, which owns
+    # the role handler; look on the object and one level of delegation.
+    role_handler = getattr(manager, "role_handler", None)
+    if role_handler is None:
+        role_handler = getattr(getattr(manager, "_manager", None), "role_handler", None)
+    batch = getattr(role_handler, "get_permissions_batch", None)
+    if not callable(batch):
+        return
+    grouped: Dict[int, List[int]] = {}
+    for gate in bindings.values():
+        if not isinstance(gate, tuple) or len(gate) < 2:
+            continue
+        channel_id, server_id = gate[0], gate[1]
+        if channel_id is None or server_id is None:
+            continue
+        try:
+            grouped.setdefault(int(server_id), []).append(int(channel_id))
+        except (TypeError, ValueError):
+            continue
+    for server_id, channel_ids in grouped.items():
+        try:
+            batch(user_id, server_id, channel_ids)
+        except Exception:
+            continue
+
+
+def _viewer_can_read_channel(
+    user_id: int, channel_id, server_id, servers_mod, channel_row=None
+) -> bool:
     """Viewer-specific half of the unread gate, given a proven binding.
 
     ``get_channel`` (live ``channels.view``) and ``messages.read`` depend on
     the viewer, so they are deliberately NOT folded into the bulk binding
     read. Only the membership-agnostic id-to-channel/server mapping above is
     viewer-independent. Every failure to prove a grant fails closed.
+
+    ``channel_row`` is the authoritative, non-deleted ``srv_channels`` row the
+    bulk read already fetched for this exact conversation. When supplied, the
+    visibility decision goes through ``channel_row_visible`` -- the documented
+    equivalent of ``get_channel``'s membership + ``channels.view`` gate that
+    skips its ``SELECT * FROM srv_channels WHERE id = ?`` point read. The
+    ``messages.read`` verdict below is unchanged either way.
     """
-    get_channel = getattr(servers_mod, "get_channel", None)
-    if callable(get_channel):
+    row_visible = getattr(servers_mod, "channel_row_visible", None)
+    if channel_row is not None and callable(row_visible):
         try:
-            channel = get_channel(channel_id, user_id)
+            if not row_visible(channel_row, user_id):
+                return False
         except Exception:
-            return False
-        if channel is None:
             return False
         if server_id is None:
             server_id = (
-                channel.get("server_id")
-                if isinstance(channel, dict)
-                else getattr(channel, "server_id", None)
+                channel_row.get("server_id") if isinstance(channel_row, dict) else None
             )
-    elif server_id is None:
-        # No view accessor and no server id from the reverse lookup: the live
-        # view grant cannot be proven.
-        return False
+    else:
+        get_channel = getattr(servers_mod, "get_channel", None)
+        if callable(get_channel):
+            try:
+                channel = get_channel(channel_id, user_id)
+            except Exception:
+                return False
+            if channel is None:
+                return False
+            if server_id is None:
+                server_id = (
+                    channel.get("server_id")
+                    if isinstance(channel, dict)
+                    else getattr(channel, "server_id", None)
+                )
+        elif server_id is None:
+            # No view accessor and no server id from the reverse lookup: the live
+            # view grant cannot be proven.
+            return False
 
     if not server_id:
         return False
@@ -1077,6 +1146,9 @@ def get_all_unread_counts(
         bindings = (
             _bulk_unread_channel_bindings(servers_mod, parsed_ids) if parsed_ids else {}
         )
+        # Resolve the bound channels' permission maps once per server before
+        # the per-row gate; the gate still decides every row on its own.
+        _warm_unread_permissions(servers_mod, current_user.user_id, bindings)
 
         def _unread_visible(raw_conv):
             if bindings is not None and not isinstance(raw_conv, bool):
@@ -1090,9 +1162,13 @@ def get_all_unread_counts(
                         return True  # genuine DM/group: no channel gate
                     if gate is False:
                         return False  # unproven binding: fail closed
-                    if isinstance(gate, tuple) and len(gate) == 2:
+                    if isinstance(gate, tuple) and len(gate) >= 2:
                         return _viewer_can_read_channel(
-                            current_user.user_id, gate[0], gate[1], servers_mod
+                            current_user.user_id,
+                            gate[0],
+                            gate[1],
+                            servers_mod,
+                            channel_row=gate[2] if len(gate) >= 3 else None,
                         )
             # Unproven spelling or failed bulk read: the original per-row
             # resolver decides, and it fails closed.
