@@ -327,6 +327,33 @@ def _mask_ice_url_userinfo(message: str) -> str:
     return _ICE_URL_USERINFO_RE.sub(r"\1***@", message)
 
 
+# One-time recovery factors (backup/recovery codes, TOTP/OTP seeds and codes)
+# complete a login exactly like a password, but their names are absent from the
+# keyword vocabulary above: ``backup_codes`` tokenises to ``backup``/``codes``
+# and ``totp`` never equals ``otp``. Match the family explicitly instead of
+# adding the over-broad ``backup``/``otp`` triggers (which would also mask
+# benign diagnostics such as ``backup_path`` or ``totp_enabled``). Bounded
+# classes and no nested quantifier keep the scan linear-time.
+_ONE_TIME_CREDENTIAL_RE = re.compile(
+    r"(?i)\b((?:[a-z0-9]+[._-])*"
+    r"(?:backup|recovery)[._-]?codes?"
+    r"|(?:totp|otp|mfa|2fa)(?:[._-]?(?:secret|code|seed))?)"
+    r"([\"'\s]*[:=]\s*[\"']?)"
+    r"([^\s\"',}]+)"
+)
+_ONE_TIME_MASK = "********"
+
+
+def _mask_one_time_credentials(message: str) -> str:
+    """Mask backup/recovery codes and OTP/TOTP seeds or codes in free text."""
+    lowered = message.lower()
+    if not any(
+        word in lowered for word in ("backup", "recovery", "totp", "otp", "mfa", "2fa")
+    ):
+        return message
+    return _ONE_TIME_CREDENTIAL_RE.sub(r"\1\2" + _ONE_TIME_MASK, message)
+
+
 # SDP bodies and ICE candidates reach log lines through error paths (an
 # exception that embeds the rejected description, a dump of a rejected gateway
 # frame). They carry the short-lived ICE/TURN credentials (``a=ice-ufrag`` /
@@ -628,6 +655,11 @@ def sanitize_log_message(message: str) -> str:
         ]
         for pattern, repl in patterns:
             message = re.sub(pattern, repl, message)
+
+    # One-time recovery factors have no trigger word in the patterns above, so
+    # mask them unconditionally (the helper short-circuits on a cheap substring
+    # check for lines that cannot carry the family).
+    message = _mask_one_time_credentials(message)
 
     # Query-string credentials (``?code=``, ``&sig=``, ``&state=``, ...) are not
     # covered by the keyword pass above: those keys are not trigger words and

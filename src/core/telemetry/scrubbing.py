@@ -64,6 +64,23 @@ _KEY_TOKENS = re.compile(r"[^a-z0-9]+")
 # already used for DSAR export fields. Ordinary metadata is unaffected.
 _SENSITIVE_SUFFIXES = ("_hash", "_salt", "_nonce", "_encrypted")
 
+# One-time recovery factors are credentials too: a backup/recovery code, a
+# TOTP seed or a short-lived OTP completes a login exactly like a password.
+# The token vocabulary above already lists ``otp``/``mfa`` but cannot see them
+# here: ``backup_codes`` tokenises to ``backup``/``codes`` and ``totp`` is one
+# token that never equals ``otp``. Match the credential family by full name
+# instead of adding the over-broad ``backup`` stem (which would also redact
+# benign metadata such as ``backup_path``). An optional qualifier prefix keeps
+# ``admin_backup_codes`` covered; a trailing ``_hash``/``_encrypted`` variant is
+# already caught by the suffix rule above.
+_ONE_TIME_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:[a-z0-9]+[._-])*"
+    r"(?:"
+    r"(?:backup|recovery)[._-]?codes?"
+    r"|(?:totp|otp|mfa|2fa)(?:[._-]?(?:secret|code|seed))?"
+    r")"
+)
+
 # Keys whose ``_hash`` value is an intentional, non-secret digest that must not
 # be redacted: the DSAR audit chain's ``integrity_hash`` (the tamper-evident
 # checksum) and ``identifier_hash`` (a pseudonymised user id). Redacting either
@@ -149,6 +166,19 @@ _NAMED_PREFIX_RE = re.compile(
 )
 _PEM_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+)
+# Free-text counterpart of ``_ONE_TIME_CREDENTIAL_KEY_RE``: the generic inline
+# rule above knows token/secret/password but not the one-time recovery family,
+# so ``backup_code=...``, ``totp=...`` or ``otp: 123456`` stayed verbatim in
+# audit details. Values are bounded and the key alternation has no nested
+# quantifier, so the scan stays linear-time.
+_ONE_TIME_CREDENTIAL_RE = re.compile(
+    r"\b((?:[A-Za-z0-9]+[._-])*"
+    r"(?:backup|recovery)[._-]?codes?"
+    r"|(?:totp|otp|mfa|2fa)(?:[._-]?(?:secret|code|seed))?)"
+    r"[\"']?\s*[:=]\s*(?!\[REDACTED\])"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
+    re.IGNORECASE,
 )
 
 # Unicode confusables in credential keys are a separate bypass from the ASCII
@@ -303,6 +333,12 @@ def _is_sensitive_key(key: Any) -> bool:
     # ordinary word (``request_nonce``, ``user_hash``, ``data_encrypted``).
     if lowered.endswith(_SENSITIVE_SUFFIXES):
         return True
+    # One-time recovery factors (backup/recovery codes, TOTP/OTP seeds and
+    # codes) are full-match names, not single tokens, so they need their own
+    # rule. Checked on the raw lowered key: the camelCase pass below only
+    # rewrites case transitions, none of which this family relies on.
+    if _ONE_TIME_CREDENTIAL_KEY_RE.fullmatch(lowered):
+        return True
     # Normalise camelCase/PascalCase/acronym keys before tokenising, otherwise
     # ``clientSecret`` / ``accessToken`` are single tokens that evade the set
     # while their snake_case equivalents are redacted. Already-lower-case keys
@@ -384,6 +420,7 @@ def scrub_text(text: str, _budget: Optional[List[int]] = None) -> str:
     text = _PEM_RE.sub(REDACTED, text)
     text = _JWT_RE.sub(REDACTED, text)
     text = _NAMED_PREFIX_RE.sub(REDACTED, text)
+    text = _ONE_TIME_CREDENTIAL_RE.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
     text, inline_hits = _INLINE_SECRET_RE.subn(
         lambda m: f"{m.group(1)}={REDACTED}", text
     )
