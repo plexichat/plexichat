@@ -138,6 +138,8 @@ def _patches(db):
     return ExitStack(), (
         patch.object(routes, "check_host_restriction"),
         patch.object(routes, "_require_role_manager", return_value=1),
+        # Step-up is covered by test_admin_role_assignment_stepup.py.
+        patch.object(routes, "_require_admin_reauth"),
         patch("src.api.get_db", return_value=db),
         patch("src.core.admin.permissions.can_delegate_permissions", return_value=True),
         patch.object(routes, "invalidate_privilege_caches"),

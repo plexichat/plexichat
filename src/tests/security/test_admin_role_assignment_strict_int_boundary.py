@@ -79,6 +79,8 @@ def _patch(monkeypatch, db, actor=10):
     """Bypass auth and let every hierarchy/grantability gate pass."""
     monkeypatch.setattr(roles, "check_host_restriction", lambda r: None)
     monkeypatch.setattr(roles, "_require_role_manager", lambda r: actor)
+    # Step-up is covered by test_admin_role_assignment_stepup.py.
+    monkeypatch.setattr(roles, "_require_admin_reauth", lambda *a: None)
     monkeypatch.setattr(api, "get_db", lambda: db)
     monkeypatch.setattr(
         roles,
@@ -104,7 +106,11 @@ def _patch(monkeypatch, db, actor=10):
 def _body(admin_id, role_id):
     # Directly constructed body: bypasses Pydantic SnowflakeID validation, the
     # exact scenario that made the old bare int() a laundering boundary.
-    return SimpleNamespace(admin_id=admin_id, role_id=role_id)
+    # ``confirm_password`` is present because the route reads it before the
+    # (stubbed) step-up gate; its value is irrelevant to the id checks.
+    return SimpleNamespace(
+        admin_id=admin_id, role_id=role_id, confirm_password="step-up-stub"
+    )
 
 
 def test_harness_reaches_the_write(monkeypatch):

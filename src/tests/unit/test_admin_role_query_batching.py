@@ -73,6 +73,9 @@ def _request():
 def _patch_gate(monkeypatch, admin_id=1):
     monkeypatch.setattr(role_routes, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(role_routes, "_require_role_manager", lambda request: admin_id)
+    # Step-up is covered by test_admin_role_assignment_stepup.py; stub it so
+    # these tests stay focused on query batching.
+    monkeypatch.setattr(role_routes, "_require_admin_reauth", lambda *a, **kw: None)
     monkeypatch.setattr(perm_core, "log_admin_action", lambda *a, **kw: True)
 
 

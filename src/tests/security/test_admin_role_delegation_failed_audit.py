@@ -56,6 +56,7 @@ class _RoleUpdate:
 class _Assignment:
     admin_id = 42
     role_id = 11
+    confirm_password = None
 
 
 def _hierarchy_update():
@@ -121,6 +122,8 @@ def _enter_common(stack, sink):
         patch("src.core.admin.permissions.can_delegate_permissions", return_value=False)
     )
     stack.enter_context(patch("src.core.admin.permissions.log_admin_action", sink))
+    # Step-up is covered by test_admin_role_assignment_stepup.py.
+    stack.enter_context(patch.object(role_routes, "_require_admin_reauth"))
 
 
 def _assert_fixed_reason(seen, expected):
@@ -214,6 +217,8 @@ def test_rejected_delegation_forces_db_row_when_db_audit_disabled(
             patch.object(role_routes, "require_admin_permission", return_value=7)
         )
         stack.enter_context(patch("src.api.get_db", return_value=object()))
+        # Step-up is covered by test_admin_role_assignment_stepup.py.
+        stack.enter_context(patch.object(role_routes, "_require_admin_reauth"))
         stack.enter_context(
             patch.object(role_routes, "_load_hierarchy", return_value=hierarchy)
         )

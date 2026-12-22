@@ -16,6 +16,7 @@ from src.api.schemas.common import (
     SnowflakeIDParam,
     SuccessResponse,
 )
+from .security import _require_admin_reauth
 from .utils import check_host_restriction, require_admin_permission
 from src.api.schemas.policy_types import UIText, UIText500
 from src.core.auth.privilege_cache import invalidate_privilege_caches
@@ -357,6 +358,11 @@ class RoleAssignment(BaseModel):
 
     admin_id: SnowflakeID
     role_id: SnowflakeID
+    # A role grant is a privilege mutation: a valid session plus the
+    # ``admin.roles`` scope is not a fresh credential. Optional at the schema
+    # level so older clients that post no confirmation still reach the route
+    # and receive the uniform 401 step-up error instead of a 422.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 @router.get(
@@ -953,6 +959,14 @@ async def assign_role(request: Request, assignment: RoleAssignment):
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request data"}},
         )
+
+    # Granting a role elevates the target's privileges, so it needs the same
+    # fresh-password step-up as the admin access-token and session-purge
+    # mutations: without it a stolen admin session could plant durable
+    # privileges that outlive the revocation of that session. Runs after the
+    # id contract guard (invalid bodies keep their 400) and before any
+    # hierarchy read so an unconfirmed caller cannot probe role existence.
+    _require_admin_reauth(admin_id, assignment.confirm_password)
 
     import src.api as api
 
