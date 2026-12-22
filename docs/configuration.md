@@ -163,7 +163,11 @@ These are read outside the config file's interpolation layer:
 | Variable | Purpose |
 | --- | --- |
 | `PLEXICHAT_CONFIG` | Explicit config file path. |
+| `PLEXICHAT_CONFIG_OVERLAY` | Per-node overlay file merged over the base config; defaults to `<config dir>/node.yaml` when that exists. |
+| `PLEXICHAT_CONFIG_SOURCE` | Set to `valkey` to overlay the authoritative config snapshot from Valkey. |
+| `PLEXICHAT_CONFIG_SNAPSHOT_SIGN_KEY` | HMAC key used to verify the Valkey config snapshot; when unset the signature is not checked. |
 | `PLEXICHAT_CONFIG_DIR`, `PLEXICHAT_DATA_DIR` | Override the platform config and data bases. |
+| `BACKEND_REPLICAS` | Backend replica count; divides the fleet-wide PostgreSQL connection budget and warns when scaling without Valkey. |
 | `HOST`, `PORT` | Bind address/port; overridden by `--host` / `--port`. |
 | `NO_STRICT_CONFIG` | `true` continues startup after a type-validation failure (not recommended in production). |
 | `PLEXICHAT_ALLOW_INSECURE_SECRETS` | Explicit dev-only bypass of the production secret check; logged loudly when used. |
@@ -174,7 +178,7 @@ These are read outside the config file's interpolation layer:
 
 ### Overrides applied by `config_loader.py`
 
-Empty values are ignored. Boolean overrides are true only for `true`, `1` or `yes` (case-insensitive); invalid integers are logged and ignored.
+Empty values are ignored, except for `VALKEY_ENABLED`, `SEARCH_ENABLED` and `SEARCH_WRITE_TIME_INDEXING`, where an empty value sets `false`. Boolean overrides are true only for `true`, `1` or `yes` (case-insensitive); invalid integers are logged and ignored.
 
 | Area | Variables | Effect |
 | --- | --- | --- |
@@ -185,7 +189,7 @@ Empty values are ignored. Boolean overrides are true only for `true`, `1` or `ye
 | Alert thresholds | `MONITORING_ALERT_CPU_THRESHOLD`, `MONITORING_ALERT_MEMORY_THRESHOLD`, `MONITORING_ALERT_DB_POOL_THRESHOLD`, `MONITORING_ALERT_QUERY_TIME_MS`, `MONITORING_ALERT_DB_ERRORS_PER_MINUTE`, `MONITORING_ALERT_API_RESPONSE_TIME_MS`, `MONITORING_ALERT_ERROR_RATE_PERCENT`, `MONITORING_ALERT_ACTIVE_CONNECTIONS` | Floats or integers matching `monitoring.alert_thresholds`. |
 | Logging | `LOG_LEVEL` | Uppercased into `logging.level`. |
 | Media scanner | `SCANNER_ENABLED`, `SCANNER_HOST`, `SCANNER_PORT` | `media.scanner_*`; port must be 1–65535. |
-| Valkey | `VALKEY_ENABLED`, `VALKEY_PORT`, `VALKEY_DB`, `VALKEY_CONNECTION_POOL` | `VALKEY_CONNECTION_POOL` sets `valkey.connection_pool.max_connections`; port must be 1–65535. `VALKEY_HOST` and `VALKEY_PASSWORD` are consumed through placeholders in the defaults. |
+| Valkey | `VALKEY_ENABLED`, `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_DB`, `VALKEY_CONNECTION_POOL` | `VALKEY_CONNECTION_POOL` sets `valkey.connection_pool.max_connections`; port must be 1–65535. `VALKEY_PASSWORD` is consumed through its placeholder in the defaults. |
 | Search | `SEARCH_BACKEND`, `SEARCH_ENABLED`, `SEARCH_RESULT_LIMIT`, `SEARCH_BATCH_SIZE`, `SEARCH_WRITE_TIME_INDEXING` | `sqlite` maps to `sqlite_fts5` and `es` to `elasticsearch`; limits 1–1000. |
 | Meilisearch | `SEARCH_MEILISEARCH_HOST` / `MEILISEARCH_HOST`, `SEARCH_MEILISEARCH_API_KEY` / `MEILISEARCH_API_KEY` | Set `search.meilisearch.host` and `.api_key`. |
 | Elasticsearch | `SEARCH_ELASTICSEARCH_HOSTS` / `ELASTICSEARCH_HOSTS` | Comma-separated hosts mapped to `search.elasticsearch.hosts`. |

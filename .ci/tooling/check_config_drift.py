@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail if a committed config reference drifts from the programmatic defaults.
 
-The authoritative configuration is ``src/config_defaults.py``. Two committed
+The authoritative configuration is ``src/config_defaults.py``. Three committed
 references mirror it:
 
 * ``config/config.yaml`` -- a generated dump (a local, gitignored artifact).
@@ -12,6 +12,10 @@ references mirror it:
   block is what operators copy into their own file, so a key that is declared
   in the defaults but absent here is invisible, and a documented default that
   no longer matches the code misleads every reader.
+* ``docs/configuration.md`` -- the environment-variable reference. Every
+  variable ``src/server/config_loader.py`` reads must be documented, and a
+  variable listed in its loader table must still be read somewhere (by the
+  loader or through a ``${NAME}`` placeholder in the defaults).
 
 For the dump this check compares the *structure* (key paths and value types)
 against the defaults -- not the values, which legitimately differ (local
@@ -38,6 +42,8 @@ regenerating the dump).
 
 from __future__ import annotations
 
+import ast
+import re
 import sys
 from pathlib import Path
 
@@ -52,6 +58,12 @@ from src.config_defaults import get_default_config  # noqa: E402
 from utils.config.snapshot import config_sha256  # noqa: E402
 
 _DOCS_REFERENCE = _REPO_ROOT / "docs" / "default-config.md"
+_ENV_DOCS_REFERENCE = _REPO_ROOT / "docs" / "configuration.md"
+_CONFIG_LOADER = _REPO_ROOT / "src" / "server" / "config_loader.py"
+_ENV_SECTION = "## Environment variables"
+_ENV_LOADER_SUBSECTION = "### Overrides applied by"
+_BACKTICK_ENV = re.compile(r"`([A-Z][A-Z0-9_]+)`")
+_PLACEHOLDER_ENV = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)")
 
 # Reference values that are deliberately symbolic instead of the value the
 # defaults compute at runtime (the running build, generated secrets).
@@ -202,6 +214,93 @@ def _documented_config(path: Path) -> dict:
     return parsed
 
 
+def _env_names_read_by_loader() -> set[str]:
+    """Environment names ``config_loader`` reads.
+
+    Covers both the declarative ``ENV_OVERRIDE_TABLE`` entries and the explicit
+    ``os.getenv`` / ``os.environ.get`` calls, parsed from the source so the
+    check needs no import of the server package.
+    """
+    names: set[str] = set()
+    tree = ast.parse(_CONFIG_LOADER.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        first = node.args[0]
+        if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "getenv":
+            names.add(first.value)
+        elif (
+            isinstance(func, ast.Attribute)
+            and func.attr == "get"
+            and isinstance(func.value, ast.Attribute)
+            and func.value.attr == "environ"
+        ):
+            names.add(first.value)
+        elif isinstance(func, ast.Name) and func.id == "EnvRule":
+            names.add(first.value)
+    return names
+
+
+def _interpolated_env_names() -> set[str]:
+    """Environment names referenced by ``${NAME}`` placeholders in the defaults."""
+    names: set[str] = set()
+    for path in sorted((_REPO_ROOT / "src").glob("config_defaults*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names.update(_PLACEHOLDER_ENV.findall(node.value))
+    return names
+
+
+def _documented_env_names(text: str) -> tuple[set[str], set[str]]:
+    """Return the env names in the reference's env section and loader subsection."""
+    start = text.find(_ENV_SECTION)
+    if start < 0:
+        raise ValueError(f"{_ENV_DOCS_REFERENCE}: no '{_ENV_SECTION}' section found")
+    end = text.find("\n## ", start + len(_ENV_SECTION))
+    section = text[start : end if end >= 0 else len(text)]
+    documented = set(_BACKTICK_ENV.findall(section))
+    loader_at = section.find(_ENV_LOADER_SUBSECTION)
+    loader = (
+        set(_BACKTICK_ENV.findall(section[loader_at:])) if loader_at >= 0 else set()
+    )
+    return documented, loader
+
+
+def _check_env_reference(path: Path) -> bool:
+    """Check the documented env reference against what ``config_loader`` reads."""
+    documented, loader_documented = _documented_env_names(
+        path.read_text(encoding="utf-8")
+    )
+    read = _env_names_read_by_loader()
+    interpolated = _interpolated_env_names()
+
+    missing = sorted(read - documented)
+    dead = sorted(loader_documented - read - interpolated)
+
+    problems = False
+    if missing:
+        problems = True
+        print(
+            f"config drift: {len(missing)} env var(s) read by config_loader "
+            f"but missing from {path}:"
+        )
+        for name in missing:
+            print(f"  - {name}")
+    if dead:
+        problems = True
+        print(
+            f"config drift: {len(dead)} env var(s) documented in {path} "
+            "but read nowhere:"
+        )
+        for name in dead:
+            print(f"  + {name}")
+    return not problems
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
     sha_ref: str | None = None
@@ -275,6 +374,8 @@ def main(argv: list[str]) -> int:
             tokens=_path_tokens(),
             dynamic=_DYNAMIC_VALUE_PATHS,
         ):
+            status = 1
+        if not _check_env_reference(_ENV_DOCS_REFERENCE):
             status = 1
 
     if status:
