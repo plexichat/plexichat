@@ -346,6 +346,7 @@ async def create_webhook(
     responses={
         400: {"model": ErrorResponse, "description": "Invalid webhook ID"},
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        403: {"model": ErrorResponse, "description": "Permission denied"},
         404: {"model": ErrorResponse, "description": "Webhook not found"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
@@ -393,13 +394,22 @@ async def get_webhook(
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(
-                f"Error fetching webhook {wid} for user {current_user.user_id}: {e}",
-                exc_info=True,
+            # Typed mapping, exactly like the update/delete/regenerate
+            # siblings: a caller who may not manage this webhook is an
+            # authorization refusal (403), a vanished row is 404. The old
+            # blanket 500 answered a foreign *existing* id differently from
+            # a missing one (500 vs 404), turning the status line into a
+            # cross-tenant existence oracle and reporting a denial as a
+            # server fault.
+            logger.warning(
+                f"Webhook {wid} refused for user {current_user.user_id}: "
+                f"{type(e).__name__}"
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={"error": {"code": 500, "message": "Internal server error"}},
+            raise_mapped(
+                e,
+                not_found_message="Webhook not found",
+                permission_message="Permission denied",
+                invalid_message="Invalid request",
             )
     except HTTPException:
         raise
