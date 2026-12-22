@@ -36,6 +36,22 @@ _BACKGROUND_WORKER_MODULES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _gateway_ws_max_size() -> int:
+    """Transport-level WebSocket message ceiling handed to uvicorn.
+
+    uvicorn assembles a complete WebSocket message before the ASGI app can
+    inspect it, so the gateway's own frame guard only rejects an oversized
+    message *after* the bytes were buffered -- and uvicorn queues up to
+    ``ws_max_queue`` (32) messages per connection, multiplying that. Its
+    default ceiling is 16 MiB; the gateway's is at most 256 KiB. Reuse the
+    gateway's configured, hard-clamped limit so the transport closes the
+    message first (1009) and only legitimate frames ever reach the app.
+    """
+    from src.api.websocket.frames import inbound_frame_limit
+
+    return inbound_frame_limit()
+
+
 def _build_uvicorn_server(uvi_config: Any, owner: "PlexichatServer") -> Any:
     """Create uvicorn's server with drain-aware signal handling.
 
@@ -394,6 +410,10 @@ class PlexichatServer:
             loop="asyncio",
             proxy_headers=True,
             forwarded_allow_ips=forwarded_allow_ips or "127.0.0.1",
+            # Bound a single WebSocket message at the transport, before
+            # uvicorn buffers it and long before the gateway's own guard can
+            # run. See ``_gateway_ws_max_size``.
+            ws_max_size=_gateway_ws_max_size(),
             **ssl_config,
         )
 
