@@ -104,7 +104,7 @@ def env(monkeypatch):
         return SimpleNamespace(allowed=True, retry_after=0)
 
     monkeypatch.setattr(routes.ratelimit, "acheck_rate_limit", _allow)
-    monkeypatch.setattr(routes.asyncio, "create_task", lambda coro: coro.close())
+    monkeypatch.setattr(routes._reaction_tasks, "spawn", lambda coro: coro.close())
 
     fake_reactions = _FakeReactions()
     monkeypatch.setattr(routes.api, "get_reactions", lambda: fake_reactions)

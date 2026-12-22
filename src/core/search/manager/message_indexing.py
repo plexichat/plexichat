@@ -12,7 +12,7 @@ from ..models import IndexedMessage
 # must be dropped. Scope the invalidation to message caches only: clearing
 # the user/server memos on every send/edit would discard unrelated hot
 # entries.
-_MESSAGE_RESULT_CACHE_NAMES = ("messages", "messages_page")
+_MESSAGE_RESULT_CACHE_NAMES = ("messages", "messages_page", "messages_scan_chunks")
 
 # Reindex streams messages through memory in fixed-size pages: select one
 # page, decrypt it, hand it to the indexer, drop the plaintext, then move on.

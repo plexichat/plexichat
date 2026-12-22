@@ -82,6 +82,8 @@ class TestRoleMutationInvalidation:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "_require_role_manager", return_value=1),
+            # Step-up is covered by test_admin_role_assignment_stepup.py.
+            patch.object(role_routes, "_require_admin_reauth"),
             patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy()),
             patch("src.api.get_db", return_value=FakeDB()),
             patch.object(role_routes, "invalidate_privilege_caches") as invalidate,
@@ -120,6 +122,7 @@ class TestRoleMutationInvalidation:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "_require_role_manager", return_value=1),
+            patch.object(role_routes, "_require_admin_reauth"),
             patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy()),
             patch("src.api.get_db", return_value=FakeDB(one={"admin_id": 2})),
             patch.object(role_routes, "invalidate_privilege_caches") as invalidate,
@@ -134,6 +137,7 @@ class TestRoleMutationInvalidation:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "_require_role_manager", return_value=1),
+            patch.object(role_routes, "_require_admin_reauth"),
             patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy()),
             patch("src.api.get_db", return_value=FakeDB(one={"count": 0})),
             patch.object(role_routes, "invalidate_privilege_caches") as invalidate,
