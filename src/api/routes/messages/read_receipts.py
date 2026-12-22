@@ -24,6 +24,7 @@ from src.api.schemas.messages import (
     BulkReadResponse,
 )
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
+from src.core.bounded_tasks import BoundedTaskRegistry
 from src.core.database import cached
 from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.servers.exceptions import (
@@ -35,6 +36,16 @@ from src.core.servers.exceptions import (
 from .helpers import require_snowflake
 
 router = APIRouter(tags=["Messages"])
+
+# Read receipts are the highest-frequency fan-out after typing: every message a
+# user reads emits one MESSAGE_ACK, and the bulk route fans out one event per
+# marked channel. The broadcast is detached so the ack response never waits on
+# recipient resolution, but an uncapped burst (a client scrolling through many
+# channels, or a slow dispatcher) would grow one task per event without limit.
+# The shared registry keeps strong references, reaps finished tasks (retrieving
+# their outcome) and sheds past a hard cap -- receipts are best-effort and the
+# next ack re-sends the cursor.
+_read_receipt_tasks = BoundedTaskRegistry("Read receipt ack")
 
 # The bulk ACK body is a small id->cursor map (at most ``max_channels`` short
 # entries). Without an endpoint-level cap, a crafted multi-megabyte JSON object
@@ -671,7 +682,6 @@ async def acknowledge_messages(
                 )
 
         # Broadcast read receipt event via WebSocket (fire and forget)
-        import asyncio
 
         async def dispatch_ack():
             try:
@@ -767,7 +777,7 @@ async def acknowledge_messages(
                 logger.error(f"Failed to broadcast MESSAGE_ACK: {e}", exc_info=True)
 
         if count > 0:
-            asyncio.create_task(dispatch_ack())
+            _read_receipt_tasks.spawn(dispatch_ack())
 
         return AckResponse(success=True, messages_marked=count)
     except HTTPException:
@@ -928,8 +938,6 @@ async def acknowledge_messages_bulk(
         )
 
     try:
-        import asyncio
-
         # Validate the whole bulk map before any mutation: a negative or
         # oversized channel/message id is rejected up front instead of being
         # passed to mark_read and silently swallowed by the per-entry handler.
@@ -992,7 +1000,7 @@ async def acknowledge_messages_bulk(
             try:
                 # Broadcast MESSAGE_ACK so other participants see live read
                 # checkmarks (B4).
-                asyncio.create_task(
+                _read_receipt_tasks.spawn(
                     _dispatch_message_ack_broadcast(
                         channel_id=cid,
                         message_id=mid,
