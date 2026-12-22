@@ -59,6 +59,27 @@ class EvaluationMixin(AutoModProtocol):
                 f"Message from user {user_id} failed validation: {validation_result.error_message}"
             )
 
+        # A scoped pass with no enabled rules in scope can never produce a
+        # violation, so resolve its rule set BEFORE the role join and the
+        # exemption probes. The asynchronous AI pass runs after every
+        # broadcast message, and a server with no AI-moderation rules (the
+        # default rule set is all non-AI) used to pay the whole exemption
+        # pipeline -- the member role join, the owner read and every
+        # channel/role/global exemption query -- to evaluate zero rules.
+        # The verdict is identical: with no rules the loop below can only
+        # return the same passing CheckResult the early return builds.
+        scoped_rules: Optional[List[Rule]] = None
+        if rule_scope == "ai":
+            scoped_rules = self._get_server_rules(
+                server_id, enabled_only=True, rule_scope="ai"
+            )
+            if not scoped_rules:
+                logger.debug(
+                    f"No AI rules (scope={rule_scope}) for server {server_id}; "
+                    "skipping exemption resolution"
+                )
+                return CheckResult(passed=True, violations=[], actions_to_take=[])
+
         # Resolve the user's role set once for this message. Both the global
         # exemption check and every per-rule exemption check need it; fetching
         # it inside each of them re-ran the same JOIN M+1 times per message.
@@ -73,8 +94,12 @@ class EvaluationMixin(AutoModProtocol):
         # Scope is applied while selecting rows (see _get_server_rules), so
         # each pass maps only the rules it will actually run instead of the
         # whole server rule set twice per message.
-        rules = self._get_server_rules(
-            server_id, enabled_only=True, rule_scope=rule_scope
+        rules = (
+            scoped_rules
+            if scoped_rules is not None
+            else self._get_server_rules(
+                server_id, enabled_only=True, rule_scope=rule_scope
+            )
         )
         rules.sort(key=lambda r: r.priority, reverse=True)
 
