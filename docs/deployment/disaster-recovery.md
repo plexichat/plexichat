@@ -159,14 +159,14 @@ If you lose the primary host, use this procedure:
       backup /scripts/backup.sh restore latest /restore
     ```
 
-5.  Copy the restored files into their volumes (the snapshot contains `plexichat-home/` and `rustfs-data/`):
+5.  Copy the restored files into their volumes (the snapshot contains `plexichat-home/` and `rustfs-data/`). Compose prefixes volume names with the project name, so with the default project name `plexichat` the volumes are `plexichat_plexichat_home` and `plexichat_rustfs_data` (adjust the prefix if you set `COMPOSE_PROJECT_NAME`):
 
     ```bash
     docker compose run --rm --no-deps -v /tmp/plexichat-restore:/restore \
-      -v plexichat_home:/target \
+      -v plexichat_plexichat_home:/target \
       backup sh -c 'cp -a /restore/plexichat-home/. /target/'
     docker compose run --rm --no-deps -v /tmp/plexichat-restore:/restore \
-      -v rustfs_data:/target \
+      -v plexichat_rustfs_data:/target \
       backup sh -c 'cp -a /restore/rustfs-data/. /target/'
     ```
 
@@ -400,8 +400,8 @@ docker compose exec -T backup restic dump latest tmp/backup/db/plexichat.sql.gz 
   | gunzip | psql -U plexichat plexichat_test
 
 # Run integrity checks
-psql -U plexichat -d plexichat_test -c "SELECT COUNT(*) FROM users;"
-psql -U plexichat -d plexichat_test -c "SELECT COUNT(*) FROM servers;"
+psql -U plexichat -d plexichat_test -c "SELECT COUNT(*) FROM auth_users;"
+psql -U plexichat -d plexichat_test -c "SELECT COUNT(*) FROM srv_servers;"
 
 # Clean up
 dropdb plexichat_test

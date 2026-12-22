@@ -21,10 +21,14 @@ BACKUP_SH = REPO_ROOT / "docker" / "backup" / "scripts" / "backup.sh"
 COMMON_SH = REPO_ROOT / "docker" / "backup" / "scripts" / "common.sh"
 COMPOSE = REPO_ROOT / "docker" / "docker-compose.yml"
 RUNBOOK = REPO_ROOT / "docs" / "deployment" / "disaster-recovery.md"
+CLI_MAIN = REPO_ROOT / "src" / "cli" / "main.py"
 
 # Docs whose backup snippets are expected to stay runnable.
 BACKUP_DOCS = [
     RUNBOOK,
+    REPO_ROOT / "README.md",
+    REPO_ROOT / "docker" / "README.md",
+    REPO_ROOT / "docs" / "admin" / "operations.md",
     REPO_ROOT / "docs" / "keyrings.md",
     REPO_ROOT / "docs" / "deployment" / "docker" / "architecture.md",
     REPO_ROOT / "docs" / "deployment" / "docker" / "development-workflow.md",
@@ -33,6 +37,13 @@ BACKUP_DOCS = [
 ]
 
 BACKUP_CALL_RE = re.compile(r"/scripts/backup\.sh\s+([a-z-]+)")
+MOUNT_RE = re.compile(r"(?:-v|--volume)\s+([^\s:]+):([^\s]+)")
+TABLE_CREATE_RE = re.compile(
+    r"\bCREATE TABLE(?: IF NOT EXISTS)?\s+([a-z_][a-z0-9_]*)", re.IGNORECASE
+)
+TABLE_QUERY_RE = re.compile(r"\bFROM\s+([a-z_][a-z0-9_]*)")
+# The runbook assumes the default Compose project name (plexichat-backup-1, ...).
+COMPOSE_PROJECT_NAME = "plexichat"
 
 
 def _read(path: Path) -> str:
@@ -169,4 +180,51 @@ def test_runbook_services_and_volumes_exist() -> None:
     assert {"backup", "backend", "db"} <= services, "runbook names a missing service"
     assert {"plexichat_home", "rustfs_data", "backup_repo"} <= volumes, (
         "runbook names a missing volume"
+    )
+
+
+def test_runbook_mounts_project_prefixed_compose_volumes() -> None:
+    """``docker compose run -v`` does not add the project prefix itself.
+
+    Compose names the stack's volumes ``<project>_<key>`` (for example
+    ``plexichat_plexichat_home``). A bare ``-v plexichat_home:/target`` mounts a
+    different, empty volume, so the restored files never reach the stack.
+    """
+    volumes = set(yaml.safe_load(_read(COMPOSE)).get("volumes") or {})
+    named_mounts = [
+        (source, target)
+        for source, target in MOUNT_RE.findall(_read(RUNBOOK))
+        if not source.startswith("/")
+    ]
+    assert named_mounts, "expected named-volume mounts in the runbook restore steps"
+    for source, target in named_mounts:
+        assert source.startswith(f"{COMPOSE_PROJECT_NAME}_"), (
+            f"{source!r} ({target}) is missing the Compose project prefix "
+            f"{COMPOSE_PROJECT_NAME!r}; docker compose run would create a new volume"
+        )
+        key = source.removeprefix(f"{COMPOSE_PROJECT_NAME}_")
+        assert key in volumes, f"{source!r} ({target}) is not a Compose volume"
+
+
+def test_runbook_verification_queries_use_real_tables() -> None:
+    """The post-restore integrity queries must name tables the schema creates."""
+    queried = set(TABLE_QUERY_RE.findall(_read(RUNBOOK)))
+    assert queried, "expected SQL verification queries in the runbook"
+
+    schema_tables: set[str] = set()
+    for schema in (REPO_ROOT / "src" / "core").rglob("schema.py"):
+        schema_tables |= set(TABLE_CREATE_RE.findall(_read(schema)))
+    assert schema_tables, "no CREATE TABLE statements found in src/core schemas"
+    assert not (queried - schema_tables), (
+        f"runbook queries tables the schema does not create: {queried - schema_tables}"
+    )
+
+
+def test_runbook_kek_flags_exist() -> None:
+    documented = set(re.findall(r"--kek-[a-z-]+", _read(RUNBOOK)))
+    assert documented, "expected KEK migration flags in the runbook"
+    implemented = set(re.findall(r'"(--kek-[a-z-]+)"', _read(CLI_MAIN)))
+    assert documented <= implemented, (
+        f"runbook documents KEK flags the CLI does not implement: "
+        f"{documented - implemented}"
     )
