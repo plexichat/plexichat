@@ -7,6 +7,7 @@ from src.core.security.hardening import parse_id
 from src.core.security.hardening import sanitize_header_filename
 
 import time
+import json
 
 from fastapi import APIRouter, HTTPException, Depends
 from starlette.responses import FileResponse
@@ -323,7 +324,7 @@ async def request_transcript_export(
         try:
             conv = (
                 db.fetch_one(
-                    "SELECT conversation_type FROM msg_conversations WHERE id = ?",
+                    "SELECT conversation_type, metadata FROM msg_conversations WHERE id = ?",
                     (cid,),
                 )
                 if db
@@ -334,17 +335,11 @@ async def request_transcript_export(
                     status_code=404,
                     detail={"error": {"code": 404, "message": "Channel not found"}},
                 )
-            ctype = conv["conversation_type"] if isinstance(conv, dict) else conv[0]
-            if ctype in ("dm", "group_dm"):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": {
-                            "code": 403,
-                            "message": "Transcript export is not available in direct messages",
-                        }
-                    },
-                )
+            # Participation is checked BEFORE the conversation-type refusal:
+            # for a non-participant, a real DM/group and an id that never
+            # existed must be indistinguishable (404). Checking the type first
+            # answered 403 "not available in direct messages" only for ids
+            # that really are conversations, which is an existence oracle.
             from src.core.messaging.repositories.participant import (
                 ParticipantRepository,
             )
@@ -352,11 +347,36 @@ async def request_transcript_export(
             participants = ParticipantRepository(db)
             if not participants.exists(cid, current_user.user_id):
                 raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": 404, "message": "Channel not found"}},
+                )
+            ctype = conv["conversation_type"] if isinstance(conv, dict) else conv[0]
+            raw_metadata = conv.get("metadata") if isinstance(conv, dict) else conv[1]
+            try:
+                metadata = (
+                    json.loads(raw_metadata)
+                    if isinstance(raw_metadata, (str, bytes, bytearray))
+                    else (raw_metadata or {})
+                )
+            except Exception:
+                metadata = {}
+            # A server channel's linked conversation is also GROUP-typed; it is
+            # identified by its server_id metadata and was already gated for
+            # channel view above. Genuine group DMs (and all DMs) are not
+            # exportable, matching the 1:1 rule and the module's documented
+            # intent. Unreadable metadata fails closed as a DM/group.
+            is_server_conversation = isinstance(metadata, dict) and metadata.get(
+                "server_id"
+            )
+            if ctype in ("dm", "group_dm") or (
+                ctype == "group" and not is_server_conversation
+            ):
+                raise HTTPException(
                     status_code=403,
                     detail={
                         "error": {
                             "code": 403,
-                            "message": "You do not have permission to export transcripts",
+                            "message": "Transcript export is not available in direct messages",
                         }
                     },
                 )

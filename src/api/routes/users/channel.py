@@ -135,31 +135,73 @@ class ChannelMixin:
                 },
             )
 
+        def _conversation_type(conv) -> str:
+            """Normalise the stored conversation type to its wire value.
+
+            Conversation rows carry the ``ConversationType`` enum (or the
+            bare string on legacy/dict rows). Comparing the raw attribute to
+            ``"dm"`` therefore never matched an enum-typed row and the DM
+            list was always empty.
+            """
+            conv_type = getattr(conv, "conversation_type", None)
+            conv_type = getattr(conv_type, "value", conv_type)
+            return str(conv_type).lower() if conv_type is not None else ""
+
+        def _dm_recipient_id(conv):
+            """Resolve the other participant of a 1:1 DM, or None.
+
+            ``get_dm_channels`` (when a deployment provides it) already
+            stamps ``recipient_id``; the plain ``Conversation`` fallback has
+            no such field, so the pair is read from the participant rows.
+            Only a genuine two-party DM yields a recipient, so a malformed/
+            oversized row is left blank rather than naming an arbitrary
+            member.
+            """
+            stamped = getattr(conv, "recipient_id", None)
+            if stamped:
+                return stamped
+            try:
+                participant_ids = messaging.get_participant_ids(conv.id)
+            except Exception as e:
+                logger.debug(
+                    f"Failed to resolve participants for DM {getattr(conv, 'id', '?')}: {e}"
+                )
+                return None
+            others = []
+            for participant_id in participant_ids or []:
+                try:
+                    participant_id = int(participant_id)
+                except (TypeError, ValueError):
+                    continue
+                if participant_id != int(current_user.user_id):
+                    others.append(participant_id)
+            return others[0] if len(others) == 1 else None
+
         try:
             channels = []
             if hasattr(messaging, "get_dm_channels"):
                 channels = messaging.get_dm_channels(current_user.user_id)
             elif hasattr(messaging, "get_conversations"):
-                channels = messaging.get_conversations(current_user.user_id)
                 channels = [
                     c
-                    for c in (channels or [])
-                    if getattr(c, "conversation_type", None) == "dm"
+                    for c in (messaging.get_conversations(current_user.user_id) or [])
+                    if _conversation_type(c) == "dm"
                 ]
+            else:
+                channels = []
 
             auth = api.get_auth()
             result = []
 
-            if channels and auth:
-                recipient_ids = []
-                for ch in channels:
-                    rid = getattr(ch, "recipient_id", None)
-                    if rid:
-                        recipient_ids.append(rid)
+            if channels:
+                # Resolve each DM's counterpart once; the response builder
+                # below reuses the map instead of re-querying participants.
+                recipients = {ch.id: _dm_recipient_id(ch) for ch in channels}
+                recipient_ids = [rid for rid in recipients.values() if rid]
 
                 users_map = {}
                 bulk_ok = False
-                if recipient_ids:
+                if recipient_ids and auth:
                     try:
                         users_map = auth.get_user_profiles_bulk(recipient_ids)
                         bulk_ok = True
@@ -170,9 +212,9 @@ class ChannelMixin:
 
                 for ch in channels:
                     try:
-                        rid = getattr(ch, "recipient_id", None)
+                        rid = recipients.get(ch.id)
                         recipient_username = None
-                        if rid:
+                        if rid and auth:
                             user_data = users_map.get(str(rid))
                             if user_data:
                                 recipient_username = user_data.get("username")
