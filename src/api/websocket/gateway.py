@@ -3,7 +3,6 @@ Gateway endpoint - WebSocket endpoint handler.
 """
 
 import asyncio
-import json
 import time
 from typing import Tuple, Optional, Any, Dict, TYPE_CHECKING
 
@@ -731,9 +730,13 @@ async def _message_loop(
                     )
                     return
             else:
+                # Same bounded decoder as the text transport: pre-parse byte
+                # ceiling and nesting scan, UTF-8/JSON decode, object shape and
+                # structural bound. A nesting bomb therefore closes with
+                # DECODE_ERROR instead of escaping the loop as a RecursionError.
                 try:
-                    data = json.loads(raw_bytes.decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                    data = decode_gateway_frame(raw_bytes)
+                except ValueError:
                     await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
                     return
 

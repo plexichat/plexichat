@@ -102,6 +102,20 @@ def decode_gateway_frame(raw: bytes) -> dict:
     """
     if not validate_frame_bytes(raw):
         raise HardeningViolation("gateway frame exceeds the byte ceiling")
+    # Bound nesting BEFORE json.loads: the byte ceiling alone does not stop a
+    # ~100 KiB frame of nested '[' from driving CPython's JSON scanner into
+    # RecursionError. That is not a ValueError, so it escaped the receive
+    # loop's DECODE_ERROR handling and tore the socket down as an internal
+    # error. The shared scanner is linear and string-aware; breadth is left to
+    # the post-parse structural walk (validate_parsed_structure) so this
+    # pre-parse gate only closes the recursion vector. The import is local to
+    # keep the websocket package's import graph independent of the HTTP layer.
+    from src.api.json_depth_guard import JSONTooDeep, scan_json_depth
+
+    try:
+        scan_json_depth(raw, max_entries=None)
+    except JSONTooDeep as exc:
+        raise HardeningViolation("gateway frame nesting too deep") from exc
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:

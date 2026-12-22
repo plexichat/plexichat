@@ -228,6 +228,28 @@ class ZlibCompressor:
         self._compressor = zlib.compressobj()
 
 
+def _json_within_depth_limit(data: bytes) -> bool:
+    """Whether decompressed JSON is shallow enough to hand to ``json.loads``.
+
+    The decompressed byte ceiling bounds size but not shape: a small stream
+    can inflate to ~100 KiB of nested ``[`` and drive CPython's JSON scanner
+    into ``RecursionError``. That is not a zlib/JSON error, so it escaped the
+    handling below and tore the gateway socket down as an internal error.
+    Reuse the HTTP body guard's linear, string-aware scanner before parsing;
+    breadth is left to the gateway's post-parse structural walk. The import
+    stays local so the websocket package does not depend on the HTTP layer at
+    import time.
+    """
+    from src.api.json_depth_guard import JSONTooDeep, scan_json_depth
+
+    try:
+        scan_json_depth(data, max_entries=None)
+    except JSONTooDeep:
+        logger.warning("Decompressed JSON exceeds the nesting limit - refusing")
+        return False
+    return True
+
+
 class ZlibDecompressor:
     """Handles zlib-stream decompression for gateway messages with security limits."""
 
@@ -309,6 +331,8 @@ class ZlibDecompressor:
                 )
 
             self._buffer.clear()
+            if not _json_within_depth_limit(decompressed):
+                return None
             return json.loads(decompressed.decode("utf-8"))
         except zlib.error as e:
             logger.warning(f"Zlib decompression error: {e}")
@@ -375,6 +399,8 @@ def decompress_payload(data: bytes, max_size: Optional[int] = None) -> Optional[
                 f"Decompressed data exceeds maximum size of {limit} bytes"
             )
 
+        if not _json_within_depth_limit(decompressed):
+            return None
         return json.loads(decompressed.decode("utf-8"))
     except zlib.error as e:
         logger.debug(f"Zlib error: {e}")

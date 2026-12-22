@@ -17,6 +17,7 @@ opcode call. The helper-level tests cover ``decode_gateway_frame`` and
 """
 
 import json
+import zlib
 
 import pytest
 
@@ -220,6 +221,44 @@ async def test_oversized_binary_frame_closes_with_message_too_big():
     await _drive(connection, handler)
 
     assert _only_close_code(connection) == int(GatewayCloseCode.MESSAGE_TOO_BIG)
+    assert handler.calls == []
+
+
+# --- nesting bombs ---------------------------------------------------------
+
+
+def _deep_json(depth: int = 60_000) -> str:
+    """Tiny in bytes, deep enough to overflow CPython's JSON scanner."""
+    return '{"op": 2, "d": ' + "[" * depth + "0" + "]" * depth + "}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        _text(_deep_json()),
+        _binary(_deep_json().encode()),
+        _binary(zlib.compress(_deep_json().encode())),
+    ],
+    ids=["text", "binary", "binary-zlib"],
+)
+async def test_deeply_nested_frame_closes_with_decode_error(frame, monkeypatch):
+    # Every transport must answer a nesting bomb with a clean 4002 instead of
+    # letting RecursionError escape the loop as an internal error. Admit the
+    # frame past the byte guards so only its SHAPE is under test.
+    import src.api.websocket.compression as compression_mod
+
+    monkeypatch.setattr(
+        compression_mod,
+        "_get_limits",
+        lambda: (MAX_FRAME_BYTES, MAX_DECOMPRESSED_BYTES),
+    )
+    connection = _connection(frame)
+    handler = _RecordingHandler()
+
+    await _drive(connection, handler)
+
+    assert _only_close_code(connection) == int(GatewayCloseCode.DECODE_ERROR)
     assert handler.calls == []
 
 
