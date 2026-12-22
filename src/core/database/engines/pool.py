@@ -44,6 +44,18 @@ def _bounded_acquire_timeout(timeout) -> float:
         return 30.0
 
 
+class PoolExhaustedError(TimeoutError):
+    """No pooled connection became available before the acquire deadline.
+
+    Subclasses the builtin ``TimeoutError`` so every existing caller that
+    catches a timeout (and the connection layer's exhaustion classifier)
+    keeps working unchanged. The distinct type exists so the API layer can
+    map this transient, retryable condition to a 503 instead of treating it
+    like any other unhandled exception (500): the request never ran, and a
+    later attempt can succeed once a connection is returned.
+    """
+
+
 class ConnectionPool:
     """Thread-safe pool for DB-API connections.
 
@@ -208,7 +220,7 @@ class ConnectionPool:
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError(
+                        raise PoolExhaustedError(
                             f"{self._label} connection pool exhausted: "
                             "no available connections"
                         )

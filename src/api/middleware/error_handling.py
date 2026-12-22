@@ -57,6 +57,10 @@ ERROR_MAPPINGS = {
     "LockedError": 423,
     "ArchivedError": 410,
     "InvalidRecipientError": 404,
+    # Transient: every pooled connection was busy past the acquire timeout.
+    # The request did not run, so a later attempt can succeed; 503 tells
+    # clients (and load balancers) to retry instead of treating it as a bug.
+    "PoolExhaustedError": 503,
 }
 
 
@@ -93,6 +97,7 @@ GENERIC_ERROR_MESSAGES = {
     "LockedError": "Resource is locked",
     "ArchivedError": "Resource is archived",
     "InvalidRecipientError": "Invalid recipient",
+    "PoolExhaustedError": "Database temporarily unavailable",
 }
 
 _FALLBACK_MESSAGE_BY_STATUS = {
@@ -135,6 +140,19 @@ def _generic_message_for_exception(exc: Exception, status_code: int) -> str:
             pattern, _FALLBACK_MESSAGE_BY_STATUS.get(code, "Invalid request")
         )
     return _FALLBACK_MESSAGE_BY_STATUS.get(status_code, "Internal server error")
+
+
+#: Retry hint for a pool-exhaustion 503. The missing connection may be
+#: returned at any moment, so a short, bounded delay is enough for the client
+#: to back off one round instead of hammering a saturated pool.
+POOL_EXHAUSTED_RETRY_AFTER_SECONDS = 1
+
+
+def _retry_after_headers(exc: Exception) -> dict:
+    """Return a ``Retry-After`` header for transient, retryable failures."""
+    if _match_mapped_pattern(type(exc).__name__) == "PoolExhaustedError":
+        return {"Retry-After": str(POOL_EXHAUSTED_RETRY_AFTER_SECONDS)}
+    return {}
 
 
 def get_status_code_for_exception(exc: Exception) -> int:
@@ -542,6 +560,7 @@ class ErrorHandlingMiddleware:
 
             # Get CORS headers
             headers = _get_cors_headers(request)
+            headers.update(_retry_after_headers(exc))
 
             # Create response content
             content = format_error_response(status_code, message, debug_detail)
@@ -664,6 +683,7 @@ def setup_exception_handlers(app: FastAPI):
         if not debug_detail:
             message = _sanitize_error_message(status_code, message, False)
         headers = _get_cors_headers(request)
+        headers.update(_retry_after_headers(exc))
 
         return JSONResponse(
             status_code=status_code,
