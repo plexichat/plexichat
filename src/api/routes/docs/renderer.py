@@ -5,6 +5,7 @@ This module handles all markdown rendering with proper syntax highlighting.
 """
 
 import html as html_module
+import importlib.util
 import re
 from typing import List, Optional
 
@@ -24,12 +25,35 @@ from .dynamic import (
     get_app_config,
 )
 
-try:
-    import mistune
+# mistune is optional and only needed when a docs page is rendered, so probe
+# for it without importing (``find_spec``) and load it on first use. The module
+# attribute stays resolvable through the PEP 562 ``__getattr__`` below because
+# callers (and tests) read and patch ``renderer.mistune`` directly.
+MISTUNE_AVAILABLE = importlib.util.find_spec("mistune") is not None
 
-    MISTUNE_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercises the fallback renderer only
-    MISTUNE_AVAILABLE = False
+
+def _ensure_mistune():
+    """Import mistune once on first use; never replace an already-bound value."""
+    global MISTUNE_AVAILABLE
+    module = globals().get("mistune")
+    if module is not None:
+        return module
+    try:
+        import mistune as module
+    except ImportError:  # pragma: no cover - exercises the fallback renderer only
+        MISTUNE_AVAILABLE = False
+        return None
+    globals()["mistune"] = module
+    return module
+
+
+def __getattr__(name: str):
+    """Resolve ``mistune`` lazily (PEP 562) instead of importing it at load."""
+    if name == "mistune":
+        module = _ensure_mistune()
+        if module is not None:
+            return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _replace_dynamic_placeholders(text: str, conf: DocsConfig) -> str:
@@ -460,10 +484,12 @@ def _get_markdown_renderer():
     if not MISTUNE_AVAILABLE:
         return None
     if _markdown_renderer is None:
-        assert mistune is not None
+        md = _ensure_mistune()
+        if md is None:
+            return None
         from mistune.renderers.html import escape_text, safe_entity
 
-        class _CopyButtonRenderer(mistune.HTMLRenderer):
+        class _CopyButtonRenderer(md.HTMLRenderer):
             """Add the copy affordance the fallback renderer already emits.
 
             Every curl/JSON example on the API reference pages is a fenced code
@@ -494,7 +520,7 @@ def _get_markdown_renderer():
                     f"{escape_text(code)}</code></pre></div>\n"
                 )
 
-        _markdown_renderer = mistune.create_markdown(
+        _markdown_renderer = md.create_markdown(
             escape=False,  # pages embed generated HTML rows
             renderer=_CopyButtonRenderer(escape=False),
             plugins=["strikethrough", "footnotes", "table", "task_lists"],
@@ -515,8 +541,8 @@ def markdown_to_html(
     markdown_content = _demote_title_heading(markdown_content)
     markdown_content = _rewrite_doc_links(markdown_content, conf, source_dir)
 
-    if MISTUNE_AVAILABLE:
-        assert mistune is not None
+    md = _ensure_mistune() if MISTUNE_AVAILABLE else None
+    if md is not None:
         # Plugins by documented *name*, not imported callables.
         #
         # This module used to `from mistune.plugins import
