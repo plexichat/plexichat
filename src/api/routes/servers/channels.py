@@ -114,10 +114,16 @@ def _require_channel_list_access(
 # owner entry can never be served on a hit (the body guard only runs on misses),
 # while user tokens keep the legacy key layout so ``server_channels_api:*``
 # invalidation globs still match.
+# The loader is the whole permission-filtered tree (server probe, channel
+# query, batch permission evaluation, notification stamping) and the 30 s TTL
+# re-expires while a client is navigating, so a burst of components opening the
+# same server would each recompute it. Coalesce concurrent misses for the same
+# credential-partitioned key into one load; the other callers await its result.
 @cached(
     ttl=30,
     prefix="server_channels_api",
     key_builder=authenticated_cache_key("server_channels_api"),
+    single_flight=True,
 )
 def get_server_channels(
     server_id: str,
