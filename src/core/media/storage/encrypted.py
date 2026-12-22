@@ -7,7 +7,7 @@ Files are encrypted before upload and decrypted after download.
 
 import io
 import tempfile
-from typing import BinaryIO, Tuple, Optional, Iterator, cast
+from typing import Any, BinaryIO, Tuple, Optional, Iterator, cast
 
 import utils.logger as logger
 
@@ -232,7 +232,16 @@ class EncryptedStorage(StorageBackendBase):
             raise StorageWriteError(f"Stream encryption failed: {e}", "encrypted")
 
     def retrieve(self, path: str) -> bytes:
-        """Retrieve and decrypt file data."""
+        """Retrieve and decrypt file data.
+
+        Decryption streams from a single storage handle: the ciphertext is
+        never materialised as a whole. The previous implementation read the
+        entire ``.enc`` object into memory and then decrypted it into a
+        second full buffer (plus a copy), so peak memory was roughly twice
+        the file size. Chunked-AEAD plaintext is appended to one output
+        buffer as each chunk authenticates, so peak stays at the decrypted
+        size plus one chunk.
+        """
         # Try encrypted path first
         enc_path = path + ".enc"
 
@@ -244,21 +253,57 @@ class EncryptedStorage(StorageBackendBase):
 
             # Decryption failures must propagate (not be masked as a missing
             # file); only the absent-.enc case falls through to legacy data.
-            encrypted_blob = self._backend.retrieve(enc_path)
             aad = self._get_aad(path)
+            enc_stream, _ = self._backend.retrieve_stream(enc_path)
 
             try:
-                data = self._encryptor.decrypt_from_blob(encrypted_blob, aad)
+                header, _ = self._encryptor.deserialize_header_from_stream(enc_stream)
+                data = self._decrypt_payload_to_bytes(enc_stream, header, aad)
             except StorageReadError:
                 raise
             except Exception as e:
                 logger.error(f"Decryption failed for {path}: {e}")
                 raise StorageReadError(f"Decryption failed: {e}", "encrypted")
+            finally:
+                try:
+                    enc_stream.close()
+                except Exception as close_error:
+                    logger.debug(f"encrypted media stream close failed: {close_error}")
             logger.debug(f"Retrieved and decrypted: {path}")
             return data
 
         # Fall back to unencrypted path (for legacy files)
         return self._backend.retrieve(path)
+
+    def _decrypt_payload_to_bytes(
+        self, stream: BinaryIO, header: Any, aad: bytes
+    ) -> bytes:
+        """Decrypt the payload of ``stream`` (positioned after the header).
+
+        Stream-format blobs are decrypted chunk by chunk straight from the
+        storage handle; only the authenticated plaintext accumulates in the
+        output buffer. Legacy single-shot blobs still need their ciphertext in
+        one piece for the one AES-GCM invocation, but never alongside a second
+        copy of the plaintext.
+        """
+        encryptor = self._encryptor
+        if encryptor is None:
+            raise StorageReadError(
+                "File is encrypted but encryption is disabled", "encrypted"
+            )
+        if not header.is_stream:
+            ciphertext = stream.read()
+            return encryptor.decrypt(ciphertext, header, aad).data
+
+        from src.utils.encryption.file_encryption import StreamingFileEncryptor
+
+        decryptor = self._streaming_encryptor or StreamingFileEncryptor(
+            encryptor.keyring
+        )
+        output = io.BytesIO()
+        for chunk in decryptor.decrypt_stream_generator(stream, aad, header=header):
+            output.write(chunk)
+        return output.getvalue()
 
     def retrieve_stream(self, path: str) -> Tuple[BinaryIO, int]:
         """Retrieve file as decrypted stream.
