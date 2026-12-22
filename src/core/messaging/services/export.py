@@ -52,6 +52,14 @@ _EXPORT_FORMATS = frozenset({"json", "csv", "txt", "html"})
 # them before evaluating the remainder.
 _CSV_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
 
+# Transcripts are generated into the private artifact file in bounded chunks
+# instead of one fully materialised string: a 10k-message export (the default
+# ``transcript_export.max_messages_per_export``) with large messages used to
+# hold the message rows, the rendered document and its CSV/JSON buffer all at
+# once -- several times the artifact size per concurrent export. 64 KiB keeps
+# the extra working set flat regardless of transcript size.
+_EXPORT_CHUNK_CHARS = 64 * 1024
+
 
 def _csv_cell(value: Any) -> str:
     """Render a value as a literal CSV cell, never as a spreadsheet formula."""
@@ -234,6 +242,42 @@ class TranscriptExportService(BaseService):
         except OSError:
             pass
 
+    @staticmethod
+    def _write_private_stream(path: str, chunks: Any) -> int:
+        """Write an iterable of text chunks with the same 0600 guarantees.
+
+        Same creation contract as ``_write_private_file`` (O_EXCL refuses a
+        collision, O_NOFOLLOW refuses a pre-planted symlink, mode 0600 applies
+        at creation), but each chunk is written and released before the next
+        one is produced. The caller keeps its own error cleanup: a generator
+        that raises mid-stream leaves a partial file that the request path
+        removes, exactly like a failed single ``write`` did.
+
+        Returns the number of characters written.
+        """
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        written = 0
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    written += len(chunk)
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return written
+
     def __init__(
         self,
         db: Any,
@@ -361,16 +405,19 @@ class TranscriptExportService(BaseService):
             effective_format = (
                 export_format if export_format in _EXPORT_FORMATS else "json"
             )
-            if effective_format == "json":
-                content, mime = self._generate_json(messages, user_id)
-            elif effective_format == "csv":
-                content, mime = self._generate_csv(messages, user_id)
+            # Stream the transcript into the artifact instead of building the
+            # whole document first: each chunk is written and released before
+            # the next message is rendered, so peak memory no longer grows
+            # with the export size. The generators are the same ones the
+            # compatibility ``_generate_*`` helpers join.
+            if effective_format == "csv":
+                chunks, mime = self._iter_csv_chunks(messages), "text/csv"
             elif effective_format == "txt":
-                content, mime = self._generate_txt(messages, user_id)
+                chunks, mime = self._iter_txt_chunks(messages), "text/plain"
             elif effective_format == "html":
-                content, mime = self._generate_html(messages, user_id)
-            else:  # pragma: no cover - effective_format is always allowlisted
-                content, mime = self._generate_json(messages, user_id)
+                chunks, mime = self._iter_html_chunks(messages), "text/html"
+            else:  # json is the normalised fallback for every other value
+                chunks, mime = self._iter_json_chunks(messages), "application/json"
 
             # Store in a private (0700) directory under the app data dir;
             # the shared system tempdir is typically world-readable and
@@ -384,7 +431,7 @@ class TranscriptExportService(BaseService):
                 pass
             file_path = os.path.join(session_dir, f"{export_id}.{effective_format}")
 
-            self._write_private_file(file_path, content)
+            self._write_private_stream(file_path, chunks)
 
             expiry = int(now) + (
                 export_config.get("temporary_storage_hours", 24) * 3600
@@ -709,10 +756,14 @@ class TranscriptExportService(BaseService):
 
         return result
 
-    def _generate_json(
-        self, messages: List[Dict[str, Any]], user_id: SnowflakeID
-    ) -> tuple:
-        """Generate JSON export."""
+    def _iter_json_chunks(self, messages: List[Dict[str, Any]]):
+        """Yield the JSON transcript incrementally.
+
+        ``JSONEncoder.iterencode`` is the same engine ``json.dumps`` uses, so
+        the concatenated chunks are byte-identical to the one-shot document
+        while each message is encoded and released instead of the whole
+        rendered string being held alongside its source rows.
+        """
         data = []
         for msg in messages:
             data.append(
@@ -727,14 +778,24 @@ class TranscriptExportService(BaseService):
                     else None,
                 }
             )
-        return json.dumps(data, indent=2, ensure_ascii=False), "application/json"
+        encoder = json.JSONEncoder(indent=2, ensure_ascii=False)
+        yield from encoder.iterencode(data)
 
-    def _generate_csv(
+    def _generate_json(
         self, messages: List[Dict[str, Any]], user_id: SnowflakeID
     ) -> tuple:
-        """Generate CSV export."""
-        output = io.StringIO()
-        writer = csv.writer(output)
+        """Generate JSON export (whole document; prefer ``_iter_json_chunks``)."""
+        return "".join(self._iter_json_chunks(messages)), "application/json"
+
+    def _iter_csv_chunks(self, messages: List[Dict[str, Any]]):
+        """Yield the CSV transcript in bounded chunks.
+
+        The ``csv.writer`` calls are unchanged (so the bytes are identical);
+        rows accumulate only until the chunk threshold, then the buffer is
+        handed off and reset instead of the whole file living in a StringIO.
+        """
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
         writer.writerow(
             ["id", "author_id", "content", "created_at", "edited_at", "reply_to_id"]
         )
@@ -757,79 +818,106 @@ class TranscriptExportService(BaseService):
                     else "",
                 ]
             )
+            if buffer.tell() >= _EXPORT_CHUNK_CHARS:
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate(0)
 
-        return output.getvalue(), "text/csv"
+        if buffer.tell():
+            yield buffer.getvalue()
+
+    def _generate_csv(
+        self, messages: List[Dict[str, Any]], user_id: SnowflakeID
+    ) -> tuple:
+        """Generate CSV export (whole document; prefer ``_iter_csv_chunks``)."""
+        return "".join(self._iter_csv_chunks(messages)), "text/csv"
+
+    @staticmethod
+    def _iter_line_chunks(lines: Any):
+        """Join an iterable of lines into bounded chunks, preserving '\\n'.
+
+        ``"".join(_iter_line_chunks(lines)) == "\\n".join(lines)`` exactly:
+        every non-final chunk carries its separating newline, so txt/html
+        output stays byte-identical while only one chunk is resident.
+        """
+        pending = []
+        size = 0
+        for line in lines:
+            pending.append(line)
+            size += len(line) + 1
+            if size >= _EXPORT_CHUNK_CHARS:
+                yield "\n".join(pending) + "\n"
+                pending = []
+                size = 0
+        if pending:
+            yield "\n".join(pending)
+
+    def _iter_txt_chunks(self, messages: List[Dict[str, Any]]):
+        """Yield the plain-text transcript in bounded chunks."""
+
+        def lines():
+            yield "=== Plexichat Chat Transcript ==="
+            yield f"Generated: {datetime.now(timezone.utc).isoformat()}"
+            yield f"Messages: {len(messages)}"
+            yield "=" * 50
+            yield ""
+            for msg in messages:
+                ts = msg.get("created_at", 0)
+                try:
+                    dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+                    time_str = dt.isoformat()
+                except Exception:
+                    time_str = str(ts)
+                author = str(msg.get("author_id", "unknown"))
+                content = msg.get("content", "") or "[attachment]"
+                yield f"[{time_str}] User {author}:"
+                yield f"  {content}"
+                yield ""
+
+        yield from self._iter_line_chunks(lines())
 
     def _generate_txt(
         self, messages: List[Dict[str, Any]], user_id: SnowflakeID
     ) -> tuple:
-        """Generate plain text export."""
-        lines = []
-        lines.append("=== Plexichat Chat Transcript ===")
-        lines.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-        lines.append(f"Messages: {len(messages)}")
-        lines.append("=" * 50)
-        lines.append("")
+        """Generate plain text export (whole document; prefer ``_iter_txt_chunks``)."""
+        return "".join(self._iter_txt_chunks(messages)), "text/plain"
 
-        for msg in messages:
-            ts = msg.get("created_at", 0)
-            try:
-                dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
-                time_str = dt.isoformat()
-            except Exception:
-                time_str = str(ts)
-            author = str(msg.get("author_id", "unknown"))
-            content = msg.get("content", "") or "[attachment]"
-            lines.append(f"[{time_str}] User {author}:")
-            lines.append(f"  {content}")
-            lines.append("")
+    def _iter_html_chunks(self, messages: List[Dict[str, Any]]):
+        """Yield the HTML transcript in bounded chunks."""
 
-        return "\n".join(lines), "text/plain"
+        def lines():
+            yield "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            yield "<title>Plexichat Chat Transcript</title>"
+            yield "<style>"
+            yield "body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #0b0f19; color: #f9fafb; }"
+            yield "h1 { color: #6366f1; border-bottom: 2px solid #1f2937; padding-bottom: 10px; }"
+            yield ".message { padding: 10px; margin: 8px 0; border-radius: 8px; background: #111827; border: 1px solid #1f2937; }"
+            yield ".message .meta { font-size: 0.8em; color: #9ca3af; margin-bottom: 4px; }"
+            yield ".message .content { color: #f9fafb; }"
+            yield ".timestamp { color: #6b7280; font-size: 0.8em; }"
+            yield "</style></head><body>"
+            yield "<h1>Plexichat Chat Transcript</h1>"
+            yield f"<p>Messages: {len(messages)} | Generated: {datetime.now(timezone.utc).isoformat()}</p>"
+            yield "<div class='messages'>"
+            for msg in messages:
+                ts = msg.get("created_at", 0)
+                try:
+                    dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+                    time_str = dt.isoformat()
+                except Exception:
+                    time_str = str(ts)
+                author = str(msg.get("author_id", "unknown"))
+                content = msg.get("content", "") or "[attachment]"
+                yield "<div class='message'>"
+                yield f"<div class='meta'>User {author} <span class='timestamp'>{time_str}</span></div>"
+                yield f"<div class='content'>{html.escape(content)}</div>"
+                yield "</div>"
+            yield "</div></body></html>"
+
+        yield from self._iter_line_chunks(lines())
 
     def _generate_html(
         self, messages: List[Dict[str, Any]], user_id: SnowflakeID
     ) -> tuple:
-        """Generate HTML export."""
-        parts = []
-        parts.append("<!DOCTYPE html><html><head><meta charset='utf-8'>")
-        parts.append("<title>Plexichat Chat Transcript</title>")
-        parts.append("<style>")
-        parts.append(
-            "body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #0b0f19; color: #f9fafb; }"
-        )
-        parts.append(
-            "h1 { color: #6366f1; border-bottom: 2px solid #1f2937; padding-bottom: 10px; }"
-        )
-        parts.append(
-            ".message { padding: 10px; margin: 8px 0; border-radius: 8px; background: #111827; border: 1px solid #1f2937; }"
-        )
-        parts.append(
-            ".message .meta { font-size: 0.8em; color: #9ca3af; margin-bottom: 4px; }"
-        )
-        parts.append(".message .content { color: #f9fafb; }")
-        parts.append(".timestamp { color: #6b7280; font-size: 0.8em; }")
-        parts.append("</style></head><body>")
-        parts.append("<h1>Plexichat Chat Transcript</h1>")
-        parts.append(
-            f"<p>Messages: {len(messages)} | Generated: {datetime.now(timezone.utc).isoformat()}</p>"
-        )
-        parts.append("<div class='messages'>")
-
-        for msg in messages:
-            ts = msg.get("created_at", 0)
-            try:
-                dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
-                time_str = dt.isoformat()
-            except Exception:
-                time_str = str(ts)
-            author = str(msg.get("author_id", "unknown"))
-            content = msg.get("content", "") or "[attachment]"
-            parts.append("<div class='message'>")
-            parts.append(
-                f"<div class='meta'>User {author} <span class='timestamp'>{time_str}</span></div>"
-            )
-            parts.append(f"<div class='content'>{html.escape(content)}</div>")
-            parts.append("</div>")
-
-        parts.append("</div></body></html>")
-        return "\n".join(parts), "text/html"
+        """Generate HTML export (whole document; prefer ``_iter_html_chunks``)."""
+        return "".join(self._iter_html_chunks(messages)), "text/html"
