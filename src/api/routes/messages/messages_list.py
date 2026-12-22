@@ -452,12 +452,16 @@ async def get_channel_messages(
         # Get media module once (URL signing + attachment hydration below).
         media_mod = api.get_media()
 
-        async def _resolve_attachment_file_ids() -> None:
+        async def _resolve_attachment_file_ids() -> bool:
             # Resolve attachment file ids in one batched lookup so serialization
             # never falls back to a per-attachment get_file_by_filename() query.
-            # Shared with the pins/search routes, which had the same N+1.
-            await run_in_threadpool(
-                batch_attachment_file_ids, messages, media_mod=media_mod
+            # Shared with the pins/search routes, which had the same N+1. The
+            # helper reports whether the bulk pass covered every filename on
+            # the page; the serializer then skips a redundant per-item retry.
+            return bool(
+                await run_in_threadpool(
+                    batch_attachment_file_ids, messages, media_mod=media_mod
+                )
             )
 
         async def _resolve_poll_results():
@@ -470,7 +474,7 @@ async def get_channel_messages(
                 polls_mod=api.get_polls(),
             )
 
-        author_cache, _, poll_results_map = await asyncio.gather(
+        author_cache, attachments_bulk_checked, poll_results_map = await asyncio.gather(
             _resolve_authors(),
             _resolve_attachment_file_ids(),
             _resolve_poll_results(),
@@ -580,6 +584,7 @@ async def get_channel_messages(
                         viewer_user_id=current_user.user_id,
                         suppress_embeds=mid in suppressed_ids,
                         poll_results_data=poll_results_map,
+                        attachment_filenames_bulk_checked=attachments_bulk_checked,
                     )
                 )
             except Exception as message_error:

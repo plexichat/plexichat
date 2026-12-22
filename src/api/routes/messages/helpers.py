@@ -197,7 +197,7 @@ def batch_poll_results(messages, viewer_user_id, polls_mod=None) -> Dict[int, An
         return {}
 
 
-def batch_attachment_file_ids(messages, media_mod=None) -> None:
+def batch_attachment_file_ids(messages, media_mod=None) -> bool:
     """Resolve missing attachment file ids in ONE batched media lookup.
 
     ``_message_to_response`` falls back to ``get_file_by_filename`` for any
@@ -206,11 +206,18 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
     Hydrating the metadata in bulk before serialization keeps the serializer on
     its zero-query path. Any lookup failure degrades to the original per-item
     behaviour, so a missing media module can never drop attachments.
+
+    Returns ``True`` only when the bulk lookup ran to completion for every
+    attachment filename on the page. Callers can then tell the serializer that
+    a per-attachment fallback lookup cannot find anything the bulk pass did
+    not: a bulk miss is authoritative (same store, same filters), so retrying
+    it once per attachment is pure N+1 work. ``False`` keeps the legacy
+    per-item fallback for a missing/failed bulk API.
     """
     if media_mod is None:
         media_mod = api.get_media()
     if not media_mod or not messages:
-        return
+        return False
 
     filenames = set()
     for msg in messages:
@@ -240,7 +247,7 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
                 filenames.add(url.split("/")[-1])
 
     if not filenames:
-        return
+        return True
     bulk_lookup = getattr(media_mod, "get_files_by_filenames", None)
     if not callable(bulk_lookup):
         # ``api.get_media()`` is the media *module* in production. Older/modular
@@ -256,14 +263,17 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
                 manager = None
             bulk_lookup = getattr(manager, "get_files_by_filenames", None)
     if not callable(bulk_lookup):
-        return
+        return False
     try:
         file_map = cast(Dict[str, Any], bulk_lookup(list(filenames)) or {})
     except Exception as e:
         logger.debug(f"batch attachment file id lookup failed: {e}")
-        return
+        return False
     if not file_map:
-        return
+        # The bulk pass is authoritative for these filenames: it queried the
+        # same store with the same filters and found nothing. Reporting True
+        # stops the serializer from repeating that miss once per attachment.
+        return True
 
     for msg in messages:
         for att in _get_attr(msg, "attachments") or ():
@@ -278,6 +288,7 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
                 metadata = {}
                 _set_attr(att, "metadata", metadata)
             metadata["file_id"] = file_map[fname].id
+    return True
 
 
 def _poll_to_response(poll) -> PollResponse:
@@ -322,6 +333,7 @@ def _message_to_response(
     poll_viewer_user_id: Optional[int] = None,
     suppress_embeds: Optional[bool] = None,
     poll_results_data: Optional[Dict[int, Any]] = None,
+    attachment_filenames_bulk_checked: bool = False,
 ) -> MessageResponse:
     # Reuse the module-level accessor instead of allocating a fresh closure on
     # every call. A list/search/pins page serializes up to 100 messages, so this
@@ -384,7 +396,7 @@ def _message_to_response(
                                     f"attachment metadata unreadable: {meta_error}"
                                 )
 
-                if not file_id and att_url:
+                if not file_id and att_url and not attachment_filenames_bulk_checked:
                     stored_name = att_url.split("/")[-1]
                     if stored_name:
                         media_file = media_mod.get_file_by_filename(stored_name)
