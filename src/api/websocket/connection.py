@@ -21,6 +21,7 @@ from .batching import (
     DEFAULT_QUEUE_SIZE,
     DEFAULT_SEND_TIMEOUT_S,
 )
+from .opcodes import GatewayCloseCode, get_close_message
 from .rendering import PayloadRenderCache
 from src.core.events.snowflakes import stringify_snowflake_ids
 
@@ -31,6 +32,19 @@ from src.core.events.snowflakes import stringify_snowflake_ids
 #: and only need to be serialized once. The cache is a bounded FIFO and is
 #: keyed by object identity (with an identity check on lookup) to stay correct.
 MAX_SERIALIZE_CACHE_ENTRIES = 16
+
+#: Consecutive timed-out ASGI sends after which a peer is treated as a dead
+#: consumer and disconnected.
+#:
+#: The outbound queue is already bounded and sheds frames, but shedding alone
+#: never gives the connection slot back: a peer that stops reading while still
+#: answering heartbeats keeps its ``Connection``, batch queue, flush task and
+#: heartbeat task forever, pinning one worker slot per socket until the global
+#: connection ceiling refuses everyone else. One timed-out send can be a
+#: transient stall; this many in a row means the socket has accepted nothing
+#: for ``_send_timeout`` * this many seconds, so the connection is closed with
+#: a resumable code and the client can reconnect and RESUME.
+MAX_CONSECUTIVE_SEND_TIMEOUTS = 2
 
 #: Fan-out payloads without a sequence number (raw opcode frames such as
 #: VOICE_SPEAKING and SERVER_STATUS) are built once and shared by every
@@ -210,6 +224,15 @@ class Connection:
     # Observable back-pressure counter: writes abandoned because the peer did
     # not accept a frame within ``_send_timeout``.
     _send_timeouts: int = field(default=0, repr=False)
+    # Consecutive timed-out sends (reset by any successful write). At
+    # ``_max_consecutive_send_timeouts`` the peer is declared dead and the
+    # connection is closed by ``_abort_slow_consumer``.
+    _consecutive_send_timeouts: int = field(default=0, repr=False)
+    _max_consecutive_send_timeouts: int = field(
+        default=MAX_CONSECUTIVE_SEND_TIMEOUTS, repr=False
+    )
+    # The bounded close task scheduled once the threshold above is crossed.
+    _slow_consumer_close_task: Optional[asyncio.Task] = field(default=None, repr=False)
     # Bounded FIFO cache: id(frame) -> (frame, serialized_utf8_bytes). Avoids
     # re-running json.dumps for the same rendered frame object on compressed
     # sends. Holding a strong ref to the frame prevents id() reuse; the identity
@@ -386,6 +409,9 @@ class Connection:
                                 self.websocket.send_json(data),
                                 timeout=self._send_timeout,
                             )
+                        # The peer accepted this frame: the stall counter is
+                        # consecutive, so any progress clears it.
+                        self._consecutive_send_timeouts = 0
                     except asyncio.TimeoutError:
                         # Slow-consumer defense: the ASGI send is suspended
                         # waiting for the peer's read buffer. Never let one
@@ -395,6 +421,7 @@ class Connection:
                         # retrying the remaining ones only burns time.
                         timed_out = True
                         self._send_timeouts += 1
+                        self._consecutive_send_timeouts += 1
                         logger.warning(
                             "Outbound send timed out for connection %s after "
                             "%.3fs (slow consumer); dropping %d frame(s)",
@@ -404,6 +431,14 @@ class Connection:
                         )
                         if self.compress:
                             self._zlib_context = zlib.compressobj()
+                        if (
+                            self._consecutive_send_timeouts
+                            >= self._max_consecutive_send_timeouts
+                        ):
+                            # Shedding frames bounds memory but not the slot:
+                            # this peer has accepted nothing across several
+                            # timeouts, so give the worker its capacity back.
+                            self._abort_slow_consumer()
                         break
             return not timed_out
         except Exception:
@@ -479,6 +514,69 @@ class Connection:
         payloads) are rendered once per connection and reused thereafter.
         """
         return self._render_cache.render(data, stringify_snowflake_ids)
+
+    def _abort_slow_consumer(self) -> None:
+        """Disconnect a peer that has accepted nothing across send timeouts.
+
+        The bounded queue plus shed policy caps memory, but it never returns
+        the connection slot: a peer that keeps answering heartbeats while
+        ignoring every outbound frame would hold its ``Connection``, queue,
+        flush task and heartbeat task forever (one worker slot per socket,
+        until the global ceiling refuses healthy clients). Marking the
+        connection disconnecting stops further writes and schedules a bounded
+        close; the close code is resumable so a merely-stalled client can
+        reconnect and RESUME.
+        """
+        if self.state in (
+            ConnectionState.DISCONNECTING,
+            ConnectionState.DISCONNECTED,
+        ):
+            return
+        self.set_disconnecting()
+        task = self._slow_consumer_close_task
+        if task is not None and not task.done():
+            return
+        try:
+            self._slow_consumer_close_task = asyncio.create_task(
+                self._close_slow_consumer()
+            )
+        except RuntimeError:
+            # No running loop (defensive: _write_frames is always awaited in
+            # one). Endpoint teardown still unregisters the socket.
+            self._slow_consumer_close_task = None
+
+    async def _close_slow_consumer(self) -> None:
+        """Close a stalled peer with bounded waits, then drop its state.
+
+        Runs as its own task because the writer that detected the stall may
+        still hold ``_send_lock``; waiting for the lock from that same task
+        would deadlock, while a separate task simply waits for the writer to
+        unwind. Both the lock wait and the ASGI close are bounded, so a peer
+        that stalls even on close cannot pin this task forever.
+        """
+        code = int(GatewayCloseCode.SESSION_TIMED_OUT)
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(
+                    self._send_lock.acquire(), timeout=self._send_timeout
+                )
+                acquired = True
+            except asyncio.TimeoutError:
+                # Writer still unwinding; attempt the close anyway (the ASGI
+                # layer serializes close behind an in-flight send).
+                pass
+            try:
+                await asyncio.wait_for(
+                    self.websocket.close(code=code, reason=get_close_message(code)),
+                    timeout=self._send_timeout,
+                )
+            except Exception as close_error:
+                logger.debug(f"Slow-consumer close failed: {close_error}")
+        finally:
+            if acquired:
+                self._send_lock.release()
+            self.set_disconnected()
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         """Close the connection.
