@@ -4,7 +4,7 @@ Plexichat is a real-time messaging platform with a REST API and a WebSocket gate
 
 ## 1. Prerequisites
 
-* **Python 3.14.8** for a source install (the version pinned in `docker/Dockerfile`).
+* **Python 3.14** for a source install (the Docker image pins `3.14.8`; see `docker/Dockerfile`).
 * **Docker 20.10+** and **Docker Compose 2.0+**, with roughly 4 GB RAM and 10 GB free disk, for the container path.
 * **Node 22** only if you build the web client yourself (see [Static client](features/static-client.md)); the client repo's `Dockerfile` and CI use the Node 22 line.
 
@@ -37,8 +37,10 @@ umask 077
 cp .env.example .env
 chmod 600 .env
 # Edit .env: set strong values for POSTGRES_PASSWORD, VALKEY_PASSWORD,
-# S3_ACCESS_KEY, S3_SECRET_KEY and BACKUP_RESTIC_PASSWORD, and pin
-# BACKEND_VERSION / CLIENT_VERSION to release tags.
+# S3_ACCESS_KEY, S3_SECRET_KEY and BACKUP_RESTIC_PASSWORD, replace the
+# PLEXICHAT_SYSTEM_KEY / PLEXICHAT_MESSAGE_KEY / PLEXICHAT_MEDIA_KEY
+# placeholders with generated keys, and pin BACKEND_VERSION /
+# CLIENT_VERSION to release tags.
 export BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154
 # The compose file lives in docker/: select it explicitly while keeping the
 # project directory at the checkout root, so .env and the ./config and
@@ -55,9 +57,14 @@ docker compose --project-directory . -f docker/docker-compose.yml logs -f backen
 ```bash
 git clone https://gitlab.plexichat.com/plexichat/plexichat.git
 cd plexichat
+python3 --version                 # must report 3.14.x
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install --require-hashes -r requirements/base.txt
+# Required on first run: startup refuses an insecure key source. Generate one
+# key and reuse the same value on every start (a new key cannot decrypt the
+# existing keyring).
+export PLEXICHAT_SYSTEM_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
 python main.py                     # start the server
 ```
 

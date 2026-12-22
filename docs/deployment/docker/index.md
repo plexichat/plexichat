@@ -40,13 +40,13 @@ All services share a single Docker bridge network (`plexichat_default`) and incl
 Start in the foreground for development:
 
 ```bash
-docker compose up
+docker compose --project-directory . -f docker/docker-compose.yml up
 ```
 
 Start in the background for self-hosted production:
 
 ```bash
-docker compose up -d
+docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
 
 Run backend tests against an isolated database without the full stack. Install
@@ -55,7 +55,7 @@ and its plugins are test-only dependencies.
 
 ```bash
 pip install --require-hashes -r requirements/dev.txt
-NO_STRICT_CONFIG=false python -m pytest
+NO_STRICT_CONFIG=false python -m pytest src/tests
 ```
 
 The Compose file (`plexichat/docker/docker-compose.yml`) does not use `--profile` flags for core services. A service starts when it is present in `docker/docker-compose.yml` and its `.env` variables are set. Optional services (search, AI moderation) use profiles; see `docker/README.md`.
@@ -65,26 +65,26 @@ The Compose file (`plexichat/docker/docker-compose.yml`) does not use `--profile
 List service status and health:
 
 ```bash
-docker compose ps
+docker compose --project-directory . -f docker/docker-compose.yml ps
 ```
 
 All services report `healthy` when ready. Check logs for a specific service:
 
 ```bash
-docker compose logs -f backend
-docker compose logs -f db
+docker compose --project-directory . -f docker/docker-compose.yml logs -f backend
+docker compose --project-directory . -f docker/docker-compose.yml logs -f db
 ```
 
 ## Common commands
 
 | Action | Command |
 |--------|---------|
-| Start all services | `docker compose up` |
-| Start in background | `docker compose up -d` |
-| View logs | `docker compose logs -f <service>` |
-| Run a command in the backend | `docker compose exec backend python main.py self-test` |
-| Stop all services | `docker compose down` |
-| Remove volumes and delete all data | `docker compose down -v` |
+| Start all services | `docker compose --project-directory . -f docker/docker-compose.yml up` |
+| Start in background | `docker compose --project-directory . -f docker/docker-compose.yml up -d` |
+| View logs | `docker compose --project-directory . -f docker/docker-compose.yml logs -f <service>` |
+| Run a command in the backend | `docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test` |
+| Stop all services | `docker compose --project-directory . -f docker/docker-compose.yml down` |
+| Remove volumes and delete all data | `docker compose --project-directory . -f docker/docker-compose.yml down -v` |
 
 ## Access points
 
@@ -96,8 +96,8 @@ Only the following ports are published to the host by default (`plexichat/docker
 | Frontend (Nginx) | 443 | 443 | https://localhost | Web client with TLS |
 | Backend API | 8000 | 8000 | http://localhost:8000 | REST API and docs |
 | Backend voice | 30000–30100/UDP | 30000–30100/UDP | — | Voice media (SFU) |
-| PostgreSQL | — | 5432 | Internal `db:5432` | Database; access with `docker compose exec db psql` |
-| Valkey | — | 6379 | Internal `valkey:6379` | Cache; access with `docker compose exec valkey redis-cli` |
+| PostgreSQL | — | 5432 | Internal `db:5432` | Database; access with `docker compose --project-directory . -f docker/docker-compose.yml exec db psql` |
+| Valkey | — | 6379 | Internal `valkey:6379` | Cache; access with `docker compose --project-directory . -f docker/docker-compose.yml exec valkey redis-cli` |
 | RustFS S3 API | — | 9000 | Internal `rustfs:9000` | S3 API; not published by default |
 | RustFS console | — | 9001 | Internal `rustfs:9001` | Console; publish with a `ports` override if needed |
 | ClamAV | — | 3310 | Internal `clamav:3310` | Scanner daemon |
@@ -129,12 +129,12 @@ Direct backend access:
 2. Start the stack with a pinned release pair:
 
    ```bash
-   BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 docker compose up -d
+   BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 docker compose --project-directory . -f docker/docker-compose.yml up -d
    ```
 
    `BACKEND_VERSION` and `CLIENT_VERSION` are required; `latest`/`dev` are refused unless `ALLOW_UNPINNED_IMAGES=1` is set for audited non-production use.
 
-3. Wait until `docker compose ps` shows `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `client`.
+3. Wait until `docker compose --project-directory . -f docker/docker-compose.yml ps` shows `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `client`.
 4. Open `https://localhost` (accept the self-signed certificate on first run) or `http://localhost:8000/docs` for the API.
 
 For detailed steps, see [Quick start](quick-start.md).
@@ -168,13 +168,13 @@ All data lives in named Docker volumes:
 - `clamav_db` - ClamAV signature database
 - `meilisearch_data`, `elasticsearch_data` - Search indexes (when enabled)
 
-Volumes persist across container restarts. `docker compose down -v` deletes them.
+Volumes persist across container restarts. `docker compose --project-directory . -f docker/docker-compose.yml down -v` deletes them.
 
 ## Networking
 
 `plexichat/docker/docker-compose.yml` creates a single default bridge network. Services reach each other by service name, for example `backend` reaches `db` at `db:5432` and `valkey` at `valkey:6379`. The `client` Nginx reaches the API at `http://backend:8000` (`plexichat-client/docker/nginx/default.conf.template:134`) and keeps WebSocket sessions sticky with `ip_hash` (`plexichat-client/docker/nginx/default.conf.template:17`).
 
-When you scale the backend (`docker compose up --scale backend=4`), remove the `ports` mapping on `backend` (`plexichat/docker/docker-compose.yml`) and rely on Nginx at `:443`.
+When you scale the backend (`docker compose --project-directory . -f docker/docker-compose.yml up --scale backend=4`), remove the `ports` mapping on `backend` (`plexichat/docker/docker-compose.yml`) and rely on Nginx at `:443`.
 
 ## Next steps
 

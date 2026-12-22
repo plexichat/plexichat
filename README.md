@@ -57,15 +57,20 @@ The scripts are interactive by default. Use `--non-interactive` to accept defaul
 ```bash
 git clone https://gitlab.plexichat.com/plexichat/plexichat.git
 cd plexichat
+python3 --version   # must report 3.14.x
 python3 -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install --require-hashes -r requirements/base.txt
+# Required on first run: startup refuses an insecure key source. Generate one
+# key and reuse the same value on every start (a new key cannot decrypt the
+# existing keyring).
+export PLEXICHAT_SYSTEM_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
 python main.py
 ```
 
 Requirements:
 
-* Python `3.14.8` (see `docker/Dockerfile:1`)
+* Python `3.14` (the Docker image pins `3.14.8`; see `docker/Dockerfile:1`)
 * PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker/docker-compose.yml:76`, `docker/docker-compose.yml:111`)
 * Node `22` for the client build (the client repo's `Dockerfile` and CI use the Node 22 line)
 

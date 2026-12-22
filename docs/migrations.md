@@ -24,10 +24,10 @@ For the authoritative list of schemas and modules that migration `000` calls, se
 |---|---|
 | Apply pending migrations | `python main.py migrate-db` |
 | Validate without applying | `python main.py migrate-db --dry-run` |
-| List status | `python -m src.core.migrations.cli list_migrations` |
-| Validate checksums | `python -m src.core.migrations.cli validate_migrations` |
-| Create a migration file | `python -m src.core.migrations.cli create_migration "add users table"` |
-| Roll one back | `python -m src.core.migrations.cli rollback_migration 001` |
+| List status | `PYTHONPATH=src python -m src.core.migrations.cli list_migrations` |
+| Validate checksums | `PYTHONPATH=src python -m src.core.migrations.cli validate_migrations` |
+| Create a migration file | `PYTHONPATH=src python -m src.core.migrations.cli create_migration "add users table"` |
+| Roll one back | `PYTHONPATH=src python -m src.core.migrations.cli rollback_migration 001` |
 | Inspect and run from the admin panel | `GET/POST /api/v1/admin/migrations...` (see [Admin API](#admin-api)) |
 
 ## When migrations run
@@ -178,7 +178,7 @@ Recovery from an irreversible migration that should not have run is a restore fr
 
 ## Rollbacks
 
-* CLI: `python -m src.core.migrations.cli rollback_migration 001`.
+* CLI: `PYTHONPATH=src python -m src.core.migrations.cli rollback_migration 001`.
 * Admin API: `POST /api/v1/admin/migrations/{version}/rollback`.
 
 `MigrationManager.rollback_migration()` requires the version's history status to be `completed`, finds its file with `validator.get_migration_files()`, takes the same lock as apply, calls `down(db)`, and records status `rolled_back`. A module without `down()` cannot be rolled back, and a module marked irreversible is explicitly refused by the admin route. The admin route additionally requires `admin.migrations.execute`, the `maintenance` scope, an approved `migrations.rollback` request, and the exact confirmation body `{"confirmation": "ROLLBACK MIGRATION"}`.
@@ -218,17 +218,17 @@ Related environment variables:
 
 ## CLI reference
 
-Run these from the project root. The module CLI is backed by `src/core/migrations/cli.py`:
+Run these from the project root. `PYTHONPATH=src` puts the `src/` import root on the path (the same root `main.py` adds); without it the module CLI fails with `ModuleNotFoundError: No module named 'utils'`. The module CLI is backed by `src/core/migrations/cli.py`:
 
 ```bash
-python -m src.core.migrations.cli create_migration "add users table"
-python -m src.core.migrations.cli list_migrations
-python -m src.core.migrations.cli apply_migrations
-python -m src.core.migrations.cli apply_migrations --dry-run
-python -m src.core.migrations.cli rollback_migration 001
-python -m src.core.migrations.cli validate_migrations
-python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db
-python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db --dry-run
+PYTHONPATH=src python -m src.core.migrations.cli create_migration "add users table"
+PYTHONPATH=src python -m src.core.migrations.cli list_migrations
+PYTHONPATH=src python -m src.core.migrations.cli apply_migrations
+PYTHONPATH=src python -m src.core.migrations.cli apply_migrations --dry-run
+PYTHONPATH=src python -m src.core.migrations.cli rollback_migration 001
+PYTHONPATH=src python -m src.core.migrations.cli validate_migrations
+PYTHONPATH=src python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db
+PYTHONPATH=src python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db --dry-run
 ```
 
 | Subcommand | Effect |

@@ -148,9 +148,11 @@ src/tests/
 |   +-- factories.py        # Entity factories
 |   +-- config.py           # Test configuration
 +-- conftest.py             # Root fixtures (session-scoped)
-+-- pyproject.toml              # Pytest configuration
 +-- README.md               # This file
 ```
+
+Pytest configuration lives in the repository-root `pyproject.toml`
+(`[tool.pytest.ini_options]`), not in this directory.
 
 ### Test Categories (Markers)
 
@@ -171,6 +173,10 @@ Tests are automatically marked based on their location:
 ---
 
 ## Running Tests
+
+Pass an explicit test path (`src/tests/...`). A bare `pytest` falls back to
+`testpaths` in `pyproject.toml` and silently runs the entire suite, which is
+easy to mistake for a targeted run.
 
 ### Basic Test Execution
 
@@ -256,7 +262,7 @@ so both scheduling shapes stay exercised.
 
 ```bash
 # The default already runs in parallel; no flags needed.
-pytest
+pytest src/tests
 
 # Pin an explicit worker count (overrides the addopts default).
 pytest -n 4
@@ -863,10 +869,10 @@ pytest --cov=src --cov-fail-under=80
 
 ### Coverage Configuration
 
-Add to `pyproject.toml`:
+Add to the repository-root `pyproject.toml`:
 
 ```ini
-[pytest]
+[tool.pytest.ini_options]
 addopts =
     --cov=src
     --cov-report=term-missing
@@ -1088,8 +1094,8 @@ def my_module_fixture(auth_manager, user_pool):
 ### Running Tests During Development
 
 ```bash
-# Run tests in watch mode (requires pytest-watch)
-ptw src/tests/mymodule/
+# Run tests in watch mode (pytest-watch is not in requirements/dev.txt)
+pip install pytest-watch && ptw src/tests/mymodule/
 
 # Run specific test repeatedly
 pytest src/tests/mymodule/test_feature.py::test_specific -v
@@ -1135,7 +1141,7 @@ pytest --pdb
 
 ```bash
 # Run all tests (parallel by default; see pyproject.toml)
-pytest
+pytest src/tests
 
 # Run specific module
 pytest src/tests/auth/
@@ -1201,4 +1207,4 @@ security_assert  # Security assertion helpers
 
 **Last Updated**: 2026
 **Test Framework**: pytest 9.1.1 (pinned in `requirements/dev.txt`)
-**Python Version**: 3.14.8 (see `docker/Dockerfile:1`)
+**Python Version**: 3.14 (the Docker image pins `3.14.8`; see `docker/Dockerfile:1`)

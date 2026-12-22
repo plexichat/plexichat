@@ -27,7 +27,10 @@ umask 077
 cp .env.example .env
 chmod 600 .env
 # Edit .env and set strong values for POSTGRES_PASSWORD, VALKEY_PASSWORD,
-# S3_ACCESS_KEY, S3_SECRET_KEY, and BACKUP_RESTIC_PASSWORD.
+# S3_ACCESS_KEY, S3_SECRET_KEY, and BACKUP_RESTIC_PASSWORD. Replace the
+# PLEXICHAT_SYSTEM_KEY / PLEXICHAT_MESSAGE_KEY / PLEXICHAT_MEDIA_KEY
+# placeholders too: generate each with
+# python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
 The Compose file fails fast if any required password is empty (`plexichat/docker/docker-compose.yml`). Do not commit `.env` to version control.
@@ -161,7 +164,7 @@ This command runs automated checks for authentication, messaging, and server man
 
    ```bash
    docker compose --project-directory . -f docker/docker-compose.yml exec backend pip install --require-hashes -r requirements/dev.txt
-   docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest
+   docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest src/tests
    ```
 
 See [Development workflow](development-workflow.md) for details.
