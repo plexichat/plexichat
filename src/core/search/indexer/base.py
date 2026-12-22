@@ -240,18 +240,25 @@ class BaseIndexer(ABC):
         decoded = self._decode_offset_cursor(cursor, "msg")
         offset = decoded.get("offset", 0) if decoded else 0
         page_limit = max(1, int(limit))
+        # One extra row decides whether a full page is the last page. Without
+        # the lookahead a full final page still handed back a cursor, and
+        # ``next_cursor: null`` is the documented end-of-results sentinel.
+        fetch_limit = (
+            page_limit + 1 if page_limit < MAX_BACKEND_RESULTS else page_limit
+        )
         results = self.search_messages(
             query=query,
             conversation_ids=conversation_ids,
             server_ids=server_ids,
             channel_ids=channel_ids,
             author_ids=author_ids,
-            limit=page_limit,
+            limit=fetch_limit,
             offset=offset,
         )
         next_cursor = None
-        if len(results) == page_limit:
-            next_cursor = self._encode_offset_cursor("msg", offset + len(results))
+        if len(results) > page_limit:
+            results = results[:page_limit]
+            next_cursor = self._encode_offset_cursor("msg", offset + page_limit)
         return results, next_cursor
 
     @abstractmethod
@@ -320,10 +327,14 @@ class BaseIndexer(ABC):
         decoded = self._decode_offset_cursor(cursor, "usr")
         offset = decoded.get("offset", 0) if decoded else 0
         page_limit = max(1, int(limit))
-        results = self.search_users(query=query, limit=page_limit, offset=offset)
+        fetch_limit = (
+            page_limit + 1 if page_limit < MAX_BACKEND_RESULTS else page_limit
+        )
+        results = self.search_users(query=query, limit=fetch_limit, offset=offset)
         next_cursor = None
-        if len(results) == page_limit:
-            next_cursor = self._encode_offset_cursor("usr", offset + len(results))
+        if len(results) > page_limit:
+            results = results[:page_limit]
+            next_cursor = self._encode_offset_cursor("usr", offset + page_limit)
         return results, next_cursor
 
     @abstractmethod
@@ -400,16 +411,20 @@ class BaseIndexer(ABC):
         decoded = self._decode_offset_cursor(cursor, "srv")
         offset = decoded.get("offset", 0) if decoded else 0
         page_limit = max(1, int(limit))
+        fetch_limit = (
+            page_limit + 1 if page_limit < MAX_BACKEND_RESULTS else page_limit
+        )
         results = self.search_servers(
             query=query,
             category=category,
             public_only=public_only,
-            limit=page_limit,
+            limit=fetch_limit,
             offset=offset,
         )
         next_cursor = None
-        if len(results) == page_limit:
-            next_cursor = self._encode_offset_cursor("srv", offset + len(results))
+        if len(results) > page_limit:
+            results = results[:page_limit]
+            next_cursor = self._encode_offset_cursor("srv", offset + page_limit)
         return results, next_cursor
 
     @abstractmethod

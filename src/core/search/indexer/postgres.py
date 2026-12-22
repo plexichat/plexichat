@@ -591,8 +591,15 @@ class PostgresIndexer(BaseIndexer):
                 )
 
             sql += " ORDER BY rank DESC, created_at DESC, message_id DESC LIMIT ?"
-            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
+            # One extra row decides whether a full page is the last page:
+            # ``next_cursor`` is the documented end-of-results sentinel, so it
+            # must stay null when the backend is exhausted.
+            fetch_limit = limit + 1 if limit < MAX_BACKEND_RESULTS else limit
+            params.append(fetch_limit)
             rows = self._db.fetch_all(sql, tuple(params))
+            has_more = len(rows) > limit
+            if has_more:
+                rows = rows[:limit]
 
             results = [
                 MessageSearchResult(
@@ -610,7 +617,7 @@ class PostgresIndexer(BaseIndexer):
                 )
                 for row in rows
             ]
-            if not rows:
+            if not rows or not has_more:
                 return results, None
             tail = rows[-1]
             next_cursor = self._encode_cursor(
@@ -779,8 +786,12 @@ class PostgresIndexer(BaseIndexer):
                 )
 
             sql += " ORDER BY rank DESC, user_id DESC LIMIT ?"
-            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
+            fetch_limit = limit + 1 if limit < MAX_BACKEND_RESULTS else limit
+            params.append(fetch_limit)
             rows = self._db.fetch_all(sql, tuple(params))
+            has_more = len(rows) > limit
+            if has_more:
+                rows = rows[:limit]
             results = [
                 UserSearchResult(
                     id=r["user_id"],
@@ -792,7 +803,7 @@ class PostgresIndexer(BaseIndexer):
                 )
                 for r in rows
             ]
-            if not rows:
+            if not rows or not has_more:
                 return results, None
             tail = rows[-1]
             next_cursor = self._encode_cursor(
@@ -980,8 +991,12 @@ class PostgresIndexer(BaseIndexer):
                 )
 
             sql += " ORDER BY rank DESC, server_id DESC LIMIT ?"
-            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
+            fetch_limit = limit + 1 if limit < MAX_BACKEND_RESULTS else limit
+            params.append(fetch_limit)
             rows = self._db.fetch_all(sql, tuple(params))
+            has_more = len(rows) > limit
+            if has_more:
+                rows = rows[:limit]
             results = [
                 ServerSearchResult(
                     id=r["server_id"],
@@ -995,7 +1010,7 @@ class PostgresIndexer(BaseIndexer):
                 )
                 for r in rows
             ]
-            if not rows:
+            if not rows or not has_more:
                 return results, None
             tail = rows[-1]
             next_cursor = self._encode_cursor(
