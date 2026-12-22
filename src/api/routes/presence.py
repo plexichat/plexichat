@@ -632,6 +632,13 @@ def _invalidate_presence_read_cache() -> None:
     prefix=_PRESENCE_READ_PREFIX,
     key_builder=authenticated_cache_key(_PRESENCE_READ_PREFIX),
     l1_ttl=_PRESENCE_READ_L1_TTL,
+    # The 5 s TTL on a hot poll expires constantly: without coalescing every
+    # in-flight request for the same credential/target re-runs the loader (two
+    # uncached block lookups + presence fetch + render) on each expiry. Collapse
+    # concurrent cold misses in-process, and serve the bounded-stale L1 copy
+    # while a single background refresh runs instead of stampeding the store.
+    single_flight=True,
+    stale_while_revalidate=True,
 )
 def _get_visible_presence_cached(*, user_id: int, current_user: TokenInfo) -> dict:
     """Cold path for GET /users/{id}/presence.

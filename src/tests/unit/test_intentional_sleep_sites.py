@@ -535,6 +535,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         2,
         "poll until the loader is entered, then hold it a window so followers queue",
     ),
+    "unit/test_presence_read_cache_stampede.py": (
+        1,
+        "hold the gated loader a window so every concurrent caller reaches the cold-miss path before it is released",
+    ),
     "unit/test_channel_create_live_delivery_scope.py": (
         1,
         "yield to the loop so the queued channel-create fan-out runs",
