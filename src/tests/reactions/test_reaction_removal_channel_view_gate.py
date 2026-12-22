@@ -67,7 +67,10 @@ def _patches(reactions, servers):
         # The channel-id/message-id match is not what is under test here.
         patch("src.api.routes.reactions._validate_message_in_channel", return_value=50),
         # Drop fire-and-forget coroutines instead of scheduling them.
-        patch("asyncio.create_task", side_effect=lambda coro: coro.close()),
+        patch(
+            "src.api.routes.reactions._reaction_tasks.spawn",
+            side_effect=lambda coro: coro.close(),
+        ),
         patch("src.core.events.gateway_emit.emit_message_reaction_remove_all"),
     )
 

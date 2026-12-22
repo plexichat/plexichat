@@ -2,10 +2,9 @@
 Reaction routes - Message reaction endpoints.
 """
 
+from src.core.bounded_tasks import BoundedTaskRegistry
 from src.core.reactions.manager.bounds import validate_route_emoji
 from src.core.security.hardening import SNOWFLAKE_MAX, bounded_int, parse_id
-
-import asyncio
 
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
@@ -30,6 +29,13 @@ import utils.logger as logger
 from src.api.routes.admin._audit import log_admin_mutation
 
 router = APIRouter(tags=["Reactions"])
+
+# Detached reaction fan-out is best-effort: the mutation is already committed
+# when the event is dispatched, and clients refetch or receive the next event.
+# One registry per family keeps a reaction burst from shedding (or being shed
+# by) typing acks or message broadcasts, and caps memory when the dispatcher
+# falls behind the (very hot) add/remove/wipe paths.
+_reaction_tasks = BoundedTaskRegistry("Reaction event")
 
 
 # --- per-request coalescing of the message -> conversation identity ----------
@@ -546,7 +552,7 @@ async def add_reaction(
             _invalidate_reaction_read_cache()
 
             # Fire-and-forget WebSocket event dispatch (real channel id)
-            asyncio.create_task(
+            _reaction_tasks.spawn(
                 _dispatch_reaction_event(
                     "add", current_user.user_id, mid, real_cid, decoded_emoji
                 )
@@ -752,7 +758,7 @@ async def clear_reactions_for_emoji(
     _invalidate_reaction_read_cache()
 
     # Fire-and-forget WebSocket event dispatch so clients drop stale pills.
-    asyncio.create_task(
+    _reaction_tasks.spawn(
         _dispatch_reaction_event(
             "remove_emoji", current_user.user_id, mid, real_cid, decoded_emoji
         )
@@ -861,7 +867,7 @@ async def remove_reaction(
             _invalidate_reaction_read_cache()
 
             # Fire-and-forget WebSocket event dispatch (real channel id)
-            asyncio.create_task(
+            _reaction_tasks.spawn(
                 _dispatch_reaction_event(
                     "remove", current_user.user_id, mid, real_cid, decoded_emoji
                 )

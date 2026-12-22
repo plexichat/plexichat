@@ -158,8 +158,8 @@ def mutation_env():
         ),
         patch.object(api, "get_servers", return_value=_Servers()),
         patch.object(
-            reactions_routes.asyncio,
-            "create_task",
+            reactions_routes._reaction_tasks,
+            "spawn",
             side_effect=lambda coro: coro.close(),
         ),
     ):

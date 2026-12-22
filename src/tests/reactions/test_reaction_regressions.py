@@ -145,7 +145,7 @@ class TestRemoveReactionInvalidEmoji:
             # coroutine unawaited (RuntimeWarning) and could mask real
             # dispatch errors as passes.
             patch(
-                "asyncio.create_task",
+                "src.api.routes.reactions._reaction_tasks.spawn",
                 side_effect=lambda coro: coro.close(),
             ),
         ):

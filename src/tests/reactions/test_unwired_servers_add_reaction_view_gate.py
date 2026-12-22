@@ -52,7 +52,10 @@ def _patches(reactions, servers_mod):
             new=AsyncMock(return_value=SimpleNamespace(allowed=True)),
         ),
         patch("src.api.routes.reactions._invalidate_reaction_read_cache"),
-        patch("asyncio.create_task", side_effect=lambda coro: coro.close()),
+        patch(
+            "src.api.routes.reactions._reaction_tasks.spawn",
+            side_effect=lambda coro: coro.close(),
+        ),
     )
 
 
