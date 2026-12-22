@@ -42,6 +42,26 @@ def _invalidate_unread_after_delete() -> None:
         logger.debug(f"Failed to invalidate unread aggregate cache on delete: {e}")
 
 
+def _invalidate_pinned_list_after_delete() -> None:
+    """Evict the cached HTTP pins page after a delete removes pinned content.
+
+    ``GET /channels/{channel_id}/pins`` is served by ``@cached(ttl=120,
+    prefix="channel_pins_api", ...)`` in the HTTP layer. A soft delete keeps a
+    tombstone row, but the listing filters deleted messages, so the cached
+    page is stale the moment the delete commits -- and it still carried the
+    deleted message's pre-delete content and ``deleted=false`` flag. Pin/unpin
+    already evict the same namespace from ``PinService``; delete is the other
+    mutation funnel for that page. Best effort: the TTL is the backstop and a
+    cache failure must never undo a committed delete.
+    """
+    try:
+        from ..pin import _invalidate_pinned_list_cache
+
+        _invalidate_pinned_list_cache()
+    except Exception as e:
+        logger.debug(f"Failed to invalidate pinned list cache on delete: {e}")
+
+
 # A single bulk request must never be able to grow without bound. Both the
 # delete and archive paths draw from the same cap so one cannot silently
 # drift past the other (the archive path previously had no cap at all).
@@ -850,6 +870,7 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         self._cleanup_thread_links(message_id)
 
         _invalidate_unread_after_delete()
+        _invalidate_pinned_list_after_delete()
 
         return True
 
@@ -1058,6 +1079,7 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
 
         if success_count:
             _invalidate_unread_after_delete()
+            _invalidate_pinned_list_after_delete()
 
         return {
             "success_count": success_count,
