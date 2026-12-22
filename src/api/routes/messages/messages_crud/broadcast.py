@@ -10,56 +10,31 @@ canonical ``server_id`` scope key (plus the legacy ``guild_id`` alias),
 and routing/intent metadata stay uniform across every producer.
 """
 
-import asyncio
-from typing import Any, Iterable, Optional, Set, Tuple, cast
+from typing import Any, Iterable, Optional, Tuple, cast
 
 import utils.logger as logger
+from src.core.bounded_tasks import BoundedTaskRegistry
 
 
 # --- Bounded registry for detached fan-out tasks -------------------------
 #
 # Every message write schedules its WebSocket fan-out as a detached task so
-# the HTTP response never waits on recipient resolution or delivery. A bare
-# ``asyncio.create_task`` there has no ceiling, no owner and no exception
-# handling:
-#
-# * the loop keeps only a weak reference, so a task can be garbage-collected
-#   mid-flight;
-# * an exception escaping the coroutine is reported at collection time as
-#   "Task exception was never retrieved" (the inner handlers cover expected
-#   failures, but a cancellation race or a failure in the handler itself is
-#   still lost);
-# * a burst of writes arriving faster than the dispatcher can fan out spawns
-#   one task each, so a slow dispatcher (large guild, slow peer, DB stall)
-#   grows memory without limit.
-#
-# The registry below keeps strong references, reaps tasks in done callbacks
-# (which also retrieves their result/exception), and sheds work past a hard
-# cap: fan-out is best-effort -- the response is already committed and clients
+# the HTTP response never waits on recipient resolution or delivery. The
+# shared BoundedTaskRegistry keeps strong references, reaps tasks in done
+# callbacks (retrieving their outcome) and sheds work past a hard cap:
+# fan-out is best-effort -- the response is already committed and clients
 # refetch -- so overload must not grow the process.
-MAX_PENDING_BROADCAST_TASKS = 256
-_pending_broadcast_tasks: Set["asyncio.Task"] = set()
-_dropped_broadcast_tasks = 0
+_broadcast_tasks = BoundedTaskRegistry("Message broadcast")
 
 
 def pending_broadcast_tasks() -> int:
     """Number of in-flight message fan-out tasks (observability/tests)."""
-    return len(_pending_broadcast_tasks)
+    return _broadcast_tasks.pending
 
 
 def dropped_broadcast_tasks() -> int:
     """Number of fan-out tasks shed after the cap was reached (tests)."""
-    return _dropped_broadcast_tasks
-
-
-def _reap_broadcast_task(task: "asyncio.Task") -> None:
-    """Done callback: drop the strong reference and retrieve the outcome."""
-    _pending_broadcast_tasks.discard(task)
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.warning(f"Message broadcast task failed: {exc}")
+    return _broadcast_tasks.dropped
 
 
 def _spawn_broadcast(coro) -> bool:
@@ -67,23 +42,7 @@ def _spawn_broadcast(coro) -> bool:
 
     Returns False when the cap is reached and the work is shed.
     """
-    global _dropped_broadcast_tasks
-    if len(_pending_broadcast_tasks) >= MAX_PENDING_BROADCAST_TASKS:
-        _dropped_broadcast_tasks += 1
-        # Close the coroutine: leaving it un-awaited would emit a
-        # "coroutine was never awaited" warning when it is collected.
-        coro.close()
-        if _dropped_broadcast_tasks == 1 or _dropped_broadcast_tasks % 100 == 0:
-            logger.warning(
-                "Message broadcast backlog at cap "
-                f"({MAX_PENDING_BROADCAST_TASKS}); shed "
-                f"{_dropped_broadcast_tasks} fan-out task(s) so far"
-            )
-        return False
-    task = asyncio.create_task(coro)
-    _pending_broadcast_tasks.add(task)
-    task.add_done_callback(_reap_broadcast_task)
-    return True
+    return _broadcast_tasks.spawn(coro)
 
 
 def _fanout_safe_message_body(response) -> dict:

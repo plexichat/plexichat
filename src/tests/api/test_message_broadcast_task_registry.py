@@ -19,6 +19,7 @@ import pytest
 import src.api.websocket as ws_module
 from src.api.routes.messages.messages_crud import broadcast as broadcast_mod
 from src.api.routes.messages.messages_crud.broadcast import BroadcastMixin
+from src.core.bounded_tasks import BoundedTaskRegistry
 
 pytestmark = pytest.mark.unit
 
@@ -38,9 +39,11 @@ class _BlockingDispatcher:
 @pytest.fixture(autouse=True)
 def _isolated_registry(monkeypatch):
     """Fresh registry with a tiny cap so a burst is cheap to simulate."""
-    monkeypatch.setattr(broadcast_mod, "MAX_PENDING_BROADCAST_TASKS", 4)
-    monkeypatch.setattr(broadcast_mod, "_pending_broadcast_tasks", set())
-    monkeypatch.setattr(broadcast_mod, "_dropped_broadcast_tasks", 0)
+    monkeypatch.setattr(
+        broadcast_mod,
+        "_broadcast_tasks",
+        BoundedTaskRegistry("Message broadcast", max_pending=4),
+    )
 
 
 @pytest.fixture
@@ -60,7 +63,9 @@ async def _drain() -> None:
     """Let scheduled fan-out tasks finish and their done callbacks run."""
     for _ in range(10):
         await asyncio.sleep(0)
-    pending = [t for t in broadcast_mod._pending_broadcast_tasks if not t.done()]
+    pending = [
+        t for t in broadcast_mod._broadcast_tasks.pending_tasks() if not t.done()
+    ]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
     # Done callbacks are scheduled with call_soon once the task completes.
@@ -123,23 +128,22 @@ async def test_every_fanout_entry_registers_and_reaps_its_task(ws, entry, dispat
 @pytest.mark.asyncio
 async def test_burst_is_shed_at_the_cap_instead_of_growing(ws):
     mixin = BroadcastMixin()
-    burst = broadcast_mod.MAX_PENDING_BROADCAST_TASKS + 3
+    cap = broadcast_mod._broadcast_tasks.max_pending
+    burst = cap + 3
     for _ in range(burst):
         await mixin._broadcast_message_create(
             _response(), None, 10, object(), None, _actor()
         )
 
     # Blocked fan-out tasks pile up only to the cap; the rest are shed.
-    assert broadcast_mod.pending_broadcast_tasks() == (
-        broadcast_mod.MAX_PENDING_BROADCAST_TASKS
-    )
+    assert broadcast_mod.pending_broadcast_tasks() == cap
     assert broadcast_mod.dropped_broadcast_tasks() == 3
 
     ws.release.set()
     await _drain()
 
     assert broadcast_mod.pending_broadcast_tasks() == 0
-    assert ws.started == broadcast_mod.MAX_PENDING_BROADCAST_TASKS
+    assert ws.started == cap
 
 
 @pytest.mark.asyncio
@@ -160,8 +164,11 @@ async def test_failed_task_exception_is_retrieved(caplog):
 
 @pytest.mark.asyncio
 async def test_shed_coroutine_is_closed_not_left_unawaited(monkeypatch):
-    monkeypatch.setattr(broadcast_mod, "_pending_broadcast_tasks", set())
-    monkeypatch.setattr(broadcast_mod, "MAX_PENDING_BROADCAST_TASKS", 0)
+    monkeypatch.setattr(
+        broadcast_mod,
+        "_broadcast_tasks",
+        BoundedTaskRegistry("Message broadcast", max_pending=0),
+    )
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

@@ -13,8 +13,18 @@ import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SuccessResponse
+from src.core.bounded_tasks import BoundedTaskRegistry
 
 router = APIRouter(tags=["Messages"])
+
+# Typing events are the highest-frequency fan-out in the API: a client emits
+# one every few seconds while composing, per channel. The dispatch below is
+# detached so the POST never waits on recipient delivery, but without a cap a
+# burst of typers (or a slow dispatcher) would grow one task per event without
+# limit. The shared registry keeps strong references, reaps finished tasks
+# (retrieving their outcome) and sheds past a hard cap -- the indicator is
+# best-effort and the next keystroke re-sends it.
+_typing_tasks = BoundedTaskRegistry("Typing indicator")
 
 
 def _filter_blocked_dm_recipients(
@@ -79,7 +89,6 @@ async def trigger_typing(
     # A bot token's user_id is its human owner; typing state writes and the
     # TYPING_START broadcast must not run under the owner's identity.
     require_user_token(current_user)
-    import asyncio
 
     presence = api.get_presence()
     servers_mod = api.get_servers()
@@ -283,8 +292,9 @@ async def trigger_typing(
                 except Exception as e:
                     logger.debug(f"Failed to dispatch typing event: {e}")
 
-            # Fire and forget - don't wait for dispatch to complete
-            asyncio.create_task(dispatch_typing())
+            # Fire and forget under the bounded registry - don't wait for
+            # dispatch to complete, and never grow past the cap.
+            _typing_tasks.spawn(dispatch_typing())
 
         return SuccessResponse(success=True, message=None)
     except HTTPException:
