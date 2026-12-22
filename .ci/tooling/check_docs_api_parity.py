@@ -8,7 +8,7 @@ prose keeps describing the old path. Readers then build a client against an
 endpoint that answers 404, and the generated OpenAPI document -- the thing the
 guides point at for exact schemas -- disagrees with the page they just read.
 
-This loads the real application and its OpenAPI document, then runs two
+This loads the real application and its OpenAPI document, then runs three
 passes:
 
 * **Endpoint parity.** Every ``METHOD /path`` reference in ``docs/api``
@@ -24,6 +24,12 @@ passes:
   (``include_in_schema=False``), and a bare one-segment inline reference (a
   rate-limit key such as ``POST /telemetry`` rather than a route claim), are
   not treated as endpoint declarations.
+
+* **Parameter and request-body tables.** A ``Path parameters``/``Query
+  parameters`` table must name parameters the operation declares, and a
+  ``Request body`` table must name properties its request schema accepts (or
+  properties of a component schema the heading names). Free-form map bodies
+  are skipped: every key is valid there.
 
 * **Code examples.** Every fenced block in ``docs`` is checked by language:
 
@@ -174,6 +180,152 @@ def _documented_references():
                 # use it for router-relative shorthand and rate-limit keys.
                 continue
             yield page.name, number, method, path
+
+
+# ---------------------------------------------------------------------------
+# Parameter and request-body tables
+# ---------------------------------------------------------------------------
+
+_PARAM_SECTION_RE = re.compile(
+    r"^\s*(?:#{2,6}\s+|\*\*)(Path|Query) parameters\b", re.IGNORECASE
+)
+_BODY_SECTION_RE = re.compile(
+    r"^\s*(?:#{2,6}\s+|\*\*)(?:Request body|Body parameters|Body fields)\b",
+    re.IGNORECASE,
+)
+_TABLE_HEADER_RE = re.compile(r"^\|\s*`?(?:Parameter|Name|Field)`?\s*\|", re.IGNORECASE)
+_TABLE_FIRST_CELL_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|")
+_SCHEMA_NAME_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+_NON_FIELD_RE = re.compile(r"^(?:[A-Z]{2,6}|\d{3})$")
+
+
+def _schema_properties(schema: dict, schemas: dict, depth: int = 0) -> set[str]:
+    """Every property a (possibly composed) schema declares."""
+    if depth > 5:
+        return set()
+    schema = _deref(schema, schemas)
+    properties = set(schema.get("properties", {}))
+    for part in schema.get("allOf", []):
+        properties |= _schema_properties(part, schemas, depth + 1)
+    for key in ("anyOf", "oneOf"):
+        for part in schema.get(key, []):
+            properties |= _schema_properties(part, schemas, depth + 1)
+    return properties
+
+
+def _check_reference_tables(schema: dict) -> list[str]:
+    """Check parameter and request-body tables against the served operations.
+
+    A page can document ``limit``/``offset`` under an endpoint that takes no
+    query parameters, or list a body field the request schema does not accept
+    (renamed or removed). The endpoint parity pass cannot see those because the
+    path still exists; the tables are compared to the operation's declared
+    parameters and request schema properties instead.
+    """
+    failures: list[str] = []
+    schemas = schema.get("components", {}).get("schemas", {})
+    served: dict[tuple[str, str], dict] = {}
+    for path, item in schema.get("paths", {}).items():
+        for method, operation in item.items():
+            if method.upper() in METHODS:
+                served[(method.upper(), _normalize(path))] = operation
+    checked = 0
+    for page in sorted(DOCS_DIR.glob("*.md")):
+        text = page.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        base = "/admin" if page.name == "admin.md" else ""
+        refs = [
+            (number - 1, method, _normalize(raw, base))
+            for number, method, raw, structural in _references(text)
+            if structural or len(_segments(_normalize(raw, base))) >= 2
+        ]
+        for index, line in enumerate(lines):
+            param_match = _PARAM_SECTION_RE.match(line)
+            body_match = None if param_match else _BODY_SECTION_RE.match(line)
+            if not param_match and not body_match:
+                continue
+            prior = [ref for ref in refs if ref[0] < index]
+            if not prior:
+                continue
+            _, method, path = prior[-1]
+            operations = [
+                operation
+                for (served_method, served_path), operation in served.items()
+                if served_method == method and _path_matches(path, served_path)
+            ]
+            if not operations:
+                continue
+            # The first table after the heading, if it is a parameter table.
+            row = index + 1
+            while (
+                row < len(lines)
+                and row < index + 10
+                and not lines[row].lstrip().startswith("|")
+            ):
+                row += 1
+            if row >= len(lines) or not _TABLE_HEADER_RE.match(lines[row].strip()):
+                continue
+            names: list[str] = []
+            while row < len(lines) and lines[row].lstrip().startswith("|"):
+                match = _TABLE_FIRST_CELL_RE.match(lines[row].strip())
+                if match and not _NON_FIELD_RE.match(match.group(1)):
+                    names.append(match.group(1))
+                row += 1
+            if not names:
+                continue
+            checked += 1
+            if param_match:
+                kind = param_match.group(1).lower()
+                declared: set[str] = set()
+                for operation in operations:
+                    declared |= {
+                        parameter["name"]
+                        for parameter in operation.get("parameters", [])
+                        if parameter.get("in") == kind
+                    }
+                for name in names:
+                    if name not in declared:
+                        failures.append(
+                            f"{_relative(page)}:{index + 1} {method} {path} "
+                            f"{kind} parameter {name!r} is not declared"
+                        )
+                continue
+            declared = set()
+            map_body = False
+            has_schema = False
+            for operation in operations:
+                for content in (
+                    operation.get("requestBody", {}).get("content", {}).values()
+                ):
+                    body_schema = content.get("schema")
+                    if not body_schema:
+                        continue
+                    has_schema = True
+                    resolved = _deref(body_schema, schemas)
+                    if resolved.get("additionalProperties", True) and not resolved.get(
+                        "properties"
+                    ):
+                        # A free-form map accepts any key: nothing to check.
+                        map_body = True
+                    declared |= _schema_properties(body_schema, schemas)
+            # A heading may name the schema the table describes; trust it too.
+            for schema_name in _SCHEMA_NAME_RE.findall(line):
+                if schema_name in schemas:
+                    has_schema = True
+                    declared |= _schema_properties(schemas[schema_name], schemas)
+            if map_body or not has_schema:
+                # No machine-readable request schema (raw-body routes validate
+                # in the handler) -- the guide is the only source, nothing to
+                # compare against.
+                continue
+            for name in names:
+                if name not in declared:
+                    failures.append(
+                        f"{_relative(page)}:{index + 1} {method} {path} "
+                        f"body field {name!r} is not accepted by the request schema"
+                    )
+    print(f"docs reference tables: {checked} parameter/body table(s)")
+    return failures
 
 
 # ---------------------------------------------------------------------------
@@ -878,6 +1030,8 @@ def main() -> int:
         f"docs/api parity: {checked} endpoint references, "
         f"{operations} served operations"
     )
+
+    failures += _check_reference_tables(schema)
 
     example_failures = _check_code_examples(schema)
     failures += example_failures
