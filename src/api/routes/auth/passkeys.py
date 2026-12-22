@@ -15,6 +15,7 @@ from src.api.schemas.auth import (
     PasskeyAuthenticateRequest,
     PasskeyRenameRequest,
     LoginResponse,
+    SensitiveActionConfirm,
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeID, SuccessResponse
 from src.api.routes.users.helpers import require_user_token
@@ -450,8 +451,16 @@ async def revoke_passkey(
     passkey_id: SnowflakeID,
     request: Request,
     current_user: TokenInfo = Depends(get_current_user),
+    body: SensitiveActionConfirm | None = None,
 ) -> SuccessResponse:
     require_user_token(current_user)
+    # Removing a passkey destroys a durable sign-in factor: a stolen session
+    # alone must not be able to strip the owner's credentials (an MFA
+    # downgrade / lock-out that later lets an attacker re-enrol their own).
+    # Confirm the ACTOR's password before the id is resolved or the store is
+    # touched; the optional body keeps older clients on the uniform 401
+    # instead of a 422.
+    require_user_reauth(current_user.user_id, getattr(body, "confirm_password", None))
     auth = api.get_auth()
     if not auth:
         raise HTTPException(

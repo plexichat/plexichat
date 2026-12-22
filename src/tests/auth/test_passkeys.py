@@ -145,8 +145,16 @@ class TestPasskeyAPI:
             data = response.json()
             assert isinstance(data, list)
 
-    def test_passkey_revoke_endpoint(self, test_client, auth_headers):
+    def test_passkey_revoke_endpoint(self, test_client, auth_headers, monkeypatch):
         """Test passkey revoke endpoint."""
+        # The step-up gate itself is pinned in
+        # src/tests/security/test_passkey_revoke_stepup.py; stub it here so this
+        # still exercises the not-found path of the endpoint.
+        from src.api.routes.auth import passkeys as passkeys_routes
+
+        monkeypatch.setattr(
+            passkeys_routes, "require_user_reauth", lambda *a, **k: None
+        )
         response = test_client.delete(
             "/api/v1/auth/passkeys/999999",
             headers=auth_headers,
