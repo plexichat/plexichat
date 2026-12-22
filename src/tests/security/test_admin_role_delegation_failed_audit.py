@@ -51,6 +51,9 @@ def _request():
 class _RoleUpdate:
     description = None
     permissions = {SECRET_SCOPE: True}
+    # The route reads the step-up confirmation from the body; the gate itself
+    # is stubbed in these tests (see test_admin_role_catalog_stepup.py).
+    confirm_password = None
 
 
 class _Assignment:

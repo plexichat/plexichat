@@ -342,6 +342,11 @@ class RoleCreate(BaseModel):
     description: UIText500 = Field(..., max_length=500)
     permissions: Dict[str, bool] = Field(..., max_length=MAX_ROLE_PERMISSION_ENTRIES)
     position: Optional[int] = Field(None, ge=0, le=99)
+    # Creating a role mints a durable privilege bundle, exactly like the
+    # already-gated /roles/assign. Optional at the schema level so older
+    # clients still reach the route and receive the uniform 401 step-up error
+    # instead of a 422; the handler enforces it server-side.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class RoleUpdate(BaseModel):
@@ -351,6 +356,19 @@ class RoleUpdate(BaseModel):
     permissions: Optional[Dict[str, bool]] = Field(
         None, max_length=MAX_ROLE_PERMISSION_ENTRIES
     )
+    # Rewriting a role's scopes changes the effective privileges of every
+    # holder, so the same fresh-credential gate as /roles/assign applies.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
+class RoleActionConfirm(BaseModel):
+    """Optional fresh-credential confirmation for destructive role actions.
+
+    DELETE bodies are optional so clients that send nothing still reach the
+    handler and get the uniform 401 step-up error rather than a 422.
+    """
+
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class RoleAssignment(BaseModel):
@@ -466,6 +484,10 @@ async def create_role(request: Request, role_data: RoleCreate):
     """
     check_host_restriction(request)
     admin_id = _require_role_manager(request)
+    # Creating a role mints durable privileges -- the same class of mutation
+    # as /roles/assign, which already demands a fresh credential. Gate before
+    # any database lookup so an unconfirmed caller cannot probe role names.
+    _require_admin_reauth(admin_id, role_data.confirm_password)
 
     import src.api as api
 
@@ -623,6 +645,10 @@ async def update_role(
     """
     check_host_restriction(request)
     admin_id = _require_role_manager(request)
+    # Rewriting a role's scopes changes every holder's effective privileges.
+    # Gate before the hierarchy read so an unconfirmed caller cannot use the
+    # route as a role-existence or position oracle.
+    _require_admin_reauth(admin_id, role_data.confirm_password)
 
     import src.api as api
 
@@ -824,12 +850,20 @@ async def update_role(
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def delete_role(request: Request, role_id: SnowflakeIDParam):
+async def delete_role(
+    request: Request,
+    role_id: SnowflakeIDParam,
+    body: RoleActionConfirm | None = None,
+):
     """
     Delete an admin role.
     """
     check_host_restriction(request)
     admin_id = _require_role_manager(request)
+    # Deleting a role destroys a privilege bundle and every reference to it.
+    # Gate before the hierarchy read so an unconfirmed caller gets no role
+    # existence or assignment-count oracle.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
 
     import src.api as api
 
@@ -1163,13 +1197,20 @@ async def assign_role(request: Request, assignment: RoleAssignment):
     },
 )
 async def revoke_role(
-    request: Request, admin_id: SnowflakeIDParam, role_id: SnowflakeIDParam
+    request: Request,
+    admin_id: SnowflakeIDParam,
+    role_id: SnowflakeIDParam,
+    body: RoleActionConfirm | None = None,
 ):
     """
     Revoke a role from an admin.
     """
     check_host_restriction(request)
     current_admin_id = _require_role_manager(request)
+    # Removing a role strips privileges: the inverse of the already-gated
+    # /roles/assign. Gate before the hierarchy read so an unconfirmed caller
+    # cannot probe whether the admin, role or assignment exists.
+    _require_admin_reauth(current_admin_id, getattr(body, "confirm_password", None))
 
     import src.api as api
 

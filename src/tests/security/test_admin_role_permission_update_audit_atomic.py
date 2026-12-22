@@ -142,6 +142,9 @@ def _call_update(db):
         stack.enter_context(
             patch.object(role_routes, "_require_role_manager", return_value=7)
         )
+        # Step-up is covered by test_admin_role_catalog_stepup.py; this test
+        # pins the atomicity of the permission write and its audit row.
+        stack.enter_context(patch.object(role_routes, "_require_admin_reauth"))
         stack.enter_context(
             patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy())
         )
