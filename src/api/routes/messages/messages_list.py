@@ -775,6 +775,11 @@ async def _verify_pinned_channel_access(
     ttl=120,
     prefix="channel_pins_api",
     key_builder=authenticated_cache_key("channel_pins_api"),
+    # A cold pins page runs the channel resolution, the participant/view
+    # gates, the pinned-message join and the author/reaction/poll/embed
+    # fan-out. On expiry N clients of one channel miss together; coalescing
+    # them keeps exactly one of those pages running per key.
+    single_flight=True,
 )
 async def get_pinned_messages(
     channel_id: str,
