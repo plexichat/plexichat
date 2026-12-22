@@ -18,6 +18,7 @@ from .operations import (
     _clear_shared_backed,
     cache_delete,
     cache_set,
+    invalidate_key_and_variants,
     invalidate_pattern,
 )
 from .base import default_ttl, mem_cache_delete, mem_cache_get, mem_cache_matching_keys
@@ -488,9 +489,9 @@ def invalidate_user_servers(user_id: int) -> int:
 
     A user's server list is cached under three independent key shapes:
 
-    * ``user_servers:int:<uid>:limit:int:<n>`` -- ``@cached(prefix="user_servers")``
-      on ``ServerManager.get_servers`` (the bound ``self`` is dropped from the
-      generated key, leaving the typed ``int:<uid>`` segment).
+    * ``user_servers:int:<uid>`` -- ``@cached(prefix="user_servers")`` on
+      ``ServerManager.get_servers`` for the default limit (the READY payload's
+      call), with ``:limit:int:<n>`` appended for an explicit page.
     * ``user_servers_api:current_user:TokenInfo:<uid>`` -- ``@cached(prefix="user_servers_api")``
       on the ``GET /servers`` route.
     * ``user_servers:<uid>`` -- the plain key written directly by the membership
@@ -498,9 +499,11 @@ def invalidate_user_servers(user_id: int) -> int:
 
     The old glob ``servers:*:<uid>*`` matched none of these (they all start with
     ``user_servers``/``user_servers_api``, not ``servers:``), so a membership
-    change left stale server lists served until TTL expiry. Each replacement
-    glob is anchored around the user id so invalidating (e.g.) user 42 does not
-    also evict user 142's entries.
+    change left stale server lists served until TTL expiry. A later glob
+    ``user_servers:int:<uid>:*`` still missed the bare default-limit key that
+    READY writes, so the manager tier is now cleared as a base key plus its
+    whole ``:*`` namespace. Every glob is anchored around the user id so
+    invalidating (e.g.) user 42 does not also evict user 142's entries.
     """
     uid = _glob_safe_id(user_id)
     if uid is None:
@@ -510,7 +513,7 @@ def invalidate_user_servers(user_id: int) -> int:
         )
         return 0
     total = 0
-    total += invalidate_pattern(f"user_servers:int:{uid}:*")
+    total += invalidate_key_and_variants(f"user_servers:int:{uid}")
     total += invalidate_pattern(f"user_servers:{uid}")
     total += invalidate_pattern(f"user_servers_api:*:TokenInfo:{uid}")
     return total

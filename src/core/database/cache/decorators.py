@@ -1036,13 +1036,59 @@ def cached(
         wrapper_any.cache_key_prefix = (
             prefix or f"cache:{func.__module__}.{func.__name__}"
         )
-        wrapper_any.invalidate = lambda *args, **kwargs: invalidate_cached(
-            key_builder(*args, **kwargs)
-            if key_builder
-            else generate_cache_key(
-                wrapper_any.cache_key_prefix, *_key_args(args), **kwargs
-            )
-        )
+
+        def _is_bound_instance(arg: Any) -> bool:
+            """True when ``arg`` is the instance the decorated method binds.
+
+            ``invalidate`` is reachable both as
+            ``instance.method.invalidate(...)`` (the bound form: ``self`` is
+            absent from the arguments) and as
+            ``Class.method.invalidate(instance, ...)`` (``self`` explicit).
+            Dropping the first argument unconditionally assumed the latter, so
+            the bound form -- the only form used in production -- hashed the
+            *second* argument, or nothing at all, and evicted a key that never
+            existed.
+            """
+            try:
+                bound = getattr(arg, func.__name__, None)
+            except Exception:
+                return False
+            owner = getattr(bound, "__func__", None)
+            if owner is final_wrapper:
+                return True
+            # ``functools.wraps``-based wrappers (e.g. the strict id readers in
+            # the relationships manager) copy ``invalidate`` onto their own
+            # function, so the owner is not ``final_wrapper`` but still
+            # carries this exact invalidator.
+            return getattr(owner, "invalidate", None) is _invalidate
+
+        def _invalidate(*args: Any, **kwargs: Any) -> int:
+            """Evict this call's cached entry and every variant of it.
+
+            One logical value can be filed under several keys that share the
+            base key as a prefix (``user_servers:int:<uid>`` for the default
+            page vs ``user_servers:int:<uid>:limit:int:<n>`` for an explicit
+            one), so the base key's ``:*`` namespace is cleared too and a
+            variant added later cannot be missed.
+            """
+            if key_builder:
+                base_key = key_builder(*args, **kwargs)
+            else:
+                call_args = args
+                if _drop_first and args and _is_bound_instance(args[0]):
+                    call_args = args[1:]
+                base_key = generate_cache_key(
+                    wrapper_any.cache_key_prefix, *call_args, **kwargs
+                )
+            from .operations import cache_delete, invalidate_key_and_variants
+
+            if base_key == wrapper_any.cache_key_prefix:
+                # No argument made it into the key: sweeping the namespace
+                # would evict every caller's entry, not just this one.
+                return int(bool(cache_delete(base_key)))
+            return invalidate_key_and_variants(base_key)
+
+        wrapper_any.invalidate = _invalidate
 
         return final_wrapper
 

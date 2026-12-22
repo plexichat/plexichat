@@ -838,3 +838,23 @@ def invalidate_pattern(pattern: str, *, _allow_full_keyspace: bool = False) -> i
     if not _allow_full_keyspace:
         _validate_invalidate_pattern(pattern)
     return _invalidate_pattern_unchecked(pattern)
+
+
+def invalidate_key_and_variants(key: str) -> int:
+    """Invalidate ``key`` and every variant cached beneath it.
+
+    One logical value can be filed under several key shapes: the default
+    call of ``user_servers:int:<uid>`` and an explicit page of
+    ``user_servers:int:<uid>:limit:int:<n>``. Invalidating only a remembered
+    shape left the others serving stale data until TTL. Treat the base key
+    as a tag: delete it exactly, then clear its ``:*`` namespace so a
+    variant introduced later is covered without editing every invalidator.
+
+    Widening is skipped for keys carrying glob syntax (the pattern would
+    over-match) and for keys with no namespace separator (a bare prefix such
+    as ``user_servers`` would wipe every caller's entry).
+    """
+    total = int(bool(cache_delete(key)))
+    if _is_exact_key_pattern(key) and ":" in key:
+        total += invalidate_pattern(f"{key}:*")
+    return total
