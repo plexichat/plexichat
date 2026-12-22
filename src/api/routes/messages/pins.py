@@ -11,6 +11,7 @@ import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SuccessResponse
+from src.core.bounded_tasks import BoundedTaskRegistry
 from src.core.messaging.exceptions import (
     MessageNotFoundError,
     ConversationAccessDeniedError,
@@ -37,6 +38,12 @@ router = APIRouter(tags=["Messages"])
 # routes use so pin/unpin cannot be redirected at a message in a foreign
 # conversation by swapping the channel id in the URL.
 _channel_guard = MessagesCRUDBase()
+
+# One registry per fan-out family: a pin burst cannot shed message broadcasts
+# (or typing/read-receipt/reaction tasks), and each family's backlog stays
+# observable on its own. MESSAGE_UPDATE fan-out is best-effort -- the pin is
+# already committed and clients refetch -- so shedding past the cap is safe.
+_pin_tasks = BoundedTaskRegistry("Pin update")
 
 
 def _channel_not_found() -> HTTPException:
@@ -273,7 +280,6 @@ async def pin_message(
             )
 
             # Broadcast update (fire and forget)
-            import asyncio
 
             async def dispatch_pin():
                 try:
@@ -316,7 +322,7 @@ async def pin_message(
                 except Exception as e:
                     logger.debug(f"Failed to broadcast pin update: {e}")
 
-            asyncio.create_task(dispatch_pin())
+            _pin_tasks.spawn(dispatch_pin())
 
             try:
                 from src.core.events.gateway_emit import emit_channel_pins_update
@@ -456,7 +462,6 @@ async def unpin_message(
             )
 
             # Broadcast update (fire and forget)
-            import asyncio
 
             async def dispatch_unpin():
                 try:
@@ -495,7 +500,7 @@ async def unpin_message(
                 except Exception as e:
                     logger.debug(f"Failed to broadcast unpin update: {e}")
 
-            asyncio.create_task(dispatch_unpin())
+            _pin_tasks.spawn(dispatch_unpin())
 
             try:
                 from src.core.events.gateway_emit import emit_channel_pins_update
