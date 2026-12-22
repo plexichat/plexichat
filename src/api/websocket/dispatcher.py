@@ -1584,11 +1584,20 @@ class GatewayDispatcher:
                 authz_scope=live_scope,
                 replay_scope=live_scope,
             )
-            tasks.append(self._send_to_connection(connection, payload))
+            # Batched sockets only enqueue their frame (no await), so send
+            # them inline: gathering would wrap each in an asyncio.Task
+            # (context copy + scheduling + done callback) that never
+            # suspends. Only connections that write through immediately are
+            # deferred to the gather below.
+            queued = self._queue_frame_nowait(connection, payload)
+            if queued is None:
+                tasks.append(self._send_to_connection(connection, payload))
+            elif queued:
+                sent_count += 1
 
         if tasks:
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            sent_count = sum(1 for r in results if r is True)
+            sent_count += sum(1 for r in results if r is True)
             logger.debug(
                 f"Dispatched {event.event_type} to {sent_count}/{len(tasks)} connections"
             )
@@ -1906,6 +1915,7 @@ class GatewayDispatcher:
             )
 
         tasks = []
+        sent_count = 0
         # One structural freeze for the whole fan-out (see dispatch_event).
         data_key = None
         # A non-DISPATCH opcode frame (voice speaking is the hot path) carries
@@ -1968,13 +1978,16 @@ class GatewayDispatcher:
                         data, stringify_snowflake_ids, key=data_key
                     ),
                 }
-            tasks.append(self._send_to_connection(connection, shared_payload))
+            queued = self._queue_frame_nowait(connection, shared_payload)
+            if queued is None:
+                tasks.append(self._send_to_connection(connection, shared_payload))
+            elif queued:
+                sent_count += 1
 
-        if not tasks:
-            return 0
-
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        return sum(1 for r in results if r is True)
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            sent_count += sum(1 for r in results if r is True)
+        return sent_count
 
     async def send_hello(self, connection: Connection) -> bool:
         """
@@ -2759,6 +2772,31 @@ class GatewayDispatcher:
             )
 
         return payload
+
+    def _queue_frame_nowait(
+        self,
+        connection: Connection,
+        payload: Dict[str, Any],
+    ) -> Optional[bool]:
+        """Enqueue ``payload`` when the connection is batching, without a task.
+
+        Returns the batcher verdict, or ``None`` when the connection writes
+        through immediately and the caller must defer to
+        ``_send_to_connection``/``asyncio.gather`` instead. A raising enqueue is
+        reported as a failed send, exactly as ``_send_to_connection`` would.
+        """
+        nowait = getattr(connection, "send_json_nowait", None)
+        if nowait is None:
+            # Duck-typed connection (tests, embedded transports): keep the
+            # gather path that only requires ``send_json``.
+            return None
+        try:
+            return nowait(payload)
+        except Exception as e:
+            logger.debug(
+                f"Failed to queue to connection {connection.connection_id}: {e}"
+            )
+            return False
 
     async def _send_to_connection(
         self,

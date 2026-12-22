@@ -663,3 +663,110 @@ async def test_raw_fanout_pre_gate_probes_reuse_bundle_authorities_once(
     assert exists_calls == [99]
     # Per-viewer verdicts still run for every non-blocked socket.
     assert get_channel_calls == [(99, uid) for uid in range(1000, 1006) if uid != 1002]
+
+
+# ---------------------------------------------------------------------------
+# Batched fan-out enqueue without a task per recipient
+# ---------------------------------------------------------------------------
+
+
+def _inline_connection(name, *, batched=True, queue_size=4096):
+    conn = Connection(websocket=AsyncMock(), connection_id=name, intents=ALL_INTENTS)
+    conn.state = ConnectionState.READY
+    conn.user_id = 123
+    conn.is_selftest = True
+    if batched:
+        conn.enable_batching(queue_size=queue_size, max_batch=64, flush_interval=1.0)
+    return conn
+
+
+def _inline_event(seq):
+    return Event(
+        event_type=EventType.MESSAGE_CREATE,
+        data={"message_id": 1000 + seq, "content": "burst"},
+    )
+
+
+def _spy_gather(monkeypatch):
+    """Record the size of every asyncio.gather the dispatcher issues."""
+    sizes = []
+    real_gather = asyncio.gather
+
+    def spy_gather(*aws, **kwargs):
+        sizes.append(len(aws))
+        return real_gather(*aws, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", spy_gather)
+    return sizes
+
+
+@pytest.mark.asyncio
+async def test_batched_fanout_creates_no_recipient_tasks(monkeypatch):
+    """300 batched sockets x 20 events fan out with no gather task each.
+
+    A batched send only scrubs and enqueues its frame (no await), so
+    gathering it wrapped every recipient in an asyncio.Task -- context copy,
+    scheduling and a done callback -- that could never suspend.
+    """
+    connections = [_inline_connection(f"c{i}") for i in range(300)]
+    for conn in connections:
+        await _pause_auto_flush(conn)
+
+    gather_sizes = _spy_gather(monkeypatch)
+    dispatcher = GatewayDispatcher(cast(SessionManager, _SessionManager(connections)))
+    try:
+        for seq in range(20):
+            assert await dispatcher.dispatch_event(_inline_event(seq), [123]) == 300
+        for conn in connections:
+            await conn.flush_outbound()
+    finally:
+        for conn in connections:
+            await conn.stop_batching()
+
+    # Every recipient was enqueued inline: no recipient task was ever created.
+    assert gather_sizes == []
+    for conn in connections:
+        frames = [
+            call.args[0]
+            for call in cast(AsyncMock, conn.websocket.send_json).await_args_list
+        ]
+        # One independent message per frame, in dispatch order.
+        assert [frame["s"] for frame in frames] == list(range(1, 21))
+
+
+@pytest.mark.asyncio
+async def test_unbatched_connection_is_still_gathered(monkeypatch):
+    """A connection without a batcher keeps the concurrent gather path."""
+    batched = _inline_connection("batched")
+    plain = _inline_connection("plain", batched=False)
+    await _pause_auto_flush(batched)
+
+    gather_sizes = _spy_gather(monkeypatch)
+    dispatcher = GatewayDispatcher(
+        cast(SessionManager, _SessionManager([batched, plain]))
+    )
+    try:
+        assert await dispatcher.dispatch_event(_inline_event(0), [123]) == 2
+        await batched.flush_outbound()
+    finally:
+        await batched.stop_batching()
+
+    assert gather_sizes == [1]  # only the unbatched send needed a task
+    assert batched.websocket.send_json.await_count == 1
+    assert plain.websocket.send_json.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_shed_batched_frame_is_not_counted_as_sent():
+    """A full batcher queue still sheds the frame and reports it unsent."""
+    conn = _inline_connection("shed", queue_size=1)
+    await _pause_auto_flush(conn)
+    dispatcher = GatewayDispatcher(cast(SessionManager, _SessionManager([conn])))
+    try:
+        assert await dispatcher.dispatch_event(_inline_event(0), [123]) == 1
+        # Queue is full: the inline enqueue sheds, exactly as await send_json
+        # would have, so the fan-out must not count it as delivered.
+        assert await dispatcher.dispatch_event(_inline_event(1), [123]) == 0
+        assert conn.outbound_batcher.stats()["dropped_frames"] == 1
+    finally:
+        await conn.stop_batching()

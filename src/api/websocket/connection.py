@@ -281,6 +281,27 @@ class Connection:
         self.event_count += 1
         return True
 
+    def send_json_nowait(self, data: Dict[str, Any]) -> Optional[bool]:
+        """Queue ``data`` on the outbound batcher without awaiting.
+
+        Returns the batcher's verdict (``True`` accepted, ``False`` shed or
+        disconnected), or ``None`` when this connection is not batching and
+        the caller must ``await send_json(data)`` instead.
+
+        A fan-out can use this to enqueue synchronously: awaiting
+        :meth:`send_json` on a batched connection never suspends (scrub and
+        enqueue are synchronous), so wrapping each recipient in an
+        ``asyncio.Task`` via ``gather`` only adds context-copy and scheduling
+        overhead per frame.
+        """
+        if self._outbound_batcher is None:
+            return None
+        if self.state in (ConnectionState.DISCONNECTING, ConnectionState.DISCONNECTED):
+            return False
+        return self._outbound_batcher.enqueue(
+            _scrub_privileged_frame_fields(data, self.intents)
+        )
+
     async def send_json(self, data: Dict[str, Any]) -> bool:
         """Send JSON data to the WebSocket.
 
@@ -290,16 +311,14 @@ class Connection:
         batching, the frame is written immediately and ``True`` means the
         transport accepted it.
         """
+        queued = self.send_json_nowait(data)
+        if queued is not None:
+            return queued
         if self.state in (ConnectionState.DISCONNECTING, ConnectionState.DISCONNECTED):
             return False
-
-        data = _scrub_privileged_frame_fields(data, self.intents)
-
-        batcher = self._outbound_batcher
-        if batcher is not None:
-            return batcher.enqueue(data)
-
-        return await self._write_frames([data])
+        return await self._write_frames(
+            [_scrub_privileged_frame_fields(data, self.intents)]
+        )
 
     def _serialize_frame(self, frame: Dict[str, Any]) -> bytes:
         """Return the UTF-8 JSON bytes for ``frame``, caching shared objects.
