@@ -116,6 +116,12 @@ The following files are present in the committed tree:
 | `031` | `031_custom_status_bridge.py` | Custom-status bridge. |
 | `032` | `032_custom_status_emoji.py` | Custom-status emoji column. |
 | `033` | `033_saved_search_scope.py` | Saved-search scope column. |
+| `034` | `034_pinned_message_index.py` | `msg_pinned.message_id` index for pin lookups in message-history reads. |
+| `035` | `035_report_list_keyset_indexes.py` | Composite `(reported_at, id)` indexes for the report queues. |
+| `036` | `036_srv_invites_server_revoked_created_index.py` | Composite index for the server invite list. |
+| `037` | `037_srv_invites_live_count_indexes.py` | Covering indexes for the live-invite counts. |
+| `038` | `038_search_listings_category_members_index.py` | Composite index for category-filtered server discovery. |
+| `039` | `039_conversation_activity_index.py` | Activity-ordered expression index for the conversation list. |
 
 `validator.RETIRED_MIGRATIONS = {"002", "003", "004"}` records that those versions were consolidated into `000`: if an upgraded database has history rows for them but no source file, integrity validation treats the rows as retired rather than missing. Their source files are present in this tree and are checksum-validated like any other migration when present.
 

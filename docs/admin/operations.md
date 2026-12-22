@@ -151,7 +151,7 @@ docker exec plexichat-backup-1 /scripts/backup.sh unlock
 
 ## Database migrations
 
-Plexichat applies pending migrations on startup in version order when `database.migrations.auto_migrate` is `true` (the default); failed migrations prevent startup. For blue-green or manual control, set it to `false` and run the CLI. Details are in [migration management](../migrations.md) and the [migration reference](../migration-reference.md).
+Plexichat applies pending migrations on startup in version order; failed migrations prevent startup. The `database.migrations.auto_migrate` key exists in the defaults (`true`) but no code reads it, so setting it to `false` does not defer migrations: use the CLI for inspection, dry runs and manual applies. Details are in [migration management](../migrations.md) and the [migration reference](../migration-reference.md).
 
 ### Run and inspect
 

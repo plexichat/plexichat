@@ -4,7 +4,7 @@ This document describes the migration directory layout, schema policy, and file 
 
 ## Overview
 
-The directory holds the ordered migration set `000` through `033`. Migration `000` creates the full canonical schema, so fresh installations are deterministic; the numbered migrations after it upgrade databases that already exist. The sequence currently ends at `033_saved_search_scope.py`:
+The directory holds the ordered migration set `000` through `039`. Migration `000` creates the full canonical schema, so fresh installations are deterministic; the numbered migrations after it upgrade databases that already exist. The sequence currently ends at `039_conversation_activity_index.py`:
 
 | Version | File | Purpose |
 |---------|------|---------|
@@ -15,6 +15,12 @@ The directory holds the ordered migration set `000` through `033`. Migration `00
 | `031` | `031_custom_status_bridge.py` | No-op bridge that keeps the sequence contiguous after the custom-status series was pruned; the column lives in `032`. |
 | `032` | `032_custom_status_emoji.py` | Add `pres_custom_status.emoji`. |
 | `033` | `033_saved_search_scope.py` | Add `saved_searches.scope`. |
+| `034` | `034_pinned_message_index.py` | Index `msg_pinned.message_id` for pin lookups. |
+| `035` | `035_report_list_keyset_indexes.py` | Composite `(reported_at, id)` indexes for the report queues. |
+| `036` | `036_srv_invites_server_revoked_created_index.py` | Composite index for the server invite list. |
+| `037` | `037_srv_invites_live_count_indexes.py` | Covering indexes for the live-invite counts. |
+| `038` | `038_search_listings_category_members_index.py` | Composite index for category-filtered server discovery. |
+| `039` | `039_conversation_activity_index.py` | Expression/partial index for the activity-ordered conversation list. |
 
 The migration runner discovers every `NNN_*.py` file in this directory except `__init__.py`, sorted by numeric version. See `get_migration_files()` in `plexichat/src/core/migrations/validator.py`.
 

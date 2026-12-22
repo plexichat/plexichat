@@ -100,19 +100,19 @@ Response (`ServerVersionResponse` in `src/api/schemas/version.py`):
 {
   "version": {
     "release": [1, 0, 0],
-    "pre": ["a", 51],
+    "pre": ["a", 252],
     "post": null,
     "dev": null,
     "local": null,
-    "string": "1.0.0a51"
+    "string": "1.0.0a252"
   },
   "min_supported_version": {
     "release": [1, 0, 0],
-    "pre": ["a", 1],
+    "pre": ["a", 252],
     "post": null,
     "dev": null,
     "local": null,
-    "string": "1.0.0a1"
+    "string": "1.0.0a252"
   },
   "api_version": "v1"
 }
@@ -223,7 +223,7 @@ python -m src.core.migrations.cli apply_migrations --dry-run
 python -m src.core.migrations.cli rollback_migration <revision>
 ```
 
-Some migrations are irreversible. They require the confirmation phrase `THE DATABASE IS BACKED UP` and respect the `irreversible_migration_delay_days` setting (default 7 days).
+Some migrations are irreversible. When run through the admin API they require the confirmation phrase `THE DATABASE IS BACKED UP` and respect the `irreversible_migration_delay_days` setting (default 7 days); the startup and CLI batch path does not enforce that uptime gate.
 
 ## Configuration changes
 

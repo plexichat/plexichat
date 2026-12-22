@@ -201,12 +201,13 @@ database:
     irreversible_migration_delay_days: 7
 ```
 
-* `auto_migrate` - Apply pending migrations on startup. Keep enabled for
-  development. Disable for blue-green deployments and run migrations
-  manually.
-* `migration_dir` - Directory that contains migration files.
-* `irreversible_migration_delay_days` - Delay before applying irreversible
-  migrations (default 7 days).
+* `auto_migrate` - Present in the defaults (`true`) but not consulted by the
+  server: pending migrations are applied on every startup. Setting it to
+  `false` does not disable them; run the CLI for a controlled apply.
+* `migration_dir` - Present in the defaults but not read by the migration
+  manager, which always loads `src/core/migrations/migrations/`.
+* `irreversible_migration_delay_days` - Uptime delay before an irreversible
+  migration may run through the admin API (default 7 days).
 
 Best practices for production:
 
