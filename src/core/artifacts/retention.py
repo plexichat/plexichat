@@ -606,6 +606,7 @@ class RetentionCleanupJob:
         self._db = db
         self._config = config
         self._is_running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def _interval_seconds(self) -> int:
@@ -632,7 +633,17 @@ class RetentionCleanupJob:
         if self._db is None:
             logger.info("Artifact retention cleanup skipped: no database")
             return
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # A previous stop() timed out. Clearing the stop event for a new
+            # thread would also un-cancel the old one, so refuse to start a
+            # second writer instead.
+            logger.warning(
+                "Artifact retention previous worker is still draining; not starting another"
+            )
+            return
 
+        self._stop_event.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_forever, daemon=True, name="RetentionCleanupJob"
@@ -640,21 +651,37 @@ class RetentionCleanupJob:
         self._thread.start()
         logger.info("Artifact retention cleanup job started")
 
-    def stop(self) -> None:
-        """Stop the background cleanup loop."""
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Signal the loop and wait (bounded) for the worker thread to finish.
+
+        Returns True when the worker is gone (never started, or joined). The
+        loop checks the stop event before starting another cleanup pass, so
+        the current pass is allowed to finish; one that outlives ``timeout``
+        leaves the thread alive and returns False instead of pretending it
+        drained.
+        """
+        self._stop_event.set()
         self._is_running = False
         thread = self._thread
+        if thread is None:
+            return True
+        # Never join the current thread -- stop() called reentrantly from
+        # inside the cleanup loop would deadlock forever.
+        if threading.current_thread() is thread:
+            logger.warning(
+                "RetentionCleanupJob.stop called from its own worker thread; "
+                "flagged for shutdown instead of joining"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"Artifact retention worker still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
         self._thread = None
-        if thread is not None and thread.is_alive():
-            # L16: never join the current thread — stop() called reentrantly
-            # from inside the cleanup loop would deadlock forever.
-            if threading.current_thread() is thread:
-                logger.warning(
-                    "RetentionCleanupJob.stop called from its own worker thread; "
-                    "flagged for shutdown instead of joining"
-                )
-                return
-            thread.join(timeout=5)
+        return True
 
     def run_once(self, db: Any = None) -> Dict[str, int]:
         """Run a single cleanup cycle: apply windows then purge expired.
@@ -666,6 +693,9 @@ class RetentionCleanupJob:
             A dict with ``applied`` (windows applied) and ``purged`` (rows removed).
         """
         target_db = db if db is not None else self._db
+        if self._stop_event.is_set():
+            # Shutdown began: never start another write batch.
+            return {"applied": 0, "purged": 0}
         applied = _apply_retention_windows(target_db, self._config)
         purged = 0
         if self._purge_enabled():
@@ -679,15 +709,13 @@ class RetentionCleanupJob:
 
     def _run_forever(self) -> None:
         interval = self._interval_seconds()
-        while self._is_running:
+        while not self._stop_event.is_set():
             try:
                 self.run_once()
             except Exception as e:
                 logger.error(f"Retention cleanup cycle failed: {e}", exc_info=True)
 
-            # Sleep in increments to allow faster shutdown.
-            step = 10
-            slept = 0
-            while slept < interval and self._is_running:
-                time.sleep(step)
-                slept += step
+            # Wait on the stop event instead of sleeping in steps: stop()
+            # wakes the loop immediately and no further pass starts once
+            # shutdown has begun.
+            self._stop_event.wait(interval)

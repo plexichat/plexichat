@@ -110,6 +110,7 @@ class AccountReaper:
         self._config = config.get("authentication.account_deletion", {})
         self._reaper_config = self._config.get("reaper", {})
         self._is_running = False
+        self._stop_event = threading.Event()
         self._thread = None
 
     def start(self):
@@ -161,6 +162,17 @@ class AccountReaper:
         if self._reaper_config.get("boot_check_enabled", True):
             self.perform_rollback_protection_check()
 
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # A previous stop() timed out. Clearing the stop event for a new
+            # thread would also un-cancel the old one, so refuse to start a
+            # second writer instead.
+            logger.warning(
+                "Account Reaper previous worker is still draining; not starting another"
+            )
+            return
+
+        self._stop_event.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_forever, daemon=True, name="AccountReaper"
@@ -168,8 +180,34 @@ class AccountReaper:
         self._thread.start()
         logger.info("Account Reaper background task started")
 
-    def stop(self):
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Signal the loop and wait (bounded) for the worker thread to finish.
+
+        Returns True when the worker is gone (never started, or joined). The
+        loop checks the stop event before starting another harvest cycle, so
+        the current cycle is allowed to finish; one that outlives ``timeout``
+        leaves the thread alive and returns False instead of pretending it
+        drained.
+        """
+        self._stop_event.set()
         self._is_running = False
+        thread = self._thread
+        if thread is None:
+            return True
+        if threading.current_thread() is thread:
+            logger.warning(
+                "Account Reaper stop called from its own worker thread; not joining itself"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"Account Reaper worker still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
+        self._thread = None
+        return True
 
     def perform_rollback_protection_check(self):
         """
@@ -334,7 +372,7 @@ class AccountReaper:
 
     def _run_forever(self):
         interval = self._reaper_config.get("interval_hours", 24) * 3600
-        while self._is_running:
+        while not self._stop_event.is_set():
             # HALT-FLAG GUARD: ``start()`` flips ``self._audit_halted``
             # when the chain could not be verified and the operator did
             # not override ``halt_on_invalid_audit``. Treat every cycle
@@ -346,18 +384,17 @@ class AccountReaper:
                 logger.warning(
                     "Reaper: audit log chain is halted; skipping harvest cycle."
                 )
-                time.sleep(min(interval, 60))
+                self._stop_event.wait(min(interval, 60))
                 continue
             try:
                 self.harvest()
             except Exception as e:
                 logger.error(f"Reaper: Harvest cycle failed: {e}", exc_info=True)
 
-            # Sleep in increments to allow faster shutdown
-            for _ in range(int(interval / 10)):
-                if not self._is_running:
-                    break
-                time.sleep(10)
+            # Wait on the stop event instead of sleeping in increments:
+            # stop() wakes the loop immediately and no further cycle starts
+            # once shutdown has begun.
+            self._stop_event.wait(interval)
 
     def harvest(self):
         """
@@ -369,6 +406,10 @@ class AccountReaper:
         # broken chain.  This sits alongside the ``_run_forever`` guard
         # so a direct invocation of ``harvest()`` (e.g. tests, cron,
         # admin trigger) is also a no-op.
+        # Shutdown guard: likewise never start a new purge pass once
+        # stop() was called; the in-flight pass is awaited by stop().
+        if self._stop_event.is_set():
+            return
         if getattr(self, "_audit_halted", False):
             logger.warning(
                 "Reaper: ``harvest()`` called while audit chain is halted; refusing to run."

@@ -71,6 +71,7 @@ class BoundedBackgroundDispatcher:
         self._max_active_jobs = max(1, int(max_active_jobs))
         self._pending_keys: Set[Any] = set()
         self._active_jobs = 0
+        self._closed = False
 
     def submit(
         self,
@@ -94,6 +95,10 @@ class BoundedBackgroundDispatcher:
                 # Unhashable keys still dedupe, just by their repr.
                 key = repr(key)
         with self._lock:
+            if self._closed:
+                # shutdown() is permanent: never accept work that would
+                # restart a consumer after the drain.
+                return False
             if key is not None and key in self._pending_keys:
                 return False
             try:
@@ -127,6 +132,36 @@ class BoundedBackgroundDispatcher:
         stop_event.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+
+    def shutdown(self, timeout: float = SHUTDOWN_DRAIN_TIMEOUT) -> bool:
+        """Permanently stop the dispatcher: refuse work, drain, join bounded.
+
+        Unlike :meth:`drain` (which installs a fresh stop token so the
+        dispatcher can be reused), this closes it for good: later ``submit``
+        calls are shed instead of starting a new consumer. Returns True when
+        the consumer thread is gone within ``timeout``.
+        """
+        with self._lock:
+            self._closed = True
+            thread = self._thread
+            stop_event = self._stop_event
+        stop_event.set()
+        if thread is None:
+            return True
+        if thread is threading.current_thread():
+            logger.warning(
+                f"{self._name} shutdown called from its own worker thread; "
+                "not joining itself"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"{self._name} worker still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
+        return True
 
     def _ensure_worker(self) -> None:
         """Start the consumer if needed. Called with ``self._lock`` held."""
@@ -234,6 +269,24 @@ def _drain_all_dispatchers() -> None:
             dispatcher.drain()
         except Exception as e:
             logger.debug(f"Dispatcher drain failed during shutdown: {e}")
+
+
+def shutdown_all_dispatchers(timeout: float = SHUTDOWN_DRAIN_TIMEOUT) -> None:
+    """Permanently stop every live dispatcher (server shutdown hook).
+
+    Called from ``PlexichatServer.cleanup`` before the DB/Valkey handles are
+    closed: each dispatcher refuses new work, drains its queue and joins its
+    consumer (bounded by ``timeout``). The atexit path stays on the reusable
+    ``drain`` so a dispatcher can still be reused when only that runs.
+    """
+    with _live_lock:
+        pending = list(_live_dispatchers)
+        _live_dispatchers.clear()
+    for dispatcher in pending:
+        try:
+            dispatcher.shutdown(timeout)
+        except Exception as e:
+            logger.debug(f"Dispatcher shutdown failed during cleanup: {e}")
 
 
 def get_notification_dispatcher() -> BoundedBackgroundDispatcher:

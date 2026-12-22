@@ -28,6 +28,11 @@ DRAIN_GRACE_SECONDS = 2.0
 #: another module worker grows a stop hook.
 _BACKGROUND_WORKER_MODULES: tuple[tuple[str, str], ...] = (
     ("stash_cleanup", "Stash cleanup"),
+    ("reaper", "Account reaper"),
+    ("dsar_harvester", "DSAR harvester"),
+    ("artifact_retention", "Artifact retention"),
+    ("webhook_delivery", "Webhook delivery"),
+    ("scheduled_dispatcher", "Scheduled message dispatcher"),
 )
 
 
@@ -231,6 +236,20 @@ class PlexichatServer:
             stop = getattr(worker, "stop", None)
             if callable(stop):
                 self.register_shutdown_hook(label, stop)
+        # The notification dispatcher is a process-wide singleton rather than
+        # a module in ``_modules``; its shutdown is permanent (refuses new
+        # work, drains, joins) unlike the reusable drain() used at exit.
+        if "Notification dispatcher" not in registered:
+            try:
+                from src.core.notifications.background import (
+                    shutdown_all_dispatchers,
+                )
+
+                self.register_shutdown_hook(
+                    "Notification dispatcher", shutdown_all_dispatchers
+                )
+            except Exception as e:
+                logger.debug(f"Could not register notification dispatcher hook: {e}")
 
     def _run_shutdown_hooks(self) -> None:
         """Run and clear the registered shutdown hooks.

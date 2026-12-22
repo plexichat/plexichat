@@ -777,6 +777,7 @@ class ScheduledMessageDispatcher:
         self._messaging_module = messaging_module
         self._participant_svc = participant_svc
         self._is_running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def _interval_seconds(self) -> Optional[int]:
@@ -807,6 +808,17 @@ class ScheduledMessageDispatcher:
         if self._interval_seconds() is None:
             logger.info("Scheduled-message dispatcher disabled (interval <= 0)")
             return False
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # A previous stop() timed out. Clearing the stop event for a new
+            # thread would also un-cancel the old one, so refuse to start a
+            # second writer instead.
+            logger.warning(
+                "Scheduled-message dispatcher previous worker is still draining; "
+                "not starting another"
+            )
+            return False
+        self._stop_event.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_forever, daemon=True, name="ScheduledMessageDispatcher"
@@ -816,6 +828,9 @@ class ScheduledMessageDispatcher:
 
     def run_once(self) -> Dict[str, int]:
         """Run one bounded dispatch cycle; returns counters for observability."""
+        if self._stop_event.is_set():
+            # Shutdown began: never start another dispatch batch.
+            return {"processed": 0, "dispatched": 0, "failed": 0}
         service = ScheduledMessageService(self._db, self._participant_svc)
         results = service.dispatch_due_messages(self._messaging_module)
         return {
@@ -824,12 +839,22 @@ class ScheduledMessageDispatcher:
             "failed": sum(1 for r in results if r.get("status") == "failed"),
         }
 
+    def _wait(self, delay: float) -> None:
+        """Sleep in short steps so stop() is observed promptly."""
+        slept = 0.0
+        step = 1.0
+        while not self._stop_event.is_set() and self._is_running and slept < delay:
+            time.sleep(min(step, delay - slept))
+            slept += step
+
     def _run_forever(self) -> None:
         interval = self._interval_seconds()
         if interval is None:  # start() guards this; defensive
             return
         max_backoff = self._max_backoff_seconds()
-        while self._is_running:
+        # ``_is_running`` remains in the condition (it is the legacy flag
+        # tests and embedders flip directly); stop() clears both.
+        while not self._stop_event.is_set() and self._is_running:
             delay = interval
             try:
                 stats = self.run_once()
@@ -839,15 +864,34 @@ class ScheduledMessageDispatcher:
             except Exception as exc:  # pragma: no cover - defensive
                 logger.error(f"Scheduled-message dispatch cycle failed: {exc}")
                 delay = max_backoff
-            slept = 0.0
-            step = 1.0
-            while self._is_running and slept < delay:
-                time.sleep(min(step, delay - slept))
-                slept += step
+            self._wait(delay)
 
-    def stop(self) -> None:
-        """Stop the loop (idempotent)."""
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Signal the loop and wait (bounded) for the worker thread to finish.
+
+        Returns True when the worker is gone (never started, or joined). The
+        loop checks the stop event before starting another dispatch cycle, so
+        the current cycle is allowed to finish; one that outlives ``timeout``
+        leaves the thread alive and returns False instead of pretending it
+        drained.
+        """
+        self._stop_event.set()
         self._is_running = False
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
+        thread = self._thread
+        if thread is None:
+            return True
+        if threading.current_thread() is thread:
+            logger.warning(
+                "Scheduled-message dispatcher stop called from its own worker "
+                "thread; not joining itself"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"Scheduled-message dispatcher still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
+        self._thread = None
+        return True

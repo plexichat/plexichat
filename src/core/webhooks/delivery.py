@@ -1459,6 +1459,7 @@ class WebhookDeliveryJob:
         self._db = db
         self._config = config
         self._is_running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         # ONE queue for the worker's lifetime: rebuilding it per cycle reset
         # WebhookRetryQueue._last_cleanup and defeated the hourly sweep
@@ -1502,6 +1503,17 @@ class WebhookDeliveryJob:
             )
             return
 
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # A previous stop() timed out. Clearing the stop event for a new
+            # thread would also un-cancel the old one, so refuse to start a
+            # second writer instead.
+            logger.warning(
+                "Webhook delivery previous worker is still draining; not starting another"
+            )
+            return
+
+        self._stop_event.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_forever, daemon=True, name="WebhookDeliveryJob"
@@ -1513,20 +1525,21 @@ class WebhookDeliveryJob:
         interval = self._interval_seconds()
         if interval is None:  # start() guarded this; defensive for pyright
             return
-        while self._is_running:
+        while not self._stop_event.is_set():
             try:
                 self.run_once()
             except Exception as exc:  # pragma: no cover - defensive
                 logger.error(f"Webhook delivery cycle failed: {exc}")
-            # Sleep in small increments so stop() can shut down promptly.
-            slept = 0
-            step = 1.0
-            while self._is_running and slept < interval:
-                time.sleep(min(step, interval - slept))
-                slept += step
+            # Wait on the stop event instead of sleeping in steps: stop()
+            # wakes the loop immediately and no further cycle starts once
+            # shutdown has begun.
+            self._stop_event.wait(interval)
 
     def run_once(self) -> Dict[str, int]:
         """Run one delivery cycle; returns delivery stats."""
+        if self._stop_event.is_set():
+            # Shutdown began: never start another delivery batch.
+            return {"processed": 0, "delivered": 0, "failed": 0, "transport_errors": 0}
         # Retain ONE queue across cycles. A fresh queue per tick reset
         # ``_last_cleanup`` to 0, so the self-throttled cleanup sweep ran on
         # every 30-second cycle instead of once per CLEANUP_INTERVAL_MS (1h):
@@ -1575,9 +1588,31 @@ class WebhookDeliveryJob:
             )
         return stats
 
-    def stop(self) -> None:
-        """Stop the background delivery loop."""
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Signal the loop and wait (bounded) for the worker thread to finish.
+
+        Returns True when the worker is gone (never started, or joined). The
+        loop checks the stop event before starting another delivery cycle, so
+        the current cycle is allowed to finish; one that outlives ``timeout``
+        leaves the thread alive and returns False instead of pretending it
+        drained.
+        """
+        self._stop_event.set()
         self._is_running = False
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
+        thread = self._thread
+        if thread is None:
+            return True
+        if threading.current_thread() is thread:
+            logger.warning(
+                "Webhook delivery stop called from its own worker thread; not joining itself"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"Webhook delivery worker still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
+        self._thread = None
+        return True

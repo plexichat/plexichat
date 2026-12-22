@@ -4,11 +4,14 @@
 the daemon workers started by ``initialize_modules`` kept running: a worker
 mid-cycle could write into a closed database. The server now runs registered
 worker stop hooks -- signal the loop, join the thread -- before closing
-anything. These tests pin the ordering and the Stash cleanup worker's
-cancel/await behaviour.
+anything. These tests pin the ordering and each worker's cancel/await
+behaviour: Stash cleanup, account reaper, DSAR harvester, artifact retention,
+webhook delivery, scheduled-message dispatcher and the notification dispatcher.
 """
 
 import threading
+
+import pytest
 
 from src.core.suite.stash.cleanup import StashCleanupJob
 from src.server.lifecycle import PlexichatServer
@@ -183,3 +186,144 @@ def test_stop_reports_incomplete_drain_instead_of_pretending(monkeypatch):
     finally:
         gate.set()
         job.stop()
+
+
+class _FakeAuditLog:
+    """Audit-log double: a clean chain and no scheduled entries."""
+
+    def verify_chain(self):
+        return True, 0, None
+
+
+def _make_reaper(db, monkeypatch):
+    from src.core.auth.reaper import AccountReaper
+
+    worker = AccountReaper(db)
+    worker._config = {"enabled": True}
+    worker._reaper_config = {"boot_check_enabled": False, "interval_hours": 1}
+    worker._log = _FakeAuditLog()
+    return worker
+
+
+def _make_dsar_harvester(db, monkeypatch):
+    import src.core.dsar.audit_log as dsar_audit_log
+    from src.core.dsar.harvester import DSARHarvester
+
+    monkeypatch.setattr(dsar_audit_log, "DSARLog", _FakeAuditLog)
+    return DSARHarvester(db, {"enabled": True, "harvester": {"interval_hours": 1}})
+
+
+def _make_retention(db, monkeypatch):
+    from src.core.artifacts.retention import RetentionCleanupJob
+
+    worker = RetentionCleanupJob(db, {})
+    monkeypatch.setattr(worker, "_interval_seconds", lambda: 3600)
+    return worker
+
+
+def _make_webhook_delivery(db, monkeypatch):
+    from src.core.webhooks.delivery import WebhookDeliveryJob
+
+    return WebhookDeliveryJob(db, {"delivery_interval_seconds": 3600})
+
+
+def _make_scheduled_dispatcher(db, monkeypatch):
+    from src.core.messaging.services.scheduled import ScheduledMessageDispatcher
+
+    return ScheduledMessageDispatcher(db, {"dispatch_interval_seconds": 3600})
+
+
+_WORKER_CASES = (
+    ("reaper", _make_reaper, "harvest"),
+    ("dsar_harvester", _make_dsar_harvester, "harvest"),
+    ("artifact_retention", _make_retention, "run_once"),
+    ("webhook_delivery", _make_webhook_delivery, "run_once"),
+    ("scheduled_dispatcher", _make_scheduled_dispatcher, "run_once"),
+)
+
+
+@pytest.mark.parametrize(
+    "key,factory,cycle_attr",
+    _WORKER_CASES,
+    ids=[case[0] for case in _WORKER_CASES],
+)
+def test_cleanup_joins_module_worker_before_closing_db(
+    monkeypatch, key, factory, cycle_attr
+):
+    """Every registered module worker is signalled and joined before close."""
+    import src.core.notifications.background as notification_background
+
+    _quiet_cleanup(monkeypatch)
+    # This case must not shut down the process-wide notification dispatcher.
+    monkeypatch.setattr(notification_background, "_live_dispatchers", [])
+
+    db = _RecordingDb()
+    worker = factory(db, monkeypatch)
+    entered = threading.Event()
+
+    def blocking_cycle(*args, **kwargs):
+        db.write(f"{cycle_attr}-start")
+        entered.set()
+        # Released by the shutdown hook: an in-flight pass is awaited, not
+        # abandoned.
+        worker._stop_event.wait(5)
+        db.write(f"{cycle_attr}-end")
+
+    monkeypatch.setattr(worker, cycle_attr, blocking_cycle)
+
+    server = PlexichatServer()
+    server.db = db
+    server._modules[key] = worker
+
+    worker.start()
+    thread = worker._thread
+    assert thread is not None and thread.is_alive()
+    try:
+        assert entered.wait(5)
+        server.cleanup()
+
+        # The hook joined the worker before the DB was closed: nothing can
+        # write through the handle afterwards.
+        assert not thread.is_alive()
+        assert worker._stop_event.is_set()
+        assert db.closed
+        assert db.events[-1] == "close"
+        assert db.writes_after_close == 0
+        assert f"{cycle_attr}-end" in db.events
+    finally:
+        worker.stop()
+
+
+def test_cleanup_shuts_down_notification_dispatcher(monkeypatch):
+    """The shared notification dispatcher refuses work and drains before close."""
+    import src.core.notifications.background as notification_background
+
+    _quiet_cleanup(monkeypatch)
+    db = _RecordingDb()
+    dispatcher = notification_background.BoundedBackgroundDispatcher(
+        "notification-dispatch", queue_bound=4, job_timeout=5.0
+    )
+    monkeypatch.setattr(notification_background, "_live_dispatchers", [dispatcher])
+    monkeypatch.setattr(notification_background, "_shared_dispatcher", dispatcher)
+
+    entered = threading.Event()
+
+    def job():
+        db.write("job-start")
+        entered.set()
+        dispatcher._stop_event.wait(5)
+        db.write("job-end")
+
+    assert dispatcher.submit(job, key="shutdown") is True
+    assert entered.wait(5)
+
+    server = PlexichatServer()
+    server.db = db
+    server.cleanup()
+
+    assert db.closed
+    assert db.events[-1] == "close"
+    assert db.writes_after_close == 0
+    assert "job-end" in db.events
+    # shutdown() is permanent: no new work may restart the consumer.
+    assert dispatcher.submit(lambda: None) is False

@@ -76,6 +76,7 @@ class DSARHarvester:
         self._config = config_override or config.get("dsar", {})
         self._harvester_config = self._config.get("harvester", {})
         self._is_running = False
+        self._stop_event = threading.Event()
         self._thread = None
 
     def start(self):
@@ -132,6 +133,17 @@ class DSARHarvester:
         if count > 0:
             logger.info(f"DSAR Audit log verified: {count} records intact.")
 
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            # A previous stop() timed out. Clearing the stop event for a new
+            # thread would also un-cancel the old one, so refuse to start a
+            # second writer instead.
+            logger.warning(
+                "DSAR Harvester previous worker is still draining; not starting another"
+            )
+            return
+
+        self._stop_event.clear()
         self._is_running = True
         self._thread = threading.Thread(
             target=self._run_forever, daemon=True, name="DSARHarvester"
@@ -139,12 +151,38 @@ class DSARHarvester:
         self._thread.start()
         logger.info("DSAR Harvester background task started")
 
-    def stop(self):
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Signal the loop and wait (bounded) for the worker thread to finish.
+
+        Returns True when the worker is gone (never started, or joined). The
+        loop checks the stop event before starting another harvest cycle, so
+        the current cycle is allowed to finish; one that outlives ``timeout``
+        leaves the thread alive and returns False instead of pretending it
+        drained.
+        """
+        self._stop_event.set()
         self._is_running = False
+        thread = self._thread
+        if thread is None:
+            return True
+        if threading.current_thread() is thread:
+            logger.warning(
+                "DSAR Harvester stop called from its own worker thread; not joining itself"
+            )
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"DSAR Harvester worker still running after {timeout:g}s; "
+                "shutdown continues without a full drain"
+            )
+            return False
+        self._thread = None
+        return True
 
     def _run_forever(self):
         interval = self._harvester_config.get("interval_hours", 1) * 3600
-        while self._is_running:
+        while not self._stop_event.is_set():
             # HALT-FLAG GUARD: if ``start()`` flipped
             # ``self._audit_halted`` (chain-integrity failed at boot)
             # we MUST not run a harvest cycle, otherwise a new export
@@ -161,10 +199,10 @@ class DSARHarvester:
             except Exception as e:
                 logger.error(f"Harvester: Harvest cycle failed: {e}", exc_info=True)
 
-            for _ in range(int(interval / 10)):
-                if not self._is_running:
-                    break
-                time.sleep(10)
+            # Wait on the stop event instead of sleeping in increments:
+            # stop() wakes the loop immediately and no further cycle starts
+            # once shutdown has begun.
+            self._stop_event.wait(interval)
 
     def harvest(self):
         """
@@ -175,6 +213,10 @@ class DSARHarvester:
         # extended against a known-broken chain.  Belt-and-braces with
         # the ``_run_forever`` guard so direct invocations (tests,
         # admin trigger, cron) are also no-ops.
+        # Shutdown guard: likewise never start a new export pass once
+        # stop() was called; the in-flight pass is awaited by stop().
+        if self._stop_event.is_set():
+            return
         if getattr(self, "_audit_halted", False):
             logger.warning(
                 "DSAR Harvester: ``harvest()`` called while audit chain is halted; refusing to run."
