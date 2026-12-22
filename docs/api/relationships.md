@@ -129,7 +129,7 @@ curl -X POST https://api.plexichat.com/api/v1/relationships \
   -H "Content-Type: application/json" \
   -d '{
     "user_id": "123456789012345678",
-    "message": "Hey, let's be friends!"
+    "message": "Hey, want to be friends?"
   }'
 ```
 

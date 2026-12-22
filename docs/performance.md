@@ -42,7 +42,7 @@ Use these endpoints to compare behaviour before and after a change. They are del
 The API router is mounted at `config.api_prefix` (default `/api/v1`) in `src/api/app.py`, which is why the prefixed routes above live under `/api/v1`. The WebSocket gateway router is mounted separately, without that prefix.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/ready
+curl -fsS http://127.0.0.1:8000/api/v1/ready
 curl -fsS http://127.0.0.1:8000/api/v1/version
 ```
 
