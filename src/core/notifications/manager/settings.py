@@ -2,7 +2,13 @@ import hashlib
 from typing import Optional, List, Dict
 
 from src.core.base import SnowflakeID
-from src.core.database import cache_get, cache_set, cache_delete, valkey_available
+from src.core.database import (
+    cache_get,
+    cache_set,
+    cache_delete,
+    invalidate_pattern,
+    valkey_available,
+)
 from ..models import (
     NotificationSettings,
     ChannelNotificationOverride,
@@ -313,6 +319,16 @@ class SettingsMixin(NotificationProtocol):
         cache_key = _notification_settings_cache_key(user_id, server_id)
         if valkey_available():
             cache_delete(cache_key)
+            if server_id is None:
+                # A per-server read with no server row of its own caches the
+                # INHERITED global values under the server key. Evicting only
+                # the exact key written here left those derived entries
+                # serving the OLD global preferences for their whole TTL, so
+                # a global opt-out (@everyone, roles, mobile_push, NOTHING)
+                # was ignored in any server whose settings had been read in
+                # the last minute. Invalidate every settings key of this user;
+                # the segment encoder keeps the id delimiter/glob-inert.
+                invalidate_pattern(f"notif_settings:{_cache_key_segment(user_id)}:*")
 
         return self.get_notification_settings(user_id, server_id)
 
