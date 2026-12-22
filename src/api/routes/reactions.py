@@ -883,6 +883,13 @@ async def remove_reaction(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "Invalid emoji"}},
             )
+        except HTTPException:
+            # ``_validate_message_in_channel`` already raised the right
+            # 404 for a message that does not belong to this channel. The
+            # broad handler below used to swallow it and rewrite the
+            # refusal as a 500, which both mislabelled it and let the
+            # status line distinguish existing from missing message ids.
+            raise
         except Exception as e:
             exc_name = type(e).__name__
             if "NotFound" in exc_name:
