@@ -24,7 +24,14 @@ from dataclasses import dataclass, replace
 # ``src.core.security.hardening.text`` import path local (it has no dependency
 # on the application package).
 from src.core.security.hardening.text import CONTROL_CHARACTERS
-from src.core.telemetry.scrubbing import redact_secrets
+from src.core.telemetry.scrubbing import (
+    # The details/metadata fast path below reuses a parsed payload only inside
+    # the exact limits ``scrub_text`` itself applies (truncation threshold and
+    # depth ceiling), so import them instead of restating the values.
+    _MAX_DEPTH as _SCRUB_MAX_DEPTH,
+    _MAX_STRING_CHARS as _SCRUB_TEXT_MAX_CHARS,
+    redact_secrets,
+)
 
 if TYPE_CHECKING:
     pass
@@ -114,6 +121,63 @@ class AdminLogEntry:
     metadata: Optional[Dict[str, Any]] = None
 
 
+def _json_nesting_within(value: Any, limit: int) -> bool:
+    """Return True when ``value`` nests no deeper than ``limit`` levels.
+
+    Iterative with an early exit: an adversarial payload must not turn this
+    guard into a recursion sink, and a shallow one must not pay for a walk of
+    its whole tree.
+    """
+    stack: list[Tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return False
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return True
+
+
+def _scrub_details_and_metadata(details: Any, metadata: Any) -> Tuple[Any, Any]:
+    """Redact a details/metadata pair with one pass over a shared payload.
+
+    ``log_admin_action`` records a mapping as *both* ``details`` (its JSON
+    encoding) and ``metadata`` (the mapping itself), so the sink used to run
+    the full scrubber over the same payload twice: once as JSON text -- which
+    parses it back and scrubs every value -- and once as a mapping. When
+    ``details`` is exactly the JSON encoding of ``metadata``, scrub the mapping
+    once and rebuild the details text with the same canonical encoding
+    ``scrub_text`` uses for JSON input (``sort_keys=True``), so the file line
+    and the database row stay byte-identical.
+
+    Falls back to the historical two-pass scrub whenever the fields are not
+    provably the same payload: different content, non-JSON details, text
+    beyond ``scrub_text``'s truncation limit, or nesting deep enough that the
+    two passes' depth counters could disagree.
+    """
+    safe_metadata = redact_secrets(metadata)
+    if not isinstance(details, str) or metadata is None:
+        return redact_secrets(details), safe_metadata
+
+    stripped = details.strip()
+    if len(details) <= _SCRUB_TEXT_MAX_CHARS and stripped[:1] in ("{", "["):
+        try:
+            # Exact-string identity (not ``==`` on the parsed value) is what
+            # makes the reuse safe: Python equality conflates ``1``/``True``/
+            # ``1.0`` and tuples with lists, but byte-identical JSON has the
+            # same types, so both passes see the same tree.
+            same_payload = stripped == json.dumps(metadata)
+            parsed = json.loads(stripped) if same_payload else None
+        except (TypeError, ValueError):
+            same_payload = False
+            parsed = None
+        if same_payload and _json_nesting_within(parsed, _SCRUB_MAX_DEPTH):
+            return json.dumps(safe_metadata, sort_keys=True), safe_metadata
+    return redact_secrets(details), safe_metadata
+
+
 def _scrub_entry(entry: AdminLogEntry) -> AdminLogEntry:
     """Return a copy with credentials redacted from every free-text field.
 
@@ -124,16 +188,17 @@ def _scrub_entry(entry: AdminLogEntry) -> AdminLogEntry:
     file log and the database row verbatim. Scrub at the write boundary so both
     sinks persist only redacted text; benign diagnostics pass through unchanged.
     """
+    details, metadata = _scrub_details_and_metadata(entry.details, entry.metadata)
     return AdminLogEntry(
         admin_id=entry.admin_id,
         action=redact_secrets(entry.action),
         target_type=redact_secrets(entry.target_type),
         target_id=redact_secrets(entry.target_id),
-        details=redact_secrets(entry.details),
+        details=details,
         ip_address=redact_secrets(entry.ip_address),
         user_agent=redact_secrets(entry.user_agent),
         status=redact_secrets(entry.status),
-        metadata=redact_secrets(entry.metadata),
+        metadata=metadata,
     )
 
 
