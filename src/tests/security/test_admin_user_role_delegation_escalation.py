@@ -73,6 +73,9 @@ def _patch(monkeypatch, db, held):
     monkeypatch.setattr(au, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(au, "require_admin_permission", lambda request, perm: 1)
     monkeypatch.setattr(api, "get_db", lambda: db)
+    # Step-up is covered by test_admin_user_mutation_stepup.py; these tests
+    # isolate the role delegation decision.
+    monkeypatch.setattr(au, "_require_admin_reauth", lambda *a, **kw: None)
     monkeypatch.setattr(
         api,
         "get_auth",

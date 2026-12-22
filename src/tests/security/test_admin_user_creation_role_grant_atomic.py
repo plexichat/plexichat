@@ -180,6 +180,9 @@ def _create(db):
         stack.enter_context(
             patch.object(au, "require_admin_permission", return_value=1)
         )
+        # Step-up is covered by test_admin_user_mutation_stepup.py; this test
+        # isolates the credential/grant atomicity of the write path.
+        stack.enter_context(patch.object(au, "_require_admin_reauth"))
         stack.enter_context(patch.object(api, "get_db", return_value=db))
         stack.enter_context(
             patch.object(

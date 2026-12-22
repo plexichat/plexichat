@@ -94,6 +94,8 @@ def _request() -> Request:
 def _patch(monkeypatch, db, admin_id=1):
     monkeypatch.setattr(au, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(au, "require_admin_permission", lambda request, perm: admin_id)
+    # Step-up is covered by test_admin_user_mutation_stepup.py.
+    monkeypatch.setattr(au, "_require_admin_reauth", lambda *a, **kw: None)
     # Approval enforcement is exercised in its own test module; here we bypass
     # it so these tests stay focused on the hierarchy gate.
     monkeypatch.setattr(au, "require_approved_request", lambda action, *a, **kw: None)

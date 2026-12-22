@@ -151,6 +151,8 @@ def _update(db):
         for patcher in (
             patch.object(au, "check_host_restriction"),
             patch.object(au, "require_admin_permission", return_value=1),
+            # Step-up is covered by test_admin_user_mutation_stepup.py.
+            patch.object(au, "_require_admin_reauth"),
             patch.object(api, "get_db", return_value=db),
             patch.object(perm_core, "log_admin_action"),
             patch.object(au, "invalidate_privilege_caches"),

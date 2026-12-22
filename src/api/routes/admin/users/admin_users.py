@@ -5,11 +5,12 @@ Admin user management mixin - CRUD and status toggle for admin accounts.
 import time
 
 from fastapi import Request, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.api.schemas.common import SuccessResponse
 from src.api.schemas.policy_types import UIText
 from src.core.auth.privilege_cache import invalidate_privilege_caches
+from ..security import _require_admin_reauth
 from ..utils import (
     check_host_restriction,
     require_admin_permission,
@@ -24,6 +25,10 @@ class AdminUserCreate(BaseModel):
     email: str
     password: str
     role: str = "support_admin"
+    # Creating an admin mints a credential and grants a role: a valid session
+    # plus the ``admin.edit`` scope is not a fresh credential. Optional so old
+    # clients reach the route and get the uniform 401 step-up error, not 422.
+    confirm_password: str | None = Field(None, max_length=200)
 
 
 class AdminUserUpdate(BaseModel):
@@ -31,6 +36,9 @@ class AdminUserUpdate(BaseModel):
     email: str | None = None
     password: str | None = None
     role: str | None = None
+    # Retargeting an admin can replace its role and password -- the same
+    # privilege/credential mutation as the gated /admin/roles/assign route.
+    confirm_password: str | None = Field(None, max_length=200)
 
 
 class AdminUserResponse(BaseModel):
@@ -390,6 +398,12 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
         """Create a new administrator with a hierarchy-checked role."""
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "admin.edit")
+        # Creating an admin mints a durable credential and grants a role.
+        # Without a fresh password, a stolen admin session could plant an
+        # attacker-controlled administrator that survives revocation of that
+        # session. Runs before any role lookup so an unconfirmed caller
+        # cannot use this route as a role-existence oracle.
+        _require_admin_reauth(admin_id, getattr(user_data, "confirm_password", None))
 
         try:
             db = self._get_db()
@@ -589,6 +603,15 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
         try:
             db = self._get_db()
             uid = self._parse_user_id(user_id)
+            # Updating an admin can replace its role and its password -- the
+            # same authority/credential mutation as the gated
+            # /admin/roles/assign and access-token routes, just through an
+            # alternate path. Gate after the id contract (invalid ids keep
+            # their 400) and before the hierarchy read, so an unconfirmed
+            # caller cannot probe whether the target admin exists.
+            _require_admin_reauth(
+                admin_id, getattr(user_data, "confirm_password", None)
+            )
             hierarchy = _load_admin_hierarchy(db, admin_id, uid)
             if not hierarchy["target_exists"]:
                 raise HTTPException(

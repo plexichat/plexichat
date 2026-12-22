@@ -105,6 +105,8 @@ def _refusal(coro, sink, extra=()):
         stack.enter_context(
             patch.object(route_mod, "require_admin_permission", return_value=7)
         )
+        # Step-up is covered by test_admin_user_mutation_stepup.py.
+        stack.enter_context(patch.object(route_mod, "_require_admin_reauth"))
         stack.enter_context(
             patch.object(
                 route_mod, "_load_role_for_delegation", lambda *a, **k: dict(ROLE_CTX)
