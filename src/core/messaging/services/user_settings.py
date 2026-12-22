@@ -4,7 +4,7 @@ User settings service - Business logic for user message settings.
 
 from typing import Any, Dict, List, Optional
 
-from ..models import UserMessageSettings
+from ..models import ALLOW_DMS_FROM_POLICIES, UserMessageSettings
 from ..repositories.user_settings import UserSettingsRepository
 from .base import BaseService
 from src.core.base import SnowflakeID
@@ -51,6 +51,19 @@ class UserSettingsService(BaseService):
     ) -> UserMessageSettings:
         """Update user's message settings."""
         current = self.get_message_settings(user_id)
+
+        if allow_dms_from is not None:
+            # ``allow_dms_from`` is a privacy control, not free text. Reject an
+            # unrecognized policy at the write boundary instead of persisting a
+            # value the DM gates cannot interpret (they fail closed, but the
+            # user would silently keep a setting that does nothing).
+            normalized_dms = str(allow_dms_from).strip().lower()
+            if normalized_dms not in ALLOW_DMS_FROM_POLICIES:
+                raise ValueError(
+                    "allow_dms_from must be one of: "
+                    + ", ".join(ALLOW_DMS_FROM_POLICIES)
+                )
+            allow_dms_from = normalized_dms
 
         new_dms = (
             allow_dms_from if allow_dms_from is not None else current.allow_dms_from

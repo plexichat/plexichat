@@ -4,7 +4,12 @@ Conversation service - Business logic for conversations.
 
 from typing import Any, List, Optional
 
-from ..models import Conversation, ConversationType, ParticipantRole
+from ..models import (
+    Conversation,
+    ConversationType,
+    ParticipantRole,
+    normalize_allow_dms_from,
+)
 from ..repositories.conversation import ConversationRepository
 from ..exceptions import (
     ConversationNotFoundError,
@@ -99,7 +104,8 @@ class ConversationService(BaseService):
             if blocked_row is not None:
                 raise ConversationAccessDeniedError("Recipient does not accept DMs")
 
-        if recipient_settings.allow_dms_from == "friends":
+        dm_policy = normalize_allow_dms_from(recipient_settings.allow_dms_from)
+        if dm_policy == "friends":
             if relationships is None:
                 # No way to prove the requester is a friend: fail closed.
                 raise ConversationAccessDeniedError("Recipient does not accept DMs")
@@ -107,7 +113,7 @@ class ConversationService(BaseService):
             if user_id not in {int(fid) for fid in (friend_ids or [])}:
                 raise ConversationAccessDeniedError("Recipient does not accept DMs")
 
-        if recipient_settings.allow_dms_from == "none":
+        if dm_policy == "none":
             raise ConversationAccessDeniedError("Recipient does not accept DMs")
 
         # Check if DM already exists (with caching)
@@ -236,9 +242,10 @@ class ConversationService(BaseService):
             (participant_id, initiator_id),
         ):
             settings = self._user_settings_svc.get_message_settings(recipient_id)
-            if settings.allow_dms_from == "none":
+            policy = normalize_allow_dms_from(settings.allow_dms_from)
+            if policy == "none":
                 raise ConversationAccessDeniedError("Recipient does not accept DMs")
-            if settings.allow_dms_from == "friends":
+            if policy == "friends":
                 if relationships is None:
                     raise ConversationAccessDeniedError("Recipient does not accept DMs")
                 friend_ids = relationships.get_friend_ids(recipient_id)

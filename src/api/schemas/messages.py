@@ -265,7 +265,7 @@ class MessagingSettingsUpdateRequest(BaseModel):
     compact_messages_enabled: Optional[bool] = Field(
         None, description="Whether to group consecutive messages from the same person"
     )
-    allow_dms_from: Optional[str] = Field(
+    allow_dms_from: Optional[Literal["everyone", "friends", "none"]] = Field(
         None, description="Who can send DMs (everyone, friends, none)"
     )
     auto_create_dms: Optional[bool] = Field(

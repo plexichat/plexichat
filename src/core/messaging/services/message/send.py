@@ -22,6 +22,7 @@ from ...models import (
     Attachment,
     MessageStatusType,
     ConversationType,
+    normalize_allow_dms_from,
 )
 from ...exceptions import (
     ConversationAccessDeniedError,
@@ -637,11 +638,12 @@ class SendMixin(BaseService, MessageServiceProtocol):
                     "Cannot send messages in this conversation"
                 ) from e
 
-            if settings.allow_dms_from == "none":
+            policy = normalize_allow_dms_from(settings.allow_dms_from)
+            if policy == "none":
                 raise ConversationAccessDeniedError(
                     "Cannot send messages in this conversation"
                 )
-            if settings.allow_dms_from == "friends":
+            if policy == "friends":
                 if relationships is None:
                     # No relationship source: cannot prove friendship, deny.
                     raise ConversationAccessDeniedError(

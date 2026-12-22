@@ -172,6 +172,25 @@ class ContentFilter:
     filter_action: FilterAction = FilterAction.CENSOR
 
 
+#: The only supported "who can DM me" policies.
+ALLOW_DMS_FROM_POLICIES = ("everyone", "friends", "none")
+
+
+def normalize_allow_dms_from(value: object) -> str:
+    """Return the effective DM-privacy policy for a stored setting value.
+
+    Only the three documented values carry their own meaning. Anything else
+    (a legacy row, a corrupted write, a typo such as ``"no"``) resolves to
+    ``"none"`` so an unreadable privacy choice denies DMs instead of silently
+    behaving like ``"everyone"``. A genuinely absent setting keeps the
+    documented default (``"everyone"``).
+    """
+    if value is None:
+        return "everyone"
+    text = str(value).strip().lower()
+    return text if text in ALLOW_DMS_FROM_POLICIES else "none"
+
+
 @dataclass
 class UserMessageSettings:
     """User-specific message settings."""
