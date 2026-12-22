@@ -503,14 +503,6 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
         admin_id,
         "security.token.create",
         "access_token",
-        int(token.id),
-        {"name": body.name, "scope_mode": body.scope_mode},
-    )
-    log_admin_mutation(
-        request,
-        admin_id,
-        "security.token.create",
-        "access_token",
         target_id=token.id,
         details={"name": body.name, "scope_mode": body.scope_mode},
     )

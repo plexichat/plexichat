@@ -584,6 +584,7 @@ class TwoFactorMixin(AuthManagerProtocol):
             purpose="login",
             acting_user_id=user_id,
         )
+        used_backup_code = False
 
         if not is_totp_valid:
             backup_hashes = (
@@ -646,6 +647,7 @@ class TwoFactorMixin(AuthManagerProtocol):
                     (row["id"],),
                 )
                 raise TwoFactorInvalidError("Invalid code")
+            used_backup_code = True
 
         # Atomic single-use consumption: the conditional update prevents two
         # concurrent requests from both completing with the same code.
@@ -706,6 +708,13 @@ class TwoFactorMixin(AuthManagerProtocol):
             updated_at=user_row["updated_at"],
             force_username_change=bool(user_row.get("force_username_change", 0)),
         )
+        if used_backup_code:
+            # A backup code is a single-use recovery credential. Record its
+            # redemption once the login it authorized has completed: the
+            # TWO_FACTOR_BACKUP_USED event type existed but was never emitted,
+            # so recovery-code use was invisible in the encrypted auth audit
+            # trail. No code, digest or session token reaches the sink.
+            self._log_audit(AuditEventType.TWO_FACTOR_BACKUP_USED, user_id, True)
         return AuthResult(
             status=AuthStatus.SUCCESS,
             token=session.token,
@@ -1146,6 +1155,12 @@ class TwoFactorMixin(AuthManagerProtocol):
         )
         if not _conditional_update_consumed(cursor):
             raise AuthError("Credentials changed concurrently; retry")
+        # Regeneration mints a fresh set of recovery credentials over the
+        # verified account snapshot. Record it in the encrypted auth audit
+        # sink (actor/target = the account, outcome = success): the
+        # TWO_FACTOR_BACKUP_REGENERATED event type existed but was never
+        # emitted. The codes themselves never reach the sink.
+        self._log_audit(AuditEventType.TWO_FACTOR_BACKUP_REGENERATED, user_id, True)
         return codes
 
     def get_2fa_status(self, user_id: int) -> TwoFactorStatus:

@@ -393,6 +393,26 @@ class SignatureMixin(WebhookManagerTrait):
                    WHERE webhook_id = ? AND status IN ('pending', 'retrying', 'delivering')""",
                 (webhook_id,),
             )
+        # A rotation retires a live signing credential and mints a new one, so
+        # the successful mutation must leave the same queryable trail as the
+        # refusal path above (``_audit_webhook_denial``). Record the actor, the
+        # webhook id and a fixed detail only -- never the new public key, the
+        # encrypted private key or any signature material. Best effort: the
+        # key swap has already committed, so an audit-write failure must not
+        # turn a successful rotation into an error.
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self._db,
+                user_id,
+                "webhook.signing_key.rotate",
+                "webhook",
+                webhook_id,
+                {"rotation": "signing_key"},
+            )
+        except Exception as e:
+            logger.warning(f"Failed to audit webhook signing-key rotation: {e}")
         logger.info(f"Rotated signing key for webhook {webhook_id}")
         return public_key
 
