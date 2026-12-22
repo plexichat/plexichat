@@ -100,8 +100,10 @@ class TestScheduledDispatchHardening:
         query, params = db.queries[[q for q, _ in db.queries].index(scan[0])]
         assert "ORDER BY scheduled_at ASC, id ASC" in query
         assert "LIMIT ?" in query and "id > ?" in query
-        assert params[-1] == svc.MAX_DUE_BATCH  # huge limit clamped
-        assert params[-2] == 10  # keyset cursor threaded through
+        # Every bounded arm and the outer merge cap the batch, so a huge
+        # caller limit is clamped on all three.
+        assert params.count(svc.MAX_DUE_BATCH) == 3
+        assert params.count(10) == 2  # keyset cursor threaded into both arms
         assert len(rows) == 2
 
     def test_lost_claim_never_sends(self):

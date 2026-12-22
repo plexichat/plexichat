@@ -57,7 +57,24 @@ class _QueueDB:
     def fetch_all(self, query, params=()):
         if "FROM msg_scheduled" not in query:
             return []
-        max_attempts, now, scheduled_cutoff, cursor, batch = params
+        if "UNION ALL" in query:
+            # Two bounded status arms + the outer merge cap:
+            # (pending: now, cursor, batch) (retry: max, now, now, cursor,
+            # batch) (outer: batch)
+            (
+                now,
+                cursor,
+                _arm_batch,
+                max_attempts,
+                retry_cutoff,
+                scheduled_cutoff,
+                _cursor,
+                _retry_batch,
+                batch,
+            ) = params
+        else:
+            max_attempts, now, scheduled_cutoff, cursor, batch = params
+            retry_cutoff = now
         eligible = [
             row
             for row in self.rows.values()
@@ -67,7 +84,7 @@ class _QueueDB:
                     row["status"] == "failed"
                     and row["attempts"] < max_attempts
                     and row["next_retry_at"] is not None
-                    and row["next_retry_at"] <= now
+                    and row["next_retry_at"] <= retry_cutoff
                 )
             )
             and row["scheduled_at"] <= scheduled_cutoff

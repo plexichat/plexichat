@@ -433,6 +433,17 @@ class ScheduledMessageService:
         ``idx_msg_sched_due`` index serves the scan, and use ``id > after_id``
         as a stable keyset cursor instead of an OFFSET. Retry-eligible failed
         rows are included so bounded exponential backoff can re-queue them.
+
+        The single ``status = 'pending' OR (status = 'failed' AND ...)``
+        predicate defeated that index: SQLite planned a MULTI-INDEX OR over
+        the single-column ``status`` index and a temp B-tree sort, so an idle
+        tick still read every pending row (including ones scheduled days
+        ahead) and every failed row. Splitting the two status arms into their
+        own index-ordered subqueries keeps the exact same result set (they
+        are disjoint by status, the union is re-ordered and re-capped below)
+        while each arm is confined to already-due rows by
+        ``(status, scheduled_at, id)`` instead of reading its whole status
+        range.
         """
         now = self._get_timestamp()
         if limit is None:
@@ -445,12 +456,31 @@ class ScheduledMessageService:
         batch = max(1, min(batch, self.MAX_DUE_BATCH))
         cursor = -1 if after_id is None else after_id
         rows = self._db.fetch_all(
-            "SELECT * FROM msg_scheduled "
-            "WHERE (status = 'pending' OR (status = 'failed' "
-            "AND attempts < ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?)) "
-            "AND scheduled_at <= ? AND id > ? "
-            "ORDER BY scheduled_at ASC, id ASC LIMIT ?",
-            (self.MAX_DELIVERY_ATTEMPTS, now, now, cursor, batch),
+            "SELECT * FROM ("
+            " SELECT * FROM msg_scheduled"
+            " WHERE status = 'pending' AND scheduled_at <= ? AND id > ?"
+            " ORDER BY scheduled_at ASC, id ASC LIMIT ?"
+            ") AS due_pending"
+            " UNION ALL "
+            "SELECT * FROM ("
+            " SELECT * FROM msg_scheduled"
+            " WHERE status = 'failed' AND attempts < ?"
+            " AND next_retry_at IS NOT NULL AND next_retry_at <= ?"
+            " AND scheduled_at <= ? AND id > ?"
+            " ORDER BY scheduled_at ASC, id ASC LIMIT ?"
+            ") AS due_retry"
+            " ORDER BY scheduled_at ASC, id ASC LIMIT ?",
+            (
+                now,
+                cursor,
+                batch,
+                self.MAX_DELIVERY_ATTEMPTS,
+                now,
+                now,
+                cursor,
+                batch,
+                batch,
+            ),
         )
         return [_scheduled_row_to_dict(row) for row in rows]
 
