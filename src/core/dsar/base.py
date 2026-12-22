@@ -10,6 +10,9 @@ from src.core.security.hardening import require_identifier
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Protocol
 
+from . import security
+from .bounded import BoundedDatabase
+
 
 class DatabaseProtocol(Protocol):
     """Protocol defining the database interface used by collectors."""
@@ -31,14 +34,38 @@ class BaseCollector(ABC):
     Each concrete collector implements the collect() method for its domain.
     """
 
-    def __init__(self, db: DatabaseProtocol) -> None:
-        self._db = db
+    def __init__(
+        self,
+        db: DatabaseProtocol,
+        max_rows: int | None = None,
+    ) -> None:
+        # SECURITY/SCALING: every read goes through a SQL-level LIMIT so a
+        # subject with millions of rows in one table can never be fully
+        # materialized before the export row cap applies. The post-collection
+        # cap in ``bound_export_data`` stays as the fail-closed backstop.
+        self._db = (
+            db
+            if isinstance(db, BoundedDatabase)
+            else BoundedDatabase(
+                db,
+                security.MAX_EXPORT_ROWS_PER_CATEGORY if max_rows is None else max_rows,
+            )
+        )
         # Per-collector collection errors. A failed query must NEVER be
         # silently swallowed: it is logged at ERROR level here and
         # surfaced by DataCollector as an incomplete-export warning in
         # the export metadata so the compliance artifact honestly
         # declares which categories could not be collected.
         self.collection_errors: List[str] = []
+
+    def consume_truncation(self) -> bool:
+        """Whether a read hit the SQL row cap, clearing the latch.
+
+        A capped read means the category is incomplete; DataCollector turns
+        this into an incomplete-export warning so the artifact is withheld.
+        """
+        consumer = getattr(self._db, "consume_truncation", None)
+        return bool(consumer()) if consumer is not None else False
 
     def record_error(self, detail: str) -> None:
         """Log a collection failure at ERROR level and record it.

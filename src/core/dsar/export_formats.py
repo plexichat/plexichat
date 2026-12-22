@@ -16,15 +16,22 @@ import hashlib
 import io
 import json
 import os
+import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, Optional, Tuple
 
 import utils.config as config
 import utils.logger as logger
 
+from .privacy import (
+    ENVELOPE_KEYS,
+    ExportIncompleteError,
+    ExportQuotaExceeded,
+    export_record_counts,
+)
 from .security import safe_export_filename
 from src.core.media.storage import (
     LocalStorage,
@@ -253,6 +260,101 @@ class ExportFormatGenerator:
 
         return storage_path, checksum, file_size
 
+    def generate_json_stream(
+        self,
+        entries: Iterable[Tuple[str, Any]],
+        request_id: int,
+        user_id: int,
+        quotas: Dict[str, int],
+        generated_at: Optional[int] = None,
+    ) -> Tuple[str, str, int]:
+        """Write a JSON export from a category iterator without materializing it.
+
+        ``entries`` yields the ``data`` payload in order. Each category is
+        serialized, quota-checked and appended to a temporary artifact as it
+        arrives, so peak memory is one category (plus its serialized form), not
+        the whole subject. The bytes are exactly what
+        ``build_json_envelope_bytes`` produces for the same payload, and the
+        ``max_export_bytes`` ceiling is enforced while writing - exceeding it
+        aborts before anything is stored.
+
+        Returns (storage_path, checksum, file_size).
+        """
+        generated_at = int(time.time()) if generated_at is None else int(generated_at)
+        path = self._build_storage_path(request_id, "json")
+        tmp = tempfile.TemporaryFile()
+        try:
+            sink = _QuotaSink(tmp, int(quotas["max_export_bytes"]))
+            _write_json_envelope_stream(
+                entries, sink, request_id, user_id, generated_at, quotas
+            )
+            size = sink.written
+            tmp.flush()
+            tmp.seek(0)
+            returned_path = self._backend.store_stream(
+                tmp, path, "application/json", size
+            )
+            file_size = self._backend.get_size(returned_path)
+            logger.info(
+                f"Generated streamed JSON export for request {request_id}: "
+                f"{file_size} bytes (backend={self.backend_name}), "
+                f"checksum {sink.hexdigest()[:16]}..."
+            )
+            return returned_path, sink.hexdigest(), file_size
+        finally:
+            tmp.close()
+
+    def generate_zip_stream(
+        self,
+        entries: Iterable[Tuple[str, Any]],
+        request_id: int,
+        user_id: int,
+        quotas: Dict[str, int],
+        generated_at: Optional[int] = None,
+        manifest_names: Optional[Iterable[str]] = None,
+    ) -> Tuple[str, str, int]:
+        """Write a ZIP export from a category iterator without materializing it.
+
+        Each category becomes one ``<category>.json`` member written straight
+        into the archive; only the current member is alive. The quota uses the
+        same uncompressed-size upper bound as ``zip_serialized_size`` so the
+        ``max_export_bytes`` behaviour is unchanged. ``manifest_names`` lets
+        the caller supply the ordered top-level keys so the manifest can be
+        written first (the legacy member order); without it the manifest is
+        written last.
+
+        Returns (storage_path, checksum, file_size).
+        """
+        generated_at = int(time.time()) if generated_at is None else int(generated_at)
+        path = self._build_storage_path(request_id, "zip")
+        tmp = tempfile.TemporaryFile()
+        try:
+            sink = _QuotaSink(tmp, None)
+            _write_zip_stream(
+                entries,
+                sink,
+                request_id,
+                user_id,
+                generated_at,
+                quotas,
+                manifest_names=manifest_names,
+            )
+            size = sink.written
+            tmp.flush()
+            tmp.seek(0)
+            returned_path = self._backend.store_stream(
+                tmp, path, "application/zip", size
+            )
+            file_size = self._backend.get_size(returned_path)
+            logger.info(
+                f"Generated streamed ZIP export for request {request_id}: "
+                f"{file_size} bytes (backend={self.backend_name}), "
+                f"checksum {sink.hexdigest()[:16]}..."
+            )
+            return returned_path, sink.hexdigest(), file_size
+        finally:
+            tmp.close()
+
     def retrieve(self, storage_path: str) -> bytes:
         """Retrieve a previously generated export."""
         return self._backend.retrieve(storage_path)
@@ -340,3 +442,200 @@ def zip_serialized_size(parts: Tuple[bytes, Dict[str, bytes]]) -> int:
         + sum(len(member) for member in category_bytes.values())
         + 8192
     )
+
+
+# ---------------------------------------------------------------------------
+# Streaming artifact writers
+# ---------------------------------------------------------------------------
+
+
+class _QuotaSink:
+    """Write-through sink with an optional byte quota and a SHA-256 digest.
+
+    ``max_bytes=None`` disables the quota (the ZIP path bounds the
+    *uncompressed* members instead, exactly like ``zip_serialized_size``) but
+    keeps hashing the bytes, so the stored artifact checksum matches the
+    legacy whole-buffer derivation.
+    """
+
+    def __init__(self, handle: BinaryIO, max_bytes: Optional[int]) -> None:
+        self._handle = handle
+        self.max_bytes = max_bytes
+        self.written = 0
+        self._digest = hashlib.sha256()
+
+    def write(self, chunk: bytes) -> int:
+        if not chunk:
+            return 0
+        chunk = bytes(chunk)
+        self.written += len(chunk)
+        if self.max_bytes is not None and self.written > self.max_bytes:
+            raise ExportQuotaExceeded(
+                f"export payload exceeds max_export_bytes={self.max_bytes}"
+            )
+        self._handle.write(chunk)
+        self._digest.update(chunk)
+        return len(chunk)
+
+    def flush(self) -> None:
+        self._handle.flush()
+
+    def close(self) -> None:
+        self._handle.close()
+
+    def hexdigest(self) -> str:
+        return self._digest.hexdigest()
+
+    def __getattr__(self, name: str) -> Any:
+        # zipfile needs tell/seek on the underlying file object.
+        return getattr(self._handle, name)
+
+
+def _json_iterencode(value: Any) -> Iterable[str]:
+    """Pretty JSON chunks matching ``json.dumps(value, indent=2, default=str)``."""
+    return json.JSONEncoder(indent=2, default=str).iterencode(value)
+
+
+def _write_indented_json(
+    sink: Any, value: Any, indent: bytes = b"", at_line_start: bool = True
+) -> int:
+    """Stream ``value`` as pretty JSON, prefixing each line with ``indent``.
+
+    Equivalent to writing ``json.dumps(value, indent=2, default=str)`` with
+    every line indented, but the encoded document is never materialized as one
+    string. ``at_line_start=False`` means the caller already positioned the
+    cursor on the first line (e.g. after ``"key": ``). Returns the bytes
+    written.
+    """
+    written = 0
+    indent_text = indent.decode("utf-8") if isinstance(indent, bytes) else indent
+    for chunk in _json_iterencode(value):
+        if not chunk:
+            continue
+        out = []
+        for index, piece in enumerate(chunk.split("\n")):
+            if index:
+                out.append("\n")
+                at_line_start = True
+            if at_line_start and piece:
+                out.append(indent_text)
+                at_line_start = False
+            if piece:
+                out.append(piece)
+                at_line_start = False
+        encoded = "".join(out).encode("utf-8")
+        sink.write(encoded)
+        written += len(encoded)
+    return written
+
+
+def _check_stream_entry(
+    key: str, value: Any, quotas: Dict[str, int], total: int
+) -> int:
+    """Apply the record quotas and completeness gate for one category."""
+    if key in ENVELOPE_KEYS:
+        if (
+            key == "export_metadata"
+            and isinstance(value, dict)
+            and value.get("complete") is False
+        ):
+            warnings = value.get("warnings", [])
+            raise ExportIncompleteError(
+                "DSAR collection was incomplete; refusing to generate export: "
+                + "; ".join(str(w) for w in warnings)
+            )
+        return total
+    count = sum(export_record_counts({key: value}).values())
+    if count > quotas["max_records_per_category"]:
+        raise ExportQuotaExceeded(
+            f"category {key!r} has {count} records, exceeding "
+            f"max_records_per_category={quotas['max_records_per_category']}"
+        )
+    total += count
+    if total > quotas["max_total_records"]:
+        raise ExportQuotaExceeded(
+            f"export has {total} records, exceeding "
+            f"max_total_records={quotas['max_total_records']}"
+        )
+    return total
+
+
+def _write_json_envelope_stream(
+    entries: Iterable[Tuple[str, Any]],
+    sink: _QuotaSink,
+    request_id: int,
+    user_id: int,
+    generated_at: int,
+    quotas: Dict[str, int],
+) -> None:
+    """Write the ``dsar_json`` envelope in the exact legacy byte layout."""
+    sink.write(b'{\n  "export_type": "dsar_json",\n  "export_version": "1.0",\n')
+    sink.write(f'  "request_id": {json.dumps(request_id)},\n'.encode("utf-8"))
+    sink.write(f'  "user_id": {json.dumps(user_id)},\n'.encode("utf-8"))
+    sink.write(f'  "generated_at": {json.dumps(generated_at)},\n'.encode("utf-8"))
+    sink.write(b'  "data": {')
+    first = True
+    total = 0
+    for key, value in entries:
+        total = _check_stream_entry(key, value, quotas, total)
+        sink.write(b"\n" if first else b",\n")
+        sink.write(b"    " + json.dumps(str(key)).encode("utf-8") + b": ")
+        _write_indented_json(sink, value, indent=b"    ", at_line_start=False)
+        first = False
+    sink.write(b"}\n}" if first else b"\n  }\n}")
+
+
+def _manifest_bytes(
+    names: Iterable[str], request_id: int, user_id: int, generated_at: int
+) -> bytes:
+    manifest = {
+        "export_type": "dsar_zip",
+        "export_version": "1.0",
+        "request_id": request_id,
+        "user_id": user_id,
+        "generated_at": generated_at,
+        "categories": list(names),
+    }
+    return json.dumps(manifest, indent=2, default=str).encode("utf-8")
+
+
+def _write_zip_stream(
+    entries: Iterable[Tuple[str, Any]],
+    sink: _QuotaSink,
+    request_id: int,
+    user_id: int,
+    generated_at: int,
+    quotas: Dict[str, int],
+    manifest_names: Optional[Iterable[str]] = None,
+) -> None:
+    """Write one JSON member per category straight into a ZIP archive."""
+    max_bytes = quotas["max_export_bytes"]
+    names = list(manifest_names) if manifest_names is not None else None
+    seen: list = []
+    member_bytes = 0
+    total = 0
+    with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as archive:
+        if names is not None:
+            manifest = _manifest_bytes(names, request_id, user_id, generated_at)
+            member_bytes += len(manifest)
+            archive.writestr("manifest.json", manifest)
+        for key, value in entries:
+            total = _check_stream_entry(key, value, quotas, total)
+            with archive.open(f"{key}.json", "w") as member:
+                written = _write_indented_json(member, value)
+            member_bytes += written
+            seen.append(key)
+            if member_bytes + 8192 > max_bytes:
+                raise ExportQuotaExceeded(
+                    f"export payload is at least {member_bytes} bytes, exceeding "
+                    f"max_export_bytes={max_bytes}"
+                )
+        if names is None:
+            manifest = _manifest_bytes(seen, request_id, user_id, generated_at)
+            member_bytes += len(manifest)
+            if member_bytes + 8192 > max_bytes:
+                raise ExportQuotaExceeded(
+                    f"export payload is at least {member_bytes} bytes, exceeding "
+                    f"max_export_bytes={max_bytes}"
+                )
+            archive.writestr("manifest.json", manifest)

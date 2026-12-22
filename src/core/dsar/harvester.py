@@ -4,13 +4,13 @@ import time
 import threading
 import uuid
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import utils.config as config
 import utils.logger as logger
 from src.core.security.hardening import HardeningViolation, safe_join
 
-from .collector import DataCollector
+from .collector import DataCollector, buffer_small_export
 from .export_formats import (
     ExportFormatGenerator,
     build_json_envelope_bytes,
@@ -753,66 +753,105 @@ class DSARHarvester:
             # generation hot path does not re-read/re-merge the config tree.
             effective_config = get_dsar_config(self._config)
             collector = DataCollector(self._db, config=effective_config)
-            data = collector.collect_all(user_id)
-            # Cap each collected category BEFORE any serialization. The
-            # harvester is the primary generation path; without this cap an
-            # oversized collection is fully pretty-printed to build the quota
-            # gate's envelope bytes only to be rejected afterwards. Manual
-            # generation already does this -- keep both paths in lockstep.
-            # Truncation marks the export incomplete so ``assert_export_ready``
-            # still fails closed and no artifact is written.
-            bound_export_data(data)
-            # Bound generation and fail closed on partial collection. An
-            # over-quota or incomplete export leaves the row 'failed'.
-            # One full serialization for both the quota size gate and the
-            # writer: JSON shares the envelope bytes, ZIP shares its member
-            # bytes (the old ZIP path pretty-printed the payload twice).
-            generated_at = int(time.time())
-            # Bound before the format branch so both the quota gate and the
-            # writer below read an initialised value.
-            zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
-            envelope_bytes: Optional[bytes] = None
-            if export_format == "zip":
-                # ZIP members serve both the quota size gate and the writer.
-                # The JSON envelope probe would pretty-print every collected
-                # category a second time purely to recover a length.
-                zip_parts = build_zip_export_parts(
-                    data, request_id, user_id, generated_at
-                )
-                assert_export_ready(
-                    data,
-                    export_quotas(effective_config),
-                    serialized_size=zip_serialized_size(zip_parts),
-                )
-            else:
-                envelope_bytes = build_json_envelope_bytes(
-                    data, request_id, user_id, generated_at
-                )
-                assert_export_ready(
-                    data,
-                    export_quotas(effective_config),
-                    envelope_bytes=envelope_bytes,
-                )
 
-            generator = ExportFormatGenerator(db=self._db)
-            # Scope the artifact to THIS claim: a sibling that re-claims the
-            # row after our lease lapses must never share our object path
-            # (and our lost-claim cleanup must never delete its artifact).
-            generator._dsar_claim_tag = claim_token
+            # Small exports keep the legacy whole-payload pipeline (identical
+            # output, one envelope serialization). Large ones stream category
+            # by category into the artifact writer so peak memory is one
+            # category - never the subject's full row count, which the
+            # SQL-level collector cap already bounds per query.
+            data: Dict[str, Any] = {}
+            stream_entries = None
+            if hasattr(collector, "iter_raw_categories"):
+                raw_entries = collector.iter_raw_categories(user_id)
+                buffered, exhausted = buffer_small_export(raw_entries)
+                if exhausted:
+                    data = collector.finalize_export(buffered)
+                else:
+                    import itertools
+
+                    stream_entries = collector.iter_finalized_categories(
+                        itertools.chain(buffered.items(), raw_entries), user_id
+                    )
+            else:
+                data = collector.collect_all(user_id)
+
+            if stream_entries is None:
+                # Cap each collected category BEFORE any serialization. The
+                # harvester is the primary generation path; without this cap an
+                # oversized collection is fully pretty-printed to build the
+                # quota gate's envelope bytes only to be rejected afterwards.
+                # Manual generation already does this -- keep both paths in
+                # lockstep. Truncation marks the export incomplete so
+                # ``assert_export_ready`` still fails closed and no artifact is
+                # written.
+                bound_export_data(data)
+                # Bound generation and fail closed on partial collection. An
+                # over-quota or incomplete export leaves the row 'failed'.
+                # One full serialization for both the quota size gate and the
+                # writer: JSON shares the envelope bytes, ZIP shares its member
+                # bytes (the old ZIP path pretty-printed the payload twice).
+                generated_at = int(time.time())
+                # Bound before the format branch so both the quota gate and the
+                # writer below read an initialised value.
+                zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
+                envelope_bytes: Optional[bytes] = None
+                if export_format == "zip":
+                    # ZIP members serve both the quota size gate and the writer.
+                    # The JSON envelope probe would pretty-print every collected
+                    # category a second time purely to recover a length.
+                    zip_parts = build_zip_export_parts(
+                        data, request_id, user_id, generated_at
+                    )
+                    assert_export_ready(
+                        data,
+                        export_quotas(effective_config),
+                        serialized_size=zip_serialized_size(zip_parts),
+                    )
+                else:
+                    envelope_bytes = build_json_envelope_bytes(
+                        data, request_id, user_id, generated_at
+                    )
+                    assert_export_ready(
+                        data,
+                        export_quotas(effective_config),
+                        envelope_bytes=envelope_bytes,
+                    )
+
+                generator = ExportFormatGenerator(db=self._db)
+                # Scope the artifact to THIS claim: a sibling that re-claims
+                # the row after our lease lapses must never share our object
+                # path (and our lost-claim cleanup must never delete it).
+                generator._dsar_claim_tag = claim_token
+
+                if export_format == "zip":
+                    storage_path, checksum, file_size = generator.generate_zip(
+                        data, request_id, user_id, parts=zip_parts
+                    )
+                else:
+                    # Hand the writer the bytes serialized for the quota gate.
+                    generator._dsar_envelope_bytes = envelope_bytes
+                    storage_path, checksum, file_size = generator.generate_json(
+                        data, request_id, user_id
+                    )
+            else:
+                generator = ExportFormatGenerator(db=self._db)
+                generator._dsar_claim_tag = claim_token
+                quotas = export_quotas(effective_config)
+                if export_format == "zip":
+                    storage_path, checksum, file_size = generator.generate_zip_stream(
+                        stream_entries,
+                        request_id,
+                        user_id,
+                        quotas,
+                        manifest_names=collector.export_category_names(),
+                    )
+                else:
+                    storage_path, checksum, file_size = generator.generate_json_stream(
+                        stream_entries, request_id, user_id, quotas
+                    )
 
             retention_days = self._harvester_config.get("retention_days", 7)
             expires_at = int(time.time()) + (retention_days * 86400)
-
-            if export_format == "zip":
-                storage_path, checksum, file_size = generator.generate_zip(
-                    data, request_id, user_id, parts=zip_parts
-                )
-            else:
-                # Hand the writer the bytes already serialized for the quota gate.
-                generator._dsar_envelope_bytes = envelope_bytes
-                storage_path, checksum, file_size = generator.generate_json(
-                    data, request_id, user_id
-                )
 
             # SECURITY (M3): the completion update must be conditional on
             # the row still being 'generating' UNDER THIS CLAIM. If the user

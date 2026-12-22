@@ -749,65 +749,105 @@ class DSARManager:
             # (already expensive) generate hot path.
             effective_config = get_dsar_config()
             collector = DataCollector(self._db, config=effective_config)
-            data = collector.collect_all(user_id)
-            # Bound generation and fail closed: an incomplete or oversized
-            # collection must leave this request 'failed', never 'ready'.
-            # The hard row cap runs before any (pretty) serialization so a
-            # runaway collector query cannot pull an effectively unbounded
-            # payload into the artifact writer; truncating marks the export
-            # incomplete, which the gate below refuses to write.
-            bound_export_data(data)
-            # Derive the exact artifact bytes once: the quota size gate and
-            # the writer share the JSON envelope bytes or the ZIP member
-            # bytes. The old ZIP path pretty-printed the payload twice.
-            generated_at = int(time.time())
-            # Bound before the format branch so both the quota gate and the
-            # writer below read an initialised value.
-            zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
-            envelope_bytes: Optional[bytes] = None
-            if export_format == "zip":
-                # ZIP members serve both the quota size gate and the writer.
-                # The JSON envelope probe would pretty-print every collected
-                # category a second time purely to recover a length.
-                zip_parts = build_zip_export_parts(
-                    data, request_id, user_id, generated_at
-                )
-                assert_export_ready(
-                    data,
-                    export_quotas(effective_config),
-                    serialized_size=zip_serialized_size(zip_parts),
-                )
-            else:
-                envelope_bytes = build_json_envelope_bytes(
-                    data, request_id, user_id, generated_at
-                )
-                assert_export_ready(
-                    data,
-                    export_quotas(effective_config),
-                    envelope_bytes=envelope_bytes,
-                )
 
-            generator = ExportFormatGenerator(db=self._db)
-            # Scope the artifact to THIS claim: a sibling that re-claims the
-            # row after our lease lapses must never share our object path
-            # (and our lost-claim cleanup must never delete its artifact).
-            generator._dsar_claim_tag = claim_token
+            # Small exports keep the legacy whole-payload pipeline (identical
+            # output, one envelope serialization). Large ones stream category
+            # by category into the artifact writer so peak memory is one
+            # category - never the subject's full row count, which the
+            # SQL-level collector cap already bounds per query.
+            data: Dict[str, Any] = {}
+            stream_entries = None
+            if hasattr(collector, "iter_raw_categories"):
+                from .collector import buffer_small_export
+
+                raw_entries = collector.iter_raw_categories(user_id)
+                buffered, exhausted = buffer_small_export(raw_entries)
+                if exhausted:
+                    data = collector.finalize_export(buffered)
+                else:
+                    import itertools
+
+                    stream_entries = collector.iter_finalized_categories(
+                        itertools.chain(buffered.items(), raw_entries), user_id
+                    )
+            else:
+                data = collector.collect_all(user_id)
+
+            if stream_entries is None:
+                # Bound generation and fail closed: an incomplete or oversized
+                # collection must leave this request 'failed', never 'ready'.
+                # The hard row cap runs before any (pretty) serialization so a
+                # runaway collector query cannot pull an effectively unbounded
+                # payload into the artifact writer; truncating marks the export
+                # incomplete, which the gate below refuses to write.
+                bound_export_data(data)
+                # Derive the exact artifact bytes once: the quota size gate and
+                # the writer share the JSON envelope bytes or the ZIP member
+                # bytes. The old ZIP path pretty-printed the payload twice.
+                generated_at = int(time.time())
+                # Bound before the format branch so both the quota gate and the
+                # writer below read an initialised value.
+                zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
+                envelope_bytes: Optional[bytes] = None
+                if export_format == "zip":
+                    # ZIP members serve both the quota size gate and the writer.
+                    # The JSON envelope probe would pretty-print every collected
+                    # category a second time purely to recover a length.
+                    zip_parts = build_zip_export_parts(
+                        data, request_id, user_id, generated_at
+                    )
+                    assert_export_ready(
+                        data,
+                        export_quotas(effective_config),
+                        serialized_size=zip_serialized_size(zip_parts),
+                    )
+                else:
+                    envelope_bytes = build_json_envelope_bytes(
+                        data, request_id, user_id, generated_at
+                    )
+                    assert_export_ready(
+                        data,
+                        export_quotas(effective_config),
+                        envelope_bytes=envelope_bytes,
+                    )
+
+                generator = ExportFormatGenerator(db=self._db)
+                # Scope the artifact to THIS claim: a sibling that re-claims
+                # the row after our lease lapses must never share our object
+                # path (and our lost-claim cleanup must never delete it).
+                generator._dsar_claim_tag = claim_token
+
+                if export_format == "zip":
+                    storage_path, checksum, file_size = generator.generate_zip(
+                        data, request_id, user_id, parts=zip_parts
+                    )
+                else:
+                    # Hand the writer the bytes serialized for the quota gate.
+                    generator._dsar_envelope_bytes = envelope_bytes
+                    storage_path, checksum, file_size = generator.generate_json(
+                        data, request_id, user_id
+                    )
+            else:
+                generator = ExportFormatGenerator(db=self._db)
+                generator._dsar_claim_tag = claim_token
+                quotas = export_quotas(effective_config)
+                if export_format == "zip":
+                    storage_path, checksum, file_size = generator.generate_zip_stream(
+                        stream_entries,
+                        request_id,
+                        user_id,
+                        quotas,
+                        manifest_names=collector.export_category_names(),
+                    )
+                else:
+                    storage_path, checksum, file_size = generator.generate_json_stream(
+                        stream_entries, request_id, user_id, quotas
+                    )
 
             retention_days = effective_config.get("harvester", {}).get(
                 "retention_days", 7
             )
             expires_at = int(time.time()) + (retention_days * 86400)
-
-            if export_format == "zip":
-                storage_path, checksum, file_size = generator.generate_zip(
-                    data, request_id, user_id, parts=zip_parts
-                )
-            else:
-                # Hand the writer the bytes already serialized for the quota gate.
-                generator._dsar_envelope_bytes = envelope_bytes
-                storage_path, checksum, file_size = generator.generate_json(
-                    data, request_id, user_id
-                )
 
             # SECURITY (M3): conditional completion update. If the user
             # cancelled while generation ran -- or this worker's lease

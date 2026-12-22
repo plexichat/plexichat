@@ -9,18 +9,23 @@ from src.core.security.hardening import require_identifier
 
 import json
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Iterator, Tuple
 
 import utils.logger as logger
 
 from .config import legally_required_pii_fields
 from .privacy import (
+    ENVELOPE_KEYS,
+    ExportIncompleteError,
     ExportScopeViolation,
     _canonical_subject_id,
+    export_record_counts,
     redact_internal_fields,
     scrub_third_party_pii,
     verify_export_scope,
 )
+from . import security
+from .security import bound_export_data
 
 from .collectors import (
     ApplicationsCollector,
@@ -95,12 +100,27 @@ class DataCollector:
             "suite": SuiteCollector(db),
         }
 
-    def collect_all(self, user_id: int) -> Dict[str, Any]:
-        """
-        Collect all user data organized by category.
+    def iter_raw_categories(self, user_id: int) -> Iterator[Tuple[str, Any]]:
+        """Yield the export payload one top-level entry at a time.
 
-        Returns a dictionary with all categories populated.
+        Entries come in the same order ``collect_all`` inserts them:
+        ``exported_at``/``user_id``/``export_version``, every collector
+        category, then ``export_metadata`` only when a category reported an
+        error. The post-collection privacy gates are deliberately NOT applied
+        here: ``finalize_export`` does them over the whole payload (identical
+        output to the old collector) while ``iter_finalized_categories`` does
+        them per category for a streamed export.
+
+        A collector subclass whose ``collect_all`` was replaced (test
+        doubles, custom collectors) keeps its historical semantics: this
+        iterator delegates to it so overrides still take effect.
         """
+        if type(self).collect_all is not _ORIGINAL_COLLECT_ALL:
+            payload = self.collect_all(user_id)
+            if isinstance(payload, dict):
+                yield from payload.items()
+            return
+
         # Canonicalise the caller-side subject once, before any collector
         # binds it: collectors pass it raw to ``WHERE <owner> = ?``, where
         # ``True`` aliases user 1 on SQLite and a float/text encoding only
@@ -116,20 +136,15 @@ class DataCollector:
                 f"export subject id={user_id!r} is not a valid subject identifier"
             )
         user_id = subject_id
-        export_time = int(time.time())
-        export_version = "1.0"
+        yield "exported_at", int(time.time())
+        yield "user_id", user_id
+        yield "export_version", "1.0"
 
-        result = {
-            "exported_at": export_time,
-            "user_id": user_id,
-            "export_version": export_version,
-        }
-
-        warnings: list = []
         items = list(self._collectors.items())
         if not items:
-            return result
+            return
 
+        warnings: list = []
         # Run collectors on the calling thread, reusing its already-open
         # database connection. The previous per-export ThreadPoolExecutor
         # handed every worker its own connection; opening a SQLite connection
@@ -141,14 +156,20 @@ class DataCollector:
         # error/warning semantics below.
         for name, collector in items:
             try:
-                result[name] = collector.collect(user_id)
+                payload = collector.collect(user_id)
             except Exception as e:
                 collector.record_error(str(e))
-                result[name] = {}
+                payload = {}
+            if collector.consume_truncation():
+                warnings.append(
+                    f"{name}: category exceeded the "
+                    f"{security.MAX_EXPORT_ROWS_PER_CATEGORY}-row export cap"
+                )
             if getattr(collector, "collection_errors", None):
                 for err in collector.collection_errors:
                     warnings.append(f"{name}: {err}")
                 collector.collection_errors.clear()
+            yield name, payload
 
         # Surface incomplete-export warnings in the export metadata so a
         # compliance artifact with missing categories is never presented
@@ -158,15 +179,34 @@ class DataCollector:
                 f"DSAR export for user {user_id} is INCOMPLETE: "
                 f"{len(warnings)} category collection error(s)"
             )
-            result["export_metadata"] = {
-                "complete": False,
-                "warnings": warnings,
-            }
+            yield (
+                "export_metadata",
+                {
+                    "complete": False,
+                    "warnings": warnings,
+                },
+            )
+
+    def finalize_export(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply the whole-payload privacy gates to a raw export payload.
+
+        This is the legacy (and, for small exports, still authoritative)
+        pipeline: scope verification over every category at once, then
+        third-party PII scrubbing (which can propagate a redaction token found
+        in one category to free text in another), then the internal-field
+        denylist.
+        """
+        user_id = raw.get("user_id")
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            raise ExportScopeViolation(
+                f"export subject id={user_id!r} is not a valid subject identifier"
+            )
 
         # SECURITY: never hand back a payload that carries another data
         # subject's rows. A collector that lost its ownership predicate is a
         # cross-user PII breach; fail before any bytes are serialized.
-        verify_export_scope(result, user_id)
+        verify_export_scope(raw, subject_id)
 
         # Recursively redact third-party identifiers (friend/reporter
         # usernames and emails) introduced by relationship-style collectors.
@@ -179,12 +219,86 @@ class DataCollector:
             if self._config is not None
             else legally_required_pii_fields()
         )
-        scrubbed = scrub_third_party_pii(result, legally_required=legally_required)
+        scrubbed = scrub_third_party_pii(raw, legally_required=legally_required)
         # Final fail-closed gate: a collector that projects ``SELECT *`` must
         # never smuggle a secret hash, token, or server storage path into the
         # artifact. Applies to every category (and both generation paths —
         # manual admin and harvester — which share this orchestrator).
         return redact_internal_fields(scrubbed)
+
+    def iter_finalized_categories(
+        self, raw_entries: Iterator[Tuple[str, Any]], user_id: int
+    ) -> Iterator[Tuple[str, Any]]:
+        """Apply the privacy gates to ``raw_entries`` one category at a time.
+
+        Used by the streaming export path: the full payload never exists at
+        once, so each category is scope-checked, row-capped and scrubbed as it
+        arrives. The cross-category inline-PII propagation of
+        ``finalize_export`` is not possible without the whole payload; the
+        per-category scrub still removes every third-party field and every
+        token that appears inside the same category.
+
+        Raises:
+            ExportScopeViolation: a category carries another subject's row.
+            ExportIncompleteError: collection was partial or a category hit
+                the hard row cap, so no artifact may be written.
+        """
+        subject_id = _canonical_subject_id(user_id)
+        if subject_id is None:
+            raise ExportScopeViolation(
+                f"export subject id={user_id!r} is not a valid subject identifier"
+            )
+        legally_required = (
+            legally_required_pii_fields(self._config)
+            if self._config is not None
+            else legally_required_pii_fields()
+        )
+        for key, value in raw_entries:
+            if key in ENVELOPE_KEYS:
+                if (
+                    key == "export_metadata"
+                    and isinstance(value, dict)
+                    and value.get("complete") is False
+                ):
+                    warnings = value.get("warnings", [])
+                    raise ExportIncompleteError(
+                        "DSAR collection was incomplete; refusing to generate "
+                        "export: " + "; ".join(str(w) for w in warnings)
+                    )
+                yield key, value
+                continue
+            verify_export_scope({"user_id": subject_id, key: value}, subject_id)
+            if bound_export_data(
+                {key: value}, max_rows=security.MAX_EXPORT_ROWS_PER_CATEGORY
+            ):
+                raise ExportIncompleteError(
+                    f"DSAR export category {key!r} exceeded the hard "
+                    f"{security.MAX_EXPORT_ROWS_PER_CATEGORY}-row cap; artifact withheld"
+                )
+            yield (
+                key,
+                redact_internal_fields(
+                    scrub_third_party_pii(value, legally_required=legally_required)
+                ),
+            )
+
+    def collect_all(self, user_id: int) -> Dict[str, Any]:
+        """
+        Collect all user data organized by category.
+
+        Returns a dictionary with all categories populated.
+        """
+        return self.finalize_export(dict(self.iter_raw_categories(user_id)))
+
+    def export_category_names(self) -> list:
+        """Top-level keys of a successful export, in payload order.
+
+        The ZIP manifest lists ``data.keys()``; a streamed export writer
+        cannot know the keys after the fact, so it takes this ordered hint.
+        ``export_metadata`` is intentionally absent: it only appears on an
+        incomplete export, which is never written as an artifact.
+        """
+        return ["exported_at", "user_id", "export_version", *self._collectors]
 
     def count_records(self, user_id: int) -> Dict[str, int]:
         """
@@ -409,3 +523,47 @@ class DataCollector:
             logger.debug(f"Could not count voice calls: {e}")
 
         return counts
+
+
+# Bound used by the streaming generation path before it commits to a format.
+# Below it the export is finalized and serialized exactly like the legacy path
+# (whole-payload scrubbing, one envelope serialization); above it categories
+# are written to the artifact as they are collected so peak memory never
+# tracks the subject's total row count.
+SMALL_EXPORT_MAX_ROWS = 10_000
+SMALL_EXPORT_MAX_BYTES = 8 * 1024 * 1024
+
+# The collect_all implementation above, captured so iter_raw_categories can
+# tell a genuine DataCollector from a test double / subclass override that
+# replaced collect_all and must keep being called.
+_ORIGINAL_COLLECT_ALL = DataCollector.collect_all
+
+
+def buffer_small_export(
+    entries: Iterator[Tuple[str, Any]],
+    max_rows: int = SMALL_EXPORT_MAX_ROWS,
+    max_bytes: int = SMALL_EXPORT_MAX_BYTES,
+) -> Tuple[Dict[str, Any], bool]:
+    """Drain ``entries`` until it is small enough to finalize in one shot.
+
+    Returns ``(buffered, exhausted)``. When ``exhausted`` is true the whole
+    export was buffered and can go through the legacy whole-payload pipeline;
+    otherwise the caller streams ``buffered`` plus the unconsumed remainder.
+    Bounded by construction: at most ``max_rows`` records / ``max_bytes`` of
+    compact JSON are held before the decision.
+    """
+    buffered: Dict[str, Any] = {}
+    rows = 0
+    approx_bytes = 0
+    encoder = json.JSONEncoder(default=str)
+    for key, value in entries:
+        buffered[key] = value
+        rows += sum(export_record_counts({key: value}).values())
+        if rows > max_rows:
+            return buffered, False
+        # Measure without materializing the encoded category: a single huge
+        # category must not cost an extra full copy just to size it.
+        approx_bytes += sum(len(chunk) for chunk in encoder.iterencode(value))
+        if approx_bytes > max_bytes:
+            return buffered, False
+    return buffered, True
