@@ -666,6 +666,14 @@ class PasswordMixin(AuthManagerProtocol):
         else:
             self._db.commit()
         invalidate_pattern("token_verify:*")
+        # A completed reset is a credential-recovery event: the password hash
+        # was rotated and every session, trusted device, OAuth grant/code,
+        # admin session and pending 2FA challenge was retired. Record it in
+        # the encrypted auth audit sink (actor/target = the account, outcome =
+        # success, timestamp added by the sink) exactly as an intentional
+        # password change is recorded; without this row the most sensitive
+        # account-takeover path left no operator-visible trace.
+        self._log_audit(AuditEventType.PASSWORD_RESET, rec["user_id"], True)
         # A reset revokes every session: close live gateway sockets server-side
         # so the old credential cannot keep using an already-authenticated one.
         close_user_gateway_connections(rec["user_id"], "Password reset")
