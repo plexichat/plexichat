@@ -45,6 +45,7 @@ from src.api.websocket.handshake import (
 from src.api.websocket.opcodes import (
     CLOSE_CODE_MESSAGES,
     GatewayCloseCode,
+    is_resumable,
 )
 from src.api.websocket.session import SessionManager
 
@@ -54,6 +55,9 @@ ROOT = Path(__file__).resolve().parents[3]
 GATEWAY_DIR = ROOT / "src" / "api" / "websocket"
 OPCODES_SRC = GATEWAY_DIR / "opcodes.py"
 CLOSE_CODE_DOCS = ROOT / "docs" / "websocket" / "close-codes.md"
+CLIENT_TROUBLESHOOTING_DOCS = (
+    ROOT / "docs" / "troubleshooting" / "client-troubleshooting.md"
+)
 THIS_TEST = "src/tests/websocket/test_close_code_contract.py"
 
 #: Every close code the gateway can actually emit, with the path that owns it.
@@ -435,6 +439,33 @@ def test_close_code_reasons_match_documented_table():
         assert CLOSE_CODE_MESSAGES[member] == reason, (
             f"{member.name}: docs say {reason!r}, source says "
             f"{CLOSE_CODE_MESSAGES[member]!r}"
+        )
+
+
+def test_client_troubleshooting_close_code_table_matches_source():
+    """The troubleshooting guide's close-code table must match the enum.
+
+    It is the page an operator reads mid-incident, so a stale row (a renamed
+    code, a wrong resumability flag or a missing code) sends them down the
+    wrong recovery path.
+    """
+    text = CLIENT_TROUBLESHOOTING_DOCS.read_text(encoding="utf-8")
+    rows: dict[int, tuple[str, bool]] = {}
+    for line in text.splitlines():
+        match = re.match(r"\| `(\d{4})` \| `([A-Z0-9_]+)` \| (Yes|No) \|", line)
+        if match is None:
+            continue
+        code = int(match.group(1))
+        assert code not in rows, f"{code} is listed twice in the troubleshooting guide"
+        rows[code] = (match.group(2), match.group(3) == "Yes")
+
+    declared = {int(code): code.name for code in GatewayCloseCode}
+    assert rows, "no close-code rows parsed from the troubleshooting guide"
+    assert {code: name for code, (name, _) in rows.items()} == declared
+    for code, (_, resumable) in rows.items():
+        assert resumable == is_resumable(code), (
+            f"{GatewayCloseCode(code).name}: troubleshooting guide says "
+            f"resumable={resumable}, source says {is_resumable(code)}"
         )
 
 

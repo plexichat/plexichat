@@ -2,7 +2,7 @@
 
 This guide diagnoses the Plexichat **web client** (the Vite build served by the backend) and the **WebSocket gateway** it connects to. It describes the committed backend behaviour; the owning source file is named beside each claim so you can verify it against your own build.
 
-In the default deployment there is no separate client server. The static client is **off by default** (`static_client.enabled: false`), so a fresh backend answers `/` with `404` until either the built bundle is served by `StaticClientMiddleware` or a separate dev server/CDN is used. See [Static client configuration](../deployment/configuration/config-static-client.md), [Static client feature](../features/static-client.md), and the [static client module README](../../src/static_client/README.md).
+In the default deployment there is no separate client server. The static client is **off by default** (`static_client.enabled: false`), so a fresh backend answers `/` with the API root JSON (`200`) until either the built bundle is served by `StaticClientMiddleware` or a separate dev server/CDN is used. With the static client enabled (`serve: true`) but no bundle installed, `/` answers the `503` placeholder instead. See [Static client configuration](../deployment/configuration/config-static-client.md), [Static client feature](../features/static-client.md), and the [static client module README](../../src/static_client/README.md).
 
 ## Triage at a glance
 
@@ -11,7 +11,7 @@ In the default deployment there is no separate client server. The static client 
 | `503` page saying the web client is not installed | Static-client install directory and `current_version` | [Static client problems](#static-client-problems) |
 | `Failed to fetch` in the console | Backend reachability, CORS, TLS | [Check the backend first](#check-the-backend-first) |
 | `401` on every API call | Token/session validity and account state | [Authentication and session errors](#authentication-and-session-errors) |
-| `403` only on browser writes | Cookie-auth CSRF gate | [CORS and CSRF](#cors-and-csrf) |
+| `401`/`403` only on browser writes | Cookie-auth CSRF gate | [CORS and CSRF](#cors-and-csrf) |
 | `429` responses | `Retry-After`, then back off | [Rate limits](#rate-limits) |
 | Socket closes with `4xxx` | Close code and resumability | [Gateway close codes](#gateway-close-codes) |
 | Handshake rejected with `1008` / `1013` | Origin allowlist, per-IP flood budget | [Gateway handshake](#gateway-handshake) |
@@ -30,8 +30,8 @@ curl -i "$BASE/api/v1/health"   # status/version + advisory metrics
 curl -i "$BASE/api/v1/status"   # state, uptime, maintenance message
 ```
 
-*   `/api/v1/ready` is the orchestrator probe. It returns `{"status":"ready"}` with `200` and `Cache-Control: no-store`, and performs **no** database, Valkey, or filesystem work ([`src/api/routes/health.py`](../../src/api/routes/health.py)).
-*   `/api/v1/health` (and the root `/health` alias in [`src/api/app.py`](../../src/api/app.py)) returns `status` and `version` as the stable contract. It also returns `events_metrics` (dropped events, subscribers, queue size/max), `is_queue_recreate_pending`, and `cross_worker_listener` when available. Those extras are **advisory**: each is wrapped in its own `try/except`, failures are logged at DEBUG, and `status: "healthy"` is preserved ([`src/api/routes/health.py`](../../src/api/routes/health.py)). A failure of the endpoint itself is `500`.
+*   `/api/v1/ready` is the orchestrator probe. It returns `{"status":"ready"}` with `200` (or `503` with `{"status":"draining"}` while the worker drains) and `Cache-Control: no-store`, and performs **no** database, Valkey, or filesystem work ([`src/api/routes/health.py`](../../src/api/routes/health.py)).
+*   `/api/v1/health` (and the root `/health` alias in [`src/api/app.py`](../../src/api/app.py)) returns `status` and `version` as the stable contract. It also returns `events_metrics` (dropped events, subscribers, queue size/max), `is_queue_recreate_pending`, `cross_worker_listener`, and `config_sha` when available. Those extras are **advisory**: each is wrapped in its own `try/except`, failures are logged at DEBUG, and `status: "healthy"` is preserved ([`src/api/routes/health.py`](../../src/api/routes/health.py)). A failure of the endpoint itself is `500`.
 *   `/api/v1/status` returns `state`, `version`, `uptime_seconds`, `maintenance_message`, `estimated_downtime_seconds`, and `restart_at`. Clients are expected to poll every 60 seconds normally and every 5 seconds while `state` is not `running` ([`src/api/routes/version.py`](../../src/api/routes/version.py)).
 
 If `/api/v1/ready` answers but the client still fails, the fault is in the bundle, CORS/CSRF, the gateway, or the network path. If `/api/v1/health` returns `500`, fix the server first. See also [Docker troubleshooting](../deployment/docker/troubleshooting.md) and [Admin troubleshooting](../admin/troubleshooting.md).
@@ -39,7 +39,7 @@ If `/api/v1/ready` answers but the client still fails, the fault is in the bundl
 ## Static client problems
 
 ```bash
-curl -i "$BASE/"           # 200 index.html, 503 placeholder, or 429
+curl -i "$BASE/"           # 200 (index.html or API root JSON), 503 placeholder, or 429
 curl -i "$BASE/config.js"  # window.PLEXICHAT_CONFIG = { serverUrl: "...", ... }
 ```
 
@@ -48,7 +48,7 @@ The middleware fetches `dist.zip` from the GitLab Releases API, verifies SHA-256
 *   **`503` with "The web client is not installed yet".** No usable install directory or `current_version` was found. The placeholder sets `Retry-After: 30`. Enable `static_client.enabled: true` and `serve: true`, or install a release and create the pointer. The exact advice is in `_send_placeholder()` ([`src/static_client/router.py`](../../src/static_client/router.py)).
 *   **`429` on HTML.** The HTML tier is 300 requests / 60 s with burst 60 and **fails closed** — if the limiter cannot answer, the request is denied. The asset tier is 1200 / 60 s with burst 120 and **fails open** ([`src/static_client/router.py`](../../src/static_client/router.py), [`src/static_client/config.py`](../../src/static_client/config.py)). Honour `Retry-After` and check rate-limiter configuration.
 *   **Wrong API/gateway host in the browser.** `/config.js` is generated per request. `serverUrl` resolves in this order: `static_client.config_injection.public_server_url` (or the `PLEXICHAT_PUBLIC_SERVER_URL` environment variable), then the request `Origin`, then the request `Host` plus scheme, then the manager's detected origin. If there is no active version, `/config.js` returns `404`. Fix the setting rather than editing a bundled file ([`src/static_client/router.py`](../../src/static_client/router.py), [`src/static_client/config.py`](../../src/static_client/config.py)).
-*   **Stale UI after an upgrade.** Hashed assets are served with `Cache-Control: public, max-age=31536000, immutable`; HTML uses `no-store, max-age=0`; other files use `public, max-age=300`. A hard reload or clearing site data for the origin is the correct remedy — do not hand-delete hashed files.
+*   **Stale UI after an upgrade.** Hashed assets are served with `Cache-Control: public, max-age=31536000, immutable`; HTML uses `no-store, max-age=0`; other files use `public, max-age=300` (except `/config.js`, which uses the HTML policy). A hard reload or clearing site data for the origin is the correct remedy — do not hand-delete hashed files.
 *   **Deep links.** Prefixes in `static_client.spa_routes` (such as `/app`) fall back to their configured HTML file. Paths under `/api/`, `/admin`, `/docs`, `/gateway`, `/health`, `/status`, `/static`, `/public`, `/openapi.json`, and `/redoc` are explicitly excluded from SPA fallback ([`src/static_client/router.py`](../../src/static_client/router.py)). An HTML shell or `404` on an API path means a proxy rewrote the path before it reached the backend.
 *   **Invites.** `/invite/CODE` is redirected with `302` to `/app.html?invite=CODE` when `invite_redirect` is enabled ([`src/static_client/router.py`](../../src/static_client/router.py)).
 *   **Cross-origin asset reads.** Served static responses deliberately emit **no** `Access-Control-Allow-Origin` header ([`src/static_client/router.py`](../../src/static_client/router.py)).
@@ -116,7 +116,7 @@ Codes are defined by `GatewayCloseCode` in [`src/api/websocket/opcodes.py`](../.
 | `4004` | `AUTHENTICATION_FAILED` | No | Token rejected. Get a fresh token and re-identify; do **not** resume. |
 | `4005` | `ALREADY_AUTHENTICATED` | Yes | `IDENTIFY` sent again while `READY`. Resume instead. |
 | `4007` | `INVALID_SEQ` | Yes | Reserved. An invalid resume `seq` currently returns `INVALID_SESSION` (`d: false`) instead. |
-| `4008` | `RATE_LIMITED` | Yes | Gateway rate limit or per-user connection cap. Back off before resuming. |
+| `4008` | `RATE_LIMITED` | Yes | Per-user connection cap or worker connection capacity. Close another session or back off before reconnecting. |
 | `4009` | `SESSION_TIMED_OUT` | Yes | Missed heartbeats or expired session. Resume while the window is open; otherwise re-identify. |
 | `4010` | `INVALID_SHARD` | No | Reserved sharding error. |
 | `4011` | `SHARDING_REQUIRED` | No | Reserved sharding error. |
@@ -125,10 +125,10 @@ Codes are defined by `GatewayCloseCode` in [`src/api/websocket/opcodes.py`](../.
 | `4014` | `DISALLOWED_INTENTS` | No | Privileged intents without approval. Remove those bits. |
 | `4015` | `VERSION_OUTDATED` | No | Reserved version error. |
 | `4016` | `SERVER_MAINTENANCE` | No | Reserved maintenance error. |
-| `4017` | `SERVER_SHUTDOWN` | No | Reserved shutdown error. |
+| `4017` | `SERVER_SHUTDOWN` | No | The worker is draining or shutting down. Reconnect to a healthy node. |
 | `4019` | `MESSAGE_TOO_BIG` | Yes | Frame exceeded the byte ceiling before parsing. Shrink it, then resume. |
 
-`4006` is not defined. Codes marked *reserved* exist in the enum but are not emitted by current handlers. Handshake rejections use the WebSocket standard codes `1008` / `1013`, defined in [`src/api/websocket/handshake.py`](../../src/api/websocket/handshake.py) rather than in `GatewayCloseCode`. See [Gateway close codes](../websocket/close-codes.md) for the companion reference.
+`4006` and `4018` are not defined. Codes marked *reserved* exist in the enum but are not emitted by current handlers; `4017` is the exception, closed on gateway drain and server shutdown. Handshake rejections use the WebSocket standard codes `1008` / `1013`, defined in [`src/api/websocket/handshake.py`](../../src/api/websocket/handshake.py) rather than in `GatewayCloseCode`. See [Gateway close codes](../websocket/close-codes.md) for the companion reference.
 
 Handle any close as follows:
 
@@ -143,7 +143,7 @@ Handle any close as follows:
 **CORS** is built in [`src/api/config.py`](../../src/api/config.py) from `api.*` settings:
 
 *   `api.cors_origins` is the explicit browser-origin allowlist. The shipped defaults in [`src/config_defaults.py`](../../src/config_defaults.py) contain local dev origins such as `http://localhost:5000`, `http://127.0.0.1:5000`, `http://localhost:8000`, `http://127.0.0.1:8000`, `http://localhost:8443`, and the literal `https://plexichat.com`, `https://app.plexichat.com`, `https://api.plexichat.com`. If the setting is absent entirely, the code-level fallback is `https://plexichat.com`, `https://app.plexichat.com`, `https://api.plexichat.com`, and `https://www.plexichat.com` — these are literal hosts, not `*.plexichat.com` wildcards.
-*   Allowed methods default to `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`; allowed headers include `Authorization`, `Content-Type`, `X-Requested-With`, `Accept`, `Origin`, `Range`, `X-API-Access-Token`. A `*` in either list is replaced by the defaults.
+*   Allowed methods default to `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`. The code-level fallback for allowed headers is `Authorization`, `Content-Type`, `X-Requested-With`, `Accept`, `Origin`, `Range`, `X-API-Access-Token`; the shipped config also allows `X-Plexichat-Request` and `X-RateLimit-Bypass` (and does not list `Range`). A `*` in either list is replaced by the defaults.
 *   A literal `*` origin is rejected unless `api.allow_wildcard_cors: true`, and is rejected again when `api.cors_allow_credentials: true` (the default) because that combination would let any site make credentialed cross-origin calls. The config fails closed.
 *   In the default deployment the client is served by the same backend, so requests are same-origin. CORS failures usually appear with a separate dev server or CDN: add that exact origin (scheme + host + port) to `api.cors_origins` and reload.
 
@@ -152,9 +152,9 @@ Handle any close as follows:
 *   `Sec-Fetch-Site: cross-site` is always denied. Fetch metadata may only *deny* — it is never treated as proof of trust.
 *   For every other value (`same-origin`, `same-site`, `none`, or missing), the request must still carry `X-Plexichat-Request: 1` **and** pass an `Origin`/`Referer` allowlist check against `api.cors_origins`. `same-origin` is not accepted on its own, and `same-site` is not a security boundary.
 *   The `Origin`/`Referer` check succeeds when neither header is present (a non-browser client), or when either header's scheme+host matches a configured CORS origin.
-*   A failed gate sets the auth error `CSRF validation failed`, producing `403` with `{"error":{"code":403,"message":"CSRF validation failed"}}`. Requests authenticated with `Authorization: Bearer ...` bypass this gate.
+*   A failed gate sets the auth error `CSRF validation failed`; the auth dependency answers `401` with `{"error":{"code":401,"message":"CSRF validation failed"}}` (the `/auth/refresh` route checks CSRF itself and answers `403`). Requests authenticated with `Authorization: Bearer ...` bypass this gate.
 
-Fix a browser-only `403` by sending `X-Plexichat-Request: 1` on mutating requests and keeping the page origin in `api.cors_origins`. Do not try to set `Sec-Fetch-Site` yourself — the browser controls it. See [API authentication](../api/authentication.md).
+Fix a browser-only `401`/`403` by sending `X-Plexichat-Request: 1` on mutating requests and keeping the page origin in `api.cors_origins`. Do not try to set `Sec-Fetch-Site` yourself — the browser controls it. See [API authentication](../api/authentication.md).
 
 ## Authentication and session errors
 
@@ -191,16 +191,16 @@ These mappings come from [`src/api/routes/exception_mapping.py`](../../src/api/r
 
 ## Common environmental failures
 
-**Database.** The default is SQLite at `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy `~/.plexichat/data/plexichat.db`); PostgreSQL is configured under `database.postgres` (host, port, user, password, dbname, sslmode) and pending migrations are applied automatically at startup (`database.migrations.auto_migrate` defaults to `true` but is not consulted) ([`src/config_defaults.py`](../../src/config_defaults.py)). If logins fail with database errors, read the backend log, confirm the configured database is reachable, and verify migrations. For PostgreSQL:
+**Database.** The default is SQLite at `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy `~/.plexichat/data/plexichat.db`); PostgreSQL is configured under `database.postgres` (host, port, user, password, dbname, sslmode) and pending migrations are applied automatically at startup (`database.migrations.auto_migrate` defaults to `true` but is not consulted) ([`src/config_defaults.py`](../../src/config_defaults.py)). If logins fail with database errors, read the backend log, confirm the configured database is reachable, and verify migrations. For PostgreSQL (the probe is read-only and needs the `psql` client):
 
 ```bash
-psql -h "$POSTGRES_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DBNAME" -c 'SELECT 1;'
+psql -h "$POSTGRES_HOST" -p "${POSTGRES_PORT:-5432}" -U "$POSTGRES_USER" -d "$POSTGRES_DBNAME" -c 'SELECT 1;'
 ```
 
 **Valkey.** Valkey is **disabled by default** (`valkey.enabled: false`); when enabled it uses `valkey.host` / `valkey.port` (default `localhost:6379`) and speaks the Redis wire protocol ([`src/config_defaults.py`](../../src/config_defaults.py)):
 
 ```bash
-redis-cli -h "${VALKEY_HOST:-localhost}" -p 6379 ping    # expect PONG
+redis-cli -h "${VALKEY_HOST:-localhost}" -p "${VALKEY_PORT:-6379}" ping    # expect PONG (read-only)
 ```
 
 Check `valkey.enabled` before blaming Valkey for a slow or session-related symptom.
