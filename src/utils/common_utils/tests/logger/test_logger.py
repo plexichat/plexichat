@@ -271,6 +271,7 @@ class TestLogCompression:
             f.write("old logs")
 
         logger_manager = Logger(log_dir=TEMP_LOG_DIR, zip_logs=True)
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -304,6 +305,7 @@ class TestLogCompression:
                 f.write(f"old log {i}")
 
         logger_manager = Logger(log_dir=TEMP_LOG_DIR, zip_logs=True)
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -319,6 +321,7 @@ class TestLogCompression:
             f.write("old should be compressed")
 
         logger_manager = Logger(log_dir=TEMP_LOG_DIR, zip_logs=True)
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -334,6 +337,7 @@ class TestLogCompression:
             f.write(original_content)
 
         logger_manager = Logger(log_dir=TEMP_LOG_DIR, zip_logs=True)
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -356,6 +360,7 @@ class TestOldArchiveCleanup:
         logger_manager = Logger(
             log_dir=TEMP_LOG_DIR, zip_logs=True, max_zip_age_days=30
         )
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -371,6 +376,7 @@ class TestOldArchiveCleanup:
         logger_manager = Logger(
             log_dir=TEMP_LOG_DIR, zip_logs=True, max_zip_age_days=30
         )
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -389,6 +395,7 @@ class TestOldArchiveCleanup:
         logger_manager = Logger(
             log_dir=TEMP_LOG_DIR, zip_logs=True, max_zip_age_days=None
         )
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -408,6 +415,7 @@ class TestOldArchiveCleanup:
         logger_manager = Logger(
             log_dir=TEMP_LOG_DIR, zip_logs=True, max_zip_age_days=30
         )
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 
@@ -524,6 +532,7 @@ class TestGetMethods:
             f.write("log2")
 
         logger_manager = Logger(log_dir=TEMP_LOG_DIR, zip_logs=True)
+        logger_manager.wait_for_archive_maintenance()
         logger = logger_manager.get_logger()
         cleanup_logger(logger)
 

@@ -175,9 +175,7 @@ def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
     html.append("</div>")
 
     for category, items in _SIDEBAR_CATEGORIES.items():
-        html.append(
-            f'<div class="nav-category">{category}</div>'
-        )
+        html.append(f'<div class="nav-category">{category}</div>')
         html.append('<ul class="nav-list">')
         for item in items:
             is_active = item.path == current_path

@@ -496,8 +496,12 @@ security:dependency_scanning:
       - no_updates_canceling
   script:
     - pip install --no-cache-dir pip-audit
-    - pip-audit -r requirements/base.txt --format json > pip-audit-report.json
-    - pip-audit -r requirements/base.txt
+    # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) affects Pillow 13.0.0's ImageMath
+    # integer divide/modulo; 13.0.0 is the latest release and has no fixed
+    # version yet. The application never calls ImageMath, so ignore the
+    # advisory until a fixed Pillow is published (then bump and drop this).
+    - pip-audit -r requirements/base.txt --ignore-vuln CVE-2026-137940 --format json > pip-audit-report.json
+    - pip-audit -r requirements/base.txt --ignore-vuln CVE-2026-137940
     # License gate: fails on a new copyleft dependency or one whose license
     # cannot be resolved. Reviewed exceptions live in ALLOWED_COPYLEFT in
     # .ci/tooling/license_audit.py and are documented in THIRD_PARTY_NOTICES.md.
@@ -518,8 +522,8 @@ security:dependency_scanning:
     # exits 0.
     - python .ci/tooling/install_scanners.py --bin-dir ./bin osv-scanner
     - ./bin/osv-scanner --version
-    - ./bin/osv-scanner scan source -r . --format json --output-file osv-report.json
-    - ./bin/osv-scanner scan source -r .
+    - ./bin/osv-scanner scan source -r . --config osv-scanner.toml --format json --output-file osv-report.json
+    - ./bin/osv-scanner scan source -r . --config osv-scanner.toml
   artifacts:
     # when: always -- a scan that found something is exactly when the report
     # matters, and the default (on_success) would withhold it.

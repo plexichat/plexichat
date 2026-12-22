@@ -237,9 +237,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("migration versions OK: every migration owns a distinct version")
     if docs_paths:
-        print(
-            f"migration docs OK: {len(docs_paths)} index page(s) match the directory"
-        )
+        print(f"migration docs OK: {len(docs_paths)} index page(s) match the directory")
     return 0
 
 

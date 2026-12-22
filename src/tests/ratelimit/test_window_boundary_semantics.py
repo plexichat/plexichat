@@ -157,9 +157,7 @@ class TestConcurrentBoundary:
                 barrier.wait(timeout=10)
                 outcomes[idx] = spend()
 
-            threads = [
-                threading.Thread(target=worker, args=(i,)) for i in range(n)
-            ]
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
             for thread in threads:
                 thread.start()
             for thread in threads:

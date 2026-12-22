@@ -358,9 +358,7 @@ class TestHeartbeatThrottle:
         last_heartbeat = connection.last_heartbeat
         last_ack = connection.last_heartbeat_ack
 
-        result = await opcode_handler.handle(
-            connection, GatewayOpcode.HEARTBEAT, None
-        )
+        result = await opcode_handler.handle(connection, GatewayOpcode.HEARTBEAT, None)
 
         assert result == (None, None, None), "excess frames are dropped, not closed"
         assert connection.last_heartbeat == last_heartbeat

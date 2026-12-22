@@ -81,9 +81,7 @@ def _helper():
 
 
 def _context(channel_id, user_id, messaging):
-    return _helper()._recent_messages_for_automod(
-        channel_id, user_id, None, messaging
-    )
+    return _helper()._recent_messages_for_automod(channel_id, user_id, None, messaging)
 
 
 # --------------------------------------------------------------------------- #
@@ -165,9 +163,7 @@ def _listing_tuples(messaging_manager, user_id, conversation_id, limit=25):
     ]
 
 
-def test_context_equals_listing_triplets_in_order(
-    messaging_manager, test_dm
-):
+def test_context_equals_listing_triplets_in_order(messaging_manager, test_dm):
     dm, user1, user2 = test_dm
     _seed_messages(messaging_manager, dm, user1, user2)
 
@@ -190,9 +186,7 @@ def test_context_keeps_participation_gate(messaging_manager, test_dm):
         messaging_manager.get_recent_message_context(outsider, dm.id)
 
 
-def test_context_skips_listing_only_work(
-    messaging_manager, test_dm, monkeypatch
-):
+def test_context_skips_listing_only_work(messaging_manager, test_dm, monkeypatch):
     dm, user1, user2 = test_dm
     _seed_messages(messaging_manager, dm, user1, user2)
 

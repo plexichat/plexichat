@@ -54,6 +54,9 @@ def _connections(n):
             return _seq[0]
 
         conn.increment_sequence.side_effect = _incr
+        # Model a write-through socket: no batcher enqueue surface, so the
+        # dispatcher uses the awaitable send_json path this test asserts on.
+        conn.send_json_nowait = None
         conn.send_json = AsyncMock(return_value=True)
         conns.append(conn)
     return conns

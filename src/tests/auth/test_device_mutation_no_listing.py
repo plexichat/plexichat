@@ -79,7 +79,9 @@ class CountingAuth:
 
 
 _RENAME_BODY = routes.RenameDeviceRequest(name=UIText("Laptop"))
-_TRUST_BODY = routes.TrustDeviceRequest(fingerprint="fp-12345678", confirm_password="pw")
+_TRUST_BODY = routes.TrustDeviceRequest(
+    fingerprint="fp-12345678", confirm_password="pw"
+)
 _CONFIRM = SensitiveActionConfirm(confirm_password="pw")
 
 

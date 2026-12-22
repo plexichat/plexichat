@@ -348,6 +348,7 @@ class OAuthMixin(AuthManagerProtocol):
                 # revocation, so demand the second factor instead.
                 raise _OAuthTwoFactorEnabled
             if identity_guard is not None and identity_guard[0] == "email":
+                guard_kind, guard_email_index = identity_guard
                 # Plant the auto-link under the held lock, bound to the
                 # address verified above. If an address change had committed
                 # first, still_bound would have been empty and we would not

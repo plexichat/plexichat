@@ -773,8 +773,7 @@ def test_every_declared_ip_access_list_is_consumed():
         get_default_config(version="static-guard"), _runtime_source_texts()
     )
     assert not unconsumed, (
-        "declared IP access-control lists that no runtime source reads: "
-        f"{unconsumed}"
+        f"declared IP access-control lists that no runtime source reads: {unconsumed}"
     )
 
 

@@ -108,9 +108,7 @@ def _param_schema(param: dict) -> dict:
     return schema
 
 
-@pytest.mark.parametrize(
-    "family", sorted(_FAMILIES), ids=sorted(_FAMILIES)
-)
+@pytest.mark.parametrize("family", sorted(_FAMILIES), ids=sorted(_FAMILIES))
 def test_every_family_declares_bounded_pagination(family):
     schema = _schema()
     operations = _paginated_operations(schema)[family]
@@ -206,9 +204,7 @@ def test_out_of_range_limit_is_rejected(
 def test_out_of_range_offset_is_rejected(
     test_client, auth_headers, url_template, value
 ):
-    response = test_client.get(
-        url_template.format(value=value), headers=auth_headers
-    )
+    response = test_client.get(url_template.format(value=value), headers=auth_headers)
 
     assert response.status_code == 400, (url_template, value, response.text)
 
@@ -243,9 +239,7 @@ def test_over_long_search_cursor_is_rejected(test_client, auth_headers):
     assert response.status_code == 400, response.text
 
 
-def test_malformed_search_cursor_restarts_instead_of_failing(
-    test_client, auth_headers
-):
+def test_malformed_search_cursor_restarts_instead_of_failing(test_client, auth_headers):
     response = test_client.get(
         "/api/v1/search/messages",
         params={"query": "no-hit-contract", "cursor": "not-a-real-cursor"},
@@ -279,9 +273,11 @@ def test_empty_pages_are_well_formed(
         ),
         (
             "/api/v1/users/@me/notifications",
-            lambda body: body["notifications"] == []
-            and body["unread_count"] == 0
-            and body["total_unread"] == 0,
+            lambda body: (
+                body["notifications"] == []
+                and body["unread_count"] == 0
+                and body["total_unread"] == 0
+            ),
         ),
         (
             "/api/v1/search/messages?query=no-hit-contract",

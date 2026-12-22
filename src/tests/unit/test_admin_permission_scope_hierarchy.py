@@ -67,6 +67,7 @@ class TestRoleRoutesEnforceScopeHierarchy:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "require_admin_permission", return_value=1),
+            patch.object(role_routes, "_require_admin_reauth", lambda *a, **k: None),
             patch(
                 "src.core.admin.permissions.get_admin_granted_permissions",
                 return_value=frozenset({"users.read"}),
@@ -92,6 +93,7 @@ class TestRoleRoutesEnforceScopeHierarchy:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "require_admin_permission", return_value=1),
+            patch.object(role_routes, "_require_admin_reauth", lambda *a, **k: None),
             patch.object(role_routes, "_load_hierarchy", return_value=hierarchy),
             patch(
                 "src.core.admin.permissions.get_admin_granted_permissions",

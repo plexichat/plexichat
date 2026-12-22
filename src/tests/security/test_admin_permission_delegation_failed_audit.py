@@ -48,6 +48,7 @@ class _RoleData:
     description = "attempt"
     permissions = {SECRET_SCOPE: True}
     position = None
+    confirm_password = "step-up-password"
 
 
 def _call():
@@ -75,6 +76,7 @@ def test_rejected_permission_delegation_reaches_forced_audit_sink():
     with (
         patch.object(role_routes, "check_host_restriction", lambda r: None),
         patch.object(role_routes, "require_admin_permission", return_value=7),
+        patch.object(role_routes, "_require_admin_reauth", lambda *a, **k: None),
         patch("src.api.get_db", return_value=object()),
         patch(
             "src.core.admin.permissions.can_delegate_permissions", return_value=False
@@ -119,6 +121,7 @@ def test_rejected_delegation_forces_db_row_when_db_audit_disabled():
     with (
         patch.object(role_routes, "check_host_restriction", lambda r: None),
         patch.object(role_routes, "require_admin_permission", return_value=7),
+        patch.object(role_routes, "_require_admin_reauth", lambda *a, **k: None),
         patch("src.api.get_db", return_value=object()),
         patch(
             "src.core.admin.permissions.can_delegate_permissions", return_value=False

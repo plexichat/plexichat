@@ -217,10 +217,13 @@ def test_multi_use_invite_admits_max_uses_then_stops(invite_env):
     consumed = _join(invite_env, code, invite_env.owner_headers)
     assert consumed.status_code == 404
     assert _invite_row(invite_env, code)["uses"] == 2
-    assert invite_env.db.fetch_one(
-        "SELECT COUNT(*) AS c FROM srv_members WHERE server_id = ?",
-        (invite_env.server.id,),
-    )["c"] == 3  # owner + two invitees
+    assert (
+        invite_env.db.fetch_one(
+            "SELECT COUNT(*) AS c FROM srv_members WHERE server_id = ?",
+            (invite_env.server.id,),
+        )["c"]
+        == 3
+    )  # owner + two invitees
 
 
 def test_banned_user_is_refused_and_loses_no_use(invite_env):
@@ -240,9 +243,7 @@ def test_banned_user_is_refused_and_loses_no_use(invite_env):
     # The consume and the membership grant are one transaction: a refused
     # join must leave the invite fully redeemable.
     assert _invite_row(invite_env, code)["uses"] == 0
-    assert not invite_env.manager.get_member(
-        invite_env.server.id, invite_env.joiner.id
-    )
+    assert not invite_env.manager.get_member(invite_env.server.id, invite_env.joiner.id)
 
 
 def test_revoked_invite_stops_joins(invite_env):
@@ -256,9 +257,7 @@ def test_revoked_invite_stops_joins(invite_env):
 
     assert _info(invite_env, code, invite_env.joiner_headers).status_code == 404
     assert _join(invite_env, code, invite_env.joiner_headers).status_code == 404
-    assert not invite_env.manager.get_member(
-        invite_env.server.id, invite_env.joiner.id
-    )
+    assert not invite_env.manager.get_member(invite_env.server.id, invite_env.joiner.id)
 
 
 def test_expired_invite_blocks_info_and_join(invite_env):
@@ -274,9 +273,7 @@ def test_expired_invite_blocks_info_and_join(invite_env):
     joined = _join(invite_env, code, invite_env.joiner_headers)
     assert joined.status_code == 404
     assert joined.json()["error"]["message"] == "Invite not found or expired"
-    assert not invite_env.manager.get_member(
-        invite_env.server.id, invite_env.joiner.id
-    )
+    assert not invite_env.manager.get_member(invite_env.server.id, invite_env.joiner.id)
 
 
 # --- /Join/request remote-URL oracle -------------------------------------------

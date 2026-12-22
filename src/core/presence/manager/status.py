@@ -72,10 +72,11 @@ def _bounded_online_members(client: Any) -> set:
     scan = getattr(client, "sscan", None)
     if not callable(scan):
         return set()
+    sscan: Any = scan
     members: set = set()
     cursor = StatusMixin._online_set_scan_cursor
     for _ in range(_ONLINE_REVALIDATION_SCAN_PAGES):
-        raw_cursor, batch = scan(
+        raw_cursor, batch = sscan(
             "presence:online_users", cursor, count=_ONLINE_REVALIDATION_SCAN_PAGE
         )
         for member in batch or ():

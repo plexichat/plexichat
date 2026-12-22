@@ -126,8 +126,12 @@ class MigrationVersionGateTest(unittest.TestCase):
 
     def _run_docs(self, root: Path) -> subprocess.CompletedProcess[str]:
         return run(
-            "--repo", str(root), "--dir", "migrations",
-            "--docs", "docs/migrations.md",
+            "--repo",
+            str(root),
+            "--dir",
+            "migrations",
+            "--docs",
+            "docs/migrations.md",
         )
 
     def test_matching_docs_index_passes(self) -> None:

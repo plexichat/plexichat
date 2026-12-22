@@ -82,6 +82,9 @@ def _run_update(db):
             patch.object(routes, "_require_role_manager", return_value=1)
         )
         stack.enter_context(
+            patch.object(routes, "_require_admin_reauth", lambda *a, **k: None)
+        )
+        stack.enter_context(
             patch.object(routes, "_load_hierarchy", return_value=_hierarchy())
         )
         stack.enter_context(patch("src.api.get_db", return_value=db))
@@ -112,6 +115,9 @@ def _run_delete(db):
         stack.enter_context(patch.object(routes, "check_host_restriction"))
         stack.enter_context(
             patch.object(routes, "_require_role_manager", return_value=1)
+        )
+        stack.enter_context(
+            patch.object(routes, "_require_admin_reauth", lambda *a, **k: None)
         )
         stack.enter_context(
             patch.object(routes, "_load_hierarchy", return_value=_hierarchy())

@@ -605,6 +605,7 @@ class MessagesCRUDBase:
             channel_id, servers_mod, _channel_ctx
         )
         limit = self.AUTOMOD_RECENT_MESSAGE_LIMIT
+        entries: Any = []
         context_getter = getattr(messaging, "get_recent_message_context", None)
         try:
             if callable(context_getter):

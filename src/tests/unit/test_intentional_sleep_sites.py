@@ -367,7 +367,7 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         "let concurrent writer threads start",
     ),
     "test_sqlite_pool_reclaim.py": (
-        13,
+        14,
         "let leaked connections idle past the reclaim threshold; spin "
         "until worker threads exit",
     ),
@@ -488,7 +488,7 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         "advance the fixed throughput measurement window",
     ),
     "unit/test_gateway_batching_optimization.py": (
-        4,
+        6,
         "yield to the event loop so the batcher's gather window and flush run",
     ),
     "unit/test_valkey_lock_backoff_scaling.py": (
@@ -546,6 +546,86 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
     "websocket/test_live_delete_actor_block_recheck.py": (
         1,
         "yield to the loop so the scheduled broadcast task runs to completion",
+    ),
+    "api/test_compression_middleware.py": (
+        3,
+        "yield the loop ticker and hold a blocking tick to prove requests do not stall it",
+    ),
+    "api/test_message_broadcast_task_registry.py": (
+        3,
+        "yield to the loop so the broadcast task runs, and pass a coroutine to the spawn guard",
+    ),
+    "api/test_perf_send_ai_pass_skips_exemption.py": (
+        1,
+        "simulate the role-read latency that makes the exemption skip measurable",
+    ),
+    "api/test_perf_send_automod_context_readonly.py": (
+        1,
+        "simulate the slow status read so the context read stays off the hot path",
+    ),
+    "api/test_pin_task_registry.py": (
+        3,
+        "yield to the loop so the pin broadcast task runs",
+    ),
+    "api/test_pins_list_cache_single_flight.py": (
+        2,
+        "poll until the loader is entered, then hold the window so followers queue",
+    ),
+    "api/test_read_receipt_task_registry.py": (
+        2,
+        "yield to the loop so the read-receipt task runs",
+    ),
+    "api/test_typing_task_registry.py": (
+        2,
+        "yield to the loop so the typing task runs",
+    ),
+    "auth/test_oauth_id_token_validation_offloads_event_loop.py": (
+        3,
+        "hold the offloaded verification and tick the loop to show it stays responsive",
+    ),
+    "automod/test_ai_pass_skips_exemption_without_ai_rules.py": (
+        1,
+        "simulate the role-read latency that makes the exemption skip measurable",
+    ),
+    "database/test_checkout_lock_scope.py": (
+        1,
+        "hold the connection briefly so the lock scope is observable",
+    ),
+    "messaging/test_message_edit_delete_contract.py": (
+        1,
+        "yield to the loop so the deferred side effect runs",
+    ),
+    "messaging/test_message_list_cache_single_flight.py": (
+        2,
+        "poll until the loader is entered, then hold the window so followers queue",
+    ),
+    "plexijoin/test_federation_response_bounds.py": (
+        1,
+        "model a blocked peer socket with a long sleep that the deadline cancels",
+    ),
+    "reactions/test_reaction_task_registry.py": (
+        3,
+        "yield to the loop so the reaction task runs, and pass a coroutine to the spawn guard",
+    ),
+    "servers/test_channel_list_cache_single_flight.py": (
+        2,
+        "poll until the loader is entered, then hold the window so followers queue",
+    ),
+    "unit/test_bounded_task_registry.py": (
+        4,
+        "yield to the loop so spawned tasks run, and pass a coroutine to the spawn guard",
+    ),
+    "unit/test_ws_boundary_hardening_regression.py": (
+        3,
+        "yield the loop ticker and hold a blocking tick to prove requests do not stall it",
+    ),
+    "websocket/test_cross_worker_pubsub_client_lifecycle.py": (
+        1,
+        "yield to the loop so the client enters its poll sleep",
+    ),
+    "websocket/test_gateway_slow_consumer_disconnect.py": (
+        1,
+        "yield to the loop so the slow consumer stall is observed",
     ),
 }
 

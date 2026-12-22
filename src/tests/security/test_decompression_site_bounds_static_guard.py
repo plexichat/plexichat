@@ -139,7 +139,8 @@ def _kind_of(call: ast.Call) -> str | None:
             # constructor so a novel wrapper cannot hide a new extraction site.
             return "archive.extract"
         if attr == "open" and (
-            recv in {"Image", "self._Image", "PIL.Image"} or recv.endswith(".Image")
+            recv in {"Image", "self._Image", "PIL.Image", "_pillow_image()"}
+            or recv.endswith(".Image")
         ):
             return "PIL.Image.open"
     if isinstance(func, ast.Name) and func.id in {"load_workbook", "ZstdDecompressor"}:

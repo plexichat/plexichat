@@ -85,9 +85,7 @@ def contract_client(rate_limit_clock):
 def _config(requests=2, window_seconds=10.0, **kwargs):
     kwargs.setdefault("burst", 0)
     kwargs.setdefault("algorithm", RateLimitAlgorithm.FIXED_WINDOW)
-    return RateLimitConfig(
-        requests=requests, window_seconds=window_seconds, **kwargs
-    )
+    return RateLimitConfig(requests=requests, window_seconds=window_seconds, **kwargs)
 
 
 def _exhaust(client, allowed_requests):
@@ -204,9 +202,7 @@ class TestHeadersMatchDecision:
         manager = RateLimitManager(
             storage_backend=storage,
             route_configs={
-                "GET /p": _config(
-                    requests=2, algorithm=RateLimitAlgorithm.TOKEN_BUCKET
-                )
+                "GET /p": _config(requests=2, algorithm=RateLimitAlgorithm.TOKEN_BUCKET)
             },
             enable_global_limit=False,
         )

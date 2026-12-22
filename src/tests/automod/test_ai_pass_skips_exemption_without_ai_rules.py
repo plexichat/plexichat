@@ -98,9 +98,7 @@ def test_ai_pass_with_ai_rule_still_resolves_and_evaluates(
 
     assert calls == [(server.id, sender.id)]
     assert result.passed is False
-    assert [match.rule_type for match in result.violations] == [
-        RuleType.AI_MODERATION
-    ]
+    assert [match.rule_type for match in result.violations] == [RuleType.AI_MODERATION]
 
 
 def test_ai_pass_reads_rule_rows_once_when_ai_rules_exist(
@@ -118,9 +116,7 @@ def test_ai_pass_reads_rule_rows_once_when_ai_rules_exist(
 
     def counting(server_id, enabled_only=False, rule_scope="all"):
         scopes.append(rule_scope)
-        return original(
-            server_id, enabled_only=enabled_only, rule_scope=rule_scope
-        )
+        return original(server_id, enabled_only=enabled_only, rule_scope=rule_scope)
 
     monkeypatch.setattr(manager, "_get_server_rules", counting)
 

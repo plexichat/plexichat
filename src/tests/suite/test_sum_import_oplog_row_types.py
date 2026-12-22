@@ -184,24 +184,44 @@ _HOSTILE_STORAGE_ROWS = [
     # actor_id -- the INTEGER column
     pytest.param("known", lambda actor: ("known", str(actor), 0, 1), id="actor-text"),
     pytest.param("known", lambda actor: ("known", float("nan"), 0, 1), id="actor-nan"),
-    pytest.param("known", lambda actor: ("known", -0.0, 0, 1), id="actor-negative-zero"),
-    pytest.param("known", lambda actor: ("known", _HUGE_REAL, 0, 1), id="actor-beyond-2^63"),
+    pytest.param(
+        "known", lambda actor: ("known", -0.0, 0, 1), id="actor-negative-zero"
+    ),
+    pytest.param(
+        "known", lambda actor: ("known", _HUGE_REAL, 0, 1), id="actor-beyond-2^63"
+    ),
     pytest.param("known", lambda actor: ("known", b"1", 0, 1), id="actor-blob"),
-    pytest.param("known", lambda actor: ("known", '{"id": 1}', 0, 1), id="actor-json-object"),
+    pytest.param(
+        "known", lambda actor: ("known", '{"id": 1}', 0, 1), id="actor-json-object"
+    ),
     # operation_id -- the TEXT column
     pytest.param("b'known'", lambda actor: (b"known", actor, 0, 1), id="nonce-blob"),
     pytest.param("None", lambda actor: (None, actor, 0, 1), id="nonce-null"),
     pytest.param("-0.0", lambda actor: (-0.0, actor, 0, 1), id="nonce-negative-zero"),
-    pytest.param(str(_HUGE_REAL), lambda actor: (_HUGE_REAL, actor, 0, 1), id="nonce-beyond-2^63"),
-    pytest.param("known", lambda actor: ('["known"]', actor, 0, 1), id="nonce-json-list"),
+    pytest.param(
+        str(_HUGE_REAL), lambda actor: (_HUGE_REAL, actor, 0, 1), id="nonce-beyond-2^63"
+    ),
+    pytest.param(
+        "known", lambda actor: ('["known"]', actor, 0, 1), id="nonce-json-list"
+    ),
     # result_revision -- the INTEGER column
     pytest.param("known", lambda actor: ("known", actor, 0, "1"), id="revision-text"),
     pytest.param("known", lambda actor: ("known", actor, 0, 1.0), id="revision-real"),
-    pytest.param("known", lambda actor: ("known", actor, 0, float("nan")), id="revision-nan"),
-    pytest.param("known", lambda actor: ("known", actor, 0, -0.0), id="revision-negative-zero"),
-    pytest.param("known", lambda actor: ("known", actor, 0, _HUGE_REAL), id="revision-beyond-2^63"),
+    pytest.param(
+        "known", lambda actor: ("known", actor, 0, float("nan")), id="revision-nan"
+    ),
+    pytest.param(
+        "known", lambda actor: ("known", actor, 0, -0.0), id="revision-negative-zero"
+    ),
+    pytest.param(
+        "known",
+        lambda actor: ("known", actor, 0, _HUGE_REAL),
+        id="revision-beyond-2^63",
+    ),
     pytest.param("known", lambda actor: ("known", actor, 0, b"1"), id="revision-blob"),
-    pytest.param("known", lambda actor: ("known", actor, 0, "[1]"), id="revision-json-array"),
+    pytest.param(
+        "known", lambda actor: ("known", actor, 0, "[1]"), id="revision-json-array"
+    ),
 ]
 
 

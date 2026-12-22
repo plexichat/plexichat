@@ -44,6 +44,7 @@ _SINGLE_DELETE_CALL = (
     "        self._cleanup_thread_links(message_id)\n"
     "\n"
     "        _invalidate_unread_after_delete()\n"
+    "        _invalidate_pinned_list_after_delete()\n"
     "\n"
     "        return True"
 )
@@ -53,6 +54,7 @@ _SINGLE_DELETE_CALL = (
 _BULK_DELETE_CALL = (
     "        if success_count:\n"
     "            _invalidate_unread_after_delete()\n"
+    "            _invalidate_pinned_list_after_delete()\n"
     "\n"
     "        return {"
 )

@@ -86,9 +86,7 @@ class _FixedDatetime(dt.datetime):
 
 
 @pytest.mark.parametrize("export_format", _FORMATS)
-def test_chunked_output_matches_the_whole_document_helpers(
-    monkeypatch, export_format
-):
+def test_chunked_output_matches_the_whole_document_helpers(monkeypatch, export_format):
     monkeypatch.setattr(export_mod, "datetime", _FixedDatetime)
     messages = _messages(count=3, size=32) + [
         {"id": 1, "content": 'ünïcode 🚀\n"quoted"'}

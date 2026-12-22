@@ -132,7 +132,6 @@ def _ensure_webauthn_symbols() -> None:
 
     if _webauthn_symbols_loaded:
         return
-    _webauthn_symbols_loaded = True
 
     try:
         import webauthn
@@ -163,6 +162,7 @@ def _ensure_webauthn_symbols() -> None:
     for name, value in resolved.items():
         if globals()[name] is None:
             globals()[name] = value
+    _webauthn_symbols_loaded = True
 
 
 @dataclass

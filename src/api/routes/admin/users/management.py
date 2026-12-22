@@ -102,6 +102,8 @@ class ManagementMixin(AdminUsersRouterProtocol):
         try:
             uid = self._parse_user_id(user_id)
             manager = get_manager(self._get_db())
+            unlimited = False
+            limit_bytes = None
             if update.get("clear"):
                 status = manager.clear_override(uid, include_override=True)
             else:

@@ -826,6 +826,8 @@ def _curl_options() -> set[str]:
 def _bad_flags(tokens: list[str], options: set[str]) -> list[str]:
     bad = []
     for token in tokens[1:]:
+        if token in _SHELL_OPERATORS:
+            break
         if token == "--":
             break
         if token.startswith("--"):

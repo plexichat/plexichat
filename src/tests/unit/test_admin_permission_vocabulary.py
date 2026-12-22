@@ -125,6 +125,7 @@ class TestRoleRoutesUseClosedVocabulary:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "require_admin_permission", return_value=1),
+            patch.object(role_routes, "_require_admin_reauth", lambda *a, **k: None),
             patch("src.api.get_db"),
         ):
             with pytest.raises(HTTPException) as exc:
@@ -146,6 +147,7 @@ class TestRoleRoutesUseClosedVocabulary:
         with (
             patch.object(role_routes, "check_host_restriction"),
             patch.object(role_routes, "require_admin_permission", return_value=1),
+            patch.object(role_routes, "_require_admin_reauth", lambda *a, **k: None),
             patch.object(role_routes, "_load_hierarchy", return_value=hierarchy),
             patch("src.api.get_db"),
         ):

@@ -117,6 +117,13 @@ ALLOWLIST: tuple[tuple[str, str], ...] = (
         "same reason; production code under src/ is still checked.",
     ),
     (
+        "src/utils/common_utils/tests/**",
+        "Synthetic credentials assembled at runtime in the shared logger "
+        "sanitizer fixtures (ICE ufrag/pwd, TURN credentials, Basic/token "
+        "headers). detect-secrets excludes src/.*/tests?/.* for the same reason; "
+        "production code under src/ is still checked.",
+    ),
+    (
         "src/core/telemetry/scrubbing.py",
         "N537: scrubbing regexes -- PEM/JWT/provider-token detector patterns "
         "used to redact secrets, which look like the secrets they match.",
