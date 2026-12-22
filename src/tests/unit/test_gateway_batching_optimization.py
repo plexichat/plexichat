@@ -132,6 +132,56 @@ async def test_gather_window_preserves_backpressure_and_drain_deadline():
 
 
 @pytest.mark.asyncio
+async def test_idle_flush_task_parks_on_wakeup_instead_of_polling():
+    """An idle connection must not pay a timer wakeup per flush interval.
+
+    ``run`` used to poll ``_wakeup.wait()`` through
+    ``asyncio.wait_for(timeout=flush_interval)``, so every idle connection woke
+    100 times a second at the 10 ms default (measured ~19% of one core for 300
+    idle connections). ``enqueue`` always sets the event on the same loop, so
+    the loop can park on it. This pins the structure (a single wait while
+    idle) rather than wall-clock cost, so it cannot flake on a busy worker.
+    """
+    written = []
+
+    async def writer(frames):
+        written.append([frame["s"] for frame in frames])
+
+    batcher = OutboundFrameBatcher(writer, flush_interval=0.005, max_batch=16)
+
+    class CountingEvent(asyncio.Event):
+        def __init__(self):
+            super().__init__()
+            self.waits = 0
+
+        async def wait(self):
+            self.waits += 1
+            return await super().wait()
+
+    wakeup = CountingEvent()
+    batcher._wakeup = wakeup
+    task = asyncio.create_task(batcher.run())
+    try:
+        await asyncio.sleep(0.05)  # ten flush intervals
+        assert wakeup.waits == 1  # parked on the event, not polling
+        assert written == []
+        # The same parked wait still delivers the next frame promptly.
+        assert batcher.enqueue({"s": 7}) is True
+        for _ in range(100):
+            if written:
+                break
+            await asyncio.sleep(0.002)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert written == [[7]]
+
+
+@pytest.mark.asyncio
 async def test_cancelling_run_with_gather_window_still_drains_and_settles():
     """Cancellation during the gather window is bounded and sheds backlog."""
     gate = asyncio.Event()

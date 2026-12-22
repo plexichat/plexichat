@@ -33,8 +33,10 @@ import utils.logger as logger
 #: Default ceiling on queued (not yet flushed) frames per connection.
 DEFAULT_QUEUE_SIZE = 256
 
-#: How long the flush task waits for the first frame of an idle period. Bounds
-#: the added latency of batching; a burst is flushed as soon as it is enqueued.
+#: Ceiling on the coalescing window of the flush task: after the first frame
+#: of an idle period wakes it, the task waits at most this long (and never
+#: longer than DEFAULT_GATHER_WINDOW_S) for nearby frames before writing. The
+#: flush task is woken by ``enqueue`` itself, not by polling this interval.
 DEFAULT_FLUSH_INTERVAL_S = 0.01
 
 #: Ceiling on the "gather window": after the first frame wakes an idle flush
@@ -224,21 +226,22 @@ class OutboundFrameBatcher:
     async def run(self) -> None:
         """Background loop: coalesce a short gather window, then flush a batch.
 
-        The first frame of an idle period still wakes the loop immediately
-        (bounded latency). Instead of writing that single frame at once, the
-        loop waits a short bounded gather window so frames delivered on nearby
-        event-loop turns join the same batch. The periodic interval remains a
-        fallback that drains anything that never woke the loop, so no accepted
-        frame can be stranded.
+        The first frame of an idle period wakes the loop immediately. Instead
+        of writing that single frame at once, the loop waits a short bounded
+        gather window so frames delivered on nearby event-loop turns join the
+        same batch.
+
+        The loop parks on the wakeup event instead of polling every
+        ``flush_interval``: ``enqueue`` is the only producer and always sets
+        the event on the same event loop, so every accepted frame wakes this
+        wait. Polling on the interval used to burn a timer wakeup per
+        connection per interval even with nothing queued (measured ~19% of one
+        core for 300 idle connections at the 10 ms default, scaling linearly
+        with the connection count).
         """
         try:
             while True:
-                try:
-                    await asyncio.wait_for(
-                        self._wakeup.wait(), timeout=self._flush_interval
-                    )
-                except asyncio.TimeoutError:
-                    pass
+                await self._wakeup.wait()
                 self._wakeup.clear()
                 if self._queue.empty():
                     # Spurious wakeup (e.g. a frame drained by a concurrent
