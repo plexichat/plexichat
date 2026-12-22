@@ -533,3 +533,497 @@ class TestChannelOverrideHierarchy:
         high_role = {"allow": "{}", "deny": '{"messages.send": true}'}
         result = apply_channel_overrides(base, [low_role, high_role], None)
         assert result["messages.send"] is False
+
+
+class TestBasePermissionPrecedence:
+    """Server-level base grants: @everyone is one role among others, OR-combined."""
+
+    PERMISSIONS = ("messages.send", "messages.read", "voice.speak")
+
+    @pytest.mark.parametrize("bits", range(1 << 6))
+    def test_base_permissions_are_the_or_of_every_role(self, bits):
+        from src.core.servers.permission_utils import calculate_base_permissions
+
+        roles = []
+        for role_index in range(2):
+            grants = {}
+            for perm_index, permission in enumerate(self.PERMISSIONS):
+                if bits & (1 << (role_index * 3 + perm_index)):
+                    grants[permission] = True
+            roles.append({"permissions": grants})
+
+        result = calculate_base_permissions(roles)
+
+        for perm_index, permission in enumerate(self.PERMISSIONS):
+            expected = any(
+                bits & (1 << (role_index * 3 + perm_index)) for role_index in range(2)
+            )
+            assert bool(result.get(permission)) is expected
+
+    def test_explicit_false_in_one_role_never_cancels_another_grant(self):
+        from src.core.servers.permission_utils import calculate_base_permissions
+
+        result = calculate_base_permissions(
+            [
+                {"permissions": {perm: False for perm in self.PERMISSIONS}},
+                {"permissions": {"messages.send": True}},
+            ]
+        )
+
+        assert result.get("messages.send") is True
+        assert result.get("messages.read") is None
+
+    def test_owner_base_is_the_full_vocabulary(self):
+        from src.core.servers.models import SERVER_PERMISSIONS
+        from src.core.servers.permission_utils import calculate_base_permissions
+
+        everything_denied = {
+            "permissions": {perm: False for perm in SERVER_PERMISSIONS}
+        }
+        result = calculate_base_permissions([everything_denied], is_owner=True)
+
+        assert result == {perm: True for perm in SERVER_PERMISSIONS}
+
+    def test_administrator_role_base_is_the_full_vocabulary(self):
+        from src.core.servers.models import SERVER_PERMISSIONS
+        from src.core.servers.permission_utils import calculate_base_permissions
+
+        result = calculate_base_permissions(
+            [{"permissions": {"administrator": True, "messages.send": False}}]
+        )
+
+        assert result == {perm: True for perm in SERVER_PERMISSIONS}
+
+    def test_stored_json_string_role_permissions_are_parsed(self):
+        from src.core.servers.permission_utils import calculate_base_permissions
+
+        result = calculate_base_permissions(
+            [{"permissions": '{"messages.send": true, "messages.read": false}'}]
+        )
+
+        assert result.get("messages.send") is True
+        assert result.get("messages.read") is None
+
+
+class TestChannelOverridePrecedenceLadder:
+    """Exhaustive bitmask matrix for the channel-override precedence ladder.
+
+    ``apply_channel_overrides`` is a sequence of writes, lowest priority
+    first: the base role grants, then each role override in ascending
+    position order, then the member override. Within one override the deny
+    map is written before the allow map. Last write wins, so the ladder is:
+
+        base < @everyone deny < @everyone allow < role deny < role allow
+             < member deny < member allow
+
+    Every combination of those seven writes (128 cases) is driven through
+    the real resolver and compared with that ladder.
+    """
+
+    PERMISSION = "messages.send"
+
+    BASE = 1 << 0
+    EVERYONE_DENY = 1 << 1
+    EVERYONE_ALLOW = 1 << 2
+    ROLE_DENY = 1 << 3
+    ROLE_ALLOW = 1 << 4
+    MEMBER_DENY = 1 << 5
+    MEMBER_ALLOW = 1 << 6
+    WRITES = (
+        BASE,
+        EVERYONE_DENY,
+        EVERYONE_ALLOW,
+        ROLE_DENY,
+        ROLE_ALLOW,
+        MEMBER_DENY,
+        MEMBER_ALLOW,
+    )
+    ALLOW_WRITES = frozenset({BASE, EVERYONE_ALLOW, ROLE_ALLOW, MEMBER_ALLOW})
+
+    @classmethod
+    def _override(cls, bits, allow_bit, deny_bit):
+        return {
+            "allow": {cls.PERMISSION: True} if bits & allow_bit else {},
+            "deny": {cls.PERMISSION: True} if bits & deny_bit else {},
+        }
+
+    @classmethod
+    def _arguments(cls, bits):
+        base = {cls.PERMISSION: True} if bits & cls.BASE else {}
+        role_overrides = [
+            cls._override(bits, cls.EVERYONE_ALLOW, cls.EVERYONE_DENY),
+            cls._override(bits, cls.ROLE_ALLOW, cls.ROLE_DENY),
+        ]
+        if bits & (cls.MEMBER_ALLOW | cls.MEMBER_DENY):
+            member_override = cls._override(bits, cls.MEMBER_ALLOW, cls.MEMBER_DENY)
+        else:
+            member_override = None
+        return base, role_overrides, member_override
+
+    @classmethod
+    def _expected(cls, bits):
+        decided = False
+        for write in cls.WRITES:
+            if bits & write:
+                decided = write in cls.ALLOW_WRITES
+        return decided
+
+    @pytest.mark.parametrize("bits", range(1 << len(WRITES)))
+    def test_last_write_wins(self, bits):
+        from src.core.servers.permission_utils import apply_channel_overrides
+
+        base, role_overrides, member_override = self._arguments(bits)
+        result = apply_channel_overrides(base, role_overrides, member_override)
+
+        assert bool(result.get(self.PERMISSION)) is self._expected(bits)
+
+    @pytest.mark.parametrize("bits", range(1 << len(WRITES)))
+    def test_administrator_base_bypasses_the_whole_ladder(self, bits):
+        from src.core.servers.models import SERVER_PERMISSIONS
+        from src.core.servers.permission_utils import apply_channel_overrides
+
+        base, role_overrides, member_override = self._arguments(bits)
+        base["administrator"] = True
+
+        result = apply_channel_overrides(base, role_overrides, member_override)
+
+        assert result == {perm: True for perm in SERVER_PERMISSIONS}
+
+
+class TestChannelOverridePrecedenceRules:
+    """One named case per documented precedence rule."""
+
+    PERMISSION = "messages.send"
+
+    @classmethod
+    def _apply(cls, base, role_overrides, member_override=None):
+        from src.core.servers.permission_utils import apply_channel_overrides
+
+        return apply_channel_overrides(base, role_overrides, member_override)
+
+    def test_channel_deny_overrides_server_grant(self):
+        result = self._apply(
+            {self.PERMISSION: True},
+            [{"allow": {}, "deny": {self.PERMISSION: True}}],
+        )
+
+        assert result[self.PERMISSION] is False
+
+    def test_channel_allow_overrides_missing_server_grant(self):
+        result = self._apply({}, [{"allow": {self.PERMISSION: True}, "deny": {}}])
+
+        assert result[self.PERMISSION] is True
+
+    def test_member_allow_beats_role_deny(self):
+        """The classic trap: the member-specific allow is applied last."""
+        result = self._apply(
+            {self.PERMISSION: True},
+            [{"allow": {}, "deny": {self.PERMISSION: True}}],
+            {"allow": {self.PERMISSION: True}, "deny": {}},
+        )
+
+        assert result[self.PERMISSION] is True
+
+    def test_member_deny_beats_role_allow(self):
+        result = self._apply(
+            {self.PERMISSION: True},
+            [{"allow": {self.PERMISSION: True}, "deny": {}}],
+            {"allow": {}, "deny": {self.PERMISSION: True}},
+        )
+
+        assert result[self.PERMISSION] is False
+
+    def test_everyone_override_is_the_lowest_role_level(self):
+        everyone = {"allow": {self.PERMISSION: True}, "deny": {}}
+        higher_role = {"allow": {}, "deny": {self.PERMISSION: True}}
+
+        result = self._apply({}, [everyone, higher_role])
+
+        assert result[self.PERMISSION] is False
+
+    def test_higher_role_allow_beats_lower_role_deny(self):
+        lower_role = {"allow": {}, "deny": {self.PERMISSION: True}}
+        higher_role = {"allow": {self.PERMISSION: True}, "deny": {}}
+
+        result = self._apply({}, [lower_role, higher_role])
+
+        assert result[self.PERMISSION] is True
+
+    def test_lone_override_writes_deny_before_allow(self):
+        """Documented contract for one overwrite holding both maps."""
+        result = self._apply(
+            {},
+            [
+                {
+                    "allow": {self.PERMISSION: True},
+                    "deny": {self.PERMISSION: True},
+                }
+            ],
+        )
+
+        assert result[self.PERMISSION] is True
+
+
+class TestTimeoutPrecedence:
+    """A live timeout subtracts interaction permissions after every grant."""
+
+    @staticmethod
+    def _helper():
+        from src.core.servers.handlers.roles.permissions import (
+            _TIMEOUT_RESTRICTED_PERMISSIONS,
+            _apply_timeout_restrictions,
+        )
+
+        return _TIMEOUT_RESTRICTED_PERMISSIONS, _apply_timeout_restrictions
+
+    def test_timeout_subtracts_from_a_full_grant(self):
+        from src.core.servers.models import SERVER_PERMISSIONS
+
+        restricted, apply = self._helper()
+        result = apply(
+            {perm: True for perm in SERVER_PERMISSIONS},
+            {"timeout_until": 2_000},
+            clock=lambda: 1_000,
+        )
+
+        for permission in restricted:
+            assert result[permission] is False
+        for permission in SERVER_PERMISSIONS:
+            if permission not in restricted:
+                assert result[permission] is True
+
+    def test_expired_timeout_subtracts_nothing(self):
+        restricted, apply = self._helper()
+        granted = {perm: True for perm in restricted}
+
+        result = apply(dict(granted), {"timeout_until": 1_000}, clock=lambda: 2_000)
+
+        assert result == granted
+
+    def test_missing_clock_fails_closed(self):
+        restricted, apply = self._helper()
+
+        result = apply(
+            {perm: True for perm in restricted},
+            {"timeout_until": 2_000},
+            clock=None,
+        )
+
+        assert all(result[permission] is False for permission in restricted)
+
+    def test_raising_clock_fails_closed(self):
+        restricted, apply = self._helper()
+
+        def broken_clock():
+            raise RuntimeError("clock unavailable")
+
+        result = apply(
+            {perm: True for perm in restricted},
+            {"timeout_until": 2_000},
+            clock=broken_clock,
+        )
+
+        assert all(result[permission] is False for permission in restricted)
+
+    def test_unparseable_timeout_fails_closed(self):
+        restricted, apply = self._helper()
+
+        result = apply(
+            {perm: True for perm in restricted},
+            {"timeout_until": "not-a-timestamp"},
+            clock=lambda: 1_000,
+        )
+
+        assert all(result[permission] is False for permission in restricted)
+
+
+class TestChannelOverridePrecedenceIntegration:
+    """The composed resolver, not just the primitives."""
+
+    def test_owner_bypasses_everyone_channel_deny(self, server_with_channels):
+        (
+            server,
+            owner,
+            _admin_user,
+            _member_user,
+            _outsider,
+            general,
+            _announcements,
+            _private,
+            _category,
+            servers,
+        ) = server_with_channels
+        default_role = [
+            role for role in servers.get_roles(owner.id, server.id) if role.is_default
+        ][0]
+
+        servers.set_channel_override(
+            owner.id,
+            general.id,
+            "role",
+            default_role.id,
+            deny={"messages.send": True},
+        )
+
+        assert (
+            servers.has_permission(owner.id, server.id, "messages.send", general.id)
+            is True
+        )
+
+    def test_administrator_bypasses_member_channel_deny(self, server_with_channels):
+        (
+            server,
+            owner,
+            _admin_user,
+            member_user,
+            _outsider,
+            general,
+            _announcements,
+            _private,
+            _category,
+            servers,
+        ) = server_with_channels
+        admin_role = servers.create_role(
+            owner.id,
+            server.id,
+            "Channel admin",
+            permissions={"administrator": True},
+        )
+        servers.assign_role(owner.id, server.id, member_user.id, admin_role.id)
+
+        servers.set_channel_override(
+            owner.id,
+            general.id,
+            "member",
+            member_user.id,
+            deny={"messages.send": True},
+        )
+
+        assert (
+            servers.has_permission(
+                member_user.id, server.id, "messages.send", general.id
+            )
+            is True
+        )
+
+    def test_channel_allow_overrides_missing_server_grant(self, server_with_channels):
+        (
+            server,
+            owner,
+            _admin_user,
+            member_user,
+            _outsider,
+            general,
+            _announcements,
+            _private,
+            _category,
+            servers,
+        ) = server_with_channels
+        permission = "messages.manage"
+        assert (
+            servers.has_permission(member_user.id, server.id, permission, general.id)
+            is False
+        )
+
+        servers.set_channel_override(
+            owner.id,
+            general.id,
+            "member",
+            member_user.id,
+            allow={permission: True},
+        )
+
+        assert (
+            servers.has_permission(member_user.id, server.id, permission, general.id)
+            is True
+        )
+
+    def test_member_deny_beats_role_allow(self, server_with_channels):
+        (
+            server,
+            owner,
+            _admin_user,
+            member_user,
+            _outsider,
+            general,
+            _announcements,
+            _private,
+            _category,
+            servers,
+        ) = server_with_channels
+        permission = "messages.manage"
+        role = servers.create_role(owner.id, server.id, "Scoped", permissions={})
+        servers.assign_role(owner.id, server.id, member_user.id, role.id)
+        servers.set_channel_override(
+            owner.id, general.id, "role", role.id, allow={permission: True}
+        )
+        assert (
+            servers.has_permission(member_user.id, server.id, permission, general.id)
+            is True
+        )
+
+        servers.set_channel_override(
+            owner.id,
+            general.id,
+            "member",
+            member_user.id,
+            deny={permission: True},
+        )
+
+        assert (
+            servers.has_permission(member_user.id, server.id, permission, general.id)
+            is False
+        )
+
+
+class TestChannelOverrideResolverParity:
+    """The batch and single-channel resolvers agree over an override matrix."""
+
+    @pytest.mark.parametrize("bits", range(1 << 4))
+    def test_batch_matches_single_channel_resolution(self, server_with_channels, bits):
+        (
+            server,
+            owner,
+            _admin_user,
+            member_user,
+            _outsider,
+            general,
+            _announcements,
+            _private,
+            _category,
+            servers,
+        ) = server_with_channels
+        permission = "messages.manage"
+        role = servers.create_role(owner.id, server.id, "Matrix", permissions={})
+        servers.assign_role(owner.id, server.id, member_user.id, role.id)
+
+        role_allow = bool(bits & 1)
+        role_deny = bool(bits & 2)
+        member_allow = bool(bits & 4)
+        member_deny = bool(bits & 8)
+        servers.set_channel_override(
+            owner.id,
+            general.id,
+            "role",
+            role.id,
+            allow={permission: True} if role_allow else {},
+            deny={permission: True} if role_deny else {},
+        )
+        servers.set_channel_override(
+            owner.id,
+            general.id,
+            "member",
+            member_user.id,
+            allow={permission: True} if member_allow else {},
+            deny={permission: True} if member_deny else {},
+        )
+
+        single = servers.get_permissions(member_user.id, server.id, general.id)
+        batch = servers.role_handler.get_permissions_batch(
+            member_user.id, server.id, [general.id]
+        )[general.id]
+
+        assert batch == single
+        assert bool(single.get(permission)) is (
+            member_allow or (role_allow and not member_deny)
+        )
