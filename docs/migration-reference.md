@@ -16,7 +16,7 @@ Every migration module must export `up(db)`; reversible ones also export `down(d
 
 ## 2. Migration index
 
-The committed directory contains versions `000` through `039`:
+The committed directory contains versions `000` through `040`:
 
 | Version | File | What it does | Reversible |
 | --- | --- | --- | --- |
@@ -60,6 +60,7 @@ The committed directory contains versions `000` through `039`:
 | `037` | [`037_srv_invites_live_count_indexes.py`](../src/core/migrations/migrations/037_srv_invites_live_count_indexes.py) | Covering `srv_invites` indexes for live-invite counts. | Yes |
 | `038` | [`038_search_listings_category_members_index.py`](../src/core/migrations/migrations/038_search_listings_category_members_index.py) | Composite `search_server_listings(category, member_count)` index for discovery. | Yes |
 | `039` | [`039_conversation_activity_index.py`](../src/core/migrations/migrations/039_conversation_activity_index.py) | Expression/partial index for the activity-ordered conversation list. | Yes |
+| `040` | [`040_participants_user_conversation_index.py`](../src/core/migrations/migrations/040_participants_user_conversation_index.py) | Covering `msg_participants(user_id, conversation_id)` index for the participant scope reads. | Yes |
 
 ## 3. What each migration does
 
@@ -89,7 +90,7 @@ PostgreSQL only (`db.type == "postgres"`). It queries `information_schema` for s
 
 PostgreSQL only. The approval flow stores a JSON array of admin IDs in `admin_approvals.approved_by`, but the column used to be `BIGINT`, so every vote failed with `invalid input syntax for type bigint`. This migration widens the column to `TEXT USING approved_by::text` after confirming its current type; SQLite is dynamically typed and needs no change. `down(db)` is a no-op because narrowing would discard the vote list.
 
-### `006`–`019`, `022`, `027`, `030`, `034`–`039` — Index migrations
+### `006`–`019`, `022`, `027`, `030`, `034`–`040` — Index migrations
 
 The versions in this group add composite indexes. They all use `CREATE INDEX IF NOT EXISTS`, so they are idempotent on both SQLite and PostgreSQL, and their `down(db)` functions drop only the indexes the migration created. The index sets are:
 
@@ -118,8 +119,9 @@ The versions in this group add composite indexes. They all use `CREATE INDEX IF 
 | `037` | `idx_srv_invites_inviter_revoked_expires`, `idx_srv_invites_server_revoked_expires` |
 | `038` | `idx_search_listings_category_members` |
 | `039` | `idx_msg_conversations_activity` (expression index on `COALESCE(last_message_at, created_at) DESC, id DESC` partial `WHERE deleted = 0`) |
+| `040` | `idx_msg_participants_user_conv` |
 
-Migrations `008`–`020`, `022`, `025`, `027`, `030`, `032`–`039` pass every index, table and column identifier through `require_identifier()` from [`src/core/security/hardening/identifiers.py`](../src/core/security/hardening/identifiers.py) before interpolating it into DDL. These indexes mirror the authoritative definitions in the domain schemas, so fresh installs and upgraded databases converge on the same shape; the motivation for each is documented in the corresponding migration module docstring.
+Migrations `008`–`020`, `022`, `025`, `027`, `030`, `032`–`040` pass every index, table and column identifier through `require_identifier()` from [`src/core/security/hardening/identifiers.py`](../src/core/security/hardening/identifiers.py) before interpolating it into DDL. These indexes mirror the authoritative definitions in the domain schemas, so fresh installs and upgraded databases converge on the same shape; the motivation for each is documented in the corresponding migration module docstring.
 
 ## 4. Rollback rules
 
