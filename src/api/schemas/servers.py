@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from .policy_types import UIText
 from .url_types import HttpUrl
 
-from .common import SnowflakeID, _reject_ui_text_chars
+from .common import SnowflakeID, reject_unsafe_ui_text
 from .users import UserPublicResponse
 from src.core.security.outbound import resolve_outbound_url
 from src.core.servers.slowmode import SLOWMODE_MAX_SECONDS, SLOWMODE_MIN_SECONDS
@@ -63,7 +63,14 @@ class ServerCreateRequest(BaseModel):
     def _no_ui_xss_chars(cls, value: Optional[str], info) -> Optional[str]:
         if value is None:
             return value
-        return _reject_ui_text_chars(value, info.field_name)
+        # ``reject_unsafe_ui_text`` runs the legacy HTML-metacharacter/C0 rule
+        # *and* the shared Unicode rule (C1 controls, line separators, bidi
+        # overrides/isolates). A server name is an identifier rendered in the
+        # server rail: a bidi override reorders it into a different name
+        # without changing the stored bytes, so a member can be made to join
+        # the wrong server. Channel, role and nickname fields already run this
+        # stricter rule; server names were the remaining legacy-only surface.
+        return reject_unsafe_ui_text(value, info.field_name)
 
     @field_validator("icon_url")
     @classmethod
@@ -104,7 +111,10 @@ class ServerUpdateRequest(BaseModel):
     def _no_ui_xss_chars(cls, value: Optional[str], info) -> Optional[str]:
         if value is None:
             return value
-        return _reject_ui_text_chars(value, info.field_name)
+        # Same shared rule as create: without it a bidi-laden rename passed
+        # the schema and was only stopped (as a 500, not a 400/422) by the
+        # core validator further down.
+        return reject_unsafe_ui_text(value, info.field_name)
 
     @field_validator("icon_url")
     @classmethod
