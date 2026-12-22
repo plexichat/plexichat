@@ -115,6 +115,9 @@ class LifecycleMixin(AdminUsersRouterProtocol):
         try:
             uid = self._parse_user_id(user_id)
             auth.cancel_account_deletion(uid, admin_id=int(admin_id))
+            # Cancelling a scheduled erasure restores an account to active
+            # state: record actor/action/target in the admin audit sink.
+            log_admin_mutation(request, admin_id, "user.deletion.cancel", "user", uid)
             return SuccessResponse(
                 success=True, message="Account deletion cancelled successfully"
             )
@@ -154,6 +157,16 @@ class LifecycleMixin(AdminUsersRouterProtocol):
                     },
                 )
             auth.delay_account_deletion(uid, deletion_at, admin_id=int(admin_id))
+            # Extending the grace period moves a scheduled erasure: record
+            # actor/action/target plus the new (non-secret) deadline.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.deletion.delay",
+                "user",
+                uid,
+                {"deletion_at": int(deletion_at)},
+            )
             logger.info(f"Admin {admin_id} delayed deletion for user {uid}")
             return SuccessResponse(
                 success=True, message="Account deletion delayed successfully"

@@ -15,6 +15,7 @@ from src.api.schemas.admin import (
     TelemetryResetResponse,
     TelemetryExportResponse,
 )
+from ._audit import log_admin_mutation
 from .utils import (
     check_host_restriction,
     require_admin_permission,
@@ -203,13 +204,22 @@ async def reset_telemetry_stats(request: Request):
     Clear all collected telemetry data from the system.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.telemetry.reset")
+    admin_id = require_admin_permission(request, "admin.telemetry.reset")
     try:
         from src.core import telemetry
 
         if not telemetry.is_setup():
             return TelemetryResetResponse(success=False, deleted_count=0)
         telemetry.reset_all_stats()
+        # The reset deletes every recorded telemetry row: an admin data
+        # deletion worth attributing. No request payload is forwarded.
+        log_admin_mutation(
+            request,
+            admin_id,
+            "telemetry.reset",
+            "telemetry",
+            None,
+        )
         return TelemetryResetResponse(success=True, deleted_count=0)
     except Exception as e:
         logger.error(f"Telemetry reset error: {e}", exc_info=True)

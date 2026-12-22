@@ -169,6 +169,20 @@ class ManagementMixin(AdminUsersRouterProtocol):
                     updated_by=admin_id,
                     include_override=True,
                 )
+            # A quota override changes the target account's effective storage
+            # limit, so record actor/action/target. The admin-supplied note is
+            # free text that may contain a credential and is deliberately not
+            # forwarded to the audit sink.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.storage.update",
+                "user",
+                uid,
+                {"cleared": True}
+                if update.get("clear")
+                else {"unlimited": unlimited, "limit_bytes": limit_bytes},
+            )
             return {
                 "success": True,
                 "user_id": str(uid),
@@ -255,6 +269,14 @@ class ManagementMixin(AdminUsersRouterProtocol):
                     status_code=404,
                     detail={"error": {"code": 404, "message": "User not found"}},
                 )
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.badge.add",
+                "user",
+                uid,
+                {"badge": badge},
+            )
             return UserBadgeUpdateResponse(success=True, badges=badges)
         except ValueError:
             raise HTTPException(
@@ -277,6 +299,14 @@ class ManagementMixin(AdminUsersRouterProtocol):
                     status_code=404,
                     detail={"error": {"code": 404, "message": "User not found"}},
                 )
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.badge.remove",
+                "user",
+                uid,
+                {"badge": badge},
+            )
             return UserBadgeUpdateResponse(success=True, badges=badges)
         except ValueError:
             raise HTTPException(
@@ -316,6 +346,15 @@ class ManagementMixin(AdminUsersRouterProtocol):
         try:
             uid = self._parse_user_id(user_id)
             admin.save_user_notes(uid, body.notes, admin_id)
+            # The notes body is admin free text and may carry a credential;
+            # only actor, action and target are recorded.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.notes.update",
+                "user",
+                uid,
+            )
             return SuccessResponse(
                 success=True, message="User notes saved successfully"
             )

@@ -16,6 +16,7 @@ from src.api.schemas.admin import (
 )
 from src.api.schemas.common import SuccessResponse, ErrorResponse
 from src.core.security.hardening import HardeningViolation, parse_id
+from ._audit import log_admin_mutation
 from .utils import (
     check_host_restriction,
     get_admin_from_token,
@@ -517,6 +518,16 @@ async def admin_disable_otp(request: Request, body: AdminOTPDisableRequest):
             status_code=400,
             detail={"error": {"code": 400, "message": _ADMIN_OTP_DISABLE_PUBLIC_ERROR}},
         )
+    # Disabling a second factor is a credential/security-state mutation. The
+    # row records actor, action and target only -- never the submitted OTP,
+    # backup code or password.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "admin_user.otp_disable",
+        "admin_user",
+        admin_id,
+    )
     return SuccessResponse(success=True, message="OTP disabled successfully")
 
 
@@ -546,4 +557,14 @@ async def admin_regenerate_backup_codes(
             status_code=400,
             detail={"error": {"code": 400, "message": message}},
         )
+    # Regenerating recovery codes rotates a credential. The row names the
+    # actor and target; the freshly minted codes (and the password) are never
+    # forwarded to the audit sink.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "admin_user.backup_codes.regenerate",
+        "admin_user",
+        admin_id,
+    )
     return AdminBackupCodesResponse(success=True, backup_codes=backup_codes)

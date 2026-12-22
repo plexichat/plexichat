@@ -819,6 +819,12 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # admin session). A stolen admin session must not be able to rotate
         # the password without the row being forced into the DB audit table.
         "password_change",
+        # Self-service second-factor changes: disabling OTP and regenerating
+        # backup codes both weaken or rotate an admin credential. Their audit
+        # rows carry no codes or secrets, but must reach the DB table even
+        # under file-only auditing.
+        "admin_user.otp_disable",
+        "admin_user.backup_codes.regenerate",
         # Role/privilege changes.
         "role.create",
         "role.update",
@@ -896,6 +902,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # the row, and stale request-scoped admin authorization snapshots
         # must be dropped after the mutation.
         "user.tier.update",
+        # Storage-quota overrides and scheduled-deletion changes mutate a
+        # target account's limits/lifecycle state. Recorded by the admin user
+        # management/lifecycle routes as ``user.storage.update`` and
+        # ``user.deletion.cancel`` / ``user.deletion.delay``; force them into
+        # the DB audit table like the tier change above.
+        "user.storage.update",
+        "user.deletion.cancel",
+        "user.deletion.delay",
         # PlexiJoin federation admin routes persist cross-instance trust state:
         # minting a connection stores an HMAC shared signing key (a credential),
         # deleting a connection severs the link, and approving/denying an inbound

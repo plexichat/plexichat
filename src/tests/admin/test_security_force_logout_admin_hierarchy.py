@@ -239,6 +239,11 @@ _EXPECTED_UID_MUTATIONS = {
     # Benign audit-sink call on a reviewed-ungated handler: records the
     # force-username-change mutation but grants no privilege.
     ("lifecycle.py", "admin_force_username_change", "log_admin_mutation"),
+    # Benign audit sinks on the reviewed-ungated scheduled-deletion handlers:
+    # they record the cancel/delay mutation with the target id but grant no
+    # privilege. Pinned (not exempted), so a new target-id call still fails.
+    ("lifecycle.py", "admin_cancel_account_deletion", "log_admin_mutation"),
+    ("lifecycle.py", "admin_delay_account_deletion", "log_admin_mutation"),
 } | _REVIEWED_UNGATED_UID_MUTATIONS
 
 

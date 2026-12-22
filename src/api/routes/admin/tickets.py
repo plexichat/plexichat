@@ -15,6 +15,7 @@ from src.api.schemas.common import (
     SnowflakeIDParam,
     SuccessResponse,
 )
+from ._audit import log_admin_mutation
 from .utils import check_host_restriction, require_admin_permission
 from src.core.telemetry.scrubbing import redact_secrets
 import utils.logger as logger
@@ -165,7 +166,22 @@ async def update_ticket_status(
             status_code=404,
             detail={"error": {"code": 404, "message": "Ticket not found"}},
         )
-    admin.update_ticket_status(ticket_id, update.status, admin_id)
+    if not admin.update_ticket_status(ticket_id, update.status, admin_id):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid ticket status"}},
+        )
+    # A status change is an admin state mutation (it also stamps
+    # resolved_at/resolved_by). Record actor, action and target in the shared
+    # audit sink; the status is the only request field forwarded.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "ticket.status.update",
+        "ticket",
+        ticket_id,
+        {"status": update.status},
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -244,6 +260,17 @@ async def add_ticket_note(
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to create note"}},
         )
+    # The note body is admin free text and may contain a credential, so it is
+    # never forwarded to the audit sink: the row names the actor, the ticket
+    # and the created note id only.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "ticket.note.add",
+        "ticket",
+        ticket_id,
+        {"note_id": str(new_note.id)},
+    )
     # Same read-time scrub as the note list: never echo a credential that
     # survived write-time handling back to the admin.
     return NoteResponse(
