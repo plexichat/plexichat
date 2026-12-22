@@ -228,10 +228,52 @@ def reset_serialization_meta_cache_internal() -> None:
     _serialized_type_tag_cache.clear()
 
 
+# JSON-native immutable leaves that need no conversion at all. Inside a
+# container they can be passed through in place instead of paying a recursive
+# ``ensure_serializable`` call (the full isinstance/Enum/dataclass chain) per
+# scalar -- the dominant per-node cost of serializing a plain JSON payload.
+# Exact types only: an ``int``/``str`` subclass (e.g. an ``IntEnum``) may still
+# need the Enum/dataclass conversion, so it keeps the full path.
+_JSON_LEAF_TYPES = frozenset({str, int, float, bool})
+
+
+def _serialize_mapping(obj: dict) -> dict:
+    """One-pass conversion of a mapping: copy, converting only non-leaves."""
+    return {
+        (key if type(key) is str else str(key)): (
+            value
+            if value is None or type(value) in _JSON_LEAF_TYPES
+            else ensure_serializable(value)
+        )
+        for key, value in obj.items()
+    }
+
+
+def _serialize_sequence(obj: Any) -> list:
+    """One-pass conversion of a list/tuple/set into a JSON list."""
+    return [
+        item
+        if item is None or type(item) in _JSON_LEAF_TYPES
+        else ensure_serializable(item)
+        for item in obj
+    ]
+
+
 def ensure_serializable(obj: Any) -> Any:
     """Ensure an object is JSON serializable, recursively converting complex types."""
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
+
+    # Exact builtin containers are the overwhelming majority of the nodes a
+    # cached payload walks through, and none of them can be an Enum or a
+    # dataclass instance, so dispatch them before those checks. Subclasses
+    # keep the original order below (a dataclass that subclasses dict, a
+    # str-mixin Enum, ... are still handled exactly as before).
+    obj_type = type(obj)
+    if obj_type is dict:
+        return _serialize_mapping(obj)
+    if obj_type is list or obj_type is tuple or obj_type is set:
+        return _serialize_sequence(obj)
 
     if isinstance(obj, Enum):
         return obj.value
@@ -249,10 +291,10 @@ def ensure_serializable(obj: Any) -> Any:
         return data
 
     if isinstance(obj, (list, tuple, set)):
-        return [ensure_serializable(item) for item in obj]
+        return _serialize_sequence(obj)
 
     if isinstance(obj, dict):
-        return {str(k): ensure_serializable(v) for k, v in obj.items()}
+        return _serialize_mapping(obj)
 
     model_dump = getattr(obj, "model_dump", None)
     if callable(model_dump):
