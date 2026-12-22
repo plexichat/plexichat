@@ -40,6 +40,15 @@ async def _endless_chunks():
         yield b"x" * _CHUNK
 
 
+async def _stalled_chunks():
+    yield b"x" * _CHUNK
+    # The peer keeps the exchange open without finishing. A per-read timeout
+    # never fires here (no read is left pending long enough), so only a total
+    # deadline can stop it.
+    await asyncio.sleep(3600)
+    yield b"x" * _CHUNK
+
+
 class _StreamingResponse:
     """Minimal httpx async streaming response with a raw iterator."""
 
@@ -256,6 +265,32 @@ def test_health_probe_capped_prefix_is_never_parsed():
     assert result["success"] is True
     assert result["status_code"] == 200
     assert result["remote_status"] is None
+
+
+def test_a_stalled_peer_is_cut_off_by_the_total_deadline(monkeypatch):
+    """``timeout`` is a total budget, not just httpx's per-read timeout.
+
+    A peer that trickles (or stalls between chunks) keeps every socket read
+    "successful", so without an overall deadline the worker stays pinned for
+    as long as the peer likes. The exchange must be cancelled at the deadline,
+    the response closed, and the failure reported without raw peer detail.
+    """
+    monkeypatch.setattr(pj_manager, "_PLEXIJOIN_REQUEST_TIMEOUT_SECONDS", 0.05)
+    _StreamingClient.response_factory = staticmethod(
+        lambda: _StreamingResponse(_stalled_chunks())
+    )
+
+    result = asyncio.run(
+        _manager()._post_signed(_ENDPOINT, "shared-key", _PATH, {"content": "hi"})
+    )
+
+    assert result == {
+        "success": False,
+        "error": "federation peer did not respond within 0.05s",
+    }
+    response = _StreamingClient.instances[0].responses[0]
+    assert response.closed
+    assert response.raw_read == _CHUNK
 
 
 def test_client_without_stream_keeps_the_buffered_call_shape(monkeypatch):

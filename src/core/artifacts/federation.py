@@ -387,6 +387,8 @@ class HttpFederationTransport:
         headers: Dict[str, str],
         extensions: Dict[str, Any],
         timeout: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ) -> int:
         """Issue one POST and return only the status code.
 
@@ -395,6 +397,11 @@ class HttpFederationTransport:
         bytes are read. The raw stream is used deliberately so the content
         decoder never runs on a peer-chosen gzip/br/zstd bomb. Minimal test
         doubles that expose only ``post`` keep the buffered call shape.
+
+        The drain also honours a TOTAL deadline (``timeout`` from ``clock``):
+        httpx's timeout is per socket read, so a peer trickling bytes just
+        inside it could otherwise keep a delivery worker busy for days.
+        ``clock`` is injectable so the deadline is testable without sleeping.
         """
         stream: Any = getattr(client, "stream", None)
         if not callable(stream):
@@ -407,6 +414,7 @@ class HttpFederationTransport:
             )
             return int(response.status_code)
 
+        deadline = clock() + timeout
         stream_call: Any = stream
         with stream_call(
             "POST",
@@ -421,6 +429,12 @@ class HttpFederationTransport:
                 for chunk in response.iter_raw():
                     drained += len(chunk)
                     if drained > MAX_FEDERATION_RESPONSE_DRAIN_BYTES:
+                        break
+                    if clock() >= deadline:
+                        logger.debug(
+                            "Federation response drain exceeded %.1fs; closing body",
+                            timeout,
+                        )
                         break
             except Exception:
                 # A broken drain must not mask the status already received;

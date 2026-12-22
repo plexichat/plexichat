@@ -88,6 +88,16 @@ class RemoteURLBlockedError(ValueError):
     """A remote federation URL failed SSRF validation (scheme/private IP)."""
 
 
+class PlexiJoinRequestTimeout(TimeoutError):
+    """A remote peer did not finish the exchange within the request deadline.
+
+    ``httpx``'s ``timeout`` is per socket operation, not a total budget: a peer
+    that trickles one byte just inside the read timeout (or stalls between
+    chunks) keeps every read "successful" and can pin a worker for days. The
+    transport enforces an overall deadline and raises this instead.
+    """
+
+
 def _reject_url_credentials(remote_url: str) -> None:
     """Refuse userinfo embedded in a remote URL before it is stored or echoed.
 
@@ -243,7 +253,10 @@ _PLEXIJOIN_REQUEST_TIMEOUT_SECONDS = 10.0
 # gzip/br/zstd bomb and exhaust the worker's memory even though the request
 # timeout bounds each socket read. Real clients are driven through ``stream()``
 # and at most this many raw (still-encoded) bytes are read: enough for a health
-# payload or a short error page, far too little to buffer a bomb.
+# payload or a short error page, far too little to buffer a bomb. Size alone is
+# not enough: the httpx timeout is per read, so ``_request_bounded`` also
+# enforces ``timeout`` as a TOTAL deadline around the whole exchange -- a peer
+# that trickles bytes just inside the read timeout cannot pin the worker.
 MAX_PLEXIJOIN_RESPONSE_DRAIN_BYTES = 64 * 1024
 _PLEXIJOIN_HTTP_CLIENT_LOCK = threading.Lock()
 _PLEXIJOIN_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
@@ -425,9 +438,29 @@ async def _request_bounded(
     if content is not None:
         kwargs["content"] = content
     stream_call: Any = stream
-    async with stream_call(method, request_url, **kwargs) as response:
-        status_code = int(response.status_code)
-        raw, complete = await _read_bounded_body(response)
+
+    async def _exchange() -> Tuple[int, bytes, bool]:
+        async with stream_call(method, request_url, **kwargs) as response:
+            status = int(response.status_code)
+            raw_body, complete_body = await _read_bounded_body(response)
+        return status, raw_body, complete_body
+
+    # ``timeout`` is handed to httpx as a per-operation timeout AND enforced
+    # here as a total deadline for the whole exchange (headers included). A
+    # peer that sends a byte just inside every read timeout -- or stalls
+    # between chunks -- would otherwise hold the worker far longer than the
+    # configured timeout; ``wait_for`` cancels the exchange and closes the
+    # response through its context manager.
+    import asyncio
+
+    try:
+        status_code, raw, complete = await asyncio.wait_for(
+            _exchange(), timeout=timeout
+        )
+    except asyncio.TimeoutError as exc:
+        raise PlexiJoinRequestTimeout(
+            f"federation peer did not respond within {timeout:g}s"
+        ) from exc
     return status_code, (
         _parse_bounded_json(raw, complete=complete)
         if parse_json and status_code == 200

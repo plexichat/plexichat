@@ -160,6 +160,48 @@ def test_small_peer_body_is_fully_drained_and_closed():
     assert client.responses[0].closed
 
 
+class _AdvancingClock:
+    """Monotonic clock stand-in: every read advances time by ``step``."""
+
+    def __init__(self, step: float = 0.01):
+        self.now = 0.0
+        self.step = step
+
+    def __call__(self) -> float:
+        self.now += self.step
+        return self.now
+
+
+def test_a_trickling_peer_is_cut_off_by_the_total_deadline():
+    """The drain honours a total deadline, not just httpx's per-read timeout.
+
+    A peer that keeps making progress just inside the read timeout never trips
+    it, so an endless body could hold a delivery worker for days. With a clock
+    that advances on every chunk and a 0.05s budget, the drain must stop after
+    a handful of one-byte chunks instead of consuming the whole stream.
+    """
+    chunks = [b"x"] * 10_000
+    client = _StreamingClient(lambda: _StreamingResponse(iter(chunks)))
+
+    status = fed.HttpFederationTransport._post_bounded(
+        client,
+        "https://203.0.113.7:443/x",
+        b"{}",
+        {},
+        {},
+        0.05,
+        clock=_AdvancingClock(),
+    )
+
+    response = client.responses[0]
+    assert status == 200
+    assert response.closed
+    assert client.posted == []
+    # Deadline at entry (0.01) + 0.05 => stops around the sixth chunk.
+    assert response.raw_read <= 10
+    assert response.raw_read < len(chunks)
+
+
 def test_streaming_rejection_is_retried(monkeypatch):
     monkeypatch.setattr(fed.time, "sleep", lambda _seconds: None)
     client = _StreamingClient(lambda: _StreamingResponse([b"busy"], status=503))
