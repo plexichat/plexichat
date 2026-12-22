@@ -10,6 +10,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from ..config import _runtime_docs_config, get_docs_config
+from ..csp import docs_html_response as _docs_html_response
 from ..renderer import markdown_to_html
 from ..navigation import (
     build_sidebar_html,
@@ -17,22 +18,6 @@ from ..navigation import (
     build_footer_html,
 )
 from ..theme import build_brand_styles
-
-
-# Served docs pages are HTML documents built from on-disk markdown and runtime
-# config. Pin the exact content type and refuse sniffing so a tampered page
-# cannot be reinterpreted as an active document under our origin. The sibling
-# help/admin HTML responses apply the same policy.
-_DOCS_HTML_HEADERS = {"X-Content-Type-Options": "nosniff"}
-
-
-def _docs_html_response(body: str) -> HTMLResponse:
-    """Return doc HTML with a deterministic content type and nosniff."""
-    return HTMLResponse(
-        content=body,
-        media_type="text/html",
-        headers=_DOCS_HTML_HEADERS,
-    )
 
 
 class ServingMixin:
@@ -123,7 +108,7 @@ class ServingMixin:
             </div>
         </main>
     </div>
-    <button class="dark-mode-toggle" onclick="toggleDarkMode()" id="darkModeToggle" aria-label="Toggle dark mode">&#x263E;</button>
+    <button class="dark-mode-toggle" id="darkModeToggle" aria-label="Toggle dark mode">&#x263E;</button>
     <script>
         document.querySelectorAll('.copy-btn').forEach(btn => {{
             btn.addEventListener('click', async () => {{
@@ -134,12 +119,6 @@ class ServingMixin:
                 setTimeout(() => btn.textContent = originalText, 2000);
             }});
         }});
-
-        function toggleNavCategory(element) {{
-            const navList = element.nextElementSibling;
-            navList.classList.toggle('collapsed');
-            element.classList.toggle('collapsed');
-        }}
 
         function toggleDarkMode() {{
             var theme = document.documentElement.getAttribute('data-theme');

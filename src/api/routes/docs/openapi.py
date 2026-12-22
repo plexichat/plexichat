@@ -12,6 +12,7 @@ from fastapi import Request
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.responses import HTMLResponse
 
+from .csp import docs_html_response
 from .navigation import (
     build_sidebar_html,
     build_footer_html,
@@ -184,7 +185,7 @@ def _build_spec_status_html(openapi_url: str) -> str:
         '<div class="docs-spec-error" id="docs-spec-error" role="alert" hidden>'
         "<strong>The API specification could not be loaded.</strong>"
         '<span id="docs-spec-error-detail">Check your connection and try again.</span>'
-        '<button type="button" onclick="location.reload()">Retry</button>'
+        '<button type="button" id="docs-spec-retry">Retry</button>'
         "</div>"
     )
     return banner + _SPEC_STATUS_STYLE + _SPEC_STATUS_SCRIPT
@@ -240,7 +241,7 @@ def render_swagger_ui_page(
     html = html.replace("</head>", f"<style>{build_brand_styles(conf)}</style></head>")
 
     dark_mode_script = """
-    <button class="dark-mode-toggle" onclick="toggleDarkMode()" id="darkModeToggle" aria-label="Toggle dark mode">&#x263E;</button>
+    <button class="dark-mode-toggle" id="darkModeToggle" aria-label="Toggle dark mode">&#x263E;</button>
     <script>
         function toggleDarkMode() {
             var theme = document.documentElement.getAttribute('data-theme');
@@ -264,7 +265,7 @@ def render_swagger_ui_page(
     html = html.replace("</body>", f"{dark_mode_script}</body>")
     html = _ensure_page_language(html)
 
-    return HTMLResponse(html)
+    return docs_html_response(html)
 
 
 def render_redoc_page(request: Request, title: str, openapi_url: str) -> HTMLResponse:
@@ -312,7 +313,7 @@ def render_redoc_page(request: Request, title: str, openapi_url: str) -> HTMLRes
     html = html.replace("</head>", f"<style>{build_brand_styles(conf)}</style></head>")
 
     dark_mode_script = """
-    <button class="dark-mode-toggle" onclick="toggleDarkMode()" id="darkModeToggle" aria-label="Toggle dark mode">&#x263E;</button>
+    <button class="dark-mode-toggle" id="darkModeToggle" aria-label="Toggle dark mode">&#x263E;</button>
     <script>
         function toggleDarkMode() {
             var theme = document.documentElement.getAttribute('data-theme');
@@ -336,4 +337,4 @@ def render_redoc_page(request: Request, title: str, openapi_url: str) -> HTMLRes
     html = html.replace("</body>", f"{dark_mode_script}</body>")
     html = _ensure_page_language(html)
 
-    return HTMLResponse(html)
+    return docs_html_response(html)

@@ -56,7 +56,8 @@ def test_failure_state_is_an_alert_with_a_retry(renderer):
     assert 'role="alert"' in html
     # Hidden until the fetch actually fails.
     assert 'id="docs-spec-error" role="alert" hidden' in html
-    assert '<button type="button" onclick="location.reload()">Retry</button>' in html
+    assert '<button type="button" id="docs-spec-retry">Retry</button>' in html
+    assert "onclick=" not in html
     # Both failure modes are handled: bad HTTP/empty spec drops the loading
     # state and reveals the alert; a good spec clears the loading state.
     assert "response.ok" in html

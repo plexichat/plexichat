@@ -3,7 +3,8 @@ Mixin providing the .env generator and utility page route handlers.
 """
 
 from fastapi import Request
-from fastapi.responses import HTMLResponse
+
+from ..csp import docs_html_response
 
 
 class EnvGeneratorMixin:
@@ -50,8 +51,8 @@ class EnvGeneratorMixin:
         </div>
 
         <div class="buttons">
-            <button onclick="generateEnv()" class="btn-generate">Generate Secure .env</button>
-            <button onclick="copyToClipboard()" class="btn-copy">Copy to Clipboard</button>
+            <button id="env-generate" class="btn-generate">Generate Secure .env</button>
+            <button id="env-copy" class="btn-copy">Copy to Clipboard</button>
         </div>
 
         <div id="copy-status">\u2713 Copied to clipboard!</div>
@@ -145,7 +146,7 @@ NO_STRICT_CONFIG=false
     </script>
 </body>
 </html>"""
-        return HTMLResponse(html)
+        return docs_html_response(html)
 
     async def docs_security_logout(self, request: Request):
         return await self._serve_page(

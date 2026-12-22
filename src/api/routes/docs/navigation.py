@@ -176,7 +176,7 @@ def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
 
     for category, items in _SIDEBAR_CATEGORIES.items():
         html.append(
-            f'<div class="nav-category" onclick="toggleNavCategory(this)">{category}</div>'
+            f'<div class="nav-category">{category}</div>'
         )
         html.append('<ul class="nav-list">')
         for item in items:

@@ -44,10 +44,12 @@ def test_related_links_consumes_hoisted_table(monkeypatch):
 
 
 def test_sidebar_html_bytes_unchanged_by_hoist():
+    # Digests refreshed when the inline nav ``onclick`` handler was replaced by
+    # the shared nonce'd event wiring (CSP: no inline script attributes).
     expected = {
-        "/": "e13d85cf3629356ba51c8af2de39e4b204835db2a1f8788f586505c400ab6d1d",
-        "/getting-started": "5d347650fb4787fed2361e547ac3dc7e02bd7327e3d3db55772e275260d41088",
-        "/deployment": "ddfa8b916ddef989637f3c8285daf609bfc47abeb50fdaa1a276fbd0e7af4751",
+        "/": "3bb3efad32a15e844ebca093fd4a7fdb2adaa21bdb4e611214abb1e899d85dbf",
+        "/getting-started": "7c5b1fa73696a02d7bcde11d4a30f45cb09df395abf7e91501a82d09393860af",
+        "/deployment": "5435b425ab4ee5c7f0def62e3ecbb8052d5661e69d43cc9fe768100ce36f6f4f",
     }
     for path, digest in expected.items():
         html = build_sidebar_html(DocsConfig(), path)
