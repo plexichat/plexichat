@@ -38,6 +38,8 @@ def patched_route(monkeypatch):
     monkeypatch.setattr(
         admin_auth, "require_admin_permission", lambda request, permission: 7
     )
+    # Step-up is covered by test_admin_destructive_stepup.py.
+    monkeypatch.setattr(admin_auth, "_require_admin_reauth", lambda *a, **kw: None)
     monkeypatch.setattr("src.core.admin.force_password_change", calls, raising=False)
     monkeypatch.setattr("src.utils.net.get_client_ip", lambda request: "127.0.0.1")
     return calls

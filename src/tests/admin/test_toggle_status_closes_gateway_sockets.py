@@ -101,6 +101,8 @@ def _request() -> Request:
 def _patch(monkeypatch, db, dispatcher):
     monkeypatch.setattr(au, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(au, "require_admin_permission", lambda request, perm: ACTOR_ID)
+    # Step-up is covered by test_admin_destructive_stepup.py.
+    monkeypatch.setattr(au, "_require_admin_reauth", lambda *a, **kw: None)
     monkeypatch.setattr(api, "get_db", lambda: db)
     monkeypatch.setattr(perm_core, "log_admin_action", lambda *a, **k: True)
     monkeypatch.setattr(au, "invalidate_privilege_caches", lambda: None)

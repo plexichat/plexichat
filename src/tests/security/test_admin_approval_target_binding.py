@@ -254,6 +254,8 @@ class TestCallSitesBindTarget:
 
         monkeypatch.setattr(au, "check_host_restriction", lambda request: None)
         monkeypatch.setattr(au, "require_admin_permission", lambda request, perm: 100)
+        # Step-up is covered by test_admin_destructive_stepup.py.
+        monkeypatch.setattr(au, "_require_admin_reauth", lambda *a, **kw: None)
         monkeypatch.setattr(au, "invalidate_privilege_caches", lambda: None)
         monkeypatch.setattr(perm_core, "log_admin_action", lambda *a, **kw: True)
         monkeypatch.setattr(

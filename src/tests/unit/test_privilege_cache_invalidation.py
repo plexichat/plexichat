@@ -162,6 +162,7 @@ class TestAccountStatusInvalidation:
         with (
             patch.object(users_module, "check_host_restriction"),
             patch.object(users_module, "require_admin_permission", return_value=1),
+            patch.object(users_module, "_require_admin_reauth"),
             patch.object(
                 users_module,
                 "_load_admin_hierarchy",

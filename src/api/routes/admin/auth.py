@@ -8,6 +8,7 @@ from src.api.schemas.admin import (
     AdminLoginResponse,
     OTPVerifyRequest,
     AdminChangePasswordRequest,
+    AdminForcePasswordChangeRequest,
     AdminSecurityStatusResponse,
     AdminOTPSetupBeginRequest,
     AdminOTPDisableRequest,
@@ -20,6 +21,7 @@ from .utils import (
     get_admin_from_token,
     require_admin_permission,
 )
+from .security import _require_admin_reauth
 import src.api as api
 import utils.logger as logger
 
@@ -351,14 +353,20 @@ async def admin_change_password(request: Request, body: AdminChangePasswordReque
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def admin_force_password_change(request: Request, target_admin_id: str):
+async def admin_force_password_change(
+    request: Request,
+    target_admin_id: str,
+    body: AdminForcePasswordChangeRequest | None = None,
+):
     """
     Force a specific admin to change their password on next login.
 
     Requires admin.edit permission (already gated by
-    `require_admin_permission`).  The actual mutation + audit trail are
-    handled by the service-layer helper so route code never touches
-    raw SQL or the audit logger directly.
+    `require_admin_permission`) plus a fresh-password step-up: forcing a
+    credential reset on another admin (and revoking their sessions) is a
+    privileged mutation a stolen admin session must not perform alone.  The
+    actual mutation + audit trail are handled by the service-layer helper so
+    route code never touches raw SQL or the audit logger directly.
     """
     check_host_restriction(request)
     current_admin_id = require_admin_permission(request, "admin.edit")
@@ -380,6 +388,12 @@ async def admin_force_password_change(request: Request, target_admin_id: str):
                 status_code=400,
                 detail={"error": {"code": 400, "message": "Invalid admin ID"}},
             )
+
+        # Fresh-password step-up after the id contract (invalid ids keep their
+        # 400) and before the service lookup, so an unconfirmed caller cannot
+        # use this route as an admin-existence oracle. Missing, wrong and
+        # error-path confirmations collapse to one uniform 401.
+        _require_admin_reauth(current_admin_id, getattr(body, "confirm_password", None))
 
         from src.utils.net import get_client_ip
 

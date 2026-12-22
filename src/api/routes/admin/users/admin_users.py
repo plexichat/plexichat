@@ -41,6 +41,15 @@ class AdminUserUpdate(BaseModel):
     confirm_password: str | None = Field(None, max_length=200)
 
 
+class AdminUserActionConfirm(BaseModel):
+    """Step-up confirmation for destructive admin-account actions."""
+
+    # Deleting or disabling another admin irreversibly erases authority or
+    # cuts off its access, exactly like the gated update path. Optional so old
+    # clients reach the route and get the uniform 401 step-up error, not 422.
+    confirm_password: str | None = Field(None, max_length=200)
+
+
 class AdminUserResponse(BaseModel):
     id: str
     username: str
@@ -813,7 +822,12 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
                 detail={"error": {"code": 500, "message": "Internal server error"}},
             )
 
-    async def delete_admin_user(self, request: Request, user_id: str):
+    async def delete_admin_user(
+        self,
+        request: Request,
+        user_id: str,
+        body: AdminUserActionConfirm | None = None,
+    ):
         """Delete an administrator and its role assignments."""
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "admin.edit")
@@ -821,6 +835,13 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
         try:
             db = self._get_db()
             uid = self._parse_user_id(user_id)
+            # Deleting an admin erases its authority and credentials -- at
+            # least as destructive as the gated update path. Gate after the id
+            # contract (invalid ids keep their 400) and before the hierarchy
+            # read, so an unconfirmed caller cannot probe whether the target
+            # admin exists. The approval gate below is separate: it authorizes
+            # *what* is done, step-up proves *who* is asking.
+            _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
             if uid == admin_id:
                 raise HTTPException(
                     status_code=400,
@@ -897,7 +918,12 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
                 detail={"error": {"code": 500, "message": "Internal server error"}},
             )
 
-    async def toggle_admin_user_status(self, request: Request, user_id: str):
+    async def toggle_admin_user_status(
+        self,
+        request: Request,
+        user_id: str,
+        body: AdminUserActionConfirm | None = None,
+    ):
         """Toggle the corresponding auth account's active status."""
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "admin.edit")
@@ -905,6 +931,13 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
         try:
             db = self._get_db()
             uid = self._parse_user_id(user_id)
+            # Disabling an admin locks the account and revokes its sessions;
+            # enabling it restores access. Both are authority transitions, so
+            # require the same fresh-password step-up as delete/update. Gate
+            # after the id contract (invalid ids keep their 400) and before
+            # the hierarchy read, so an unconfirmed caller cannot probe
+            # whether the target admin exists.
+            _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
             if uid == admin_id:
                 raise HTTPException(
                     status_code=400,

@@ -70,6 +70,19 @@ class AdminChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=12, max_length=200)
 
 
+class AdminForcePasswordChangeRequest(BaseModel):
+    """Force another admin to rotate its password on next login."""
+
+    # Forcing a credential reset on another admin is the same class of
+    # privileged mutation as the gated role-assign and access-token routes: a
+    # valid session plus ``admin.edit`` is not proof of the live credential.
+    # Optional so older clients still reach the route and receive the uniform
+    # 401 step-up error instead of a 422; the route enforces it server-side.
+    # Same 200-char ceiling as every other admin password field so no
+    # unbounded value reaches the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
 class AdminSecurityStatusResponse(BaseModel):
     """Admin account security posture."""
 
