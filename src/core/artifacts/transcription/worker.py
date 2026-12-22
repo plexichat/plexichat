@@ -371,9 +371,8 @@ def _resolve_local_recording_tracks(
         )
         if not root:
             return []
-        safe_path = ensure_within_recording_dir(
-            ref, os.path.realpath(os.path.expanduser(str(root)))
-        )
+        recording_root = os.path.realpath(os.path.expanduser(str(root)))
+        safe_path = ensure_within_recording_dir(ref, recording_root)
     except Exception:
         return []
     if call_id is None:
@@ -394,11 +393,28 @@ def _resolve_local_recording_tracks(
                 continue
             if child.suffix != safe_path.suffix:
                 continue
+            # A directory listing is not a trust boundary. The recording
+            # directory is written by the SFU adapters (and, for Janus, an
+            # external process), so a sibling entry can be a symlink to any
+            # file the server can read. The provider opens each returned path
+            # for transcription, so confine every entry exactly like ``ref``:
+            # skip symlinks outright and require the resolved target to stay
+            # inside the recording root and to keep this call's track name.
+            # Without the name binding an in-root alias to another call's
+            # track would be transcribed into this call's transcript.
+            if child.is_symlink():
+                continue
             try:
-                idx = int(child_name[len(track_prefix) :].split(".", 1)[0])
+                confined = ensure_within_recording_dir(child, recording_root)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not confined.is_file() or not confined.name.startswith(track_prefix):
+                continue
+            try:
+                idx = int(confined.name[len(track_prefix) :].split(".", 1)[0])
             except ValueError:
                 continue
-            indexed.append((idx, child))
+            indexed.append((idx, confined))
     except OSError:
         return []
     indexed.sort(key=lambda item: item[0])

@@ -16,6 +16,7 @@ from src.core.artifacts.transcription.provider import (
 from src.core.artifacts.transcription import worker as transcription_worker
 from src.core.artifacts.transcription.worker import (
     _merge_transcription_results,
+    _resolve_local_recording_tracks,
     _resolve_recording_ref,
     _resolve_recording_segments,
 )
@@ -474,3 +475,72 @@ def test_transcription_consent_roster_blocks_member_churn():
         )
         is False
     )
+
+
+def _configure_recording_root(monkeypatch, root) -> None:
+    original_get = transcription_worker.config.get
+
+    def fake_get(key, default=None):
+        if key == "artifacts":
+            return {"voice": {"recording": {"output_dir": str(root)}}}
+        return original_get(key, default)
+
+    monkeypatch.setattr(transcription_worker.config, "get", fake_get)
+
+
+def test_multi_segment_tracks_are_confined_to_the_recording_root(tmp_path, monkeypatch):
+    """A planted sibling track must not hand the provider an outside file.
+
+    ``_resolve_local_recording_tracks`` lists the recording directory and the
+    returned paths are opened for transcription. A symlink entry named like a
+    track used to be returned verbatim, so it could point at any file the
+    server can read.
+    """
+    root = tmp_path / "recordings"
+    root.mkdir()
+    real = root / "call_7_track_0.webm"
+    real.write_bytes(b"track zero")
+    outside = tmp_path / "outside.webm"
+    outside.write_bytes(b"TOP SECRET")
+    try:
+        (root / "call_7_track_1.webm").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+    _configure_recording_root(monkeypatch, root)
+
+    tracks = _resolve_local_recording_tracks(str(real), 7)
+
+    assert tracks == [str(real.resolve())]
+
+
+def test_multi_segment_tracks_do_not_alias_another_calls_track(tmp_path, monkeypatch):
+    """An in-root symlink to another call's track must not be transcribed."""
+    root = tmp_path / "recordings"
+    root.mkdir()
+    real = root / "call_7_track_0.webm"
+    real.write_bytes(b"track zero")
+    other = root / "call_8_track_0.webm"
+    other.write_bytes(b"someone else's audio")
+    try:
+        (root / "call_7_track_1.webm").symlink_to(other)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+    _configure_recording_root(monkeypatch, root)
+
+    tracks = _resolve_local_recording_tracks(str(real), 7)
+
+    assert tracks == [str(real.resolve())]
+
+
+def test_multi_segment_tracks_return_regular_tracks_in_order(tmp_path, monkeypatch):
+    root = tmp_path / "recordings"
+    root.mkdir()
+    for idx in (0, 2, 1):
+        (root / f"call_7_track_{idx}.webm").write_bytes(b"track")
+    _configure_recording_root(monkeypatch, root)
+
+    tracks = _resolve_local_recording_tracks(str(root / "call_7_track_0.webm"), 7)
+
+    assert tracks == [
+        str((root / f"call_7_track_{idx}.webm").resolve()) for idx in (0, 1, 2)
+    ]
