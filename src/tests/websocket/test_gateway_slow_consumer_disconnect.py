@@ -24,7 +24,7 @@ from src.api.websocket.connection import (
     Connection,
     ConnectionState,
 )
-from src.api.websocket.opcodes import GatewayCloseCode
+from src.api.websocket.opcodes import GatewayCloseCode, is_resumable
 
 
 class _StalledWebSocket:
@@ -70,17 +70,10 @@ async def test_consecutive_send_timeouts_disconnect_slow_consumer():
 
     # The threshold is enforced by the writer itself: no heartbeat tick or
     # external sweep is needed to notice the stall.
-    assert connection.state is ConnectionState.DISCONNECTING
-    task = connection._slow_consumer_close_task
-    assert task is not None
-    await asyncio.wait_for(task, timeout=1.0)
-
     assert connection.state is ConnectionState.DISCONNECTED
     assert ws.closed, "stalled peer was never closed"
     assert ws.closed[0][0] == int(GatewayCloseCode.SESSION_TIMED_OUT)
     # The close code is resumable, so the client can reconnect and RESUME.
-    from src.api.websocket.opcodes import is_resumable
-
     assert is_resumable(ws.closed[0][0]) is True
 
     ws.release.set()
@@ -95,19 +88,19 @@ async def test_successful_send_resets_consecutive_timeout_counter():
     connection._send_timeout = 0.02
 
     assert await connection._write_frames([{"op": 1}]) is False
-    assert connection._consecutive_send_timeouts == 1
+    assert connection._send_timeouts == 1
 
     # The peer catches up for one frame: the counter must reset.
     ws.stall = False
     assert await connection._write_frames([{"op": 1}]) is True
-    assert connection._consecutive_send_timeouts == 0
+    assert connection._send_timeouts == 0
 
     # A new isolated timeout is below the threshold again.
     ws.stall = True
     assert await connection._write_frames([{"op": 1}]) is False
-    assert connection._consecutive_send_timeouts == 1
+    assert connection._send_timeouts == 1
     assert connection.state is ConnectionState.READY
-    assert connection._slow_consumer_close_task is None
+    assert ws.closed == []
 
     ws.release.set()
 
@@ -144,8 +137,6 @@ async def test_stalled_consumers_are_shed_at_scale_with_bounded_queues():
     for connection, ws, batcher in entries:
         assert connection.state is ConnectionState.DISCONNECTED
         assert connection._send_timeouts >= MAX_CONSECUTIVE_SEND_TIMEOUTS
-        if connection._slow_consumer_close_task is not None:
-            await asyncio.wait_for(connection._slow_consumer_close_task, timeout=2.0)
         assert ws.closed and ws.closed[0][0] == int(GatewayCloseCode.SESSION_TIMED_OUT)
         # Teardown releases the queued frames instead of retaining them.
         await connection.stop_batching()
