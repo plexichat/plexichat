@@ -307,6 +307,55 @@ class MessageSearchMixin(SearchManagerBase):
         # next_cursor=None rather than a cursor that skips unseen rows.
         _MAX_SCANNED_ROWS = 500
         backend_page_size = max(limit * 2, 50)
+        # Post-filters can empty a backend page, and every backend page
+        # re-runs the whole ranked query from the start: ranking is by far
+        # the dominant cost of a search over a large index, so ten 50-row
+        # pages cost ten rank passes over the same match set. An
+        # offset-paging backend can also name any intermediate boundary
+        # cursor (page_cursor_after), so when post-filters may force more
+        # than one page the whole bounded scan window is fetched in ONE
+        # backend call and replayed below in the exact page-sized chunks
+        # the loop used to request: identical rows, order and next_cursor,
+        # one rank pass instead of up to ten. Keyset backends (Postgres)
+        # return None from page_cursor_after and keep the page walk.
+        has_post_filters = bool(
+            parsed.filters
+            or parsed.exact_phrases
+            or mentions_user is not None
+            or has_attachments is not None
+            or after_timestamp is not None
+        )
+        scan_window = max(backend_page_size, _MAX_SCANNED_ROWS)
+        cursor_after = getattr(self._indexer, "page_cursor_after", None)
+        window = None
+        window_next_cursor = None
+        if (
+            has_post_filters
+            and callable(cursor_after)
+            and cursor_after("msg", cursor, 0) is not None
+        ):
+            window, window_next_cursor = self._indexer.search_messages_page(
+                query=search_text,
+                conversation_ids=accessible_conversations,
+                server_ids=[server_id] if server_id else None,
+                channel_ids=[channel_id] if channel_id else None,
+                author_ids=[author_id] if author_id is not None else None,
+                limit=scan_window,
+                cursor=cursor,
+            )
+
+        def _window_pages():
+            """Replay the fetched window as the pages the walk would request."""
+            for start in range(0, len(window), backend_page_size):
+                chunk = window[start : start + backend_page_size]
+                boundary = start + len(chunk)
+                if boundary >= len(window):
+                    page_next = window_next_cursor
+                else:
+                    page_next = cursor_after("msg", cursor, boundary)
+                yield chunk, page_next
+
+        window_pages = _window_pages() if window is not None else None
 
         collected = []
         page_cursor = cursor
@@ -347,15 +396,23 @@ class MessageSearchMixin(SearchManagerBase):
                 # would skip the rows we never examined.
                 next_cursor = None
                 break
-            page_results, page_next_cursor = self._indexer.search_messages_page(
-                query=search_text,
-                conversation_ids=accessible_conversations,
-                server_ids=[server_id] if server_id else None,
-                channel_ids=[channel_id] if channel_id else None,
-                author_ids=[author_id] if author_id is not None else None,
-                limit=backend_page_size,
-                cursor=page_cursor,
-            )
+            if window_pages is not None:
+                try:
+                    page_results, page_next_cursor = next(window_pages)
+                except StopIteration:
+                    # The window held no more rows: the backend is exhausted.
+                    next_cursor = None
+                    break
+            else:
+                page_results, page_next_cursor = self._indexer.search_messages_page(
+                    query=search_text,
+                    conversation_ids=accessible_conversations,
+                    server_ids=[server_id] if server_id else None,
+                    channel_ids=[channel_id] if channel_id else None,
+                    author_ids=[author_id] if author_id is not None else None,
+                    limit=backend_page_size,
+                    cursor=page_cursor,
+                )
             if not page_results:
                 next_cursor = None
                 break

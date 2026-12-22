@@ -480,3 +480,22 @@ class BaseIndexer(ABC):
         except (TypeError, ValueError, OverflowError):
             return None
         return {"offset": offset}
+
+    def page_cursor_after(
+        self,
+        kind: str,
+        cursor: Optional[str],
+        examined_rows: int,
+    ) -> Optional[str]:
+        """Return a cursor positioned ``examined_rows`` rows past ``cursor``.
+
+        Backends that page with an offset cursor can rebuild the cursor for
+        any later offset, so a caller that fetched a larger window than it
+        consumed can still hand back exactly the cursor a smaller page walk
+        would have produced. Backends whose cursor is keyset-based (it names
+        the last returned row) cannot synthesize an intermediate one and
+        return ``None``; callers then keep the page-at-a-time walk.
+        """
+        decoded = self._decode_offset_cursor(cursor, kind)
+        offset = decoded.get("offset", 0) if decoded else 0
+        return self._encode_offset_cursor(kind, offset + max(0, int(examined_rows)))

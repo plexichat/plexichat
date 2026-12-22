@@ -514,6 +514,23 @@ class PostgresIndexer(BaseIndexer):
     def _cursor_float_eq(self, a: float, b: float) -> bool:
         return abs(a - b) < self._EPSILON
 
+    def page_cursor_after(
+        self,
+        kind: str,
+        cursor: Optional[str],
+        examined_rows: int,
+    ) -> Optional[str]:
+        """No synthesized boundary cursors: paging here is keyset-based.
+
+        A Postgres cursor names the last returned row (rank, created_at, id),
+        so every page resumes from a bounded index range instead of
+        re-running the whole ranked query. There is no repeated rank pass to
+        amortize, and an intermediate boundary cursor cannot be named
+        without re-reading the rows at that offset. Returning ``None`` tells
+        the manager to keep its page-at-a-time walk.
+        """
+        return None
+
     def search_messages_page(
         self,
         query: str,
