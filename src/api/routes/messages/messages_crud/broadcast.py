@@ -11,9 +11,79 @@ and routing/intent metadata stay uniform across every producer.
 """
 
 import asyncio
-from typing import Any, Iterable, Optional, Tuple, cast
+from typing import Any, Iterable, Optional, Set, Tuple, cast
 
 import utils.logger as logger
+
+
+# --- Bounded registry for detached fan-out tasks -------------------------
+#
+# Every message write schedules its WebSocket fan-out as a detached task so
+# the HTTP response never waits on recipient resolution or delivery. A bare
+# ``asyncio.create_task`` there has no ceiling, no owner and no exception
+# handling:
+#
+# * the loop keeps only a weak reference, so a task can be garbage-collected
+#   mid-flight;
+# * an exception escaping the coroutine is reported at collection time as
+#   "Task exception was never retrieved" (the inner handlers cover expected
+#   failures, but a cancellation race or a failure in the handler itself is
+#   still lost);
+# * a burst of writes arriving faster than the dispatcher can fan out spawns
+#   one task each, so a slow dispatcher (large guild, slow peer, DB stall)
+#   grows memory without limit.
+#
+# The registry below keeps strong references, reaps tasks in done callbacks
+# (which also retrieves their result/exception), and sheds work past a hard
+# cap: fan-out is best-effort -- the response is already committed and clients
+# refetch -- so overload must not grow the process.
+MAX_PENDING_BROADCAST_TASKS = 256
+_pending_broadcast_tasks: Set["asyncio.Task"] = set()
+_dropped_broadcast_tasks = 0
+
+
+def pending_broadcast_tasks() -> int:
+    """Number of in-flight message fan-out tasks (observability/tests)."""
+    return len(_pending_broadcast_tasks)
+
+
+def dropped_broadcast_tasks() -> int:
+    """Number of fan-out tasks shed after the cap was reached (tests)."""
+    return _dropped_broadcast_tasks
+
+
+def _reap_broadcast_task(task: "asyncio.Task") -> None:
+    """Done callback: drop the strong reference and retrieve the outcome."""
+    _pending_broadcast_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning(f"Message broadcast task failed: {exc}")
+
+
+def _spawn_broadcast(coro) -> bool:
+    """Schedule detached fan-out work under the bounded registry.
+
+    Returns False when the cap is reached and the work is shed.
+    """
+    global _dropped_broadcast_tasks
+    if len(_pending_broadcast_tasks) >= MAX_PENDING_BROADCAST_TASKS:
+        _dropped_broadcast_tasks += 1
+        # Close the coroutine: leaving it un-awaited would emit a
+        # "coroutine was never awaited" warning when it is collected.
+        coro.close()
+        if _dropped_broadcast_tasks == 1 or _dropped_broadcast_tasks % 100 == 0:
+            logger.warning(
+                "Message broadcast backlog at cap "
+                f"({MAX_PENDING_BROADCAST_TASKS}); shed "
+                f"{_dropped_broadcast_tasks} fan-out task(s) so far"
+            )
+        return False
+    task = asyncio.create_task(coro)
+    _pending_broadcast_tasks.add(task)
+    task.add_done_callback(_reap_broadcast_task)
+    return True
 
 
 def _fanout_safe_message_body(response) -> dict:
@@ -338,7 +408,7 @@ class BroadcastMixin:
                     except Exception as e:
                         logger.warning(f"Failed to broadcast MESSAGE_CREATE: {e}")
 
-                asyncio.create_task(broadcast_task())
+                _spawn_broadcast(broadcast_task())
         except Exception as task_error:
             logger.debug(f"broadcast task scheduling failed: {task_error}")
 
@@ -394,7 +464,7 @@ class BroadcastMixin:
                     except Exception as e:
                         logger.debug(f"Failed to broadcast MESSAGE_UPDATE: {e}")
 
-                asyncio.create_task(dispatch_task())
+                _spawn_broadcast(dispatch_task())
         except Exception as task_error:
             logger.debug(f"dispatch task scheduling failed: {task_error}")
 
@@ -451,7 +521,7 @@ class BroadcastMixin:
                     except Exception as e:
                         logger.debug(f"Failed to broadcast MESSAGE_DELETE: {e}")
 
-                asyncio.create_task(dispatch_task())
+                _spawn_broadcast(dispatch_task())
         except Exception as task_error:
             logger.debug(f"dispatch task scheduling failed: {task_error}")
 
@@ -532,6 +602,6 @@ class BroadcastMixin:
                     except Exception as e:
                         logger.debug(f"Failed to broadcast MESSAGE_DELETE: {e}")
 
-                asyncio.create_task(dispatch_task())
+                _spawn_broadcast(dispatch_task())
         except Exception as task_error:
             logger.debug(f"dispatch task scheduling failed: {task_error}")
