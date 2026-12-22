@@ -16,6 +16,7 @@ import pytest
 
 from src.api.middleware.authentication import TokenInfo
 from src.api.routes.auth import devices as routes
+from src.api.schemas.auth import SensitiveActionConfirm
 from src.api.schemas.common import SnowflakeID
 from src.api.schemas.policy_types import UIText
 from src.core.auth.models import AccountType
@@ -72,9 +73,14 @@ class CountingAuth:
         self.mutations.append(("untrust", user_id, fingerprint))
         return True
 
+    def verify_user_password(self, user_id, password):
+        # Step-up gate (pinned in test_user_credential_session_stepup.py).
+        return True
+
 
 _RENAME_BODY = routes.RenameDeviceRequest(name=UIText("Laptop"))
-_TRUST_BODY = routes.TrustDeviceRequest(fingerprint="fp-12345678")
+_TRUST_BODY = routes.TrustDeviceRequest(fingerprint="fp-12345678", confirm_password="pw")
+_CONFIRM = SensitiveActionConfirm(confirm_password="pw")
 
 
 @pytest.mark.parametrize(
@@ -85,7 +91,11 @@ _TRUST_BODY = routes.TrustDeviceRequest(fingerprint="fp-12345678")
             {"device_id": "1", "body": _RENAME_BODY},
             ("rename", "100", 1),
         ),
-        ("revoke_device", {"device_id": "1"}, ("revoke", "100", 1)),
+        (
+            "revoke_device",
+            {"device_id": "1", "body": _CONFIRM},
+            ("revoke", "100", 1),
+        ),
         ("trust_device", {"body": _TRUST_BODY}, ("trust", "100", "fp-12345678")),
         ("untrust_device", {"body": _TRUST_BODY}, ("untrust", "100", "fp-12345678")),
     ],

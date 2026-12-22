@@ -18,7 +18,7 @@ from src.api.schemas.auth import (
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeID, SuccessResponse
 from src.api.routes.users.helpers import require_user_token
-from .helpers import _user_to_response
+from .helpers import _user_to_response, require_user_reauth
 from .cookies import (
     set_session_cookie,
     session_expiry_seconds,
@@ -192,6 +192,12 @@ async def passkey_register(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> PasskeyResponse:
     require_user_token(current_user)
+    # Enrolling a passkey adds a durable credential that outlives a password
+    # change and can be used to sign in: a valid session alone is not proof of
+    # the live credential. Verify the ACTOR's password before touching the
+    # challenge/credential store so an unconfirmed caller cannot burn or probe
+    # a challenge either. Actor id comes from the token, never the body.
+    require_user_reauth(current_user.user_id, getattr(body, "confirm_password", None))
     auth = api.get_auth()
     if not auth:
         raise HTTPException(

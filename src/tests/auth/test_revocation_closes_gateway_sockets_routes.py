@@ -122,9 +122,13 @@ def test_revoke_all_closes_all_sessions_when_no_session_is_excepted(monkeypatch)
             assert uid == UID_A and except_session_id is None
             return len(ids)
 
+        def verify_user_password(self, uid, password):
+            # Step-up gate (pinned in test_user_credential_session_stepup.py).
+            return True
+
     monkeypatch.setattr(sessions_routes.api, "get_auth", lambda: _Auth())
     principal = SimpleNamespace(user_id=UID_A, session_id=SID_A, token_type="user")
-    body = SimpleNamespace(except_current=False)
+    body = SimpleNamespace(except_current=False, confirm_password="pw")
 
     async def _main():
         await sessions_routes.revoke_all_sessions(body, Response(), principal)
@@ -148,11 +152,16 @@ def test_single_session_revoke_does_not_close_other_devices(monkeypatch):
         def revoke_session(self, uid, sid):
             return True
 
+        def verify_user_password(self, uid, password):
+            # Step-up gate (pinned in test_user_credential_session_stepup.py).
+            return True
+
     monkeypatch.setattr(sessions_routes.api, "get_auth", lambda: _Auth())
     principal = SimpleNamespace(user_id=UID_A, session_id=SID_A, token_type="user")
+    body = SimpleNamespace(confirm_password="pw")
 
     async def _main():
-        await sessions_routes.revoke_session(SID_A, principal)
+        await sessions_routes.revoke_session(SID_A, principal, None, body)
         await asyncio.sleep(0.01)
 
     asyncio.run(_main())

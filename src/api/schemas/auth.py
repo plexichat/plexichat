@@ -225,6 +225,22 @@ class TwoFactorDisableRequest(BaseModel):
     )
 
 
+class SensitiveActionConfirm(BaseModel):
+    """Optional fresh-credential confirmation for a sensitive auth action.
+
+    Used as an optional DELETE body so clients that send nothing still reach
+    the route and receive the uniform 401 step-up error instead of a 422.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    confirm_password: Optional[str] = Field(
+        None,
+        max_length=200,
+        description="Current account password to confirm the action",
+    )
+
+
 class RevokeAllSessionsRequest(BaseModel):
     """Request to revoke all sessions."""
 
@@ -233,6 +249,10 @@ class RevokeAllSessionsRequest(BaseModel):
     except_current: bool = Field(
         True, description="Whether to keep the current session"
     )
+    # Revoking every session is an authority-destroying mutation: a stolen
+    # session alone must not be able to lock the owner out. Optional so older
+    # clients reach the route and get the uniform 401 step-up error.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class RevokeAllSessionsResponse(BaseModel):
@@ -365,6 +385,10 @@ class PasskeyRegisterRequest(BaseModel):
 
     challenge_id: str = Field(..., description="Challenge ID from options request")
     credential: dict = Field(..., description="WebAuthn PublicKeyCredential response")
+    # Enrolling a passkey adds a durable phishing-resistant credential that
+    # survives a password change, so a stolen session alone must not complete
+    # it. Optional so older clients reach the route and get the uniform 401.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class PasskeyAuthenticateOptionsRequest(BaseModel):

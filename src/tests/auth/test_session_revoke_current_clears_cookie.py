@@ -32,6 +32,10 @@ class _Auth:
         self.revoked.append((uid, sid))
         return True
 
+    def verify_user_password(self, uid, password):
+        # Step-up gate (pinned in test_user_credential_session_stepup.py).
+        return True
+
 
 def _principal():
     return SimpleNamespace(user_id=UID, session_id=CURRENT_SID, token_type="user")
@@ -43,7 +47,12 @@ def _run(monkeypatch, session_id):
     response = Response()
 
     async def _main():
-        await sessions_routes.revoke_session(session_id, _principal(), response)
+        await sessions_routes.revoke_session(
+            session_id,
+            _principal(),
+            response,
+            SimpleNamespace(confirm_password="pw"),
+        )
 
     asyncio.run(_main())
     return auth, response

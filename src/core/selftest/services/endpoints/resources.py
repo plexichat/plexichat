@@ -75,6 +75,10 @@ class ResourceMixin(EndpointTesterBase):
                             f"/api/v1/auth/devices/{_did}",
                             "device",
                             _dev_session,
+                            # Device revocation is a step-up route: prove the
+                            # live credential instead of expecting a bare
+                            # session to be enough.
+                            {"confirm_password": self.ctx._test_password},
                         )
                     )
                 else:
@@ -156,14 +160,20 @@ class ResourceMixin(EndpointTesterBase):
             )
 
         for _entry in delete_tests:
-            if len(_entry) == 4:
+            _body = None
+            if len(_entry) == 5:
+                method, path, label, _sess, _body = _entry
+            elif len(_entry) == 4:
                 method, path, label, _sess = _entry
             else:
                 method, path, label = _entry
                 _sess = self.ctx.session
             start = time.time()
             try:
-                resp = _sess.request(method, f"{self.ctx.base_url}{path}", timeout=5)
+                _kwargs = {"timeout": 5}
+                if _body is not None:
+                    _kwargs["json"] = _body
+                resp = _sess.request(method, f"{self.ctx.base_url}{path}", **_kwargs)
                 duration = (time.time() - start) * 1000
                 success = 200 <= resp.status_code < 300
                 self.ctx.results.append(

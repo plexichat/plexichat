@@ -14,11 +14,12 @@ from src.api.schemas.auth import (
     SessionResponse,
     RevokeAllSessionsRequest,
     RevokeAllSessionsResponse,
+    SensitiveActionConfirm,
     WsTicketResponse,
 )
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.routes.users.helpers import require_user_token
-from .helpers import _user_to_response
+from .helpers import _user_to_response, require_user_reauth
 from .cookies import (
     clear_session_cookie,
     session_cookie_max_age,
@@ -388,8 +389,14 @@ async def revoke_session(
     session_id: SnowflakeID,
     current_user: TokenInfo = Depends(get_current_user),
     response: Response = None,  # type: ignore[assignment]  # injected by FastAPI
+    body: SensitiveActionConfirm | None = None,
 ) -> SuccessResponse:
     require_user_token(current_user)
+    # A stolen session must not be able to revoke the owner's other sessions
+    # (lock-out / cover-the-tracks). Confirm the ACTOR's password first; the
+    # optional body keeps older clients on the uniform 401, not a 422. The id
+    # is a path param and is only touched after this gate.
+    require_user_reauth(current_user.user_id, getattr(body, "confirm_password", None))
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -448,6 +455,9 @@ async def revoke_all_sessions(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> RevokeAllSessionsResponse:
     require_user_token(current_user)
+    # Site-wide-for-this-account revocation: same reasoning as the single
+    # revoke above. Gate on the actor's live password before listing sessions.
+    require_user_reauth(current_user.user_id, body.confirm_password)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")

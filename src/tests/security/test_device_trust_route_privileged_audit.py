@@ -61,6 +61,10 @@ class _Auth:
         self.mutations.append(("untrust", user_id, fingerprint))
         return self.ok
 
+    def verify_user_password(self, user_id, password):
+        # Step-up gate (pinned in test_user_credential_session_stepup.py).
+        return True
+
 
 @pytest.mark.parametrize(
     "handler,action",
@@ -83,7 +87,7 @@ def test_device_trust_mutation_is_audited_with_actor_and_device(
 
     _call(
         getattr(routes, handler),
-        body=routes.TrustDeviceRequest(fingerprint=FP),
+        body=routes.TrustDeviceRequest(fingerprint=FP, confirm_password="pw"),
         current_user=_user(),
         request=None,
     )
@@ -111,7 +115,7 @@ def test_refused_device_mutation_is_not_audited(monkeypatch, handler):
     with pytest.raises(Exception) as exc:
         _call(
             getattr(routes, handler),
-            body=routes.TrustDeviceRequest(fingerprint=FP),
+            body=routes.TrustDeviceRequest(fingerprint=FP, confirm_password="pw"),
             current_user=_user(),
             request=None,
         )

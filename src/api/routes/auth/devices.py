@@ -8,9 +8,12 @@ import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.request_guards import MISSING_REQUEST
 from src.core.security.hardening import HardeningViolation
+from src.api.schemas.auth import SensitiveActionConfirm
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.policy_types import UIText
 from src.api.routes.users.helpers import require_user_token
+
+from .helpers import require_user_reauth
 
 # User self-service device-trust mutations are security-state changes:
 # record them in the shared audit sink with the token-authenticated actor
@@ -44,6 +47,10 @@ class TrustDeviceRequest(BaseModel):
     # has actually authenticated from; trusting an unknown fingerprint is a
     # no-op (404), never a silent success.
     fingerprint: str = Field(..., min_length=8, max_length=256)
+    # Trusting a device waives the 2FA challenge at login: a durable
+    # second-factor bypass. Optional at the schema level so older clients get
+    # the uniform 401 step-up error instead of a 422.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 def _get_auth():
@@ -165,8 +172,14 @@ async def rename_device(
 async def revoke_device(
     device_id: SnowflakeID,
     current_user: TokenInfo = Depends(get_current_user),
+    body: SensitiveActionConfirm | None = None,
 ) -> SuccessResponse:
     require_user_token(current_user)
+    # Forgetting a device revokes every session created from it; a stolen
+    # session must not be able to kick the owner's devices off. Confirm the
+    # ACTOR's password before resolving the device id. The optional body keeps
+    # older clients on the uniform 401 instead of a 422.
+    require_user_reauth(current_user.user_id, getattr(body, "confirm_password", None))
     auth = _get_auth()
     if not auth.revoke_device(current_user.user_id, int(device_id)):
         raise HTTPException(
@@ -198,6 +211,10 @@ async def trust_device(
     request: Request = MISSING_REQUEST,
 ) -> SuccessResponse:
     require_user_token(current_user)
+    # Trusting a device permanently skips 2FA for it: the highest-impact
+    # device mutation. A valid session is not the live credential, so verify
+    # the actor's password before any device lookup.
+    require_user_reauth(current_user.user_id, body.confirm_password)
     auth = _get_auth()
     if not auth.trust_device(current_user.user_id, body.fingerprint):
         raise HTTPException(

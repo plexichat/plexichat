@@ -232,7 +232,9 @@ class AuthMixin(EndpointTesterBase):
             revoke_start = time.time()
             resp = login_session.post(
                 f"{self.ctx.base_url}/api/v1/auth/sessions/revoke-all",
-                json={"except_current": True},
+                # Revoke-all is a step-up route: the selftest must prove the
+                # live credential like any other caller.
+                json={"except_current": True, "confirm_password": password},
                 timeout=5,
             )
             duration = (time.time() - revoke_start) * 1000
