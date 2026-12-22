@@ -591,32 +591,51 @@ class MessagesCRUDBase:
         messaging: Any,
         _channel_ctx: Optional[dict] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetch the last N messages of the target conversation (bounded)."""
+        """Fetch the last N messages of the target conversation (bounded).
+
+        Prefers the messaging layer's read-only context read (no status
+        enrichment, pin/attachment hydration or cache write-back) because the
+        automod rules only consume author, timestamp and content; proxies that
+        do not expose it keep the full listing path.
+        """
         if not messaging:
-            return []
-        getter = getattr(messaging, "get_messages", None)
-        if getter is None:
             return []
 
         conversation_id = self._conversation_for_channel(
             channel_id, servers_mod, _channel_ctx
         )
+        limit = self.AUTOMOD_RECENT_MESSAGE_LIMIT
+        context_getter = getattr(messaging, "get_recent_message_context", None)
         try:
-            messages = getter(user_id, int(conversation_id), limit=25) or []
+            if callable(context_getter):
+                entries = context_getter(user_id, int(conversation_id), limit=limit)
+            else:
+                getter = getattr(messaging, "get_messages", None)
+                if getter is None:
+                    return []
+                entries = getter(user_id, int(conversation_id), limit=limit)
         except Exception as e:
             logger.debug(f"Automod recent-message lookup failed for {channel_id}: {e}")
             return []
+        entries = entries or []
 
         recent = []
-        for m in messages[: self.AUTOMOD_RECENT_MESSAGE_LIMIT]:
-            author_id = getattr(m, "author_id", None)
+        for m in entries[:limit]:
+            if isinstance(m, dict):
+                author_id = m.get("author_id")
+                created_at = m.get("created_at", 0)
+                content = m.get("content", "") or ""
+            else:
+                author_id = getattr(m, "author_id", None)
+                created_at = getattr(m, "created_at", 0)
+                content = getattr(m, "content", "") or ""
             if author_id is None:
                 continue
             recent.append(
                 {
                     "user_id": author_id,
-                    "created_at": getattr(m, "created_at", 0),
-                    "content": getattr(m, "content", "") or "",
+                    "created_at": created_at,
+                    "content": content,
                 }
             )
         return recent

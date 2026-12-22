@@ -372,6 +372,56 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
         _cache_message_payloads(list(result.values()))
         return result
 
+    def _recent_cached_messages(
+        self, conversation_id: SnowflakeID, limit: int
+    ) -> Optional[List[Message]]:
+        """Return the hydrated recent-list page when the cache proves it complete.
+
+        Extracted verbatim from the inline fast path in :meth:`get_messages`
+        so the read-only moderation context can share it: when the recent-id
+        list and every ``msg:obj`` payload are present, the cached page is
+        returned without touching the database; otherwise ``None`` makes the
+        caller run its own authoritative query. The completeness conditions
+        (no missing payloads, exact ``limit`` or the whole shorter list) are
+        unchanged, so both callers see exactly the page ``get_messages`` used
+        to return.
+        """
+        try:
+            from src.core.database import get_valkey_client as get_client
+
+            client = get_client()
+            if client:
+                list_key = f"msg:recent:{conversation_id}"
+                cached_ids = client.lrange(list_key, 0, limit - 1)
+                if cached_ids:
+                    # One MGET for every payload instead of one sequential
+                    # GET per message id. ``cache_get_many`` applies the
+                    # same per-key reconstruction as ``cache_get`` and
+                    # stays fail-closed (it falls back to individual
+                    # cache_get calls on a transport error), so key
+                    # scoping and miss handling are unchanged.
+                    bulk = cache_get_many([f"msg:obj:{mid}" for mid in cached_ids])
+                    messages = []
+                    missing_ids = []
+                    for mid in cached_ids:
+                        m_obj = _cached_recent_payload(bulk.get(f"msg:obj:{mid}"))
+                        if m_obj is not None:
+                            messages.append(m_obj)
+                        else:
+                            missing_ids.append(mid)
+                    if not missing_ids and len(messages) == limit:
+                        return messages
+                    if (
+                        not missing_ids
+                        and len(messages) > 0
+                        and len(messages) == client.llen(list_key)
+                        and len(messages) < limit
+                    ):
+                        return messages
+        except Exception as e:
+            logger.debug(f"Recent messages cache check failed: {e}")
+        return None
+
     def get_messages(
         self,
         user_id: SnowflakeID,
@@ -397,40 +447,9 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
         limit = max(0, min(limit, 100))
 
         if not before_id and not after_id:
-            try:
-                from src.core.database import get_valkey_client as get_client
-
-                client = get_client()
-                if client:
-                    list_key = f"msg:recent:{conversation_id}"
-                    cached_ids = client.lrange(list_key, 0, limit - 1)
-                    if cached_ids:
-                        # One MGET for every payload instead of one sequential
-                        # GET per message id. ``cache_get_many`` applies the
-                        # same per-key reconstruction as ``cache_get`` and
-                        # stays fail-closed (it falls back to individual
-                        # cache_get calls on a transport error), so key
-                        # scoping and miss handling are unchanged.
-                        bulk = cache_get_many([f"msg:obj:{mid}" for mid in cached_ids])
-                        messages = []
-                        missing_ids = []
-                        for mid in cached_ids:
-                            m_obj = _cached_recent_payload(bulk.get(f"msg:obj:{mid}"))
-                            if m_obj is not None:
-                                messages.append(m_obj)
-                            else:
-                                missing_ids.append(mid)
-                        if not missing_ids and len(messages) == limit:
-                            return messages
-                        if (
-                            not missing_ids
-                            and len(messages) > 0
-                            and len(messages) == client.llen(list_key)
-                            and len(messages) < limit
-                        ):
-                            return messages
-            except Exception as e:
-                logger.debug(f"Recent messages cache check failed: {e}")
+            cached_page = self._recent_cached_messages(conversation_id, limit)
+            if cached_page is not None:
+                return cached_page
 
         rows = self._repo.get_by_conversation(
             conversation_id, limit, before_id, after_id
@@ -486,6 +505,47 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
                 logger.debug(f"Failed to populate recent messages cache: {e}")
 
         return messages
+
+    def get_recent_message_context(
+        self,
+        user_id: SnowflakeID,
+        conversation_id: SnowflakeID,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Newest messages as lightweight context entries for moderation.
+
+        Read-only sibling of :meth:`get_messages` for internal automod
+        context (the spam rules consume only author, timestamp and plaintext
+        content). It keeps the SAME participation and live ``messages.read``
+        gates, the SAME recent-payload cache fast path, row order and page
+        clamp, but skips pin/attachment hydration, per-message status
+        enrichment and the page cache write-back -- none of which a context
+        entry carries, and all of which made every message send pay for a
+        full listing just to inspect the last few rows.
+
+        Returns one dict per row with ``author_id``, ``created_at`` and
+        ``content`` (decrypted exactly as the listing path would).
+        """
+        if not self._participant_svc.is_participant(conversation_id, user_id):
+            raise ConversationAccessDeniedError(
+                "Not a participant in this conversation"
+            )
+        _require_live_channel_read_access(user_id, conversation_id)
+
+        limit = max(0, min(limit, 100))
+        messages = self._recent_cached_messages(conversation_id, limit)
+        if messages is None:
+            rows = self._repo.get_by_conversation(conversation_id, limit)
+            messages = [self._repo.row_to_model(row) for row in rows]
+
+        return [
+            {
+                "author_id": msg.author_id,
+                "created_at": msg.created_at,
+                "content": msg.content,
+            }
+            for msg in messages
+        ]
 
     def get_messages_page(
         self,

@@ -644,6 +644,24 @@ class MessagingManager(BaseManager):
 
         return messages
 
+    def get_recent_message_context(
+        self,
+        user_id: SnowflakeID,
+        conversation_id: SnowflakeID,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Lightweight read-only message context for automod fast checks.
+
+        Same participation/live-read gates and row order as
+        :meth:`get_messages`, without status enrichment (no per-message status
+        batch query), pin/attachment hydration or cache write-back. Callers
+        that only inspect author/timestamp/content should use this instead of
+        a full listing.
+        """
+        return self._message_svc.get_recent_message_context(
+            user_id, conversation_id, limit
+        )
+
     def get_messages_page(
         self,
         user_id: SnowflakeID,
