@@ -364,8 +364,14 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
             if supports_txn:
                 db.begin_transaction()
             try:
+                # Backup (recovery) codes are standalone second factors: a code
+                # copied alongside the old password keeps working after the
+                # rotation unless its digests die with the hash. Clear them in
+                # the same write, exactly as the user-facing change/reset paths
+                # do (``auth_users`` has no legacy plaintext column).
                 db.execute(
-                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+                    "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL "
+                    "WHERE id = ?",
                     (password_hash, user_id),
                 )
                 # A credential reset must retire every session authenticated
@@ -436,6 +442,18 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                 db.execute(
                     "UPDATE auth_devices SET trusted = 0, trusted_at = NULL "
                     "WHERE user_id = ?",
+                    (user_id,),
+                )
+                # SECURITY: a pending main-app 2FA login challenge is a
+                # single-use bearer credential minted only after a successful
+                # password check. Leaving it live lets a challenge obtained
+                # under the old password be exchanged for a fresh session after
+                # the rotation. Retire every outstanding challenge inside the
+                # SAME transaction as the hash write; the used = 0 guard keeps
+                # the write idempotent. Mirrors the user-facing change/reset
+                # paths, which already do this.
+                db.execute(
+                    "UPDATE auth_2fa_challenges SET used = 1 WHERE user_id = ? AND used = 0",
                     (user_id,),
                 )
                 if supports_txn:

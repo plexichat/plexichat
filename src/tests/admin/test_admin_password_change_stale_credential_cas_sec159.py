@@ -37,13 +37,16 @@ def _connection():
         """
         CREATE TABLE admin_users (
             id INTEGER PRIMARY KEY, username TEXT, password_hash TEXT,
-            force_password_change INTEGER, last_password_change INTEGER);
+            force_password_change INTEGER, last_password_change INTEGER,
+            backup_codes TEXT, backup_codes_hash TEXT);
         CREATE TABLE admin_sessions (id INTEGER PRIMARY KEY, admin_id INTEGER, token TEXT);
         CREATE TABLE auth_users (id INTEGER PRIMARY KEY, username TEXT, password_hash TEXT);
         """
     )
     conn.execute(
-        "INSERT INTO admin_users VALUES (?, ?, ?, 0, 0)",
+        "INSERT INTO admin_users "
+        "(id, username, password_hash, force_password_change, last_password_change) "
+        "VALUES (?, ?, ?, 0, 0)",
         (_ADMIN_ID, "admin159", _OLD_HASH),
     )
     conn.execute("INSERT INTO admin_sessions VALUES (1, ?, 'live-token')", (_ADMIN_ID,))

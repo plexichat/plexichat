@@ -120,16 +120,26 @@ class PasswordMixin:
         if supports_txn:
             self._db.begin_transaction()
         try:
+            # A rotation is a credential transition for the admin row itself:
+            # its OTP backup codes are standalone second factors minted under
+            # the old password (redeeming one needs no TOTP secret), so they
+            # must die with it. Clear both the legacy plaintext blob and the
+            # digest list in the SAME write as the new hash, mirroring the
+            # main-app cleanup in ``_sync_password_to_auth_users`` and the
+            # user-facing change/reset paths.
             if expected_hash is None:
                 cursor = self._db.execute(
-                    "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
+                    "UPDATE admin_users SET password_hash = ?, force_password_change = 0, "
+                    "last_password_change = ?, backup_codes = NULL, backup_codes_hash = NULL "
+                    "WHERE id = ?",
                     (new_hash, now, admin_id),
                 )
             else:
                 # CAS the rotation against the verified credential snapshot.
                 cursor = self._db.execute(
                     "UPDATE admin_users SET password_hash = ?, force_password_change = 0, "
-                    "last_password_change = ? WHERE id = ? AND password_hash = ?",
+                    "last_password_change = ?, backup_codes = NULL, backup_codes_hash = NULL "
+                    "WHERE id = ? AND password_hash = ?",
                     (new_hash, now, admin_id, expected_hash),
                 )
             if expected_hash is not None and not _conditional_update_consumed(cursor):
