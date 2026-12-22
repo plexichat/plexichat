@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple, cast
 
 from src.core.security.hardening import HardeningViolation, reject_control_characters
 
@@ -268,9 +268,10 @@ class MessageSearchMixin(SearchManagerBase):
         # Same authz-scoped memo for the paged path. A repeated first-page
         # request (cursor=None) otherwise replays the whole multi-page scan.
         cache = get_result_cache(self, "messages_page")
+        scope = (user_id, tuple(sorted(accessible_conversations)))
         cache_key = make_key(
             "messages_page.v1",
-            (user_id, tuple(sorted(accessible_conversations))),
+            scope,
             query=query,
             conversation_id=conversation_id,
             server_id=server_id,
@@ -327,35 +328,110 @@ class MessageSearchMixin(SearchManagerBase):
         )
         scan_window = max(backend_page_size, _MAX_SCANNED_ROWS)
         cursor_after = getattr(self._indexer, "page_cursor_after", None)
-        window = None
-        window_next_cursor = None
-        if (
-            has_post_filters
-            and callable(cursor_after)
-            and cursor_after("msg", cursor, 0) is not None
-        ):
-            window, window_next_cursor = self._indexer.search_messages_page(
+        page_cursor_after = cursor_after if callable(cursor_after) else None
+        addressable = (
+            page_cursor_after is not None
+            and page_cursor_after("msg", cursor, 0) is not None
+        )
+        # The same rank pass is also repeated ACROSS the page requests of one
+        # scan: a client paging forward re-asks the backend for the same
+        # ranked pages, one request at a time. Memoize each page-sized chunk
+        # by its absolute cursor in the shared short-TTL result cache (same
+        # authz-scoped key shape as the page memo above, values deep-copied in
+        # and out) so a scan that already examined a page replays it without
+        # re-ranking the whole match set. ``local_chunks`` keeps the
+        # in-request replay working even when the cache is disabled (TTL 0),
+        # so one request still costs at most one rank pass per window.
+        chunk_cache = None
+        chunk_key_base = None
+        if addressable:
+            chunk_cache = get_result_cache(self, "messages_scan_chunks")
+            chunk_key_base = make_key(
+                "messages_scan_chunks.v1",
+                scope,
+                query=query,
+                conversation_id=conversation_id,
+                server_id=server_id,
+                channel_id=channel_id,
+                author_id=author_id,
+                after_timestamp=after_timestamp,
+                has_attachments=has_attachments,
+                mentions_user=mentions_user,
+                limit=limit,
+            )
+        chunk_cache_live = chunk_cache is not None and chunk_cache.ttl_seconds > 0
+        local_chunks: dict[str, Tuple[List[MessageSearchResult], Optional[str]]] = {}
+
+        def _backend_page(
+            page_cursor: Optional[str],
+        ) -> Tuple[List[MessageSearchResult], Optional[str]]:
+            """Return one page-sized backend chunk at ``page_cursor``.
+
+            Rows, order and continuation cursor are exactly what the plain
+            page walk requests at this cursor; only the rank pass is shared
+            with the other pages of the same scan window.
+            """
+            if (
+                page_cursor_after is None
+                or chunk_cache is None
+                or chunk_key_base is None
+            ):
+                return self._indexer.search_messages_page(
+                    query=search_text,
+                    conversation_ids=accessible_conversations,
+                    server_ids=[server_id] if server_id else None,
+                    channel_ids=[channel_id] if channel_id else None,
+                    author_ids=[author_id] if author_id is not None else None,
+                    limit=backend_page_size,
+                    cursor=page_cursor,
+                )
+            # Only offset-paging backends reach here: their page cursor names
+            # an absolute offset, so a synthesized cursor always exists.
+            canonical = cast(str, page_cursor_after("msg", page_cursor, 0))
+            if canonical in local_chunks:
+                return local_chunks[canonical]
+            cached = chunk_cache.get((chunk_key_base, canonical))
+            if cached is not CACHE_MISS:
+                return cast(Tuple[List[MessageSearchResult], Optional[str]], cached)
+            # Fetch a whole window when post-filters may force several pages
+            # (as before) or when a continuation is likely to be paged
+            # through and the memo can serve its later chunks.
+            prefetch_window = has_post_filters or (
+                chunk_cache_live and page_cursor is not None
+            )
+            page_results, page_next_cursor = self._indexer.search_messages_page(
                 query=search_text,
                 conversation_ids=accessible_conversations,
                 server_ids=[server_id] if server_id else None,
                 channel_ids=[channel_id] if channel_id else None,
                 author_ids=[author_id] if author_id is not None else None,
-                limit=scan_window,
-                cursor=cursor,
+                limit=scan_window if prefetch_window else backend_page_size,
+                cursor=page_cursor,
             )
-
-        def _window_pages():
-            """Replay the fetched window as the pages the walk would request."""
-            for start in range(0, len(window), backend_page_size):
-                chunk = window[start : start + backend_page_size]
+            first: Optional[Tuple[List[MessageSearchResult], Optional[str]]] = None
+            for start in range(0, len(page_results), backend_page_size):
+                chunk = page_results[start : start + backend_page_size]
                 boundary = start + len(chunk)
-                if boundary >= len(window):
-                    page_next = window_next_cursor
+                chunk_next: Optional[str]
+                if boundary >= len(page_results):
+                    chunk_next = page_next_cursor
                 else:
-                    page_next = cursor_after("msg", cursor, boundary)
-                yield chunk, page_next
-
-        window_pages = _window_pages() if window is not None else None
+                    chunk_next = cast(
+                        str, page_cursor_after("msg", canonical, boundary)
+                    )
+                chunk_cursor = cast(str, page_cursor_after("msg", canonical, start))
+                value = (chunk, chunk_next)
+                local_chunks[chunk_cursor] = value
+                chunk_cache.put((chunk_key_base, chunk_cursor), value)
+                if start == 0:
+                    first = value
+            if first is None:
+                # Empty page: memoize the exhaustion so a later request at
+                # this cursor does not re-rank the match set to learn it.
+                local_chunks[canonical] = ([], None)
+                chunk_cache.put((chunk_key_base, canonical), ([], None))
+                return [], None
+            return first
 
         collected = []
         page_cursor = cursor
@@ -396,23 +472,7 @@ class MessageSearchMixin(SearchManagerBase):
                 # would skip the rows we never examined.
                 next_cursor = None
                 break
-            if window_pages is not None:
-                try:
-                    page_results, page_next_cursor = next(window_pages)
-                except StopIteration:
-                    # The window held no more rows: the backend is exhausted.
-                    next_cursor = None
-                    break
-            else:
-                page_results, page_next_cursor = self._indexer.search_messages_page(
-                    query=search_text,
-                    conversation_ids=accessible_conversations,
-                    server_ids=[server_id] if server_id else None,
-                    channel_ids=[channel_id] if channel_id else None,
-                    author_ids=[author_id] if author_id is not None else None,
-                    limit=backend_page_size,
-                    cursor=page_cursor,
-                )
+            page_results, page_next_cursor = _backend_page(page_cursor)
             if not page_results:
                 next_cursor = None
                 break
