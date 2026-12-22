@@ -75,9 +75,12 @@ def _int_enum_member(tree: ast.AST, class_name: str, member: str) -> int | None:
 
 
 def _app_config_get_default(func_src: str, key: str):
-    # matches app_config.get("rate_limiting.global.requests", 25000) style defaults
+    # matches _get_config("rate_limiting.global.requests", 25000) style defaults
+    # (the dotted path used to go through app_config.get directly)
     m = re.search(
-        r'app_config\.get\(\s*["\']' + re.escape(key) + r'["\']\s*,\s*([^)]+)\)',
+        r'(?:app_config\.get|_get_config)\(\s*["\']'
+        + re.escape(key)
+        + r'["\']\s*,\s*([^)]+)\)',
         func_src,
     )
     if not m:

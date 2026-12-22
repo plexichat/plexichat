@@ -2,6 +2,7 @@
 Tests for per-route limit configuration.
 """
 
+import utils.config as app_config
 from src.core.ratelimit.models import RateLimitConfig, RateLimitAlgorithm, BucketType
 from src.core.ratelimit.manager import RateLimitManager
 from src.core.ratelimit.config import (
@@ -32,11 +33,12 @@ class TestDefaultRouteConfigs:
         assert config.daily_limit == 20
 
     def test_messages_route_config(self):
-        """Test messages route config."""
+        """Test messages route config follows the runtime override."""
+        configured = app_config.get("rate_limiting")["routes"]["send_message"]
         config = get_route_config("POST /channels/{id}/messages")
         assert config is not None
-        assert config.requests == 10
-        assert config.window_seconds == 5.0
+        assert config.requests == configured["requests"]
+        assert config.window_seconds == configured["window"]
         assert config.algorithm == RateLimitAlgorithm.TOKEN_BUCKET
 
     def test_user_update_route_config(self):

@@ -206,7 +206,6 @@ COMMON_ROUTES = {
     "/api/v1/relationships/@me": "GET /relationships/@me",
     "/api/v1/relationships": "POST /relationships",
     "/api/v1/relationships/block": "POST /relationships/block",
-    "/api/v1/media/upload": "POST /media/upload",
     "/api/v1/feedback": "POST /feedback",
     # Admin pages/APIs: their caps live under prefix-relative keys
     # ("GET /admin/ui-dashboard", ...). An unknown path keeps the "/api/v1"

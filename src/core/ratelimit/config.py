@@ -24,21 +24,49 @@ from .config_validation import (
 from .models import RateLimitConfig, BucketType, RateLimitAlgorithm
 
 
+_MISSING = object()
+
+
+def _get_config(path: str, default: Any = None) -> Any:
+    """Resolve a dotted config path against the nested config document.
+
+    ``utils.config.get`` is a literal top-level lookup, so
+    ``get("rate_limiting.global.requests")`` never matched the nested
+    ``rate_limiting`` section: every operator override of the limits below was
+    silently inert and the hard-coded fallbacks always applied. A literal
+    dotted top-level key still wins (some deployments flatten their config),
+    otherwise the path is walked segment by segment -- the same convention
+    ``features._get_config`` / ``avatars._get_config`` already use. A missing
+    or non-mapping segment returns ``default``.
+    """
+    value = app_config.get(path, _MISSING)
+    if value is _MISSING or value is None:
+        parts = path.split(".")
+        value = app_config.get(parts[0], _MISSING)
+        for part in parts[1:]:
+            if not isinstance(value, dict):
+                return default
+            value = value.get(part, _MISSING)
+            if value is _MISSING:
+                return default
+    return default if value is None else value
+
+
 def _build_global_limit() -> RateLimitConfig:
     """Build global rate limit from config (fallbacks: config_defaults)."""
     return RateLimitConfig(
         requests=coerce_requests(
-            app_config.get("rate_limiting.global.requests", 25000),
+            _get_config("rate_limiting.global.requests", 25000),
             "rate_limiting.global.requests",
             25000,
         ),
         window_seconds=coerce_window(
-            app_config.get("rate_limiting.global.window_seconds", 60.0),
+            _get_config("rate_limiting.global.window_seconds", 60.0),
             "rate_limiting.global.window_seconds",
             60.0,
         ),
         burst=coerce_burst(
-            app_config.get("rate_limiting.global.burst", 5000),
+            _get_config("rate_limiting.global.burst", 5000),
             "rate_limiting.global.burst",
             5000,
         ),
@@ -52,30 +80,30 @@ def _build_user_limit() -> RateLimitConfig:
     """Build user rate limit from config (fallbacks: config_defaults)."""
     return RateLimitConfig(
         requests=coerce_requests(
-            app_config.get("rate_limiting.user.requests", 10000),
+            _get_config("rate_limiting.user.requests", 10000),
             "rate_limiting.user.requests",
             10000,
         ),
         window_seconds=coerce_window(
-            app_config.get("rate_limiting.user.window_seconds", 60.0),
+            _get_config("rate_limiting.user.window_seconds", 60.0),
             "rate_limiting.user.window_seconds",
             60.0,
         ),
         burst=coerce_burst(
-            app_config.get("rate_limiting.user.burst", 2500),
+            _get_config("rate_limiting.user.burst", 2500),
             "rate_limiting.user.burst",
             2500,
         ),
         algorithm=RateLimitAlgorithm.SLIDING_WINDOW,
         scope=BucketType.USER,
         hourly_limit=coerce_optional_int(
-            app_config.get("rate_limiting.user.hourly_limit", 300000),
+            _get_config("rate_limiting.user.hourly_limit", 300000),
             "rate_limiting.user.hourly_limit",
             maximum=50_000_000,
             default=300000,
         ),
         daily_limit=coerce_optional_int(
-            app_config.get("rate_limiting.user.daily_limit", 5000000),
+            _get_config("rate_limiting.user.daily_limit", 5000000),
             "rate_limiting.user.daily_limit",
             maximum=50_000_000,
             default=5000000,
@@ -87,30 +115,30 @@ def _build_ip_limit() -> RateLimitConfig:
     """Build IP rate limit from config (fallbacks: config_defaults)."""
     return RateLimitConfig(
         requests=coerce_requests(
-            app_config.get("rate_limiting.ip.requests", 5000),
+            _get_config("rate_limiting.ip.requests", 5000),
             "rate_limiting.ip.requests",
             5000,
         ),
         window_seconds=coerce_window(
-            app_config.get("rate_limiting.ip.window_seconds", 60.0),
+            _get_config("rate_limiting.ip.window_seconds", 60.0),
             "rate_limiting.ip.window_seconds",
             60.0,
         ),
         burst=coerce_burst(
-            app_config.get("rate_limiting.ip.burst", 1500),
+            _get_config("rate_limiting.ip.burst", 1500),
             "rate_limiting.ip.burst",
             1500,
         ),
         algorithm=RateLimitAlgorithm.SLIDING_WINDOW,
         scope=BucketType.IP,
         hourly_limit=coerce_optional_int(
-            app_config.get("rate_limiting.ip.hourly_limit", 150000),
+            _get_config("rate_limiting.ip.hourly_limit", 150000),
             "rate_limiting.ip.hourly_limit",
             maximum=50_000_000,
             default=150000,
         ),
         daily_limit=coerce_optional_int(
-            app_config.get("rate_limiting.ip.daily_limit", 1000000),
+            _get_config("rate_limiting.ip.daily_limit", 1000000),
             "rate_limiting.ip.daily_limit",
             maximum=50_000_000,
             default=1000000,
@@ -136,7 +164,7 @@ def get_ip_limit() -> RateLimitConfig:
 def get_bot_multiplier() -> float:
     """Get bot rate limit multiplier."""
     return coerce_multiplier(
-        app_config.get("rate_limiting.bot_multiplier", 1.5),
+        _get_config("rate_limiting.bot_multiplier", 1.5),
         "rate_limiting.bot_multiplier",
         1.5,
     )
@@ -145,7 +173,7 @@ def get_bot_multiplier() -> float:
 def get_webhook_multiplier() -> float:
     """Get webhook rate limit multiplier."""
     return coerce_multiplier(
-        app_config.get("rate_limiting.webhook_multiplier", 1.0),
+        _get_config("rate_limiting.webhook_multiplier", 1.0),
         "rate_limiting.webhook_multiplier",
         1.0,
     )
@@ -357,8 +385,8 @@ DEFAULT_ROUTE_LIMITS: Dict[str, RateLimitConfig] = {
         scope=BucketType.ROUTE,
     ),
     "POST /channels/{id}/messages": RateLimitConfig(
-        requests=app_config.get("rate_limiting.routes.send_message.requests", 10),
-        window_seconds=app_config.get("rate_limiting.routes.send_message.window", 5.0),
+        requests=_get_config("rate_limiting.routes.send_message.requests", 10),
+        window_seconds=_get_config("rate_limiting.routes.send_message.window", 5.0),
         burst=5,
         algorithm=RateLimitAlgorithm.TOKEN_BUCKET,
         scope=BucketType.RESOURCE,
@@ -501,14 +529,6 @@ DEFAULT_ROUTE_LIMITS: Dict[str, RateLimitConfig] = {
         algorithm=RateLimitAlgorithm.SLIDING_WINDOW,
         scope=BucketType.IP,
     ),
-    "POST /media/upload": RateLimitConfig(
-        requests=10,
-        window_seconds=60.0,
-        burst=2,
-        algorithm=RateLimitAlgorithm.TOKEN_BUCKET,
-        scope=BucketType.USER,
-        hourly_limit=100,
-    ),
     "POST /feedback": RateLimitConfig(
         requests=5,
         window_seconds=3600.0,
@@ -520,12 +540,12 @@ DEFAULT_ROUTE_LIMITS: Dict[str, RateLimitConfig] = {
     "POST /telemetry": RateLimitConfig(
         # Wired from telemetry config so the advertised knob is enforced
         # (config advertises max_per_minute; defaults match that value).
-        requests=app_config.get("telemetry.rate_limit.max_per_minute", 10),
+        requests=_get_config("telemetry.rate_limit.max_per_minute", 10),
         window_seconds=60.0,
-        burst=app_config.get("telemetry.rate_limit.burst", 5),
+        burst=_get_config("telemetry.rate_limit.burst", 5),
         algorithm=RateLimitAlgorithm.TOKEN_BUCKET,
         scope=BucketType.IP,
-        hourly_limit=app_config.get("telemetry.rate_limit.max_per_hour", 600),
+        hourly_limit=_get_config("telemetry.rate_limit.max_per_hour", 600),
     ),
     "GET /suite/stash/items": RateLimitConfig(
         requests=120,
@@ -710,30 +730,28 @@ DEFAULT_ROUTE_LIMITS: Dict[str, RateLimitConfig] = {
         scope=BucketType.USER,
     ),
     "static_client:html": RateLimitConfig(
-        requests=app_config.get(
-            "rate_limiting.routes.static_client_html.requests", 300
-        ),
-        window_seconds=app_config.get(
+        requests=_get_config("rate_limiting.routes.static_client_html.requests", 300),
+        window_seconds=_get_config(
             "rate_limiting.routes.static_client_html.window_seconds", 60.0
         ),
-        burst=app_config.get("rate_limiting.routes.static_client_html.burst", 100),
+        burst=_get_config("rate_limiting.routes.static_client_html.burst", 100),
         algorithm=RateLimitAlgorithm.SLIDING_WINDOW,
         scope=BucketType.IP,
-        hourly_limit=app_config.get(
+        hourly_limit=_get_config(
             "rate_limiting.routes.static_client_html.hourly_limit", 6000
         ),
     ),
     "static_client:assets": RateLimitConfig(
-        requests=app_config.get(
+        requests=_get_config(
             "rate_limiting.routes.static_client_assets.requests", 5000
         ),
-        window_seconds=app_config.get(
+        window_seconds=_get_config(
             "rate_limiting.routes.static_client_assets.window_seconds", 60.0
         ),
-        burst=app_config.get("rate_limiting.routes.static_client_assets.burst", 1000),
+        burst=_get_config("rate_limiting.routes.static_client_assets.burst", 1000),
         algorithm=RateLimitAlgorithm.TOKEN_BUCKET,
         scope=BucketType.IP,
-        hourly_limit=app_config.get(
+        hourly_limit=_get_config(
             "rate_limiting.routes.static_client_assets.hourly_limit", 180000
         ),
     ),

@@ -435,6 +435,9 @@ class TestBucketManipulation:
         manager = RateLimitManager(
             storage_backend=memory_storage,
             route_configs={"GET /test": config},
+            # This test exercises the ROUTE bucket; keep the per-user layer
+            # from denying first now that the runtime config is honoured.
+            user_config=RateLimitConfig(requests=10_000, window_seconds=60.0),
             enable_global_limit=False,
         )
         for i in range(100):
@@ -973,6 +976,8 @@ class TestResourceExhaustionAttacks:
         manager = RateLimitManager(
             storage_backend=memory_storage,
             route_configs={"POST /test": config},
+            # Isolate the route bucket from the per-user layer.
+            user_config=RateLimitConfig(requests=10_000, window_seconds=60.0),
             enable_global_limit=False,
         )
         result = manager.check_rate_limit(

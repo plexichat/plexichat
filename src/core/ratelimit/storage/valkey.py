@@ -313,6 +313,16 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         local remaining = math.floor(tokens)
 
         local secondary_reset_after = nil
+        -- Rollback parity with the in-process ``apply_secondary_limits``:
+        -- snapshot every quota field before either check. A denial must leave
+        -- the quota state exactly as it found it -- an hourly slot consumed
+        -- before the daily limit denied, and a window reset performed by a
+        -- check that then denied. Without this the Lua path burned one hourly
+        -- slot per daily-denied request while Memory/Database refunded it.
+        local hourly_reset_before = state.hourly_reset
+        local hourly_count_before = state.hourly_count
+        local daily_reset_before = state.daily_reset
+        local daily_count_before = state.daily_count
 
         if allowed and hourly_limit > 0 then
             local hourly_reset = tonumber(state.hourly_reset)
@@ -368,6 +378,12 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
             -- Roll the already-spent primary token back so a near-cap request
             -- does not burn quota without succeeding (matches Python).
             tokens = math.min(effective_limit, tokens + cost)
+            -- ...and restore every quota counter the checks advanced or
+            -- reset, exactly like the in-process snapshot rollback.
+            state.hourly_reset = hourly_reset_before
+            state.hourly_count = hourly_count_before
+            state.daily_reset = daily_reset_before
+            state.daily_count = daily_count_before
         end
 
         state.tokens = tokens

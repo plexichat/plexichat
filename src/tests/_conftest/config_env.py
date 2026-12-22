@@ -120,20 +120,26 @@ DEFAULT_TEST_CONFIG = {
         "enabled": True,
         "admin_bypass": True,
         "internal_bypass": True,
-        "global": {"requests": 50, "window_seconds": 1.0, "burst": 10},
+        # Outer layers must never shadow the route bucket a test is driving.
+        # These values are deliberately large (but still distinct from the
+        # production fallbacks, so dotted overrides are provably read) --
+        # the old tiny values were inert because dotted lookups did not
+        # resolve, and activating them would deny before the route under
+        # test.
+        "global": {"requests": 12000, "window_seconds": 60.0, "burst": 3000},
         "user": {
-            "requests": 70,
+            "requests": 12000,
             "window_seconds": 60.0,
-            "burst": 20,
-            "hourly_limit": 3600,
-            "daily_limit": 50000,
+            "burst": 3000,
+            "hourly_limit": 360000,
+            "daily_limit": 6000000,
         },
         "ip": {
-            "requests": 70,
+            "requests": 6000,
             "window_seconds": 60.0,
-            "burst": 10,
-            "hourly_limit": 1800,
-            "daily_limit": 10000,
+            "burst": 1500,
+            "hourly_limit": 180000,
+            "daily_limit": 1200000,
         },
         "routes": {"send_message": {"requests": 5, "window": 5.0}},
         "bot_multiplier": 1.5,
