@@ -46,7 +46,7 @@ From the repository root:
 2. Start the stack:
 
    ```bash
-   BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 \
+   BACKEND_VERSION=1.0.0a253 CLIENT_VERSION=1.0.0a154 \
      docker compose --project-directory . -f docker/docker-compose.yml up -d
    ```
 

@@ -41,7 +41,7 @@ chmod 600 .env
 # PLEXICHAT_SYSTEM_KEY / PLEXICHAT_MESSAGE_KEY / PLEXICHAT_MEDIA_KEY
 # placeholders with generated keys, and pin BACKEND_VERSION /
 # CLIENT_VERSION to release tags.
-export BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154
+export BACKEND_VERSION=1.0.0a253 CLIENT_VERSION=1.0.0a154
 # The compose file lives in docker/: select it explicitly while keeping the
 # project directory at the checkout root, so .env and the ./config and
 # ./docker/runtime mounts resolve from here.
@@ -50,7 +50,7 @@ docker compose --project-directory . -f docker/docker-compose.yml up -d
 docker compose --project-directory . -f docker/docker-compose.yml logs -f backend
 ```
 
-`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a252` for the backend and `1.0.0a154` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
+`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a253` for the backend and `1.0.0a154` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
 
 ### Option C — Run from source (development)
 

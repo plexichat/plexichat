@@ -515,7 +515,7 @@ Expected response (abridged; the advisory fields can be `null` while a subsystem
 ```json
 {
   "status": "healthy",
-  "version": "1.0.0a252",
+  "version": "1.0.0a253",
   "events_metrics": {
     "dropped_events": 0,
     "evicted_subscribers": 0,

@@ -75,7 +75,7 @@ generator).
 Set immutable release tags for the Plexichat server and client images and start the stack:
 
 ```bash
-BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 docker compose up -d
+BACKEND_VERSION=1.0.0a253 CLIENT_VERSION=1.0.0a154 docker compose up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. Compose uses `:?` so an

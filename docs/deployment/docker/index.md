@@ -129,7 +129,7 @@ Direct backend access:
 2. Start the stack with a pinned release pair:
 
    ```bash
-   BACKEND_VERSION=1.0.0a252 CLIENT_VERSION=1.0.0a154 docker compose --project-directory . -f docker/docker-compose.yml up -d
+   BACKEND_VERSION=1.0.0a253 CLIENT_VERSION=1.0.0a154 docker compose --project-directory . -f docker/docker-compose.yml up -d
    ```
 
    `BACKEND_VERSION` and `CLIENT_VERSION` are required; `latest`/`dev` are refused unless `ALLOW_UNPINNED_IMAGES=1` is set for audited non-production use.

@@ -66,7 +66,7 @@ The Compose file uses `${VAR:?...}` for these, so startup fails immediately rath
 ### Step 2: Start the stack with pinned images
 
 ```bash
-export BACKEND_VERSION=1.0.0a252
+export BACKEND_VERSION=1.0.0a253
 export CLIENT_VERSION=1.0.0a154
 docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
@@ -120,7 +120,7 @@ docker compose --project-directory . -f docker/docker-compose.yml exec backend p
 `docker compose --project-directory . -f docker/docker-compose.yml ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `backup`; the `client` container has no Docker healthcheck, so verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
 
 ```json
-{"status":"healthy","version":"1.0.0a252"}
+{"status":"healthy","version":"1.0.0a253"}
 ```
  `self-test --status` is a read-only set of liveness checks that is safe to run against a live deployment.
 
