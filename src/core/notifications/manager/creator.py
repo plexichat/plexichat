@@ -174,6 +174,14 @@ class NotificationCreatorMixin(NotificationProtocol):
             raise ValueError("conversation_id must be provided")
         mentions = self.parse_mentions(content)
         validated = self.validate_mentions(author_id, mentions, server_id, channel_id)
+        if not validated:
+            # Nothing survived validation: every recipient of this fan-out is
+            # derived from a validated mention, so there is nothing to
+            # block-filter or insert. Return before the blocked-user
+            # resolution (a cached two-way UNION plus its authoritative
+            # reverse lookup) -- an ordinary message used to pay those reads
+            # for an empty recipient set.
+            return []
 
         users_to_notify = set()
         mention_types = {}
