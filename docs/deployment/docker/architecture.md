@@ -144,7 +144,7 @@ Automated encrypted and deduplicated backups.
 
 *   **Image:** `${CI_REGISTRY_IMAGE:-gitlab.plexichat.com/plexichat/plexichat}/backup:${BACKEND_VERSION:?BACKEND_VERSION must be set to a pinned release tag/digest}` built from `plexichat/docker/backup/Dockerfile` (`alpine:3.24` with `postgresql-client`, `restic`, `supercronic 0.2.33`, `bash`, `tzdata`, `curl`, `gzip`).
 *   **Schedule:** Supercronic runs `BACKUP_SCHEDULE` (default `0 2 * * *`, 2 AM) and applies retention (`BACKUP_KEEP_DAILY=7`, `BACKUP_KEEP_WEEKLY=4`, `BACKUP_KEEP_MONTHLY=6`, `BACKUP_KEEP_YEARLY=0`).
-*   **Repository:** `backup_repo` at `/repo` plus optional `BACKUP_SECONDARY_REPO` for off-site replication. Requires `BACKUP_RESTIC_PASSWORD` (compose fails fast if unset).
+*   **Repository:** `backup_repo` at `/repo` plus optional `BACKUP_SECONDARY_REPO` for off-site snapshots. Requires `BACKUP_RESTIC_PASSWORD` (compose fails fast if unset).
 *   **Source volumes (read-only):** `postgres_data:/var/lib/postgresql/data`, `plexichat_home:/plexichat-home`, `rustfs_data:/rustfs-data`.
 *   **Dependencies:** `db` (`service_healthy`).
 *   **Health check:** `/scripts/healthcheck.sh` every 5 minutes, timeout 10 seconds, 3 retries, start period 2 minutes. The script verifies supercronic is running and a recent successful backup exists.
@@ -152,7 +152,7 @@ Automated encrypted and deduplicated backups.
     ```bash
     docker compose exec backup /scripts/backup.sh list
     docker compose exec backup /scripts/backup.sh restore-db
-    docker compose exec backup /scripts/backup.sh restore <snapshot>
+    docker compose exec backup /scripts/backup.sh restore <snapshot> /tmp/restore
     ```
 
 ### 10. Optional profile-gated services

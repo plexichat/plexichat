@@ -39,7 +39,9 @@ case "$COMMAND" in
   restore)
     SNAPSHOT="${1:-latest}"
     TARGET="${2:-/restore}"
-    shift 2 2>/dev/null || true
+    # Shift only the arguments that exist: `shift 2` with a single argument
+    # fails without shifting and passes the snapshot to restic twice.
+    if [ "$#" -ge 2 ]; then shift 2; elif [ "$#" -eq 1 ]; then shift; fi
     log_info "Restoring snapshot $SNAPSHOT to $TARGET"
     exec restic restore "$SNAPSHOT" --target "$TARGET" "$@"
     ;;
@@ -47,7 +49,9 @@ case "$COMMAND" in
   restore-files)
     SNAPSHOT="${1:-latest}"
     TARGET="${2:-/restore}"
-    shift 2 2>/dev/null || true
+    # Shift only the arguments that exist: `shift 2` with a single argument
+    # fails without shifting and passes the snapshot to restic twice.
+    if [ "$#" -ge 2 ]; then shift 2; elif [ "$#" -eq 1 ]; then shift; fi
     log_info "Restoring files from snapshot $SNAPSHOT to $TARGET"
     exec restic restore "$SNAPSHOT" --target "$TARGET" "$@"
     ;;
@@ -86,9 +90,9 @@ Usage: backup.sh <command> [args]
 Commands:
   run                    Run backup now (called by cron)
   list [opts]            List snapshots (restic snapshots)
-  restore <snap> <dir>   Restore all files from snapshot
-  restore-files <snap> <dir>  Restore files from snapshot
-  restore-db <snap>      Restore database from snapshot
+  restore <snap> [dir]  Restore all files from snapshot (dir defaults to /restore)
+  restore-files <snap> [dir]  Restore files from snapshot (dir defaults to /restore)
+  restore-db [snap]     Restore database from snapshot (defaults to latest)
   stats [opts]           Show repository stats
   init                   Initialise restic repository
   check [opts]           Verify repository integrity

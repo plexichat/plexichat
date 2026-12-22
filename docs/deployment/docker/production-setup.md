@@ -232,7 +232,7 @@ docker compose exec backup /scripts/backup.sh restore latest /tmp/restore
 
 The backup healthcheck runs `/scripts/healthcheck.sh` every five minutes: it requires supercronic to be running and a successful-backup marker younger than 48 hours (with a 48-hour grace window before the first run). It catches dead cron loops, bad mounts, empty passwords, and failed runs. Check it with `docker compose ps backup`.
 
-Set `BACKUP_SECONDARY_REPO` to a restic-compatible URI such as `s3:...`, `sftp:...`, `b2:...`, or a mounted local path to replicate snapshots off-site. Encryption keys supplied only as environment variables (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY`) are **not** part of a snapshot; store them separately. Full procedures, including restore on a fresh host, are in [Disaster recovery](../disaster-recovery.md).
+Set `BACKUP_SECONDARY_REPO` to a restic-compatible URI such as `s3:...`, `sftp:...`, `b2:...`, or a mounted local path to write a second snapshot off-site. Encryption keys supplied only as environment variables (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY`) are **not** part of a snapshot; store them separately. Full procedures, including restore on a fresh host, are in [Disaster recovery](../disaster-recovery.md).
 
 ## Scaling
 

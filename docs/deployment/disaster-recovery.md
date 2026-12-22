@@ -12,6 +12,8 @@ A disaster recovery plan keeps Plexichat available after system failures, data c
 *   Respond to incidents
 *   Manage key encryption keys (KEKs) and keyrings
 
+> **Compose commands:** unless noted, the snippets below assume you run them from the deployment directory that contains `docker-compose.yml`. From a repository checkout, prefix every `docker compose` command with `--project-directory . -f docker/docker-compose.yml`.
+
 ## Recovery objectives
 
 ### Recovery time objective (RTO)
@@ -44,7 +46,7 @@ Each run creates one encrypted restic snapshot per repository (the primary, plus
 | `plexichat-home/` | `plexichat_home` volume (`~/.plexichat`) | `config/`, keyrings, `.machine_key`, `admin_credentials.txt` |
 | `rustfs-data/` | RustFS data volume | Uploaded media, avatars, attachments |
 
-The default schedule is daily at 2 AM. You can change the schedule with `BACKUP_SCHEDULE`.
+The default schedule is daily at 02:00 container-local time (UTC unless `TZ` is set). You can change the schedule with `BACKUP_SCHEDULE`.
 
 ### Configuration
 
@@ -84,6 +86,8 @@ To restore a specific snapshot:
 docker compose exec backup /scripts/backup.sh restore-db <snapshot-id>
 ```
 
+`restore-db` streams the dump into the database named by `POSTGRES_DBNAME` on the `db` service; it does not drop or recreate the database. Stop the backend first, and restore into an empty database (or drop and recreate it) when the target already has a schema, otherwise the dump's `CREATE` statements collide with the existing objects.
+
 #### Restore files (config, keyrings, and media)
 
 ```bash
@@ -106,17 +110,17 @@ docker compose exec backup /scripts/backup.sh run
 
 ### Secondary and off-site storage
 
-The backup container can replicate to a secondary restic repository. Set `BACKUP_SECONDARY_REPO` to any restic-compatible target:
+When `BACKUP_SECONDARY_REPO` is set, each run also writes a snapshot to that repository. This is a second backup run from the live sources, not a `restic copy` of the primary snapshot. Set it to any restic-compatible target:
 
 | Backend | Example URI |
 | --- | --- |
 | S3 | `s3:s3.us-east-1.amazonaws.com/bucket-name` |
 | SFTP | `sftp:user@host:/path` |
-| Local | `/mnt/backup-drive/repo` |
+| Local | `/mnt/backup-drive/repo` (must be mounted into the backup container) |
 | B2 | `b2:bucket-name` |
-| Rclone | `rclone:remote:path` |
+| Rclone | `rclone:remote:path` (requires the `rclone` binary, which the backup image does not install) |
 
-Set the corresponding environment variables for the backend (for example, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for S3). The secondary backup runs independently with its own retention policy.
+Set the corresponding environment variables for the backend (for example, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for S3; values in `.env` reach the container through `env_file`). Both repositories are pruned with the same `BACKUP_KEEP_*` values.
 
 ### Retention and pruning
 
@@ -124,7 +128,7 @@ Restic prunes old snapshots after each backup according to `BACKUP_KEEP_*`. Beca
 
 ### Monitoring
 
-Set `BACKUP_SUCCESS_HOOK` and `BACKUP_FAILURE_HOOK` to shell commands or webhook URLs for alerting:
+Set `BACKUP_SUCCESS_HOOK` and `BACKUP_FAILURE_HOOK` to shell commands for alerting (they are evaluated by the shell with `HOOK_STATUS` and `HOOK_TIME` set; a bare webhook URL is not executed by itself):
 
 ```env
 BACKUP_FAILURE_HOOK="curl -sf https://hooks.slack.com/... -d'{\"text\":\"Backup failed\"}'"
@@ -135,6 +139,7 @@ BACKUP_FAILURE_HOOK="curl -sf https://hooks.slack.com/... -d'{\"text\":\"Backup 
 When `BACKUP_INCLUDE_HOME=true` (the default), the backup container includes the `plexichat_home` volume (`~/.plexichat/`) in every snapshot; it holds `.machine_key`, keyring files, and the generated admin credentials. However:
 
 *   KEKs that you store as environment variables (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY`) are not inside the restic snapshot. Store them separately in a password manager or secrets manager.
+*   The rest of `.env` (database, S3, and restic passwords) is not in the snapshot either. Keep a copy with your off-site backup material; the deploy script generates fresh values on a new host.
 *   For production, use `PLEXICHAT_SYSTEM_KEY` instead of `.machine_key`. See the [security guide](../security.md).
 
 ### Restore on a fresh host
@@ -142,19 +147,35 @@ When `BACKUP_INCLUDE_HOME=true` (the default), the backup container includes the
 If you lose the primary host, use this procedure:
 
 1.  Deploy a new stack with the deploy script.
-2.  Stop services: `docker compose down`
-3.  Restore the restic repository from your secondary or off-site backup.
-4.  Restore the snapshot:
+2.  Remove the fresh deployment's volumes so the restore starts clean: `docker compose down -v` (only on a genuinely new host).
+3.  Restore the original secret values into `.env` (the `PLEXICHAT_*_KEY` KEKs, `POSTGRES_*`, S3 credentials, and the restic password). They are not in the snapshot; keep them in your secrets manager. See [KEK and keyring considerations](#kek-and-keyring-considerations).
+4.  Restore the snapshot from the surviving repository to a host directory. The repository overrides are needed when the local `backup_repo` volume was lost; the target must be a bind mount because `docker compose run --rm` discards the container filesystem when it exits:
 
     ```bash
-    docker compose run --rm backup /scripts/backup.sh restore latest /restore
+    mkdir -p /tmp/plexichat-restore
+    docker compose run --rm --no-deps \
+      -e RESTIC_REPOSITORY=<secondary-uri> -e RESTIC_PASSWORD=<restic-password> \
+      -v /tmp/plexichat-restore:/restore \
+      backup /scripts/backup.sh restore latest /restore
     ```
 
-5.  Copy restored files into their volumes.
-6.  Restore the database:
+5.  Copy the restored files into their volumes (the snapshot contains `plexichat-home/` and `rustfs-data/`):
 
     ```bash
-    docker compose run --rm backup /scripts/backup.sh restore-db latest
+    docker compose run --rm --no-deps -v /tmp/plexichat-restore:/restore \
+      -v plexichat_home:/target \
+      backup sh -c 'cp -a /restore/plexichat-home/. /target/'
+    docker compose run --rm --no-deps -v /tmp/plexichat-restore:/restore \
+      -v rustfs_data:/target \
+      backup sh -c 'cp -a /restore/rustfs-data/. /target/'
+    ```
+
+6.  Restore the database. `db` starts empty with the credentials from step 3 because the backup service depends on it:
+
+    ```bash
+    docker compose run --rm \
+      -e RESTIC_REPOSITORY=<secondary-uri> -e RESTIC_PASSWORD=<restic-password> \
+      backup /scripts/backup.sh restore-db latest
     ```
 
 7.  Start the stack: `docker compose up -d`
@@ -372,6 +393,8 @@ For manual failover, update DNS to point to the standby or update the load balan
 # validate-backup.sh
 
 # Restore the latest restic snapshot's database dump into a test database
+# (requires PostgreSQL client tools on the host; the dump path assumes the
+# default BACKUP_DB_DUMP_PATH=/tmp/backup/db)
 createdb plexichat_test
 docker compose exec -T backup restic dump latest tmp/backup/db/plexichat.sql.gz \
   | gunzip | psql -U plexichat plexichat_test
@@ -450,10 +473,10 @@ Run a drill every quarter:
       --kek-dry-run
     ```
 
-3.  Validate the migration:
+3.  Validate the migration (with `--kek-all`, otherwise only the system keyring is checked):
 
     ```bash
-    python main.py migrate-kek --kek-validate
+    python main.py migrate-kek --kek-validate --kek-all
     ```
 
 4.  Perform the migration:

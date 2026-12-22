@@ -176,7 +176,7 @@ For file and media restores, use the Restic CLI in the backup container:
 ```bash
 docker compose exec backup /scripts/backup.sh list
 docker compose exec backup /scripts/backup.sh restore-db
-docker compose exec backup /scripts/backup.sh restore <snapshot>
+docker compose exec backup /scripts/backup.sh restore <snapshot> /tmp/restore
 ```
 
 ## Debug
