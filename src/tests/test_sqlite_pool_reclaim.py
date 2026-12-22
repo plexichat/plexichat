@@ -353,6 +353,92 @@ def test_owner_thread_requeries_after_pool_reclaim(setup_logging, tmp_path):
         db.close()
 
 
+def test_live_select_cursor_is_not_reaped_under_exhaustion(setup_logging, tmp_path):
+    """A reader holding an open SELECT cursor keeps its connection.
+
+    Regression: the idle reaper could not tell a result set mid-read from a
+    leaked thread-local connection. Under exhaustion a sibling request closed
+    the reader's connection and handed it out, and the reader's next fetch
+    raised "Cannot operate on a closed database".
+    """
+    db_path = str(tmp_path / "cursor_guard.db")
+    config.setup(
+        config_path=str(tmp_path / "cfg_cursor_guard.yaml"),
+        default_config={
+            "database": {
+                "type": "sqlite",
+                "path": db_path,
+                "connection_pool": {
+                    "min_connections": 1,
+                    "max_connections": 1,
+                    "idle_reclaim_seconds": 0.05,
+                    "connect_timeout": 0.3,
+                },
+            }
+        },
+    )
+    Database.reset()
+    db = Database()
+    db.connect()
+    try:
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        for i in range(1, 6):
+            db.execute("INSERT INTO t (id, v) VALUES (?, ?)", (i, f"row{i}"))
+
+        first_row = {}
+        cursor_ready = threading.Event()
+        resume = threading.Event()
+        outcome = {}
+
+        def reader():
+            cursor = db.execute("SELECT v FROM t ORDER BY id")
+            try:
+                row = cursor.fetchone()
+                first_row["v"] = tuple(row)[0] if row is not None else None
+                cursor_ready.set()
+                resume.wait(timeout=10)
+                outcome["rest"] = [tuple(row)[0] for row in cursor.fetchall()]
+            except Exception as exc:
+                outcome["err"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    cursor.close()
+                finally:
+                    db._release_conn()
+                    cursor_ready.set()
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            assert cursor_ready.wait(timeout=5)
+            assert first_row.get("v") == "row1"
+            # The connection backing the live cursor sits idle past the
+            # reclaim threshold (it is between two fetches).
+            time.sleep(0.15)
+
+            # The only pool slot is held by the reader: a sibling request must
+            # time out rather than reap the connection out from under it.
+            with pytest.raises(TimeoutError):
+                db.fetch_one("SELECT COUNT(*) AS n FROM t")
+            assert "err" not in outcome, outcome.get("err")
+
+            resume.set()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert "err" not in outcome, outcome.get("err")
+            assert outcome.get("rest") == ["row2", "row3", "row4", "row5"]
+            # The result set is consumed and closed: no lease is left behind.
+            assert db._pool._cursor_leases == {}
+
+            # Pool serves new work once the reader is done.
+            assert db.fetch_one("SELECT COUNT(*) AS n FROM t")["n"] == 5
+        finally:
+            resume.set()
+            thread.join(timeout=10)
+    finally:
+        db.close()
+
+
 def test_idle_reclaim_seconds_reads_from_config(setup_logging, tmp_path):
     """The engine wires connection_pool.idle_reclaim_seconds into the pool."""
     pool = _make_pool(tmp_path, max_connections=2, idle_reclaim_seconds=0.123)

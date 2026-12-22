@@ -92,6 +92,16 @@ class ConnectionPool:
         # id(conn) -> (monotonic last-usage, owner thread ident,
         # in-transaction flag, cursor-in-flight flag)
         self._checked_out: Dict[int, Tuple[float, Optional[int], bool, bool]] = {}
+        # id(conn) -> set of live cursor leases (opaque tokens). A SELECT's
+        # result set stays open after execute() returns, and rows may be
+        # fetched much later; while a lease is live the connection must not
+        # be reaped and handed to another thread, or the reader's next fetch
+        # dies with "Cannot operate on a closed database".
+        self._cursor_leases: Dict[int, set] = {}
+        # Lease releases coming from cursor finalizers cannot take the pool
+        # lock (the collecting thread may already hold it), so they are
+        # queued here lock-free and drained by the next pool operation.
+        self._pending_lease_releases: "deque[Tuple[int, Any]]" = deque()
         self._total_created = 0
         self._closed = False
 
@@ -159,6 +169,7 @@ class ConnectionPool:
     def get_connection(self, timeout: float = 30.0) -> Any:
         deadline = time.monotonic() + _bounded_acquire_timeout(timeout)
         with self._condition:
+            self._drain_pending_leases_unlocked()
             if self._closed:
                 raise RuntimeError(f"{self._label} connection pool is closed")
             if not self._available and self._total_created >= self._max_size:
@@ -354,6 +365,56 @@ class ConnectionPool:
                     bool(in_flight),
                 )
 
+    def mark_cursor_open(self, conn: Any) -> Optional[object]:
+        """Register an open cursor/result set on ``conn``.
+
+        Returns an opaque lease token for :meth:`mark_cursor_closed`, or
+        ``None`` when ``conn`` is not tracked (already reclaimed/returned).
+
+        ``mark_in_flight`` only covers ``cursor.execute()`` itself; a SELECT's
+        result set stays open afterwards and rows may be fetched much later.
+        While a lease is live the idle reaper never closes the connection, so
+        the reader can never lose its result set to a sibling request.
+        """
+        conn_id = id(conn)
+        with self._condition:
+            if conn_id not in self._checked_out:
+                return None
+            token = object()
+            self._cursor_leases.setdefault(conn_id, set()).add(token)
+            return token
+
+    def mark_cursor_closed(self, conn: Any, token: Any) -> None:
+        """Release one cursor lease taken by :meth:`mark_cursor_open`."""
+        conn_id = id(conn)
+        with self._condition:
+            self._drop_lease_unlocked(conn_id, token)
+            self._condition.notify_all()
+
+    def defer_cursor_closed(self, conn: Any, token: Any) -> None:
+        """Lock-free lease release for cursor finalizers.
+
+        Called from ``__del__``, where blocking on the pool lock could
+        deadlock (the collecting thread may already hold it). The next pool
+        operation drains the queue under the lock.
+        """
+        self._pending_lease_releases.append((id(conn), token))
+
+    def _drop_lease_unlocked(self, conn_id: int, token: Any) -> None:
+        """Forget one lease. Caller holds ``self._condition``."""
+        leases = self._cursor_leases.get(conn_id)
+        if not leases:
+            return
+        leases.discard(token)
+        if not leases:
+            self._cursor_leases.pop(conn_id, None)
+
+    def _drain_pending_leases_unlocked(self) -> None:
+        """Apply queued finalizer releases. Caller holds ``self._condition``."""
+        while self._pending_lease_releases:
+            conn_id, token = self._pending_lease_releases.popleft()
+            self._drop_lease_unlocked(conn_id, token)
+
     def _reap_idle_unlocked(self, max_idle_seconds: Optional[float] = None) -> int:
         """Close checked-out connections idle past the reclaim threshold.
 
@@ -371,7 +432,12 @@ class ConnectionPool:
         alive are NEVER reclaimed (reclaiming would abort the transaction).
         An abandoned transaction whose owner thread has exited is reclaimed so
         its locks and pool capacity are released.
+
+        A connection with an open cursor/result set (leased via
+        ``mark_cursor_open``) is likewise NEVER reclaimed while its owner
+        thread is alive: the reader may still fetch rows from it.
         """
+        self._drain_pending_leases_unlocked()
         threshold = (
             self._idle_reclaim_seconds if max_idle_seconds is None else max_idle_seconds
         )
@@ -388,15 +454,21 @@ class ConnectionPool:
                 continue
             if now - last_used < threshold:
                 continue
+            if self._cursor_leases.get(conn_id) and self._thread_alive(owner_ident):
+                # An open cursor/result set: the owner may still fetch rows,
+                # so closing the connection would break its reader. Only a
+                # dead owner's abandoned result set is reclaimed.
+                continue
             if in_transaction and self._thread_alive(owner_ident):
                 # Protect a live owner's open transaction, but only within a
                 # generous grace window (see IN_TRANSACTION_ALIVE_GRACE_SECONDS).
                 if now - last_used < IN_TRANSACTION_ALIVE_GRACE_SECONDS:
                     continue
-            # Pop both trackers together so a missing ``_by_id`` entry (should
+            # Pop the trackers together so a missing ``_by_id`` entry (should
             # never happen) cannot leave a zombie entry retried forever.
             conn = self._by_id.pop(conn_id, None)
             self._checked_out.pop(conn_id, None)
+            self._cursor_leases.pop(conn_id, None)
             if conn is None:
                 continue
             self._in_use.discard(conn_id)
@@ -443,12 +515,16 @@ class ConnectionPool:
         """
         conn_id = id(conn)
         with self._condition:
+            self._drain_pending_leases_unlocked()
             if self._closed:
                 return False
             usage = self._checked_out.get(conn_id)
             if usage is not None:
                 last_used, owner_ident, in_transaction, in_flight = usage
                 if in_flight:
+                    return False
+                if self._cursor_leases.get(conn_id) and self._thread_alive(owner_ident):
+                    # Open result set: its reader may still fetch rows.
                     return False
                 if (
                     in_transaction
@@ -459,6 +535,7 @@ class ConnectionPool:
                     return False
                 self._by_id.pop(conn_id, None)
                 self._checked_out.pop(conn_id, None)
+                self._cursor_leases.pop(conn_id, None)
                 self._in_use.discard(conn_id)
             else:
                 for index, available in enumerate(self._available):
@@ -489,11 +566,15 @@ class ConnectionPool:
 
     def return_connection(self, conn: Any, force_close: bool = False) -> None:
         with self._condition:
+            self._drain_pending_leases_unlocked()
             conn_id = id(conn)
             tracked = conn_id in self._in_use
             self._in_use.discard(conn_id)
             self._by_id.pop(conn_id, None)
             self._checked_out.pop(conn_id, None)
+            # An explicit return ends every cursor lease on the connection;
+            # the caller owns the decision that it is done with it.
+            self._cursor_leases.pop(conn_id, None)
             if not tracked:
                 # Already reclaimed (closed) by ``_reap_idle_unlocked`` —
                 # nothing left to return or account for.
@@ -539,6 +620,8 @@ class ConnectionPool:
             self._by_id.clear()
             self._checked_out.clear()
             self._in_use.clear()
+            self._cursor_leases.clear()
+            self._pending_lease_releases.clear()
             self._total_created = 0
             self._condition.notify_all()
 

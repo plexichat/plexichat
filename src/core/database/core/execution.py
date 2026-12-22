@@ -1028,6 +1028,120 @@ def apply_pg_type_fixes(query: str) -> str:
     )
 
 
+class _PoolCursorLease:
+    """Cursor proxy that keeps its pooled connection out of the idle reaper.
+
+    ``mark_in_flight`` protects only the ``cursor.execute()`` call itself. A
+    SELECT's result set stays open after execute() returns and rows may be
+    fetched much later, so between two fetches the owner thread looks exactly
+    like a leaked thread-local connection to the pool's reaper -- which would
+    close the connection and hand it to another request. The lease registers
+    the open result set with the pool and is released exactly once: on
+    ``close()``, on result-set exhaustion, or (lock-free) when the proxy is
+    finalised. Everything else is delegated to the real cursor.
+    """
+
+    __slots__ = ("_cursor", "_pool", "_conn", "_token", "_done")
+
+    def __init__(self, cursor: Any, pool: Any, conn: Any, token: Any):
+        self._cursor = cursor
+        self._pool = pool
+        self._conn = conn
+        self._token = token
+        self._done = False
+
+    def _finish(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        releaser = getattr(self._pool, "mark_cursor_closed", None)
+        if callable(releaser):
+            try:
+                releaser(self._conn, self._token)
+            except Exception as lease_error:
+                logger.debug(f"pool cursor lease release failed: {lease_error}")
+
+    def __del__(self):
+        # Finalizers run at arbitrary points, possibly while the collecting
+        # thread already holds the pool lock: only the lock-free queue is safe.
+        try:
+            if self._done:
+                return
+            self._done = True
+            defer = getattr(self._pool, "defer_cursor_closed", None)
+            if callable(defer):
+                defer(self._conn, self._token)
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            return self._cursor.close()
+        finally:
+            self._finish()
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is None:
+            self._finish()
+        return row
+
+    def fetchmany(self, size=None):
+        if size is None:
+            rows = self._cursor.fetchmany()
+            expected = getattr(self._cursor, "arraysize", 1)
+        else:
+            rows = self._cursor.fetchmany(size)
+            expected = size
+        if len(rows) < expected:
+            self._finish()
+        return rows
+
+    def fetchall(self):
+        try:
+            return self._cursor.fetchall()
+        finally:
+            self._finish()
+
+    def __iter__(self):
+        # Wrap the real iterator instead of returning self: some cursor
+        # adapters (pg8000 wrapper) implement __iter__ but not __next__.
+        iterator = iter(self._cursor)
+        while True:
+            try:
+                row = next(iterator)
+            except StopIteration:
+                self._finish()
+                return
+            yield row
+
+    def __next__(self):
+        try:
+            return next(self._cursor)
+        except StopIteration:
+            self._finish()
+            raise
+
+    def __enter__(self):
+        enter = getattr(self._cursor, "__enter__", None)
+        if enter is not None:
+            enter()
+        return self
+
+    def __exit__(self, *exc_info):
+        try:
+            exit_method = getattr(self._cursor, "__exit__", None)
+            if exit_method is not None:
+                return exit_method(*exc_info)
+            self._cursor.close()
+        finally:
+            self._finish()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
 class _DatabaseExecutionProtocol(Protocol):
     _query_cache: "OrderedDict[str, Tuple[float, Any]]"
     _query_cache_ttl: float
@@ -1064,6 +1178,8 @@ class _DatabaseExecutionProtocol(Protocol):
     def _commit_strict(self, conn: Any, context: str) -> None: ...
 
     def _mark_pool_in_flight(self, conn: Any, in_flight: bool) -> None: ...
+
+    def _lease_pool_cursor(self, conn: Any, cursor: Any) -> DbCursor: ...
 
     def _release_conn(self) -> None: ...
 
@@ -1224,6 +1340,30 @@ class DatabaseExecutionMixin:
             except Exception as mark_error:
                 logger.debug(f"in-flight connection marker failed: {mark_error}")
 
+    def _lease_pool_cursor(
+        self: _DatabaseExecutionProtocol, conn: Any, cursor: Any
+    ) -> DbCursor:
+        """Return ``cursor`` wrapped so its open result set pins ``conn``.
+
+        ``mark_in_flight`` only covers the statement execution itself. A
+        row-returning statement keeps its connection checked out for the
+        caller's fetches, so lease the open result set to the pool: the idle
+        reaper must not close the connection between two fetches and hand it
+        to a sibling request. Pools without lease support (mocks, standalone
+        use) get the raw cursor back.
+        """
+        opener = getattr(self._pool, "mark_cursor_open", None)
+        if not callable(opener):
+            return cursor
+        try:
+            token = opener(conn)
+        except Exception as lease_error:
+            logger.debug(f"pool cursor lease acquisition failed: {lease_error}")
+            return cursor
+        if token is None:
+            return cursor
+        return _PoolCursorLease(cursor, self._pool, conn, token)
+
     def _compile_query(
         self: _DatabaseExecutionProtocol, query: str, has_params: bool
     ) -> str:
@@ -1272,6 +1412,12 @@ class DatabaseExecutionMixin:
         # (IndexError or rows from the wrong query). Reuse the same comment-aware
         # helper the cache-invalidation classifier already uses.
         upper_query = _strip_leading_sql_comments(query).upper()
+        # Row-returning statements keep their connection checked out for the
+        # caller's fetches; everything else returns it right after execute().
+        row_returning = (
+            upper_query.startswith(("SELECT", "PRAGMA", "WITH", "EXPLAIN"))
+            or "RETURNING" in upper_query
+        )
         # Statement preparation (comment stripping, placeholder conversion,
         # PG type rewrites) is pure and depends only on the SQL text. Cache the
         # result so repeated hot queries pay for it once, not per request.
@@ -1285,6 +1431,12 @@ class DatabaseExecutionMixin:
             try:
                 conn = self._get_conn()
                 cursor = conn.cursor()
+                if row_returning:
+                    # Lease the result set BEFORE executing: once the
+                    # statement finishes, in-flight protection is cleared and
+                    # a sibling request could otherwise reap the connection in
+                    # the window before this cursor reaches the caller.
+                    cursor = self._lease_pool_cursor(conn, cursor)
                 start_time = time.time()
 
                 self._mark_pool_in_flight(conn, True)
@@ -1384,10 +1536,7 @@ class DatabaseExecutionMixin:
         # fetch_one()/fetch_all() AFTER the rows are consumed — releasing a
         # connection under a live read cursor lets another thread's statement
         # reset the statement underneath it (IndexError in fetchone).
-        if (
-            not upper_query.startswith(("SELECT", "PRAGMA", "WITH", "EXPLAIN"))
-            and "RETURNING" not in upper_query
-        ):
+        if not row_returning:
             self._release_conn()
 
         return cursor
