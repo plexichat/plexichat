@@ -148,7 +148,7 @@ class MessageRepository(BaseRepository[Message]):
             )
         return rows
 
-    @cached(ttl=60, prefix="messages_list")
+    @cached(ttl=60, prefix="messages_list", single_flight=True)
     def get_by_conversation(
         self,
         conversation_id: SnowflakeID,
