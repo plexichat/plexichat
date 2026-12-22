@@ -133,6 +133,13 @@ async def get_admin_access(
     # 1. Try standard user first (from middleware state)
     user = request.scope.get("state", {}).get("user")
     if user:
+        # A bot token carries its *owner's* ``user_id`` and a delegated
+        # permission map, so returning it here would hand the bot its owner's
+        # instance-admin authority on these admin-only routes (including the
+        # ``users.tier`` write). Bind the session branch to a human user token
+        # exactly like the /Join and report-moderation admin surfaces already
+        # do; a bot credential is refused before the admin-session fallback.
+        require_user_token(user)
         if (
             user.permissions.get("administrator", False)
             or user.permissions.get("admin.*", False)
