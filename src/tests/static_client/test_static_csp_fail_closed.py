@@ -34,6 +34,14 @@ WEAK_VALUES = (
     "default-src 'self'; script-src 'self'; frame-ancestors *",
     "default-src 'self'; script-src https://evil.example; frame-ancestors 'none'",
     "default-src *",
+    # A restrictive baseline without object-src/base-uri is not fail-closed:
+    # object-src falls back to default-src and base-uri does not fall back at
+    # all, so an injected <base> would retarget every relative URL.
+    "default-src 'self'; script-src 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; frame-ancestors 'none'; object-src 'none'",
+    "default-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+    "default-src 'self'; script-src 'self'; frame-ancestors 'none'; object-src 'self'; base-uri 'self'",
+    "default-src 'self'; script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri *",
     "garbage",
     "",
     None,
@@ -42,10 +50,42 @@ WEAK_VALUES = (
 
 STRONG_VALUES = (
     DEFAULT,
-    "default-src 'none'; script-src 'self'; frame-ancestors 'none'; object-src 'none'",
-    "default-src 'self'; script-src 'self' 'nonce-abc123'; frame-ancestors 'none'",
-    "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'self'",
+    "default-src 'none'; script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    "default-src 'self'; script-src 'self' 'nonce-abc123'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
 )
+
+
+def _directives(csp: str) -> dict[str, tuple[str, ...]]:
+    parsed: dict[str, tuple[str, ...]] = {}
+    for chunk in csp.split(";"):
+        tokens = chunk.strip().split()
+        if tokens:
+            parsed[tokens[0].lower()] = tuple(tokens[1:])
+    return parsed
+
+
+def test_default_csp_pins_object_src_and_base_uri():
+    """The shipped SPA policy must spell out both non-inheriting directives."""
+    directives = _directives(DEFAULT)
+    assert directives["object-src"] == ("'none'",)
+    assert directives["base-uri"] == ("'self'",)
+
+
+def test_served_html_header_pins_object_src_and_base_uri(monkeypatch):
+    """The header actually stamped on an SPA page carries both directives."""
+    from src.static_client.router import StaticClientMiddleware, _ResolvedFile
+
+    cfg = _load_config(monkeypatch, "default-src 'self'")
+    middleware = object.__new__(StaticClientMiddleware)
+    middleware._cfg = cfg
+    resolved = _ResolvedFile(
+        file_path=Path("app.html"), cache_control="no-store, max-age=0", is_html=True
+    )
+    headers = dict(StaticClientMiddleware._build_headers(middleware, resolved, 10, {}))
+    directives = _directives(headers[b"content-security-policy"].decode("latin-1"))
+    assert directives["object-src"] == ("'none'",)
+    assert directives["base-uri"] == ("'self'",)
 
 
 def _load_config(monkeypatch, value):

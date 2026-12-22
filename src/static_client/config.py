@@ -83,7 +83,8 @@ class SecurityHeadersConfig:
         "font-src 'self' data:; "
         "img-src 'self' data: blob:; media-src 'self' blob: data:; "
         "worker-src blob:; connect-src 'self' wss:; "
-        "manifest-src 'self'; frame-ancestors 'none';"
+        "manifest-src 'self'; object-src 'none'; base-uri 'self'; "
+        "frame-ancestors 'none';"
     )
 
 
@@ -251,6 +252,12 @@ def _coerce_frame_options(value: Any, default: str = _FRAME_OPTIONS_DEFAULT) -> 
 # reopen XSS / framing on the client surface.
 _CSP_RESTRICTIVE_DEFAULT_SOURCES = frozenset({"'self'", "'none'"})
 _CSP_RESTRICTIVE_FRAME_ANCESTORS = frozenset({"'none'", "'self'"})
+# ``object-src`` falls back to ``default-src``, and ``base-uri`` does not fall
+# back at all: a policy without an explicit ``base-uri`` lets an injected
+# ``<base>`` retarget every relative URL on the token-bearing auth pages. Both
+# must be pinned by the policy itself, not inherited by accident.
+_CSP_RESTRICTIVE_OBJECT_SOURCES = frozenset({"'none'"})
+_CSP_RESTRICTIVE_BASE_URIS = frozenset({"'none'", "'self'"})
 _CSP_SAFE_SCRIPT_SOURCES = frozenset({"'self'", "'none'", "'strict-dynamic'"})
 
 
@@ -281,6 +288,12 @@ def _is_fail_closed_csp(value: str) -> bool:
     if frame_ancestors is not None and not (
         frame_ancestors <= _CSP_RESTRICTIVE_FRAME_ANCESTORS
     ):
+        return False
+    object_src = directives.get("object-src")
+    if object_src is None or not object_src <= _CSP_RESTRICTIVE_OBJECT_SOURCES:
+        return False
+    base_uri = directives.get("base-uri")
+    if base_uri is None or not base_uri <= _CSP_RESTRICTIVE_BASE_URIS:
         return False
     return True
 

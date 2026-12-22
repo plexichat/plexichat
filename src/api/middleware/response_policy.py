@@ -36,6 +36,16 @@ CSP_MEDIA = (
     b"default-src 'none'; object-src 'none'; img-src 'self' data: blob: *; "
     b"media-src 'self' *; frame-ancestors *"
 )
+# Help pages are static HTML with inline styles and no scripts. They live
+# under the API prefix but are not API responses, so without their own
+# canonical value they fell through to the SPA fallback -- the widest script
+# policy in the codebase -- which silently replaced the handler's locked-down
+# ``default-src 'none'``. Keep the handler's policy as the canonical value for
+# help paths: no script source at all, no navigation sinks.
+CSP_HELP = (
+    b"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+    b"base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+)
 CSP_SPA = (
     b"default-src 'self'; object-src 'none'; "
     b"script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
@@ -277,7 +287,14 @@ def enforce_response_policy(
     # Media is deliberately embeddable; every other path gets a frame header.
     result = merge_security_headers(result, include_frame=not is_media)
 
-    csp = CSP_MEDIA if is_media else (CSP_API if is_api else CSP_SPA)
+    if is_media:
+        csp = CSP_MEDIA
+    elif is_help:
+        csp = CSP_HELP
+    elif is_api:
+        csp = CSP_API
+    else:
+        csp = CSP_SPA
     # The canonical values above are static, so they can never carry the
     # per-response nonce a document's inline bootstrap needs. Replacing a
     # strict nonce/hash policy with one of them silently disables every
@@ -311,6 +328,7 @@ def enforce_response_policy(
 
 __all__ = [
     "CSP_API",
+    "CSP_HELP",
     "CSP_MEDIA",
     "CSP_SPA",
     "HSTS_VALUE",
