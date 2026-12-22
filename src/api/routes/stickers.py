@@ -637,20 +637,23 @@ async def delete_sticker(
             await _dispatch_stickers_update(server_id, current_user.user_id)
 
         return {"success": True}
+    except HTTPException:
+        # The explicit 404 for a missing sticker above must survive: the
+        # catch-all below would otherwise rewrite it as a 500 and turn the
+        # status into an existence oracle.
+        raise
     except StickerNotFoundError:
         # M2: a concurrent delete between the get and remove must surface
         # as 404, not the generic 500 from the catch-all below.
         raise HTTPException(status_code=404, detail="Sticker not found")
     except PermissionDeniedError:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": {"code": 400, "message": "Invalid request"}},
-        )
+        # A sticker that exists but belongs to someone else answers exactly
+        # like a missing one; a distinct 403 would confirm the id exists.
+        raise HTTPException(status_code=404, detail="Sticker not found")
     except PackNotFoundError:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": {"code": 400, "message": "Invalid request"}},
-        )
+        # Same indistinguishable 404 (the pack is either gone or not
+        # visible to this caller).
+        raise HTTPException(status_code=404, detail="Sticker not found")
     except Exception as e:
         logger.error(f"Failed to delete sticker {sticker_id}: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete sticker")

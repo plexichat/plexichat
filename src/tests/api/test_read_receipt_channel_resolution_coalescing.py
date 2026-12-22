@@ -203,10 +203,12 @@ async def test_view_denial_still_denied(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_denial_still_403(monkeypatch):
+async def test_participation_denial_maps_to_not_found(monkeypatch):
     # A genuine DM (no backing channel) passes the view gate; the messaging
-    # participation gate still denies a non-participant with 403. Coalescing
-    # the channel lookup must not weaken that live boundary.
+    # participation gate still denies a non-participant. That denial is now
+    # reported as the same 404 as a foreign/missing channel so the status
+    # code cannot confirm that the id exists. Coalescing the channel lookup
+    # must not weaken that live boundary.
     servers = _Servers(channel=None, exists=False, reverse=None)
     monkeypatch.setattr(api, "get_servers", lambda: servers)
     monkeypatch.setattr(api, "get_messaging", lambda: _Messaging())
@@ -219,4 +221,4 @@ async def test_denial_still_403(monkeypatch):
     with request_cache_scope():
         with pytest.raises(HTTPException) as exc:
             await rr.mark_unread(str(CID), body=None, current_user=_user())
-    assert exc.value.status_code == 403
+    assert exc.value.status_code == 404

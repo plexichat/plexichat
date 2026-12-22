@@ -659,15 +659,17 @@ async def acknowledge_messages(
                 ConversationAccessDeniedError,
             )
 
-            if isinstance(e, ConversationNotFoundError):
+            if isinstance(e, HTTPException):
+                raise
+            if isinstance(
+                e, (ConversationNotFoundError, ConversationAccessDeniedError)
+            ):
+                # Same 404 as the channel-view gate above: a missing
+                # conversation and one the caller cannot access must not be
+                # distinguishable, or the status code becomes an id oracle.
                 raise HTTPException(
                     status_code=404,
                     detail={"error": {"code": 404, "message": "Channel not found"}},
-                )
-            if isinstance(e, ConversationAccessDeniedError):
-                raise HTTPException(
-                    status_code=403,
-                    detail={"error": {"code": 403, "message": "Access denied"}},
                 )
             raise
 
@@ -1194,7 +1196,27 @@ async def get_last_read(
             last_read_message_id=result.get("last_read_message_id"),
             last_read_at=result.get("last_read_at"),
         )
-    except Exception:
+    except HTTPException:
+        raise
+    except Exception as e:
+        from src.core.messaging.exceptions import (
+            ConversationAccessDeniedError,
+            ConversationNotFoundError,
+        )
+
+        if isinstance(e, (ConversationAccessDeniedError, ConversationNotFoundError)):
+            # No access is reported exactly like a missing channel (the
+            # channel-view gate above already answers foreign channels with
+            # this 404), so neither the status nor the body discloses whether
+            # the id exists.
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Channel not found"}},
+            )
+        logger.error(
+            f"Error getting last read position for channel {channel_id}: {e}",
+            exc_info=True,
+        )
         raise HTTPException(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
@@ -1274,16 +1296,26 @@ async def mark_unread(
             _mark_unread, current_user.user_id, conv_id, message_id
         )
         return MarkUnreadResponse(success=True, unread_count=new_count)
+    except HTTPException:
+        raise
     except Exception as e:
         from src.core.messaging.exceptions import (
             ConversationAccessDeniedError as MsgConvDenied,
+            ConversationNotFoundError as MsgConvNotFound,
         )
 
-        if isinstance(e, MsgConvDenied):
+        if isinstance(e, (MsgConvDenied, MsgConvNotFound)):
+            # Match the channel-view gate's 404 for a foreign channel: a
+            # missing conversation must look identical, not like a 403 that
+            # confirms the id exists.
             raise HTTPException(
-                status_code=403,
-                detail={"error": {"code": 403, "message": "Access denied"}},
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Channel not found"}},
             )
+        logger.error(
+            f"Error marking messages unread in channel {channel_id}: {e}",
+            exc_info=True,
+        )
         raise HTTPException(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
