@@ -2404,6 +2404,20 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
             "c1b4204c: the personal pack-quota advisory lock uses namespace 122, disjoint from every other quota lock namespace; a stale copy reusing another namespace could deadlock or collide with unrelated quotas."
         ),
     ),
+    # Real security fix landed through the private index: admin sessions must
+    # honour the documented idle timeout, not only the absolute expiry.
+    CommittedFixMarker(
+        key="5ee0d872-admin-session-idle-timeout",
+        path="src/core/admin/auth/session_mixin.py",
+        marker="COALESCE(s.last_seen_at, s.created_at) > ?",
+        why=(
+            "5ee0d872: the admin session lookup enforces the documented idle "
+            "timeout and refreshes last_seen_at on use without extending the "
+            "absolute expiry; a stale committed copy that drops the guard "
+            "leaves an unused admin bearer valid for the whole absolute "
+            "lifetime."
+        ),
+    ),
 )
 
 
