@@ -51,11 +51,11 @@ Key exports:
 *   Registering middleware in the correct order (see [Middleware](#middleware)).
 *   Installing the static client middleware, CORS handlers, and exception handlers.
 *   Mounting the API router at `config.api_prefix` (default `/api/v1`), the WebSocket gateway at `/gateway`, and the docs router.
-*   Running lifespan tasks: presence sweep, poll expiry, media maintenance, telemetry retention, route template registration, cross-worker WebSocket listener, and event queue consumer.
+*   Running lifespan tasks: presence sweep, poll expiry, media maintenance, telemetry retention, route template registration, startup warm-up, the automod-rules backfill, the cross-worker WebSocket listener, and the event queue consumer.
 
 ### `config.py` — configuration
 
-`APIConfig` is a dataclass loaded from `utils.config`. Values are cached for 300 seconds. Key fields include `title`, `description`, `version`, `api_prefix`, `cors_origins`, `cors_allow_methods`, `cors_allow_headers`, `max_request_body_size` (default 10 MB), `max_worker_threads` (default 16), and docs URLs. CORS wildcards (`*`) are rejected unless `allow_wildcard_cors` is explicitly set.
+`APIConfig` is a dataclass loaded from `utils.config`. Values come from a versioned snapshot: it is reused until the config source changes and is re-checked at most once every 5 seconds, so on-disk edits are observed on the next access. Key fields include `title`, `description`, `version`, `api_prefix`, `cors_origins`, `cors_allow_methods`, `cors_allow_headers`, `max_request_body_size` (default 10 MB), `max_worker_threads` (default 16), and docs URLs. CORS wildcards (`*`) are rejected unless `allow_wildcard_cors` is explicitly set.
 
 Use `get_api_config()` to read the config and `clear_api_config_cache()` to force a reload (useful in tests).
 
@@ -67,14 +67,19 @@ Re-exports `get_db`, `get_auth`, `get_current_user`, and `get_optional_user` for
 
 Middleware is registered in `app.py`. In Starlette, the last `add_middleware` call is the outermost layer and runs first. The effective outermost-to-innermost order is:
 
-1.  `LoggingMiddleware` — complete request timing and server-side telemetry
-2.  `IPBlockingMiddleware` — rejects blacklisted IPs before any other work
-3.  `CORSMiddleware` and `CORSPreflightMiddleware` — handles CORS and `OPTIONS` preflight
-4.  `DatabaseMiddleware` — attaches a database session to each request
-5.  `SecurityHeadersMiddleware` — adds security headers to all responses
-6.  `MaxBodySizeMiddleware` — enforces `max_request_body_size` with chunk-aware byte counting (larger caps for `/suite/sum/` and `/suite/stash/` uploads)
-7.  `AuthenticationMiddleware` — validates bearer and cookie tokens, marks internal requests
-8.  `RateLimitMiddleware` (ASGI) — enforces per-user and per-IP rate limits
+1.  `RequestStateMiddleware` (in `app.py`) — detaches per-request state
+2.  `LoggingMiddleware` — complete request timing and server-side telemetry
+3.  `IPBlockingMiddleware` — rejects blacklisted IPs before any other work
+4.  `CORSPreflightPolicyMiddleware`, `CORSMiddleware`, and `CORSPreflightMiddleware` — CORS headers and `OPTIONS` preflight
+5.  `CompressionMiddleware` (Starlette) — compresses eligible responses
+6.  `StaticClientMiddleware` (`src/static_client/router.py`) — only when static client serving is enabled
+7.  `HeadMethodMiddleware` (in `app.py`) — serves `HEAD` through the matching `GET` route
+8.  `DatabaseMiddleware` — attaches a database session to each request
+9.  `SecurityHeadersMiddleware` — adds security headers to all responses
+10. `MaxBodySizeMiddleware` — enforces `max_request_body_size` with chunk-aware byte counting (larger caps for `/suite/sum/` and `/suite/stash/` uploads)
+11. `JSONDepthGuardMiddleware` (`json_depth_guard.py`) — rejects pathologically nested JSON
+12. `AuthenticationMiddleware` — validates bearer and cookie tokens, marks internal requests
+13. `RateLimitMiddleware` (ASGI) — enforces per-user and per-IP rate limits; innermost, and only when rate limiting is enabled
 
 See `middleware/README.md` for details on each middleware.
 

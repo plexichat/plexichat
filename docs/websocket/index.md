@@ -6,7 +6,7 @@ This page is the lifecycle overview. For payload-level detail see [Connection](c
 
 ## Endpoint and handshake
 
-The gateway is mounted at **`/gateway`** by [`src/api/websocket/gateway.py`](../../src/api/websocket/gateway.py). There is no `{{WEBSOCKET_URL}}` template variable and no separate gateway port: use `ws://<host>:<port>/gateway` (or `wss://...` behind TLS) from the same server that serves the API. With the committed defaults ([`src/config_defaults.py`](../../src/config_defaults.py)) that is `ws://127.0.0.1:8000/gateway`.
+The gateway is mounted at **`/gateway`** by [`src/api/websocket/gateway.py`](../../src/api/websocket/gateway.py). There is no separate gateway port: use `ws://<host>:<port>/gateway` (or `wss://...` behind TLS) from the same server that serves the API. `{{WEBSOCKET_URL}}` is one of the placeholders replaced by [`src/api/routes/docs/renderer.py`](../../src/api/routes/docs/renderer.py) (it renders `docs.websocket_url`, default `wss://your-plexichat-host.example/gateway`); the server itself listens on `ws://127.0.0.1:8000/gateway` with the committed defaults ([`src/config_defaults.py`](../../src/config_defaults.py)).
 
 Before the upgrade is accepted, `validate_handshake()` in [`src/api/websocket/handshake.py`](../../src/api/websocket/handshake.py) applies three gates:
 
@@ -21,7 +21,7 @@ Rejection closes the socket with `1008` (policy violation) or `1013` (try again 
 A normal session follows these steps:
 
 1.  Open a WebSocket connection to `/gateway`.
-2.  Receive `HELLO` (`op: 10`) containing `heartbeat_interval_ms` (config default `45000`).
+2.  Receive `HELLO` (`op: 10`) containing `heartbeat_interval` in milliseconds (config default `45000`).
 3.  Send `IDENTIFY` (`op: 2`) with an `Authorization`-style token ticket, an `intents` integer, and optional `properties` / `compress` fields.
 4.  Receive `DISPATCH` (`op: 0`, `t: "READY"`) with a `session_id` and sequence `s`. Save both.
 5.  Send `HEARTBEAT` (`op: 1`) on the interval from `HELLO` and expect `HEARTBEAT_ACK` (`op: 11`). Liveness is checked against twice the interval, so missing two intervals closes the connection with `4009` ([`src/api/websocket/connection.py`](../../src/api/websocket/connection.py)).
@@ -46,7 +46,7 @@ Every gateway frame uses the same envelope:
 |---|---|
 | `op` | Integer opcode identifying the action. See [Gateway opcodes](opcodes.md). |
 | `d` | Event or command data; its schema depends on `op` and `t`. |
-| `s` | Sequence number, present on dispatch frames (`op: 0`). Save the highest value you receive for resume. |
+| `s` | Sequence number, present on dispatch frames (`op: 0`) and on the sequenced `RATCHET_UPDATE` frame (`op: 50`). Save the highest value you receive for resume. |
 | `t` | Dispatch event name, present when `op` is `DISPATCH`, for example `MESSAGE_CREATE`. |
 
 Sequence numbers let you detect gaps. On reconnect you pass the last `s` you observed in `RESUME`; missed events are replayed when the session is still resumable.
@@ -103,7 +103,7 @@ ws.onmessage = (event) => {
     }));
     heartbeatTimer = setInterval(() => {
       ws.send(JSON.stringify({ op: 1, d: lastSeq })); // HEARTBEAT
-    }, frame.d.heartbeat_interval_ms);
+    }, frame.d.heartbeat_interval);
   } else if (frame.op === 0) {           // DISPATCH
     console.log(frame.t, frame.d);
   } else if (frame.op === 9) {           // INVALID_SESSION

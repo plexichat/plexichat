@@ -15,13 +15,15 @@ This page is the reference for the JSON representations shared by the Plexichat 
 
 ## Snowflake identifiers
 
-Every entity ID is a Twitter-style Snowflake: a 64-bit integer serialized as a **decimal string** so JavaScript clients do not lose precision above `Number.MAX_SAFE_INTEGER`. The generator is `src/utils/encryption/core/snowflake.py`; the shared response type is `SnowflakeID` in `src/api/schemas/common.py`.
+Every entity ID is a Twitter-style Snowflake: a 64-bit integer serialized as a **decimal string** so JavaScript clients do not lose precision above `Number.MAX_SAFE_INTEGER`. The shared response type is `SnowflakeID` in `src/api/schemas/common.py`. Two generators are in use, with **different epochs and bit splits**, so decode an ID only with the layout of the code that produced it (see [Bit layout](#bit-layout)).
 
 ```json
 { "id": "123456789012345678" }
 ```
 
 ### Bit layout
+
+**Shared generator** (`SnowflakeGenerator` in `src/utils/encryption/core/snowflake.py`, used by the encryption/ratchet paths):
 
 ```text
  63  62                  22 21     17 16     12 11          0
@@ -47,7 +49,19 @@ The generator composes an ID as:
 
 The epoch is `1704067200000` ms (`2024-01-01T00:00:00Z`); the stored timestamp is `unix_ms - epoch`.
 
-### Worker and datacenter IDs
+**Legacy messaging generator** (`BaseService._compose_id` in `src/core/messaging/services/base.py`, used for message, conversation, attachment, pin and related IDs; the source comment calls it the legacy generator):
+
+```text
+ 63                          22 21                 12 11          0
++-----------------------------+---------------------+-------------+
+| 42-bit timestamp            | 10-bit machine id   | 12-bit      |
+| (ms since epoch)            |                     | sequence    |
++-----------------------------+---------------------+-------------+
+```
+
+Its epoch is `1420070400000` ms (`2015-01-01T00:00:00Z`, the Discord epoch), and the 10-bit field is a single machine ID, not a datacenter/worker pair. Decoding a messaging ID with the shared layout's epoch reports a timestamp roughly nine years in the future.
+
+### Worker and datacenter IDs (shared generator)
 
 Constructor values outside `0`–`31` raise `ValueError`. Resolution order:
 
@@ -57,6 +71,8 @@ Constructor values outside `0`–`31` raise `ValueError`. Resolution order:
 
 For distributed deployments set both environment variables explicitly (or let the coordinator assign them) so two workers never emit the same `(timestamp, sequence)` pair.
 
+The legacy messaging generator has no datacenter split: its 10-bit machine ID comes from `PLEXICHAT_MACHINE_ID` when set, otherwise from a hostname/PID derivation (or a random per-process fallback), and a Valkey coordinator can pin it.
+
 ### Accepted input and bounds
 
 - The schema-level maximum is `SNOWFLAKE_MAX = 2**63 - 1` (`src/core/security/hardening/numbers.py`). `SnowflakeID` accepts non-negative integers and strings, rejects booleans, negatives and out-of-range values, and serializes as a string.
@@ -64,6 +80,8 @@ For distributed deployments set both environment variables explicitly (or let th
 - `0` is a valid schema-level sentinel ("no id / clear", e.g. clearing `system_channel_id`). Path and query parameters use `parse_id`, which requires at least `1`.
 
 ### Decoding a Snowflake
+
+The snippet below decodes IDs from the **shared generator**. For legacy messaging IDs use the same shifts with `EPOCH = 1420070400000` and `machine_id: (n >> 12) & 0x3FF` (no datacenter/worker split).
 
 ```python
 EPOCH = 1704067200000  # 2024-01-01T00:00:00Z
@@ -97,7 +115,7 @@ function parseSnowflake(id) {
 console.log(parseSnowflake("123456789012345678"));
 ```
 
-The result matches `SnowflakeGenerator.parse()`. Convert `timestamp` with the helpers below to obtain a `datetime`/`Date` accurate to the millisecond; no separate read of `created_at` is needed for that purpose.
+For shared-generator IDs the result matches `SnowflakeGenerator.parse()`. Prefer the response's `created_at` field when you need an entity's timestamp: ID-derived time is only as reliable as your assumption about which generator produced the ID.
 
 ## Timestamps
 

@@ -39,7 +39,7 @@ Enum values and reason strings are generated from the committed source. `4006` a
 | `4011` | `SHARDING_REQUIRED` | Sharding required | No | The server requires sharding for this workload. Defined for protocol compatibility; no current gateway handler emits it. Not resumable. |
 | `4012` | `INVALID_API_VERSION` | Invalid API version | No | Unsupported API or gateway version. Defined for protocol compatibility; no current gateway handler emits it. Not resumable. |
 | `4013` | `INVALID_INTENTS` | Invalid intents | No | `IDENTIFY` sent an `intents` value rejected by `validate_intents()`. Fix the bitmask ([Intents](intents.md)), then re-identify. |
-| `4014` | `DISALLOWED_INTENTS` | Disallowed intents | No | `IDENTIFY` requested privileged intents without approval. Remove the privileged bits ([Intents](intents.md)) or obtain approval, then re-identify. |
+| `4014` | `DISALLOWED_INTENTS` | Disallowed intents | No | `IDENTIFY` requested privileged intents. Remove the privileged bits ([Intents](intents.md)); the gateway has no approval path. |
 | `4015` | `VERSION_OUTDATED` | Client version outdated | No | Client version outdated. Defined for protocol compatibility; no current gateway handler emits it. Not resumable. |
 | `4016` | `SERVER_MAINTENANCE` | Server entering maintenance | No | Server entering maintenance. Defined for protocol compatibility; no current gateway handler emits it. Not resumable. |
 | `4017` | `SERVER_SHUTDOWN` | Server shutting down | No | Server shutting down. `close_all_connections()` uses this code by default after notifying clients with `SERVER_STATUS`. Reconnect when the server is available again. |

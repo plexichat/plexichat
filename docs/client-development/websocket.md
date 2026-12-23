@@ -209,7 +209,7 @@ const DEFAULT_INTENTS =
 
 ### Privileged intents
 
-These intents require approval. If you request them without permission, the gateway closes the connection with close code `4014` (Disallowed Intents).
+The gateway always refuses these bits with close code `4014` (Disallowed Intents); there is no approval flow.
 
 - `GUILD_MEMBERS` (`1 << 1`)
 - `GUILD_PRESENCES` (`1 << 8`)
@@ -976,9 +976,10 @@ You can resume (op `6`) after `4000`, `4001`, `4002`, `4003`, `4005`, `4007`, `4
 | --- | --- |
 | Identify (op `2`) | 5 per 10 seconds per connection |
 | Resume (op `6`) | 5 per 10 seconds per connection |
-| Other payloads | 120 per 60 seconds per connection (outbound dispatch) |
+| All inbound frames | 1000 per 10 seconds per connection |
+| Outbound dispatch | 120 events per 60 seconds per connection |
 
-Exceeding the outbound dispatch limit closes the connection with code `4008`. Expensive inbound opcodes have additional per-connection ceilings (`INBOUND_RATE_LIMITS` in `src/api/websocket/handlers/__init__.py`); over-budget inbound frames are dropped rather than closing the socket. An IDENTIFY that would exceed the per-user connection cap is also rejected with `4008`.
+Exceeding the outbound dispatch limit drops the excess frames and increments a counter exposed through `get_rate_limit_metrics()`; the socket stays open. Expensive inbound opcodes have additional per-connection ceilings (`INBOUND_RATE_LIMITS` in `src/api/websocket/handlers/__init__.py`); over-budget inbound frames are dropped rather than closing the socket. An IDENTIFY that would exceed the per-user connection cap is rejected with `4008`.
 
 ## Troubleshooting
 

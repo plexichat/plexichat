@@ -16,10 +16,12 @@ For exact request and response schemas, use the generated OpenAPI document at
 
 Examples in this repository use two placeholders:
 
-| Placeholder | Default value | Meaning |
+| Placeholder | Meaning | Rendered value |
 |---|---|---|
-| `{{BASE_URL}}` | `http://127.0.0.1:8000/api/v1` | REST base URL (`api.api_prefix` in `src/config_defaults.py`) |
-| `{{WS_URL}}` | `ws://127.0.0.1:8000/gateway` | WebSocket gateway (top level, not under the API prefix) |
+| `{{BASE_URL}}` (also `{{API_BASE_URL}}`) | REST base URL | `docs.base_url`, default `https://your-plexichat-host.example/api/v1` |
+| `{{WS_URL}}` (also `{{WEBSOCKET_URL}}`) | WebSocket gateway (top level, not under the API prefix) | `docs.websocket_url`, default `wss://your-plexichat-host.example/gateway` |
+
+The placeholders are substituted by `src/api/routes/docs/renderer.py`. A local development server actually listens on `http://127.0.0.1:8000/api/v1` and `ws://127.0.0.1:8000/gateway` (`server.host`, `server.port`, `api.api_prefix` in `src/config_defaults.py`); set `docs.base_url` / `docs.websocket_url` when the address a reader should use differs from the defaults above.
 
 ## Check that the server is reachable
 

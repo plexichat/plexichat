@@ -381,7 +381,7 @@ const Intents = {
 const intents = 3178237;
 ```
 
-`GUILD_MEMBERS`, `GUILD_PRESENCES`, and `MESSAGE_CONTENT` are privileged and require approval (`GatewayIntent.privileged_intents()`); invalid intents close the socket with `4013` and disallowed ones with `4014`. See [Gateway intents](../websocket/intents.md).
+`GUILD_MEMBERS`, `GUILD_PRESENCES`, and `MESSAGE_CONTENT` are privileged (`GatewayIntent.privileged_intents()`), and any mask containing them is refused at `IDENTIFY` with `4014`; the gateway has no approval path. Invalid intents close the socket with `4013`. See [Gateway intents](../websocket/intents.md).
 
 ### Gateway opcodes
 

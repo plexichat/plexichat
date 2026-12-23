@@ -75,7 +75,7 @@ The **Required intent** column describes the live intent gate:
   its `server_id` is unset and its `channel_id` is set.
 * `None` means the router tables do not require an intent for the event; the
   event still goes through audience resolution and per-socket authorization.
-* "Privileged" intents require approval before `IDENTIFY` is accepted.
+* "Privileged" intents are always refused at `IDENTIFY` with `4014`; the gateway has no approval path.
 
 ### Session and errors
 
@@ -441,8 +441,8 @@ mixed-version compatibility.
 **Ordering.** The publisher stamps `ts`; the receiver drops a delayed delivery
 whose version predates the newest delivery for the same resource. The resource
 key is built from the first present field among `artifact_id`, `workbook_id`,
-`message_id`, `conversation_id`, `channel_id`, `server_id`, `user_id`, and
-`id`; the event type is deliberately *not* part of the key, so a delayed delete
+`message_id`, `id`, `conversation_id`, `channel_id`, `server_id`, `user_id`;
+the event type is deliberately *not* part of the key, so a delayed delete
 is compared against a newer create for the same resource. `SECURITY_LOGOUT` and
 `SECURITY_ALERT` are exempt: a stale revocation is harmless, while a dropped
 one would leave a revoked socket open. Envelopes with a missing, boolean,
@@ -485,5 +485,5 @@ shared token cache. Clients should still disconnect promptly on these events.
 * [WebSocket gateway](index.md) — overall lifecycle and payload shape.
 * [Gateway connection flow](connection.md) — identify, heartbeat, and resume.
 * [Gateway opcodes](opcodes.md) — all opcodes, including `50` and `60`–`68`.
-* [Gateway intents](intents.md) — bitmask values and approval requirements.
+* [Gateway intents](intents.md) — bitmask values and privileged-intent rejection.
 * [Gateway close codes](close-codes.md) — which closes are resumable and what to do next.

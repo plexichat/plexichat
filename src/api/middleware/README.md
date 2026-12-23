@@ -10,14 +10,19 @@ Middleware handles cross-cutting concerns such as authentication, rate limiting,
 
 Middleware runs from outermost to innermost on the way in, then in reverse on the way out. The order defined in `app.py` is:
 
-1.  `LoggingMiddleware` (`logging.py`) — outermost; measures total request duration
-2.  `IPBlockingMiddleware` (`ip_blocking.py`) — rejects blacklisted IPs at the perimeter
-3.  `CORSMiddleware` and `CORSPreflightMiddleware` — handles CORS headers and `OPTIONS` preflight
-4.  `DatabaseMiddleware` (`database.py`) — attaches and cleans up a database session
-5.  `SecurityHeadersMiddleware` (`security.py`) — adds security headers to every response, including `413` body-too-large responses
-6.  `MaxBodySizeMiddleware` (defined in `app.py`) — enforces `max_request_body_size` by tracking actual bytes from `receive()`; uses larger caps for `/suite/sum/` and `/suite/stash/` uploads
-7.  `AuthenticationMiddleware` (`authentication.py`) — validates tokens and populates `request.state.user`
-8.  `RateLimitMiddleware` (`rate_limiting.py`) — innermost HTTP middleware; enforces per-user and per-IP buckets
+1.  `RequestStateMiddleware` (in `app.py`) — outermost; detaches per-request state
+2.  `LoggingMiddleware` (`logging.py`) — measures total request duration
+3.  `IPBlockingMiddleware` (`ip_blocking.py`) — rejects blacklisted IPs at the perimeter
+4.  `CORSPreflightPolicyMiddleware`, `CORSMiddleware` and `CORSPreflightMiddleware` (in `app.py`) — CORS headers and `OPTIONS` preflight
+5.  `CompressionMiddleware` (Starlette) — compresses eligible responses
+6.  `StaticClientMiddleware` (`src/static_client/router.py`) — static client serving, when enabled
+7.  `HeadMethodMiddleware` (in `app.py`) — serves `HEAD` through the matching `GET` route
+8.  `DatabaseMiddleware` (`database.py`) — attaches and cleans up a database session
+9.  `SecurityHeadersMiddleware` (`security.py`) — adds security headers to every response, including `413` body-too-large responses
+10. `MaxBodySizeMiddleware` (defined in `app.py`) — enforces `max_request_body_size` by tracking actual bytes from `receive()`; uses larger caps for `/suite/sum/` and `/suite/stash/` uploads
+11. `JSONDepthGuardMiddleware` (`json_depth_guard.py`) — rejects pathologically nested JSON before decoding
+12. `AuthenticationMiddleware` (`authentication.py`) — validates tokens and populates `request.state.user`
+13. `RateLimitMiddleware` (`rate_limiting.py`) — innermost; enforces per-user and per-IP buckets
 
 ## Components
 

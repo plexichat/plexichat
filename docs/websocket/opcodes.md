@@ -21,8 +21,9 @@ For the events carried by `DISPATCH`, see [Events](events.md) and
   handler runs.
 * `d` is the payload. It may be an object, a boolean, a scalar, or `null`.
 * `DISPATCH` (`0`) frames additionally carry `s` (a monotonically increasing
-  sequence number) and `t` (the event type name). All other opcodes carry no
-  `s` or `t`.
+  sequence number) and `t` (the event type name). The sequenced
+  `RATCHET_UPDATE` frame (`50`) also carries `t` and `s`. Every other opcode
+  carries neither.
 
 A `DISPATCH` frame therefore looks like this:
 

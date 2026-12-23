@@ -82,8 +82,8 @@ opcodes use `op` and `d`:
 |-------|---------|
 | `op` | Required integer [opcode](opcodes.md). |
 | `d` | Payload object (or scalar for some server frames). |
-| `s` | Per-connection, monotonically increasing sequence number; set only on `DISPATCH`. Save it for resume. |
-| `t` | Dispatch event name, set only when `op` is `0`. |
+| `s` | Per-connection, monotonically increasing sequence number; set on `DISPATCH` and on the sequenced `RATCHET_UPDATE` (`op: 50`) frame. Save it for resume. |
+| `t` | Dispatch event name, set when `op` is `0` and on `RATCHET_UPDATE` (`op: 50`). |
 
 A missing `op`, a non-object frame, or invalid JSON is closed with `4002
 DECODE_ERROR`. An unrecognized opcode is closed with `4001 UNKNOWN_OPCODE`.

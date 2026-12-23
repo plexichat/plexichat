@@ -4,14 +4,14 @@ Business logic for the Plexichat server. Each core package owns its data models,
 
 ## Structure
 
-Each module follows a consistent layout:
+Most modules follow this layout (a module may use a `manager/` package instead of a single `manager.py`, and only some modules define every file):
 
 ```
 module/
   __init__.py       # Initialization and public exports
-  manager.py        # Business logic
+  manager.py        # Business logic (or a manager/ package)
   models.py         # Dataclasses
-  schema.py         # Validation schemas
+  schema.py         # Database DDL (CREATE TABLE IF NOT EXISTS ...)
   exceptions.py     # Module-specific exceptions
   README.md         # Module documentation
 ```
@@ -124,7 +124,7 @@ Syncs user settings:
 |--------|-------------|
 | `admin/` | Administrative operations |
 | `applications/` | Bot applications and OAuth |
-| `artifacts/` | Collaborative artifacts (whiteboards, live editors) and the `artifact_ops` log. Real-time fabric uses opcodes `60`–`63`. |
+| `artifacts/` | Collaborative artifacts (whiteboards, live editors) and the `artifact_ops` log. Real-time fabric uses opcodes `60`–`63` and `68`. |
 | `automod/` | Auto-moderation rules and actions |
 | `avatars/` | Avatar storage for users and servers |
 | `embeds/` | Rich embed handling |
