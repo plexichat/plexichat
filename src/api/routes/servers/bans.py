@@ -12,7 +12,11 @@ from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 
 import utils.logger as logger
 from src.core.security.hardening import parse_id
-from src.core.events.gateway_emit import emit_guild_ban_add, emit_guild_ban_remove
+from src.core.events.gateway_emit import (
+    emit_guild_ban_add,
+    emit_guild_ban_remove,
+    emit_guild_member_remove,
+)
 from .members import _invalidate_member_access_caches
 
 router = APIRouter()
@@ -172,6 +176,10 @@ async def ban_member(
             delete_message_days=delete_message_days,
         )
         emit_guild_ban_add(sid, uid, reason=reason)
+        # A ban also removes the membership: tell every remaining member so
+        # their member lists drop the banned user (GUILD_BAN_ADD is scoped to
+        # moderators who can read bans, not to the whole guild).
+        emit_guild_member_remove(sid, uid)
         # A ban removes the member; drop cached API responses so the banned
         # user cannot keep reading the roster/channels from a stale 200.
         _invalidate_member_access_caches()

@@ -966,6 +966,29 @@ def emit_guild_role_delete(server_id: int, role_id: int) -> None:
 
 
 # --------------------------------------------------------------------------
+# Server membership
+# --------------------------------------------------------------------------
+@_non_raising
+def emit_guild_member_remove(server_id: int, user_id: int) -> None:
+    """Notify a guild's remaining members that ``user_id`` is no longer in it.
+
+    ``GUILD_MEMBER_REMOVE`` was defined, routed (GUILD_MEMBERS intent) and
+    handled by the web client, but nothing ever dispatched it: kick, ban and
+    leave removed the membership rows silently, so every other open client
+    kept rendering the departed member until a manual refetch. The event is
+    emitted after the removal commits; the target is gone from the roster by
+    then, so the router's server fan-out cannot deliver it to them, and the
+    dispatcher's live membership re-check withholds it even from a stale
+    audience snapshot.
+    """
+    _emit(
+        EventType.GUILD_MEMBER_REMOVE,
+        {"guild_id": str(server_id), "user": {"id": str(user_id)}},
+        server_id=server_id,
+    )
+
+
+# --------------------------------------------------------------------------
 # Server bans
 # --------------------------------------------------------------------------
 def _ban_event_recipients(server_id: int) -> List[int]:

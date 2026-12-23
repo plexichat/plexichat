@@ -6,6 +6,7 @@ from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.database import invalidate_user_servers
+from src.core.events.gateway_emit import emit_guild_member_remove
 from src.core.security.hardening import parse_id
 
 import utils.logger as logger
@@ -56,6 +57,8 @@ async def leave_server(
         # Leaving revokes membership just like a kick; clear the per-viewer
         # response caches so the former member cannot keep reading them.
         _invalidate_member_access_caches()
+        # Remaining members must see the departed user leave their lists.
+        emit_guild_member_remove(sid, current_user.user_id)
         return SuccessResponse(success=True, message=None)
     except HTTPException:
         raise

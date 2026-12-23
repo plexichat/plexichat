@@ -240,6 +240,7 @@
     "src/tests/api/test_media_serving_token_verify_once.py": 1,
     "src/tests/api/test_media_serving_uid_binding.py": 0,
     "src/tests/api/test_member_revocation_cache_invalidation.py": 1,
+    "src/tests/api/test_membership_moderation_http_contract.py": 0,
     "src/tests/api/test_message_audience_fail_closed.py": 0,
     "src/tests/api/test_message_broadcast_task_registry.py": 1,
     "src/tests/api/test_message_cache_credential_isolation.py": 1,

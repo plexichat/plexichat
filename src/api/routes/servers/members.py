@@ -15,6 +15,7 @@ from src.api.schemas.servers import (
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.routes.users.helpers import authenticated_cache_key
 from src.core.database import cached, invalidate_pattern
+from src.core.events.gateway_emit import emit_guild_member_remove
 from src.core.security.hardening import parse_id
 
 import utils.logger as logger
@@ -588,6 +589,9 @@ async def kick_member(
         servers_mod.kick_member(current_user.user_id, sid, target_user_id, reason)
         # The kick is committed: the target must lose cached API access now.
         _invalidate_member_access_caches()
+        # Other clients' member lists must drop the kicked user immediately;
+        # the event's server fan-out re-checks live membership per recipient.
+        emit_guild_member_remove(sid, target_user_id)
         return SuccessResponse(success=True, message=None)
     except HTTPException:
         raise
