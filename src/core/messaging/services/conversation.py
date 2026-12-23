@@ -2,7 +2,7 @@
 Conversation service - Business logic for conversations.
 """
 
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from ..models import (
     Conversation,
@@ -252,23 +252,19 @@ class ConversationService(BaseService):
                 if int(sender_id) not in {int(fid) for fid in (friend_ids or [])}:
                     raise ConversationAccessDeniedError("Recipient does not accept DMs")
 
-    def enforce_conversation_dm_privacy(
-        self, conversation_id: SnowflakeID, user_id: SnowflakeID
+    def _enforce_conversation_row_dm_privacy(
+        self,
+        row: Optional[Dict[str, Any]],
+        conversation_id: SnowflakeID,
+        user_id: SnowflakeID,
     ) -> None:
-        """Fail-closed DM-privacy gate for the batch participant-add path.
+        """Apply the batch-add privacy rules to one already-loaded row.
 
-        ``add_participant_to_conversations`` inserts a user into arbitrary
-        conversation ids without the per-pair checks that ``create_group`` and
-        ``add_participant`` apply. A group DM id handed to that public API would
-        otherwise re-admit a blocked / ``none`` / friends-only-excluded user.
-
-        Server channel conversations are also GROUP rows, but they are backed
-        by a ``server_id`` and admit members via server membership, not DM
-        privacy; those are skipped. Anything else GROUP-shaped is treated as a
-        group DM, including rows with unreadable metadata, so a malformed row
-        can never downgrade the check.
+        Shared by the point and bulk gates so both make the exact same
+        decision: the row is the only input besides the ids, and ``None``
+        (missing/deleted conversation) is a no-op because the batch insert
+        surfaces the missing row itself.
         """
-        row = self._repo.get_by_id(conversation_id)
         if row is None:
             # No roster to vet; the batch insert surfaces the missing row.
             return
@@ -296,6 +292,51 @@ class ConversationService(BaseService):
         for existing_id in self._participant_svc.get_participant_ids(conversation_id):
             if existing_id != user_id:
                 self.enforce_group_dm_privacy(existing_id, user_id)
+
+    def enforce_conversation_dm_privacy(
+        self, conversation_id: SnowflakeID, user_id: SnowflakeID
+    ) -> None:
+        """Fail-closed DM-privacy gate for the batch participant-add path.
+
+        ``add_participant_to_conversations`` inserts a user into arbitrary
+        conversation ids without the per-pair checks that ``create_group`` and
+        ``add_participant`` apply. A group DM id handed to that public API would
+        otherwise re-admit a blocked / ``none`` / friends-only-excluded user.
+
+        Server channel conversations are also GROUP rows, but they are backed
+        by a ``server_id`` and admit members via server membership, not DM
+        privacy; those are skipped. Anything else GROUP-shaped is treated as a
+        group DM, including rows with unreadable metadata, so a malformed row
+        can never downgrade the check.
+        """
+        row = self._repo.get_by_id(conversation_id)
+        self._enforce_conversation_row_dm_privacy(row, conversation_id, user_id)
+
+    def enforce_conversations_dm_privacy(
+        self, conversation_ids: List[SnowflakeID], user_id: SnowflakeID
+    ) -> None:
+        """Bulk form of :meth:`enforce_conversation_dm_privacy`.
+
+        A server join hands this gate every text channel's conversation at
+        once, and the point form re-read the same conversation row for each
+        one -- N point SELECTs (each with a correlated participant count)
+        inside the join's write transaction. Resolve all rows with one
+        bounded ``IN`` read and then apply the identical per-row rules in the
+        caller's order, so the first offending id raises exactly the error
+        the sequential form raised. Ids the bulk reader cannot key (anything
+        that is not a plain integer) keep the point-query fallback, so their
+        behaviour is unchanged.
+        """
+        ids = list(conversation_ids or ())
+        if not ids:
+            return
+        rows = self._repo.get_by_ids(ids)
+        for conversation_id in ids:
+            try:
+                row = rows.get(int(conversation_id))
+            except (TypeError, ValueError):
+                row = self._repo.get_by_id(conversation_id)
+            self._enforce_conversation_row_dm_privacy(row, conversation_id, user_id)
 
     def create_group(
         self,

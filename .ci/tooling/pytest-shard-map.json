@@ -2899,6 +2899,7 @@
     "src/tests/servers/test_invite_creator_owner_state.py": 0,
     "src/tests/servers/test_invite_delete_owner_id_type_confusion.py": 1,
     "src/tests/servers/test_invite_join_concurrency.py": 0,
+    "src/tests/servers/test_invite_join_conversation_privacy_batching.py": 1,
     "src/tests/servers/test_invite_join_expiry_at_write_atomic.py": 0,
     "src/tests/servers/test_invite_quota_concurrency.py": 0,
     "src/tests/servers/test_invite_redeem_atomic_transition.py": 1,

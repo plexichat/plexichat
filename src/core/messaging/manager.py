@@ -334,10 +334,12 @@ class MessagingManager(BaseManager):
         # enforced by create_group / add_participant. Vet group DMs against
         # every current member before the bulk insert; server channel
         # conversations (GROUP rows with a server_id) are left alone.
-        for conversation_id in conversation_ids:
-            self._conversation_svc.enforce_conversation_dm_privacy(
-                conversation_id, user_id
-            )
+        # One bulk conversation read resolves the whole list; the per-row
+        # rules (and the per-participant vetting of real group DMs) are
+        # exactly those of enforce_conversation_dm_privacy.
+        self._conversation_svc.enforce_conversations_dm_privacy(
+            conversation_ids, user_id
+        )
         self._participant_svc.add_user_to_multiple_conversations(
             user_id, conversation_ids, role
         )

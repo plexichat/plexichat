@@ -55,6 +55,56 @@ class ConversationRepository(BaseRepository[Conversation]):
             (conv_id,),
         )
 
+    #: Bound for the ``id IN (...)`` list below so a whole server's channel
+    #: conversations never cross the backend bind-variable ceiling.
+    _BULK_READ_CHUNK = 256
+
+    def get_by_ids(self, conv_ids) -> Dict[int, Dict[str, Any]]:
+        """Bulk counterpart of :meth:`get_by_id` for whole-server fan-outs.
+
+        Returns ``{conversation_id: row}`` for the live conversations among
+        ``conv_ids``. Every chunk is one ``IN`` query instead of one point
+        query per id, so the caller's statement count is independent of the
+        number of ids. The projection is deliberately limited to the columns
+        the DM-privacy gate reads (``id``, ``conversation_type``,
+        ``metadata``): ``get_by_id``'s correlated participant count is not
+        part of that decision and would re-run once per row inside the join
+        write transaction.
+
+        Only the same ``deleted = 0`` rows ``get_by_id`` returns are filed,
+        keyed by the genuine integer row id. Ids that are not plain integers
+        are skipped here; callers that must preserve their exact point-query
+        semantics fall back to ``get_by_id`` for them.
+        """
+        unique = []
+        seen = set()
+        for value in conv_ids or ():
+            try:
+                cid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            unique.append(cid)
+        out: Dict[int, Dict[str, Any]] = {}
+        for start in range(0, len(unique), self._BULK_READ_CHUNK):
+            chunk = unique[start : start + self._BULK_READ_CHUNK]
+            in_clause, params = self._build_in_clause(chunk)
+            rows = self._fetch_all(
+                "SELECT id, conversation_type, metadata FROM msg_conversations "
+                f"WHERE id IN {in_clause} AND deleted = 0",
+                params,
+            )
+            for row in rows or ():
+                try:
+                    row_id = row["id"]
+                except (KeyError, TypeError):
+                    continue
+                if type(row_id) is int:
+                    out[row_id] = dict(row)
+        return out
+
     def get_user_conversations(
         self,
         user_id: SnowflakeID,

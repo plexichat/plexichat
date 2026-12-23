@@ -67,7 +67,7 @@ SITES = [
     (
         "src/core/messaging/manager.py",
         "add_participant_to_conversations",
-        {"enforce_conversation_dm_privacy"},
+        {"enforce_conversations_dm_privacy"},
         (),
         "batch gate for group DMs; server-channel GROUP rows skipped by design",
     ),
@@ -102,6 +102,24 @@ GATES = {
     (
         "src/core/messaging/services/conversation.py",
         "enforce_conversation_dm_privacy",
+    ): (
+        # Kept as the point entry point: it must delegate to the shared
+        # fail-closed core (whose own markers are pinned below).
+        "_enforce_conversation_row_dm_privacy",
+        "get_by_id",
+    ),
+    (
+        "src/core/messaging/services/conversation.py",
+        "enforce_conversations_dm_privacy",
+    ): (
+        # The bulk entry point must keep delegating every row to the shared
+        # fail-closed core (whose own markers are pinned below).
+        "_enforce_conversation_row_dm_privacy",
+        "get_by_ids",
+    ),
+    (
+        "src/core/messaging/services/conversation.py",
+        "_enforce_conversation_row_dm_privacy",
     ): (
         "get_participant_ids",
         "server_id",
