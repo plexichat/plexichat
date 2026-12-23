@@ -37,9 +37,9 @@ from src.bootstrap.app import create_application
 from src.cli.migrate_db import handle_migrate_db
 from src.cli.migrate_kek import handle_migrate_kek
 from src.runtime_paths import (
+    ensure_runtime_dirs,
     harden_loaded_config,
     logs_base_dir,
-    runtime_dirs,
     writable_config_dirs,
 )
 
@@ -433,8 +433,7 @@ def _run_startup(
 
     early_logs = []
 
-    for dir_path in runtime_dirs():
-        dir_path.mkdir(parents=True, exist_ok=True)
+    for dir_path in ensure_runtime_dirs():
         early_logs.append(("debug", f"Ensured directory exists: {dir_path}"))
 
     config_path: Optional[str] = None

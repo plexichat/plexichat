@@ -62,7 +62,11 @@ class SumManagerBase(SumManagerProtocol):
             self._blob = MediaBlobStore(media)
         else:
             environment = (
-                str(config.get("application.environment", "development"))
+                str(
+                    (config.get("application", {}) or {}).get(
+                        "environment", "development"
+                    )
+                )
                 .strip()
                 .lower()
             )

@@ -1,5 +1,7 @@
 """Targeted coverage for runtime path anchoring and the source-tree guard."""
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -147,6 +149,55 @@ def test_runtime_dirs_rejects_checkout_base(monkeypatch, tmp_path):
 
     with pytest.raises(rp.RuntimePathError, match="runtime.data_dir"):
         rp.runtime_dirs()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits only")
+def test_ensure_runtime_dirs_is_private_under_permissive_umask(monkeypatch, tmp_path):
+    """A fresh runtime tree is 0700 even when the process umask is 000.
+
+    ``mkdir`` without an explicit, pinned mode left config/data/media/logs/
+    cache world-writable under a permissive umask.
+    """
+    _isolated(monkeypatch, tmp_path)
+
+    old_umask = os.umask(0)
+    try:
+        created = rp.ensure_runtime_dirs()
+    finally:
+        os.umask(old_umask)
+
+    assert created == rp.runtime_dirs()
+    for directory in created:
+        mode = stat.S_IMODE(os.stat(directory).st_mode)
+        assert mode == 0o700, f"{directory} is {oct(mode)}, expected 0o700"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits only")
+def test_ensure_runtime_dirs_leaves_existing_directory_mode_alone(
+    monkeypatch, tmp_path
+):
+    """An operator-managed existing directory is never chmod'ed."""
+    _isolated(monkeypatch, tmp_path)
+    target = tmp_path / "shared-data"
+    target.mkdir()
+    os.chmod(target, 0o750)
+
+    rp.ensure_runtime_dirs([target])
+
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o750
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits only")
+def test_ensure_runtime_dirs_refuses_symlink(monkeypatch, tmp_path):
+    """A symlink at a runtime path is refused, never followed/chmod'ed."""
+    _isolated(monkeypatch, tmp_path)
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+
+    with pytest.raises(rp.RuntimePathError, match="not a real directory"):
+        rp.ensure_runtime_dirs([link])
 
 
 def test_harden_loaded_config_covers_sections_and_skips_non_strings(

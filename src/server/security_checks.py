@@ -78,9 +78,11 @@ def is_production_deployment() -> bool:
     """
     if is_pipeline_context():
         return False
-    env_type = (
-        str(config.get("application.environment", "development") or "").strip().lower()
-    )
+    # ``config.get`` is a plain dict lookup: a dotted key never resolves a
+    # nested value, so reading "application.environment" directly always
+    # returned the default and made every production gate below unreachable.
+    application = config.get("application", {}) or {}
+    env_type = str(application.get("environment", "development") or "").strip().lower()
     if env_type == "production":
         return True
     # Docker/compose default profile is a real deployment profile; docker-config

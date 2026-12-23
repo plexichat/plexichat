@@ -15,6 +15,7 @@ system-config search location.
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Optional, cast
@@ -25,6 +26,7 @@ __all__ = [
     "config_base_dir",
     "config_file_candidates",
     "data_base_dir",
+    "ensure_runtime_dirs",
     "guard_path",
     "harden_loaded_config",
     "is_inside_source_tree",
@@ -256,3 +258,48 @@ def runtime_dirs() -> list[Path]:
         guard_path("runtime.logs_dir", logs_base_dir()),
         guard_path("runtime.temp_dir", cache_base_dir()),
     ]
+
+
+def _make_private_directory(path: Path) -> None:
+    """Create *path* and any missing parents owner-only (0700).
+
+    ``mkdir`` without a mode is filtered by the process umask, so a
+    permissive umask (000) left the runtime directories -- config, data,
+    media, logs, cache -- world-writable, and ``parents=True`` gives the
+    mode only to the final component. Every missing directory is therefore
+    created one level at a time with an explicit 0700: the umask can only
+    clear bits from that, never add group/other access. A directory that
+    already exists is left untouched: an operator may point a runtime path at
+    a shared/system location, and tightening that would be destructive. A
+    symlink or a non-directory at a runtime path is refused rather than
+    followed.
+    """
+    chain: list[Path] = []
+    probe = path
+    while True:
+        chain.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    for directory in reversed(chain):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            info = os.lstat(directory)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise RuntimePathError(
+                    f"runtime directory {directory} exists but is not a real directory"
+                )
+
+
+def ensure_runtime_dirs(directories: Optional[list[Path]] = None) -> list[Path]:
+    """Create the runtime directories with private (0700) permissions.
+
+    Returns the directories that were ensured. See
+    :func:`_make_private_directory` for the umask and pre-existing-directory
+    rules.
+    """
+    targets = list(runtime_dirs() if directories is None else directories)
+    for directory in targets:
+        _make_private_directory(Path(directory))
+    return targets

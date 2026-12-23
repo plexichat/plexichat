@@ -58,9 +58,9 @@ def _in_container() -> bool:
 def _is_production_deployment() -> bool:
     if _is_pipeline_context():
         return False
-    env_type = (
-        str(config.get("application.environment", "development") or "").strip().lower()
-    )
+    # Plain dict lookup: a dotted key does not resolve a nested config value.
+    application = config.get("application", {}) or {}
+    env_type = str(application.get("environment", "development") or "").strip().lower()
     if env_type == "production":
         return True
     if _in_container() and env_type not in {"development", "dev", "test", "testing"}:
