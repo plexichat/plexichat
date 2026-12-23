@@ -350,6 +350,7 @@
     "src/tests/api/test_request_body_stream_cap.py": 0,
     "src/tests/api/test_request_guards.py": 0,
     "src/tests/api/test_rest_send_messages_send_gate.py": 0,
+    "src/tests/api/test_role_hierarchy_http_contract.py": 0,
     "src/tests/api/test_roles_manage_gate_before_cache.py": 1,
     "src/tests/api/test_route_id_snowflake_guards.py": 1,
     "src/tests/api/test_scheduled_channel_post_gate.py": 1,
