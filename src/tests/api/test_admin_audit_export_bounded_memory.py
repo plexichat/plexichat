@@ -156,6 +156,43 @@ def test_json_export_streams_in_bounded_pages_and_stringifies_ids():
         _stop(patches)
 
 
+def test_export_keyset_pages_seek_instead_of_scanning():
+    """Keyset pages must be a bounded SEARCH, not a scan/sort of the window.
+
+    The OR-expanded keyset (``created_at < ? OR (created_at = ? AND id < ?)``)
+    is planned as a scan of the whole remaining created_at range (and, at
+    scale, a MULTI-INDEX OR plus a temporary B-tree sort), so every exported
+    page re-read the rest of the table. The row-value form
+    ``(created_at, id) < (?, ?)`` seeks straight into the index order.
+    """
+    total = audit_routes._AUDIT_EXPORT_CHUNK_SIZE * 3 + 17
+    db = _make_db(total)
+    client, patches = _client(db)
+    try:
+        response = client.get("/api/v1/admin/audit/logs/export?format=csv")
+        assert response.status_code == 200, response.text
+        # calls[0] is the first page; calls[1] is the first keyset page.
+        keyset_calls = [
+            (query, params)
+            for query, params in db.calls
+            if "ORDER BY created_at DESC, id DESC" in query
+        ]
+        assert len(keyset_calls) >= 2
+        query, params = keyset_calls[1]
+        plan = "\n".join(
+            row[3]
+            for row in db.connection.execute("EXPLAIN QUERY PLAN " + query, params)
+        )
+        assert "SEARCH admin_audit_log" in plan, f"plan:\n{plan}"
+        assert "SCAN admin_audit_log" not in plan, f"keyset page scans:\n{plan}"
+        assert "MULTI-INDEX OR" not in plan, f"keyset page is an OR fan-out:\n{plan}"
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan, (
+            f"keyset page sorts the window:\n{plan}"
+        )
+    finally:
+        _stop(patches)
+
+
 def test_export_honours_global_row_cap_across_pages():
     total = audit_routes._MAX_AUDIT_EXPORT_ROWS + 25
     db = _make_db(total)

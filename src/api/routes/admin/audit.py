@@ -232,7 +232,12 @@ def _iter_audit_export_rows(db, first_page, conditions, params, page_size, max_r
         if len(page) < page_size or emitted >= max_rows:
             return
         last = page[-1]
-        keyset = "(created_at < ? OR (created_at = ? AND id < ?))"
+        # A row-value tuple comparison seeks straight into the
+        # (created_at, id) order. The equivalent OR expansion
+        # ("created_at < ? OR (created_at = ? AND id < ?)") is planned as a
+        # MULTI-INDEX OR plus a temporary B-tree sort of the whole remaining
+        # window, so every exported page re-sorted the rest of the table.
+        keyset = "(created_at, id) < (?, ?)"
         where = " AND ".join([*conditions, keyset]) if conditions else keyset
         page = db.fetch_all(
             "SELECT * FROM admin_audit_log WHERE "
@@ -240,7 +245,6 @@ def _iter_audit_export_rows(db, first_page, conditions, params, page_size, max_r
             + " ORDER BY created_at DESC, id DESC LIMIT ?",
             (
                 *params,
-                last["created_at"],
                 last["created_at"],
                 last["id"],
                 page_size,
