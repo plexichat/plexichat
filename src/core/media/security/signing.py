@@ -193,6 +193,11 @@ class UrlSigner:
         # Robust verification: Try matching against path-only signatures
         parsed_base = urlparse(base_url)
         path = parsed_base.path
+        if parsed_base.params:
+            # ``urlparse`` moves a trailing ``;params`` out of the path, but it
+            # is still part of the path the request is routed on and is covered
+            # by the HMAC (see ``_build_signature_data``).
+            path = f"{path};{parsed_base.params}"
         query = f"?{parsed_base.query}" if parsed_base.query else ""
 
         extra_data = {"uid": user_id} if user_id else None
@@ -238,6 +243,13 @@ class UrlSigner:
         # Canonicalize by removing protocol/netloc if present and stripping leading slashes
         parsed = urlparse(url)
         path = parsed.path
+        if parsed.params:
+            # ``urlparse`` splits a trailing ``;params`` off the final path
+            # segment, but that component is still part of the request path:
+            # without it here, a signature minted for ``/a.png`` also verified
+            # for ``/a.png;anything`` (the signature did not cover the exact
+            # path). Keep it in the signed material in its original position.
+            path = f"{path};{parsed.params}"
         if parsed.query:
             path += f"?{parsed.query}"
 
