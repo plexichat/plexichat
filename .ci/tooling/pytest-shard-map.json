@@ -332,6 +332,7 @@
     "src/tests/api/test_reaction_cache_emoji_invalidation.py": 0,
     "src/tests/api/test_reaction_conversation_resolution_coalescing.py": 1,
     "src/tests/api/test_reaction_event_channel_audience.py": 1,
+    "src/tests/api/test_reaction_http_contract.py": 0,
     "src/tests/api/test_reaction_invalidation_broker_failure.py": 0,
     "src/tests/api/test_reaction_route_dispatch.py": 1,
     "src/tests/api/test_reaction_routes.py": 1,

@@ -559,6 +559,12 @@ async def add_reaction(
             )
 
             return SuccessResponse(success=True, message=None)
+        except HTTPException:
+            # ``_validated_emoji`` already produced the documented 400 (for
+            # example an invisible control character or a blank token). The
+            # broad handler below used to swallow it and answer 500, turning a
+            # client error into a server fault.
+            raise
         except Exception as e:
             exc_name = type(e).__name__
             if "NotFound" in exc_name:
@@ -890,6 +896,15 @@ async def remove_reaction(
             # refusal as a 500, which both mislabelled it and let the
             # status line distinguish existing from missing message ids.
             raise
+        except MessageNotFoundError:
+            # The message is gone (deleted) or invisible to this caller. Answer
+            # exactly like a never-existing id: the idempotent 200 below is
+            # only for "this reaction is already absent" on a live message,
+            # and a 200 here would confirm that a deleted id once existed.
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Message not found"}},
+            )
         except Exception as e:
             exc_name = type(e).__name__
             if "NotFound" in exc_name:

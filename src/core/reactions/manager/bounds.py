@@ -10,9 +10,11 @@ from src.core.security.hardening import HardeningViolation, parse_id
 #: A single batch query must not turn into an unbounded placeholder list.
 MAX_BULK_MESSAGE_IDS = 100
 
-#: Longest reaction emoji token accepted at an HTTP boundary (custom emoji
-#: markup is shorter than this in practice; the manager keeps its own rules).
-MAX_REACTION_EMOJI_LENGTH = 32
+#: Longest reaction emoji token accepted at an HTTP boundary. Custom emoji
+#: markup is ``<a:name:id>``: the manager allows a 32-character name and ids are
+#: 19-digit snowflakes, so legitimate markup reaches 56 characters. Unicode
+#: sequences stay far below this; the manager applies its own stricter rules.
+MAX_REACTION_EMOJI_LENGTH = 64
 
 # Invisible/bidirectional controls can make two visually identical reaction
 # tokens collide in the UI or reorder surrounding text. They are never part of
