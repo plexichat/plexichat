@@ -26,9 +26,7 @@ the recursion/stack boundary and from unbounded allocation.
 
 from __future__ import annotations
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .schemas.common import APIJSONResponse
 
@@ -144,47 +142,92 @@ def _is_json_content_type(value: str | None) -> bool:
     )
 
 
-class JSONDepthGuardMiddleware(BaseHTTPMiddleware):
+class JSONDepthGuardMiddleware:
     """Reject structurally abusive JSON bodies before FastAPI decodes them.
 
     Reads the (already byte-capped) body, scans its raw nesting and entry count,
     and returns a 413 without invoking the router when a ceiling is exceeded.
     Otherwise the body is replayed to downstream middleware/routes exactly as
-    Starlette would do after ``Request.body()`` (it is cached on
-    ``request._body``), so Pydantic body parsing, raw-body readers and streaming
-    consumers all see the same bytes.
+    Starlette's ``Request.body()`` cache does, so Pydantic body parsing,
+    raw-body readers and streaming consumers all see the same bytes.
+
+    Pure ASGI on purpose: the previous ``BaseHTTPMiddleware`` form paid a task
+    group, two memory-object streams and a request/response copy on *every*
+    request, including the GET/HEAD traffic this layer has nothing to say
+    about (it only ever inspects JSON bodies). The fast path here is the same
+    early return the dispatch had, without the machinery around it.
     """
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        if request.method not in _BODY_METHODS or not _is_json_content_type(
-            request.headers.get("content-type")
-        ):
-            return await call_next(request)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
-        raw = await request.body()
-        if raw:
-            try:
-                scan_json_depth(raw)
-            except JSONTooDeep as exc:
-                return APIJSONResponse(
-                    content={
-                        "error": {
-                            "code": 413,
-                            "message": "JSON body nesting depth exceeds limit",
-                            "max_depth": exc.limit,
-                        }
-                    },
-                    status_code=413,
-                )
-            except JSONTooWide as exc:
-                return APIJSONResponse(
-                    content={
-                        "error": {
-                            "code": 413,
-                            "message": "JSON body container entries exceed limit",
-                            "max_entries": exc.limit,
-                        }
-                    },
-                    status_code=413,
-                )
-        return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("method") not in _BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+
+        content_type = None
+        for name, value in scope.get("headers") or ():
+            if name.lower() == b"content-type":
+                content_type = value.decode("latin-1")
+                break
+        if not _is_json_content_type(content_type):
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                # The client went away before the body completed. Hand the
+                # disconnect downstream instead of scanning a partial body.
+                disconnect = message
+
+                async def _disconnect_receive() -> Message:
+                    return disconnect
+
+                await self.app(scope, _disconnect_receive, send)
+                return
+            chunks.append(message.get("body", b"") or b"")
+            if not message.get("more_body", False):
+                break
+
+        raw = b"".join(chunks)
+        if not raw:
+            await self.app(scope, receive, send)
+            return
+
+        try:
+            scan_json_depth(raw)
+        except JSONTooDeep as exc:
+            await APIJSONResponse(
+                content={
+                    "error": {
+                        "code": 413,
+                        "message": "JSON body nesting depth exceeds limit",
+                        "max_depth": exc.limit,
+                    }
+                },
+                status_code=413,
+            )(scope, receive, send)
+            return
+        except JSONTooWide as exc:
+            await APIJSONResponse(
+                content={
+                    "error": {
+                        "code": 413,
+                        "message": "JSON body container entries exceed limit",
+                        "max_entries": exc.limit,
+                    }
+                },
+                status_code=413,
+            )(scope, receive, send)
+            return
+
+        async def _replay_receive() -> Message:
+            # Mirrors Starlette's ``_CachedRequest.wrapped_receive`` once
+            # ``request.body()`` has cached the bytes: every downstream reader
+            # gets the complete body, and none of them touches the socket.
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        await self.app(scope, _replay_receive, send)

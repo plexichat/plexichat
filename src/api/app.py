@@ -9,7 +9,6 @@ from fastapi import FastAPI, Request, HTTPException, Response
 from fastapi.openapi.docs import get_swagger_ui_oauth2_redirect_html
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from starlette.middleware.base import BaseHTTPMiddleware
 
 import utils.config as global_config
 import utils.logger as logger
@@ -478,7 +477,7 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     stash_upload_prefix = f"{config.api_prefix}/suite/stash/"
     stash_upload_max_bytes = max(max_body_size, 96 * 1024 * 1024)
 
-    class MaxBodySizeMiddleware(BaseHTTPMiddleware):
+    class MaxBodySizeMiddleware:
         """Reject requests whose body exceeds the configured maximum.
 
         SECURITY: the previous implementation only consulted the
@@ -502,17 +501,34 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
              observed bytecount isn't bounded the same way. The
              chunked code path is therefore still bounded, even
              without Content-Length.
+
+        Pure ASGI: the cap is a ``receive`` wrapper, so the
+        ``BaseHTTPMiddleware`` task group (plus its per-request copies of
+        the request and the response) only added overhead to every
+        request, body or not.
         """
 
-        async def dispatch(self, request: Request, call_next):
-            path = request.url.path
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+
+            path = scope.get("path", "")
             if path.startswith(sum_upload_prefix):
                 effective_cap = sum_upload_max_bytes
             elif path.startswith(stash_upload_prefix):
                 effective_cap = stash_upload_max_bytes
             else:
                 effective_cap = max_body_size
-            content_length = request.headers.get("content-length")
+
+            content_length = None
+            for name, value in scope.get("headers") or ():
+                if name.lower() == b"content-length":
+                    content_length = value.decode("latin-1")
+                    break
             # L2: a malformed Content-Length (non-numeric) previously crashed
             # int() -> 500. Treat unparseable lengths as unknown and defer to
             # the byte-counting wrapper, which enforces the same cap on the
@@ -525,14 +541,15 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
                     logger.warning(
                         "Rejecting malformed Content-Length header %r", content_length
                     )
-                    return APIJSONResponse(
+                    await APIJSONResponse(
                         content={
                             "error": {"code": 400, "message": "Invalid Content-Length"}
                         },
                         status_code=400,
-                    )
+                    )(scope, receive, send)
+                    return
             if declared_length is not None and declared_length > effective_cap:
-                return APIJSONResponse(
+                await APIJSONResponse(
                     content={
                         "error": {
                             "code": 413,
@@ -541,12 +558,17 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
                         }
                     },
                     status_code=413,
-                )
+                )(scope, receive, send)
+                return
             # Per-method request bodies for GET/HEAD/OPTIONS/DELETE-
             # style flows don't carry a body, so we still defer to
             # the next handler.
-            if request.method in {"GET", "HEAD", "OPTIONS"}:
-                return await call_next(request)
+            if scope.get("method") in {"GET", "HEAD", "OPTIONS"}:
+                await self.app(scope, receive, send)
+                return
+
+            bytes_seen = 0
+            cap_tripped = False
 
             # Wrap the ASGI receive callable so the byte counter is
             # incremented on every body chunk and a 413 fires the
@@ -554,40 +576,44 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             # the body here — that would break streaming endpoints
             # (uploads) — we only wrap the receive callable so
             # downstream code naturally trips the bound.
-            original_receive = request.receive
-
-            bytes_seen = {"n": 0}
-            cap_tripped = {"hit": False}
-
             async def _bounded_receive():
-                msg = await original_receive()
-                if msg.get("type") == "http.request":
-                    chunk_len = len(msg.get("body", b"") or b"")
-                    if bytes_seen["n"] + chunk_len > effective_cap:
-                        cap_tripped["hit"] = True
+                nonlocal bytes_seen, cap_tripped
+                message = await receive()
+                if message.get("type") == "http.request":
+                    chunk_len = len(message.get("body", b"") or b"")
+                    if bytes_seen + chunk_len > effective_cap:
+                        cap_tripped = True
                         raise _BodyTooLarge(effective_cap)
-                    bytes_seen["n"] += chunk_len
-                return msg
+                    bytes_seen += chunk_len
+                return message
 
-            object.__setattr__(request, "_receive", _bounded_receive)
+            response_started = False
+            suppressed = False
+
+            async def _send(message):
+                nonlocal response_started, suppressed
+                if message["type"] == "http.response.start":
+                    if cap_tripped:
+                        # A downstream parser swallowed the abort and answered
+                        # anyway; that answer can never be trusted. Drop it and
+                        # emit the canonical 413 once the app returns.
+                        suppressed = True
+                        return
+                    response_started = True
+                elif suppressed:
+                    return
+                await send(message)
+
             try:
-                response = await call_next(request)
-            except _BodyTooLarge:
-                return _body_too_large_response(effective_cap)
-            except Exception as exc:
-                # BaseHTTPMiddleware wraps downstream errors in task-group
-                # ExceptionGroups, so the bare except above never sees the
-                # cap trip from an inner reader (JSONDepthGuard, form parser).
-                if _only_body_too_large(exc):
-                    return _body_too_large_response(effective_cap)
-                raise
-            if cap_tripped["hit"]:
-                # A downstream parser swallowed the abort and answered anyway
-                # (FastAPI maps any non-HTTPException from body parsing to a
-                # generic 400). The body was truncated at the cap, so that
-                # answer can never be trusted: report the cap instead.
-                return _body_too_large_response(effective_cap)
-            return response
+                await self.app(scope, _bounded_receive, _send)
+            except BaseException as exc:
+                # The cap may surface bare or wrapped in a task-group
+                # ExceptionGroup (FastAPI's body parser, streaming responses);
+                # anything else is a real failure and must propagate.
+                if not _only_body_too_large(exc):
+                    raise
+            if cap_tripped and not response_started:
+                await _body_too_large_response(effective_cap)(scope, receive, send)
 
     # SECURITY: reject pathologically nested JSON *before* any decoder runs.
     # Registered BEFORE MaxBodySizeMiddleware, so executed AFTER it: the raw
@@ -691,18 +717,32 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     # paths still fall through to Starlette and produce a normal 404; a
     # catch-all ``@app.options("/{path:path}")`` *route* would partially
     # match every request and turn every unknown path into a spurious 405.
-    class CORSPreflightMiddleware(BaseHTTPMiddleware):
-        async def dispatch(self, request: Request, call_next):
-            if request.method != "OPTIONS":
-                return await call_next(request)
-            origin = request.headers.get("origin")
+    #
+    # Pure ASGI: only OPTIONS requests reach the policy below; wrapping every
+    # GET/HEAD request in a BaseHTTPMiddleware task group was pure overhead.
+    class CORSPreflightMiddleware:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http" or scope.get("method") != "OPTIONS":
+                await self.app(scope, receive, send)
+                return
+            origin = None
+            for name, value in scope.get("headers") or ():
+                if name.lower() == b"origin":
+                    origin = value.decode("latin-1")
+                    break
+            path = scope.get("path", "")
             if origin and origin in preflight_origins:
                 headers = {"Access-Control-Allow-Origin": origin}
                 headers.update(preflight_static_headers)
-                return _stamp_preflight(
-                    Response(status_code=200, headers=headers), request.url.path
+                response = _stamp_preflight(
+                    Response(status_code=200, headers=headers), path
                 )
-            return _stamp_preflight(Response(status_code=400), request.url.path)
+            else:
+                response = _stamp_preflight(Response(status_code=400), path)
+            await response(scope, receive, send)
 
     app.add_middleware(CORSPreflightMiddleware)
 
