@@ -3,7 +3,8 @@
 import pytest
 
 from src.core.media.models import SignedUrl
-from src.core.media.exceptions import MediaError
+from src.core.media.exceptions import MediaError, SignatureInvalidError
+from src.core.media.security.signing import UrlSigner
 
 
 MINI_PNG = (
@@ -66,3 +67,38 @@ class TestSigning:
         """Test that URL signer is initialized."""
         assert media_manager._url_signer is not None
         assert callable(media_manager._url_signer.sign_url)
+
+    def test_signature_is_bound_to_its_file_and_path(self):
+        """A signed URL is not a reusable credential for a different file.
+
+        The HMAC covers the attachment path *and* the ``fid`` it was minted
+        for, so neither can be swapped while keeping the signature. Pinning
+        both halves matters because the serving route looks the file up by the
+        path's filename while the signature names a file id: if either input
+        stopped being signed, a URL for one file would unlock another.
+        """
+        signer = UrlSigner("file-binding-key-not-a-known-insecure-default")
+        path_a = "/api/v1/media/attachments/first.png"
+        path_b = "/api/v1/media/attachments/second.png"
+        signed = signer.sign_url(path_a, 41, expires_in=600)
+
+        # Control: the untouched URL verifies and reports its own file id.
+        assert signer.verify_url(signed.url) == (True, 41)
+
+        # Path swapped to another file, fid/sig kept.
+        swapped_path = signed.url.replace(path_a, path_b)
+        assert swapped_path != signed.url
+        with pytest.raises(SignatureInvalidError):
+            signer.verify_url(swapped_path)
+
+        # fid swapped to another file, path/sig kept.
+        swapped_fid = signed.url.replace("fid=41", "fid=42")
+        assert swapped_fid != signed.url
+        with pytest.raises(SignatureInvalidError):
+            signer.verify_url(swapped_fid)
+
+        # Both swapped together must still fail: the signature is over both.
+        with pytest.raises(SignatureInvalidError):
+            signer.verify_url(
+                signed.url.replace(path_a, path_b).replace("fid=41", "fid=42")
+            )

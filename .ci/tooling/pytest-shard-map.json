@@ -144,6 +144,7 @@
     "src/tests/api/test_attachment_tier_cap.py": 1,
     "src/tests/api/test_attachment_upload_conversation_alias_send_gate.py": 1,
     "src/tests/api/test_attachment_upload_errors.py": 1,
+    "src/tests/api/test_attachment_upload_send_permission_http.py": 0,
     "src/tests/api/test_audit_log_and_voice_ids.py": 0,
     "src/tests/api/test_audit_telemetry_snowflake_ids.py": 1,
     "src/tests/api/test_auth_heavy_routes_threadpool.py": 0,
