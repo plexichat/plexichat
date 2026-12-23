@@ -322,3 +322,79 @@ def test_head_repeats_get_representation_headers(
     ):
         assert head.headers[header] == get.headers[header], header
     assert head.content == b""
+
+
+def test_conditional_get_short_circuits_before_opening_storage(
+    attachment_media_dir, test_client, db, media_manager, auth_manager, monkeypatch
+):
+    """A matching If-None-Match answers 304 without opening the stored object.
+
+    The ETag is derived from the file id and the plaintext size, both already
+    carried by the media_files row. Opening the encrypted stream first (the
+    old order) decrypts the whole payload for files at or below the storage
+    streaming threshold, so every revalidation paid a full decrypt for a
+    response that carries no body. The post-open check stays as a fallback for
+    a stored object whose size disagrees with the row.
+    """
+    from src.core.media.manager import MediaManager
+
+    user = _register_user(auth_manager)
+    payload = bytes(range(256)) * ((2 * 1024 * 1024) // 256)
+    filename, file_id = _upload(
+        media_manager,
+        db,
+        user.id,
+        payload,
+        "conditional.dat",
+        "application/octet-stream",
+    )
+    url = _sign(media_manager, file_id, filename, expires_in=600)
+
+    first = test_client.get(url)
+    assert first.status_code == 200
+    assert first.content == payload
+    etag = first.headers["etag"]
+    # The row's plaintext size is what the served representation reports.
+    assert etag == f'"{file_id}-{len(payload)}"'
+
+    opens = []
+    original = MediaManager.get_file_stream_optimized
+
+    def counting_open(self, *args, **kwargs):
+        opens.append(args)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(MediaManager, "get_file_stream_optimized", counting_open)
+
+    revalidated = test_client.get(url, headers={"If-None-Match": etag})
+    assert revalidated.status_code == 304
+    assert revalidated.content == b""
+    assert revalidated.headers["etag"] == etag
+    assert revalidated.headers["cache-control"] == "no-store"
+    assert revalidated.headers["vary"] == "Authorization, Cookie, Origin, Range"
+    # Pre-fix this was one open, which decrypted the entire 2 MiB payload.
+    assert opens == []
+
+    head = test_client.head(url, headers={"If-None-Match": etag})
+    assert head.status_code == 304
+    assert head.content == b""
+    assert opens == []
+
+    # A non-matching validator still serves the exact bytes.
+    stale = test_client.get(url, headers={"If-None-Match": '"stale"'})
+    assert stale.status_code == 200
+    assert stale.content == payload
+    assert len(opens) == 1
+
+    # Range semantics are untouched.
+    partial = test_client.get(url, headers={"Range": "bytes=10-19"})
+    assert partial.status_code == 206
+    assert partial.content == payload[10:20]
+    assert partial.headers["content-range"] == f"bytes 10-19/{len(payload)}"
+
+    # Fallback: when the row size disagrees with the stored object, the
+    # post-open check still revalidates the ETag the client actually holds.
+    db.execute("UPDATE media_files SET size = size + 1 WHERE id = ?", (file_id,))
+    media_serving._media_metadata_cache.clear()
+    fallback = test_client.get(url, headers={"If-None-Match": etag})
+    assert fallback.status_code == 304

@@ -129,6 +129,24 @@ def _response_metadata(
     return result
 
 
+def _not_modified_response(etag: str) -> Response:
+    """Build the 304 shared by the early and post-open conditional checks.
+
+    A 304 carries no body, but it is still a response from a bearer-gated
+    surface: it repeats the ETag (RFC 9110 requires it) and the same
+    ``no-store`` + identity ``Vary`` policy as the 200, so a cache that
+    already holds a copy can never treat it as freshly validated.
+    """
+    return Response(
+        status_code=304,
+        headers={
+            "Cache-Control": "no-store",
+            "ETag": etag,
+            "Vary": "Authorization, Cookie, Origin, Range",
+        },
+    )
+
+
 def _load_servable_metadata(db, filename: str):
     """Return ``(row, scan_row)`` for the attachment-serving gates.
 
@@ -153,7 +171,7 @@ def _load_servable_metadata(db, filename: str):
 
     row = db.fetch_one(
         "SELECT id, storage_backend, storage_path, content_type, original_filename, "
-        "scan_status FROM media_files WHERE filename = ? AND deleted = 0",
+        "scan_status, size FROM media_files WHERE filename = ? AND deleted = 0",
         (filename,),
     )
     if not row:
@@ -725,6 +743,30 @@ def register_attachment_route(app: FastAPI) -> None:
             file_id = row["id"]
             original_filename = row["original_filename"]
             download = request.query_params.get("download", "0") == "1"
+            if_none_match = request.headers.get("If-None-Match")
+
+            # --- Conditional GET fast path ---
+            # A 304 carries no body, so it must not open the stored object at
+            # all: for a file at or below the storage streaming threshold,
+            # simply opening the encrypted stream decrypts the whole payload
+            # into memory before the ETag below is ever evaluated (a 10 MB
+            # file paid a full decrypt on every revalidation). media_files.size
+            # is the plaintext size recorded at upload and is exactly what the
+            # stream reports, so the validator can be evaluated from the row
+            # already loaded above. The post-open check is kept as a fallback:
+            # if the stored object ever disagrees with the row, a client
+            # holding the real ETag still revalidates instead of the early
+            # check deciding on stale metadata.
+            try:
+                row_size = int(row["size"])
+            except (KeyError, TypeError, ValueError):
+                row_size = None
+            if row_size is not None and if_none_match:
+                early_etag = f'"{file_id}-{row_size}"'
+                if if_none_match == early_etag or if_none_match == early_etag.replace(
+                    '"', ""
+                ):
+                    return _not_modified_response(early_etag)
 
             # --- File Retrieval: Stream via media module ---
             # We always stream through the server now to ensure:
@@ -784,8 +826,10 @@ def register_attachment_route(app: FastAPI) -> None:
                 # Generate ETag from file_id and size
                 etag = f'"{file_id}-{size}"'
 
-                # Check If-None-Match
-                if_none_match = request.headers.get("If-None-Match")
+                # Check If-None-Match. The fast path above already covers the
+                # common case from the DB row; this re-check uses the size the
+                # stream actually reports, so it stays authoritative when the
+                # row and the stored object disagree.
                 if if_none_match and (
                     if_none_match == etag or if_none_match == etag.replace('"', "")
                 ):
@@ -797,22 +841,7 @@ def register_attachment_route(app: FastAPI) -> None:
                         stream.close()
                     except Exception:
                         pass
-                    # A 304 is still a response from this bearer-gated
-                    # surface. Without the same no-store + identity Vary
-                    # policy as the 200, a cache that already holds a copy
-                    # (from before the no-store policy, or one that ignores
-                    # it) treats the body as freshly validated and keeps
-                    # replaying it: past the signed URL's lifetime, or to
-                    # another user of a shared cache. ETag is repeated as
-                    # RFC 9110 requires of a 304.
-                    return Response(
-                        status_code=304,
-                        headers={
-                            "Cache-Control": "no-store",
-                            "ETag": etag,
-                            "Vary": "Authorization, Cookie, Origin, Range",
-                        },
-                    )
+                    return _not_modified_response(etag)
 
                 is_seekable = is_seekable_stream(stream)
                 range_header = request.headers.get("Range") if is_seekable else None
