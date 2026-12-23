@@ -26,7 +26,11 @@ class Webhook:
     name: str
     webhook_type: WebhookType = WebhookType.INCOMING
     avatar_url: Optional[str] = None
-    token: Optional[str] = None
+    # Live bearer credential accepted at POST /webhooks/{id}/{token}. Keep it
+    # out of repr()/str() -- the shapes a debug log or traceback renders --
+    # like every other credential-bearing model (Bot.token, AccessToken.token,
+    # Interaction.token). The webhook route hands it to the owner explicitly.
+    token: Optional[str] = field(default=None, repr=False)
     # Ed25519 signing keys for webhook request verification
     signing_key_public: Optional[bytes] = (
         None  # 32-byte public key for signature verification
