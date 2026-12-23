@@ -126,3 +126,102 @@ async def test_member_without_channels_view_cannot_unpin_message(
     assert exc.value.status_code in (403, 404)
 
     assert _is_pinned(env, msg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [pin_message, unpin_message])
+async def test_channel_view_denial_is_exact_404_and_existence_blind(
+    restricted_channel_env, route
+):
+    """A denied channel is indistinguishable from a missing message.
+
+    The gate is the same live ``get_channel`` check the message routes use, so
+    the denial must be the exact 404 oracle body -- not a 403 that would confirm
+    the channel/message exists, and not a 500.
+    """
+    env = restricted_channel_env
+    member, channel, msg = env["member"], env["channel"], env["message"]
+    token = _token(member.id, "member")
+
+    with pytest.raises(HTTPException) as denied:
+        await route(str(channel.id), str(msg.id), current_user=token)
+    assert denied.value.status_code == 404
+    assert denied.value.detail == {
+        "error": {"code": 404, "message": "Message not found"}
+    }
+
+    with pytest.raises(HTTPException) as missing:
+        await route(str(channel.id), "999999999999999999", current_user=token)
+    assert missing.value.status_code == 404
+    assert missing.value.detail == denied.value.detail
+
+
+@pytest.fixture
+def moderator_channel_env(
+    db, messaging_manager, server_manager, two_users, monkeypatch
+):
+    """A viewable channel where a second member holds ``messages.manage``."""
+    owner, member = two_users
+    server = server_manager.create_server(owner.id, f"pin-mod-{id(server_manager)}")
+    server_manager.add_member(server.id, member.id)
+    channel = server_manager.create_channel(owner.id, server.id, "general", "text")
+    role = server_manager.create_role(
+        owner.id,
+        server.id,
+        "Pin Moderator",
+        permissions={"channels.view": True, "messages.manage": True},
+    )
+    server_manager.assign_role(owner.id, server.id, member.id, role.id)
+    msg = messaging_manager.send_message(owner.id, channel.conversation_id, "pin me")
+
+    monkeypatch.setattr(api_module, "_messaging", messaging_manager)
+    monkeypatch.setattr(api_module, "_servers", server_manager)
+    return {
+        "owner": owner,
+        "member": member,
+        "server": server,
+        "channel": channel,
+        "message": msg,
+        "messaging": messaging_manager,
+    }
+
+
+@pytest.mark.asyncio
+async def test_pin_then_moderator_override_can_unpin(moderator_channel_env):
+    """The pinner pins; another viewer holding messages.manage may unpin.
+
+    This is the documented unpin contract: the same operation for the actor
+    who pinned, plus the moderation override. It also pins the exact success
+    body and the exact 400 for a second unpin.
+    """
+    env = moderator_channel_env
+    channel, msg = env["channel"], env["message"]
+
+    pinned = await pin_message(
+        str(channel.id), str(msg.id), current_user=_token(env["owner"].id, "owner")
+    )
+    assert pinned.success is True
+    assert _is_pinned(env, msg)
+
+    # Already pinned: a second pin is an idempotent success, not an error.
+    again = await pin_message(
+        str(channel.id), str(msg.id), current_user=_token(env["member"].id, "mod")
+    )
+    assert again.success is True
+
+    unpinned = await unpin_message(
+        str(channel.id), str(msg.id), current_user=_token(env["member"].id, "mod")
+    )
+    assert unpinned.success is True
+    assert not _is_pinned(env, msg)
+
+    with pytest.raises(HTTPException) as exc:
+        await unpin_message(
+            str(channel.id),
+            str(msg.id),
+            current_user=_token(env["member"].id, "mod"),
+        )
+    assert exc.value.status_code == 400
+    assert exc.value.detail == {
+        "error": {"code": 400, "message": "Message is not pinned"}
+    }

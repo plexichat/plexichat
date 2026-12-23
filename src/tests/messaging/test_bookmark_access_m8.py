@@ -239,6 +239,81 @@ class TestRouteOracle:
 
 
 # ---------------------------------------------------------------------------
+# Per-user privacy: rows are scoped by user_id on every read and delete
+# ---------------------------------------------------------------------------
+
+
+class TestPerUserPrivacy:
+    """Bookmarks are private: another user can neither list nor delete them.
+
+    ``user_bookmarks`` is keyed per user and both the listing and the delete
+    statements bind ``user_id = ?``. The HTTP surface must preserve that: a
+    second participant of the same conversation gets an empty page and a
+    delete that only affects their own rows (it is idempotent 200 for an id
+    they do not own, never a way to clear somebody else's bookmark).
+    """
+
+    def test_other_user_cannot_list_my_bookmarks(
+        self, test_client, messaging_manager, trio
+    ):
+        alice, alice_tok = trio["alice"]
+        bob, bob_tok = trio["bob"]
+        dm, msg = _dm_with_message(messaging_manager, alice, bob)
+
+        created = test_client.post(
+            BOOKMARK_URL,
+            json={"message_id": str(msg.id), "conversation_id": str(dm.id)},
+            headers=_headers(alice_tok),
+        )
+        assert created.status_code == 200, created.text
+
+        mine = test_client.get(BOOKMARK_URL, headers=_headers(alice_tok))
+        assert mine.status_code == 200, mine.text
+        assert [int(b["message_id"]) for b in mine.json()["bookmarks"]] == [int(msg.id)]
+
+        # Bob shares the conversation but not the bookmark.
+        theirs = test_client.get(BOOKMARK_URL, headers=_headers(bob_tok))
+        assert theirs.status_code == 200, theirs.text
+        assert theirs.json() == {"bookmarks": []}
+
+    def test_other_user_cannot_delete_my_bookmark(
+        self, test_client, messaging_manager, db, trio
+    ):
+        alice, alice_tok = trio["alice"]
+        bob, bob_tok = trio["bob"]
+        dm, msg = _dm_with_message(messaging_manager, alice, bob)
+        created = test_client.post(
+            BOOKMARK_URL,
+            json={"message_id": str(msg.id), "conversation_id": str(dm.id)},
+            headers=_headers(alice_tok),
+        )
+        assert created.status_code == 200, created.text
+
+        # Bob's delete is scoped to Bob: idempotent success, Alice's row intact.
+        removed = test_client.delete(
+            f"{BOOKMARK_URL}/{msg.id}", headers=_headers(bob_tok)
+        )
+        assert removed.status_code == 200, removed.text
+        assert removed.json() == {"success": True}
+        assert BookmarkService(db, messaging_manager).is_bookmarked(alice.id, msg.id)
+
+        still_mine = test_client.get(BOOKMARK_URL, headers=_headers(alice_tok))
+        assert still_mine.status_code == 200, still_mine.text
+        assert [int(b["message_id"]) for b in still_mine.json()["bookmarks"]] == [
+            int(msg.id)
+        ]
+
+        # The owner's delete does remove it.
+        own = test_client.delete(
+            f"{BOOKMARK_URL}/{msg.id}", headers=_headers(alice_tok)
+        )
+        assert own.status_code == 200, own.text
+        empty = test_client.get(BOOKMARK_URL, headers=_headers(alice_tok))
+        assert empty.status_code == 200, empty.text
+        assert empty.json() == {"bookmarks": []}
+
+
+# ---------------------------------------------------------------------------
 # Server-channel targets: the client only holds the channel id
 # ---------------------------------------------------------------------------
 

@@ -112,6 +112,49 @@ class TestEdgeCases:
         with pytest.raises(ConversationAccessDeniedError):
             messaging_manager.pin_message(user1.id, msg.id)
 
+    def test_pin_quota_is_enforced_per_conversation(
+        self, messaging_manager, two_users, monkeypatch
+    ):
+        """The configured per-channel pin cap is enforced with a clear error.
+
+        The route's PinLimitError -> 400 mapping is covered separately; this
+        pins the enforcement itself: reaching the cap must refuse the write
+        (leaving the existing pins untouched) and carry the exact limit and
+        current count, while unpinning frees a slot again.
+        """
+        from src.core.messaging.exceptions import PinLimitError
+        from src.core.messaging.services import pin as pin_module
+
+        user1, user2 = two_users
+        dm = messaging_manager.create_dm(user1.id, user2.id)
+        messages = [
+            messaging_manager.send_message(user1.id, dm.id, f"pin {i}")
+            for i in range(3)
+        ]
+
+        # Genuine DM: no backing server channel, so the view gate is allowed
+        # here (its denial paths are covered in the dedicated gate tests).
+        monkeypatch.setattr(
+            pin_module, "_can_view_conversation_messages", lambda *a: True
+        )
+        monkeypatch.setitem(
+            messaging_manager._pin_svc._config, "max_pinned_messages", 2
+        )
+
+        assert messaging_manager.pin_message(user1.id, messages[0].id) is True
+        assert messaging_manager.pin_message(user1.id, messages[1].id) is True
+        with pytest.raises(PinLimitError) as exc:
+            messaging_manager.pin_message(user1.id, messages[2].id)
+        assert (exc.value.limit, exc.value.current) == (2, 2)
+        assert "2" in str(exc.value)
+
+        pinned = messaging_manager.get_pinned_messages(user1.id, dm.id)
+        assert {p.id for p in pinned} == {messages[0].id, messages[1].id}
+
+        # Unpinning frees exactly one slot: the rejected message pins now.
+        assert messaging_manager.unpin_message(user1.id, messages[0].id) is True
+        assert messaging_manager.pin_message(user1.id, messages[2].id) is True
+
     def test_search_encrypted_message_token_index(self, messaging_manager, two_users):
         """Substring search finds encrypted messages via per-word blind indexes.
 

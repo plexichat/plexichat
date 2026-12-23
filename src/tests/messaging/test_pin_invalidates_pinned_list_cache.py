@@ -125,3 +125,101 @@ def test_unpin_message_evicts_shared_pins_page():
     assert _service(pinned=True).unpin_message(USER, MSG) is True
 
     assert cache_get(key) is None, "unpin must not leave the shared pins page warm"
+
+
+# --- delete funnel ---------------------------------------------------------
+#
+# A delete is the other mutation of the pinned-message page: the listing
+# filters ``deleted = 0``, but a soft delete keeps the tombstone row, so the
+# warm 120s page used to keep serving the deleted message's pre-delete content
+# with ``deleted=false``. The delete funnel (single AND bulk) now evicts the
+# namespace; these tests pin both call sites against a real in-memory cache key
+# in the exact shape the HTTP route uses.
+
+
+class _DeleteRepo:
+    """Minimal message repository for the delete funnel."""
+
+    def __init__(self, row):
+        self.row = row
+        self.soft_deleted = []
+        self.hard_deleted = []
+
+    def get_by_id(self, message_id):
+        return self.row if int(message_id) == int(self.row["id"]) else None
+
+    def get_batch_by_ids(self, ids):
+        wanted = {int(i) for i in ids}
+        return [self.row] if int(self.row["id"]) in wanted else []
+
+    def soft_delete(self, message_id, now):
+        self.soft_deleted.append(message_id)
+
+    def hard_delete(self, message_id):
+        self.hard_deleted.append(message_id)
+
+
+class _DeleteParticipants:
+    def is_participant(self, conversation_id, user_id):
+        return True
+
+    def get_participant(self, conversation_id, user_id):
+        return None
+
+
+def _delete_service(monkeypatch, row):
+    """EditDeleteMixin wired to local fakes, with the real pin eviction helper."""
+    from src.core.messaging.services.message import edit_delete as edit_delete_module
+    from src.core.messaging.services.message.edit_delete import EditDeleteMixin
+
+    svc = EditDeleteMixin(db=None)
+    svc._repo = _DeleteRepo(row)
+    svc._participant_svc = _DeleteParticipants()
+    monkeypatch.setattr(
+        edit_delete_module, "_can_view_conversation_messages", lambda *a: True
+    )
+    monkeypatch.setattr(
+        edit_delete_module, "_is_server_message_moderator", lambda *a: False
+    )
+    monkeypatch.setattr(
+        edit_delete_module, "_invalidate_unread_after_delete", lambda: None
+    )
+    monkeypatch.setattr(
+        edit_delete_module, "search_remove_from_index", lambda *a, **k: None
+    )
+    monkeypatch.setattr(edit_delete_module, "cache_delete", lambda *a, **k: None)
+    monkeypatch.setattr(edit_delete_module, "get_client", lambda: None)
+    monkeypatch.setattr(svc, "_cleanup_thread_links", lambda *a, **k: None)
+    return svc
+
+
+_DELETE_ROW = {
+    "id": MSG,
+    "conversation_id": CONV,
+    "author_id": USER,
+    "deleted": 0,
+}
+
+
+@pytest.mark.parametrize("funnel", ["single", "bulk"])
+def test_delete_evicts_shared_pins_page(monkeypatch, funnel):
+    key = _pins_list_key()
+    unrelated = generate_cache_key("messages_api", channel_id=str(CHANNEL))
+    cache_set(key, [{"id": str(MSG)}])
+    cache_set(unrelated, ["message"])
+
+    svc = _delete_service(monkeypatch, dict(_DELETE_ROW))
+    if funnel == "single":
+        assert svc.delete_message(USER, MSG) is True
+        assert svc._repo.soft_deleted == [MSG]
+    else:
+        result = svc.delete_messages_bulk(USER, [MSG])
+        assert result["success_count"] == 1
+        assert result["deleted_ids"] == [MSG]
+        assert svc._repo.soft_deleted == [MSG]
+
+    assert cache_get(key) is None, (
+        f"{funnel} delete must not leave the shared pins page warm"
+    )
+    # Non-vacuity: the eviction is scoped to the pins namespace.
+    assert cache_get(unrelated) == ["message"]
