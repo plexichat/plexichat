@@ -401,6 +401,23 @@ class PasswordMixin(AuthManagerProtocol):
                 details={"reason": "per_email_reset_throttle"},
             )
             return True
+        # ``email`` is only the lookup key (blind indexes are case-folded), so
+        # it is not necessarily the account's mailbox. Deliver to the address
+        # on file and bind the mint to that same authoritative value: mailing
+        # a case variant would hand the reset token to another mailbox when
+        # the local part is case-sensitive. If the address moved since the
+        # lookup, fail closed instead of retargeting a request authorised
+        # against the old snapshot.
+        stored_email = self._email_on_file(user["id"])
+        if (
+            not stored_email
+            or self.crypto.blind_index(stored_email, "user_email") != email_index
+        ):
+            logger.error(
+                f"Password reset email not sent: no deliverable address for user {user['id']}"
+            )
+            return True
+        email = stored_email
         tid = self._generate_id()
         token, token_hash = create_email_token(tid)
         # Timestamps are milliseconds (see ``_get_timestamp``); a bare

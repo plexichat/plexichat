@@ -531,9 +531,44 @@ class RegistrationMixin(AuthManagerProtocol):
             return True
         return self._send_verification_email(row["id"], email)
 
+    def _email_on_file(self, user_id: int) -> Optional[str]:
+        """Return the account's stored email address, or ``None``.
+
+        Blind indexes are case-folded (``str.lower().strip()``), so the string
+        a caller submits is only a lookup key: it can be a case variant of the
+        account's real mailbox. Every mail must be addressed to the decrypted
+        address stored for the account, never to that request string -- a
+        case-sensitive local part would otherwise deliver another account's
+        verification/reset token to the variant mailbox. Fail closed: an
+        unreadable or undecryptable row yields no deliverable address.
+        """
+        row = self._db.fetch_one(
+            "SELECT email_encrypted FROM auth_users WHERE id = ?", (user_id,)
+        )
+        if not row or not row["email_encrypted"]:
+            return None
+        try:
+            return self.crypto.decrypt_data(
+                row["email_encrypted"], context=str(user_id)
+            )
+        except Exception as exc:
+            logger.error(f"Stored email for user {user_id} is unreadable: {exc}")
+            return None
+
     def _send_verification_email(self, user_id: int, email: str) -> bool:
         if not self.email_sender:
             return False
+        # ``email`` is only the caller's snapshot/lookup key; deliver to the
+        # address on file (see _email_on_file) so the recipient is always the
+        # account's own mailbox. A stale caller (the address already moved)
+        # still fails closed: only a case variant of the SAME mailbox -- equal
+        # blind index -- may be retargeted to the stored spelling.
+        stored_email = self._email_on_file(user_id)
+        if not stored_email or self.crypto.blind_index(
+            stored_email, "user_email"
+        ) != self.crypto.blind_index(email, "user_email"):
+            return False
+        email = stored_email
         tid = self._generate_id()
         token, token_hash = create_email_token(tid)
         # ``_get_timestamp()`` is MILLISECONDS; expires_at must therefore be

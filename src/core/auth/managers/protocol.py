@@ -24,6 +24,11 @@ class AuthManagerProtocol:
         # (e.g. the profile mixin's post-change re-verification) type-check.
         raise NotImplementedError
 
+    def _email_on_file(self, user_id: int) -> Optional[str]:
+        # Implemented by RegistrationMixin; the password-reset and resend
+        # paths deliver to the stored address instead of the request string.
+        raise NotImplementedError
+
     def _invalidate_trusted_devices(self, user_id: int) -> None:
         # Implemented by PasswordMixin; the two-factor recovery paths revoke
         # trusted devices alongside the credentials they reset.
