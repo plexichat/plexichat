@@ -93,6 +93,22 @@ def flatten_alpha_onto_white(img):
     return img
 
 
+def _shared_source_view(source):
+    """Return a ``thumbnail``-able view that shares ``source``'s pixels.
+
+    ``Image.thumbnail`` never mutates the buffer it reads: it rebinds
+    ``self.im`` to a reduced/resized result. A view over the decoded source
+    is therefore enough isolation for the thumbnail fan-out, while a real
+    ``copy()`` duplicates the whole decoded frame once per requested size
+    only to discard it. Falls back to the copying behaviour if this Pillow
+    ever lacks ``_new``.
+    """
+    try:
+        return source._new(source.im)
+    except Exception:
+        return source.copy()
+
+
 class ImageProcessor:
     """Image processing using Pillow with security limits."""
 
@@ -415,10 +431,20 @@ class ImageProcessor:
             elif source_img.mode == "P" and "transparency" in source_img.info:
                 source_img = source_img.convert("RGBA")
 
+            # One decode for the whole fan-out. Every size below reads this
+            # buffer through a shared view instead of copying it.
+            source_img.load()
+
             for size, key in misses:
                 try:
-                    # Use a copy for each thumbnail
-                    img = source_img.copy()
+                    # ``thumbnail`` never mutates the pixels it reads: it
+                    # rebinds ``self.im`` to a reduced/resized result. A view
+                    # over the shared buffer is therefore enough isolation,
+                    # while a real ``copy()`` duplicated the whole decoded
+                    # frame once per size (72 MB per variant for a 24 MP PNG)
+                    # only to be discarded. The encoded bytes are identical:
+                    # each size resizes the same source pixels as before.
+                    img = _shared_source_view(source_img)
                     img.thumbnail((size, size), self._Image.Resampling.LANCZOS)
                     value = self._encode_thumbnail(img, output_format)
                     results[size] = value
