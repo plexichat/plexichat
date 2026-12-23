@@ -102,8 +102,8 @@ See [Audit logging](audit-logging.md) for the `admin_audit_log` schema and reten
 ### Enable RBAC
 
 1. Go to **Settings > RBAC**.
-2. Verify that RBAC is enabled.
-3. Review the built-in roles (super admin, support admin, moderation admin, read-only admin).
+2. Note that permission checks are always enforced: no code reads `admin_ui.rbac.enabled` or `default_role` (see [RBAC](rbac.md)).
+3. Review the seeded roles (`super_admin`, `support_admin`) and create narrower roles as needed.
 4. Create custom roles if your organization needs them.
 5. Assign roles to each admin. You can only assign roles at or below your own highest role position.
 

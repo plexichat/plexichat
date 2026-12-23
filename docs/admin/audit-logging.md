@@ -89,14 +89,17 @@ mutation also drops request-scoped role/permission caches, so a revoked scope
 cannot be used for a later check in the same request:
 
 ```
-users.force_purge, users.delete, servers.delete,
-config.modify, config.security, config.edit,
-admin_user.create, admin_user.update, admin_user.delete,
-admin_user.toggle_status, force_password_change,
-role.create, role.update, role.delete, role.assign, role.revoke,
-approval.approve, approval.reject, approval.cancel,
-user.tier.update
+The set spans admin login/OTP failures, admin-account and credential lifecycle
+(including self-service password and 2FA changes), role changes, approval
+decisions, platform-wide account-state changes (ban/unban, lock/unlock,
+session revocation), access-token lifecycle, migration emergency overrides,
+licence apply/check, cross-worker tuning updates, Plexijoin link changes,
+server/channel/role/member moderation, storage and tier changes, and forced
+username changes.
 ```
+
+The authoritative list is `PRIVILEGE_MUTATING_ACTIONS` in the source; the
+grouping above is a summary, not an exhaustive copy.
 
 Note: `sensitive_actions_always_db` is present in the shipped defaults, but
 the committed write path does not read it — the hard guarantee above comes

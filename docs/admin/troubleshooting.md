@@ -67,7 +67,7 @@ This guide helps you diagnose and fix common issues with the Plexichat admin pan
 
 - Missing required scope.
 - Role is not assigned correctly.
-- RBAC is disabled.
+- Your role position is too low for the target admin or role.
 - An approval workflow is blocking the action.
 
 **Try this:**
@@ -79,7 +79,7 @@ This guide helps you diagnose and fix common issues with the Plexichat admin pan
     *   `servers.ban` does not exist. Use `admin.moderation.bans`.
     *   `reports.resolve` does not exist. Use `reports.action`.
 
-3.  Verify that `admin_ui.rbac.enabled` is `true`.
+3.  Review your role assignments and position; note that `admin_ui.rbac.enabled` is not read by the permission checks, so it does not disable or enable them (see [RBAC](rbac.md)).
 4.  Check whether the action requires approval (`admin.approvals`).
 5.  Review the audit log at `GET /api/v1/admin/audit/logs` (requires `admin.audit.read`; the path is `/audit/logs`, not `/audit-log` — see `src/api/routes/admin/audit.py`).
 

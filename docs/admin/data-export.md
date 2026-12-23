@@ -50,7 +50,7 @@ dsar:
   retention_days: 7
   pending_expiry_days: 30
   audit_log:
-    file_path: "~/.plexichat/data/dsar_audit_log.jsonl"
+    file_path: "~/.local/share/plexichat/dsar_audit_log.jsonl"
     hash_chain_enabled: true
     halt_on_invalid_audit: true
   harvester:
@@ -74,7 +74,7 @@ dsar:
 | `harvester.interval_hours` | integer | `24` | How often the harvester checks for work, in hours. |
 | `harvester.boot_check_enabled` | boolean | `true` | Run a harvester and audit-log integrity check at server startup. |
 | `harvester.batch_size` | integer | `20` | How many approved requests to process per batch, oldest first. |
-| `audit_log.file_path` | string | `"~/.plexichat/data/dsar_audit_log.jsonl"` | Path to the hash-chained DSAR audit log. |
+| `audit_log.file_path` | string | `$XDG_DATA_HOME/plexichat/dsar_audit_log.jsonl` (`~/.local/share/plexichat/...`); legacy `~/.plexichat/data/dsar_audit_log.jsonl` | Path to the hash-chained DSAR audit log. |
 | `audit_log.hash_chain_enabled` | boolean | `true` | Include the hash of the previous entry in each audit record. |
 | `audit_log.halt_on_invalid_audit` | boolean | `true` | Halt the harvester at startup if hash-chain verification fails. |
 
@@ -269,7 +269,7 @@ The DSAR system maintains a hash-chained audit log at `dsar.audit_log.file_path`
 
 * Each entry includes the hash of the previous entry, so tampering is detectable.
 * Logged events include `REQUESTED`, `APPROVED`, `DENIED`, `GENERATING`, `READY`, `FAILED`, `DOWNLOADED`, and `EXPIRED`.
-* There is no automated S3 backup of this file. Back up `~/.plexichat/data/dsar_audit_log.jsonl` yourself if you need redundancy.
+* There is no automated S3 backup of this file (`dsar.audit_log.backup_to_s3` ships as `true`, but no committed code reads it). Back up the resolved `dsar.audit_log.file_path` yourself if you need redundancy.
 * If hash-chain verification fails at startup and `halt_on_invalid_audit` is `true`, the harvester does not start. Investigate before you set `halt_on_invalid_audit` to `false`.
 
 ## Troubleshoot data export

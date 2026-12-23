@@ -161,7 +161,7 @@ Review regularly:
 
 - Who has access to what.
 - What each role can do.
-- Recent permission changes (query `GET /api/v1/admin/audit/logs? action_family=admin` or `action_family=role` with `admin.audit.read`).
+- Recent permission changes (query `GET /api/v1/admin/audit/logs?action_family=admin` or `action_family=role` with `admin.audit.read`).
 - Unusual assignments.
 
 The audit log endpoints are `GET /api/v1/admin/audit/logs`, `GET /api/v1/admin/audit/logs/stats`, and `GET /api/v1/admin/audit/logs/export`. The path is `/audit/logs`, not `/audit-log`. See `src/api/routes/admin/audit.py`.

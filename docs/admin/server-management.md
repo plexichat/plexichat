@@ -1,191 +1,106 @@
 # Manage servers
 
-This guide describes how to manage servers in the Plexichat admin panel, including viewing servers, editing settings, managing members, and handling moderation.
+Server administration uses two separate surfaces with two separate permission vocabularies:
 
-## View servers
+- **Per-server management** goes through the public Servers API at `/api/v1/servers`, authorised by server-scoped permissions such as `servers.manage`, `servers.delete`, `members.ban`, `bans.view`, or `server.automod`. See [Servers API](../api/servers.md) and [Permissions](../end-user/permissions.md).
+- **Platform-wide administration** goes through the admin JSON API at `/api/v1/admin`, authorised by admin scopes such as `admin.moderation.bans`, `reports.read`, `reports.action`, `automod.read`, or `admin.audit.read`. See [Admin API](../api/admin.md).
 
-### List servers
+The standalone admin panel is the server-rendered UI under `admin_ui.path` (default `/admin`); it serves the dashboard and migration pages, and it has no server-management screens. The admin router also declares no `/admin/servers/*` route family.
 
-Go to **Server management** to view all servers. The list shows:
+## The `servers.*` platform scopes
 
-- Server name and ID
-- Member count
-- Owner information
-- Creation date
-- Activity status
+`src/core/admin/permissions.py` defines the platform scopes `servers.read`, `servers.edit`, `servers.delete`, and `servers.transfer`, and `servers.delete` is listed in `APPROVAL_REQUIRED_ACTIONS`. No admin route checks these scopes, so holding one grants no server access by itself. The server-permission catalogue uses overlapping names (for example `servers.manage` and `servers.delete`) but is a different system checked by the public server routes. Do not rely on an admin platform scope to manage a server.
 
-Required permission: `servers.read`.
+## View and edit servers
 
-### View server details
+Use the public API with your user token and the server permissions your role grants:
 
-Select a server to view:
+- List the servers you belong to, read one server, and update or delete it from the [Servers API](../api/servers.md) (`servers.manage` for settings, `servers.delete` for deletion, plus ownership/hierarchy rules).
+- Channels, members, roles, bans, invites, webhooks, and per-server AutoMod are also public-API resources there.
+- Being an admin does not bypass server permissions. To act on a server you must be a member with the required server permission, and you cannot act on someone ranked at or above you.
 
-- Basic server information
-- Member list and roles
-- Server settings
-- Activity metrics
-- Moderation history
+Platform-wide moderation below is different: it targets users or servers from outside the server permission model, and it needs the admin scopes shown.
 
-Required permission: `servers.read`.
+## Platform-wide moderation
 
-## Edit server settings
+Router: `src/api/routes/admin/moderation.py`.
 
-1.  Open the server details page.
-2.  Click **Edit settings**.
-3.  Modify the server configuration.
-4.  Save your changes.
+| Method | Path | Scope | Purpose |
+|---|---|---|---|
+| `GET` | `/blocked-users` | `blocked_users.read` | List platform-wide blocked users |
+| `POST` | `/blocked-users` | `admin.moderation.bans` | Block a user platform-wide |
+| `DELETE` | `/blocked-users/{user_id}` | `admin.moderation.bans` | Unblock a user |
+| `GET` | `/reports`, `/reports/counts` | `reports.read` | Enhanced report queue |
+| `GET` | `/hash-reports`, `/hash-reports/counts` | `reports.read` | Hash reports |
+| `GET` | `/message-reports`, `/message-reports/counts` | `reports.read` | Message reports |
+| `GET` | `/user-reports`, `/user-reports/counts` | `reports.read` | User reports |
+| `POST` | `/hash-reports/{report_id}/review` | `reports.action` | Review a hash report |
+| `POST` | `/message-reports/{report_id}/review` | `reports.action` | Review a message report |
+| `POST` | `/user-reports/{report_id}/review` | `reports.action` | Review a user report |
+| `GET` | `/blocked-hashes` | `blocked_hashes.read` | List blocked content hashes |
+| `POST` | `/blocked-hashes` | `admin.moderation.hashes` | Block a hash |
+| `DELETE` | `/blocked-hashes/{hash_value}` | `admin.moderation.hashes` | Unblock a hash |
+| `GET` | `/automod/rules?server_id=...` | `automod.read` | Read a server's AutoMod rules |
+| `POST` | `/automod/rules` | `admin.moderation.rules` | Create a rule on any server |
+| `PATCH` | `/automod/rules/{rule_id}` | `admin.moderation.rules` | Update a rule |
+| `DELETE` | `/automod/rules/{rule_id}` | `admin.moderation.rules` | Delete a rule |
+| `GET` | `/automod/config` | `automod.read` | Read the global AutoMod config |
+| `PUT` | `/automod/config` | `admin.moderation.config` | Update the global AutoMod config |
 
-Changes take effect immediately.
+Ban and unban of a *server* member from the admin surface is not a server ban: `POST /blocked-users` blocks the user platform-wide. The per-server ban routes live in the public API ([Servers API](../api/servers.md)).
 
-Required permission: `servers.edit`.
+## Handle reports
 
-## Delete a server
+1. Read the queue with `GET /api/v1/admin/reports` or the per-type list endpoints (`reports.read`).
+2. Review the content and context.
+3. Review the report with one of `POST /api/v1/admin/hash-reports/{report_id}/review`, `POST /api/v1/admin/message-reports/{report_id}/review`, or `POST /api/v1/admin/user-reports/{report_id}/review` (`reports.action`).
 
-> **Warning:** This operation deletes the server and all its data and cannot be undone.
+There is no `reports.resolve` scope; `reports.action` is the review scope.
 
-1.  Open the server details page.
-2.  Click **Delete server**.
-3.  Enter a reason.
-4.  Confirm the action.
+## Manage AutoMod and blocked content
 
-Required permission: `servers.delete`. This action often requires approval — see the [RBAC guide](rbac.md) for approval workflows.
+- Read rules per server with `GET /api/v1/admin/automod/rules?server_id=<id>` (`automod.read`).
+- Create, update, and delete rules with `admin.moderation.rules`.
+- Read the global config with `automod.read`; update it with `admin.moderation.config`.
+- List blocked hashes with `blocked_hashes.read`; write them with `admin.moderation.hashes`.
 
-## Manage members
+## Audit server actions
 
-### View members
+Admin mutations are recorded in `admin_audit_log`. Query them with the `admin.audit.read` scope (set `ADMIN_BASE=/api/v1/admin` and use an admin bearer token):
 
-The member list shows:
+```bash
+curl -sS "$ADMIN_BASE/audit/logs?target_type=server&per_page=50" \
+  -H "Authorization: Bearer $TOKEN"
+curl -sS "$ADMIN_BASE/audit/logs/export?format=csv" \
+  -H "Authorization: Bearer $TOKEN"
+```
 
-- Username and user ID
-- Roles
-- Join date
-- Activity status
-
-Required permission: `servers.read` to view, `servers.edit` to change roles.
-
-### Change member roles
-
-1.  Open the server details page.
-2.  Go to the **Members** tab.
-3.  Select the member.
-4.  Click **Edit roles**.
-5.  Add or remove roles.
-6.  Save your changes.
-
-Required permission: `servers.edit`.
-
-### Ban a member
-
-1.  Open the server details page.
-2.  Go to the **Members** tab.
-3.  Select the member.
-4.  Click **Ban**.
-5.  Enter a reason and duration.
-6.  Confirm the action.
-
-Required permission: `admin.moderation.bans`.
-
-There is no `servers.ban` scope. Server member bans are managed under platform-wide moderation. The API is `POST /api/v1/admin/blocked-users` and requires `admin.moderation.bans` (`src/api/routes/admin/moderation.py` and `src/core/admin/permissions.py`). The same scope is required to unban.
-
-### Unban a member
-
-1.  Open the server details page.
-2.  Go to the **Members** tab.
-3.  Select the banned member.
-4.  Click **Unban**.
-5.  Confirm the action.
-
-Required permission: `admin.moderation.bans` (`DELETE /api/v1/admin/blocked-users/{user_id}`).
-
-## Moderate servers
-
-### Use the moderation queue
-
-View and handle moderation items:
-
-- Reported messages
-- Flagged content
-- AutoMod actions
-- Member reports
-
-### Handle reports
-
-1.  Go to the **Moderation** tab.
-2.  Select the report.
-3.  Review the content and context.
-4.  Choose an action:
-    - Dismiss (no action)
-    - Warn the user
-    - Delete the content
-    - Ban the user
-5.  Add notes if needed.
-6.  Confirm the action.
-
-Required permission: `reports.action`.
-
-There is no `reports.resolve` scope. Use `reports.action` to review hash reports (`POST /api/v1/admin/hash-reports/{id}/review`), message reports (`POST /api/v1/admin/message-reports/{id}/review`), and user reports (`POST /api/v1/admin/user-reports/{id}/review`) — see `src/api/routes/admin/moderation.py` and `src/core/admin/permissions.py`.
-
-### Manage AutoMod
-
-- View rules: `GET /api/v1/admin/automod/rules?server_id={id}` (any authenticated admin).
-- Create a rule: `POST /api/v1/admin/automod/rules` requires `admin.moderation.rules`.
-- Update or delete a rule: `PATCH` or `DELETE /api/v1/admin/automod/rules/{id}` requires `admin.moderation.rules`.
-- View or update global config: `GET` or `PUT /api/v1/admin/automod/config` (update requires `admin.moderation.config`).
-
-### Manage blocked hashes
-
-- List blocked hashes: `GET /api/v1/admin/blocked-hashes`.
-- Block a hash: `POST /api/v1/admin/blocked-hashes` requires `admin.moderation.hashes`.
-- Unblock a hash: `DELETE /api/v1/admin/blocked-hashes/{hash}` requires `admin.moderation.hashes`.
-
-## View analytics
-
-### Check activity metrics
-
-View server performance:
-
-- Active member count
-- Message volume
-- Join and leave rates
-- Moderation actions
-
-Required permission: `servers.read` or `metrics.read` for system-wide metrics.
-
-### Export reports
-
-1.  Open the server details page.
-2.  Click **Generate report**.
-3.  Select a date range.
-4.  Choose a report type.
-5.  Generate and export the report.
-
-Required permission: `servers.read`.
-
-To export audit evidence for server actions, use `GET /api/v1/admin/audit/logs?target_type=server` or `GET /api/v1/admin/audit/logs/export?format=csv` with `admin.audit.read`. The path is `/audit/logs`, not `/audit-log` (`src/api/routes/admin/audit.py`).
+The path is `/audit/logs`, not `/audit-log`. See [Audit logging](audit-logging.md).
 
 ## Troubleshoot
 
 ### A server does not load
 
-- Verify that the server ID is correct and the server exists.
-- Check for system errors and refresh the page.
+- Verify the server ID and that the server exists.
+- Confirm you are a member of it; server access comes from membership and permissions.
+- Check the API logs for errors.
 
 ### You cannot modify a server
 
-- Verify that you have the required permission (`servers.edit` or `servers.delete`).
-- Check whether an approval workflow is blocking the action.
-- Review the audit log at `GET /api/v1/admin/audit/logs` for details.
+- Check your **server** permissions, not your admin scopes (`servers.manage` for settings, `servers.delete` for deletion).
+- Check hierarchy: member actions respect role ranking, and the server owner cannot be banned.
+- The platform scopes `servers.read`/`servers.edit`/`servers.delete`/`servers.transfer` are not checked by any admin route; having them changes nothing.
+- If an admin moderation action is blocked, review the audit log and any approval workflow.
 
 ### Member changes do not apply
 
-- Refresh the member list.
-- Check for system errors and verify that the action completed.
-- The member may need to rejoin.
+- Refresh the member list and verify the action returned success.
+- Confirm `members.ban`, role hierarchy, and ownership rules in the [Servers API](../api/servers.md).
 
 ## Best practices
 
-- **Document changes.** Always provide a reason for server modifications. The audit log records these reasons.
-- **Review regularly.** Periodically review server settings, members, and moderation queues.
-- **Communicate.** Notify server owners of significant changes.
-- **Back up before deletion.** Export important server data before you delete a server.
-- **Monitor activity.** Regularly check server activity and the moderation queue.
+- **Use the right surface.** Manage a server through the Servers API with server permissions; use admin moderation for platform-wide decisions.
+- **Document changes.** Admin mutations are audited; give a reason where the endpoint accepts one.
+- **Review regularly.** Periodically review roles, bans, and moderation queues.
+- **Back up before deletion.** Export important server data before deleting a server.
+- **Least privilege.** Grant server permissions per server and admin scopes only where the platform-wide action is needed.

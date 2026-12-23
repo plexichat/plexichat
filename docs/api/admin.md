@@ -99,7 +99,7 @@ These four routes use the dual-authentication `get_admin_access` dependency desc
 
 ## Servers
 
-There is no dedicated `/admin/servers/*` route family. Server CRUD, channels, roles, bans, and AutoMod membership routes live in the public API under `/api/v1/servers` ([Servers API](servers.md)). The platform scope catalogue does define `servers.read`, `servers.edit`, `servers.delete`, and `servers.transfer`, and `servers.delete` is one of the default approval-gated actions, but those scopes govern the public server routes — they are not exposed through an admin router path. Platform-wide moderation actions that target servers are under [Moderation](#moderation-and-automod) and take a `server_id` query parameter.
+There is no dedicated `/admin/servers/*` route family. Server CRUD, channels, roles, bans, and AutoMod membership routes live in the public API under `/api/v1/servers` ([Servers API](servers.md)). The platform scope catalogue does define `servers.read`, `servers.edit`, `servers.delete`, and `servers.transfer`, and `servers.delete` is one of the default approval-gated actions, but no admin route in this tree checks those scopes — they are catalogue entries, not an admin authorization gate. The public server routes use the separate server-permission catalog ([Permissions](../end-user/permissions.md)) instead. Platform-wide moderation actions that target servers are under [Moderation](#moderation-and-automod) and take a `server_id` query parameter.
 
 ## Moderation and AutoMod
 

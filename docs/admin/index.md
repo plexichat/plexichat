@@ -55,7 +55,7 @@ The API prefix is `/api/v1` by default. This is controlled by `api.api_prefix` i
 * `GET /health`
 * `GET /api/v1/ready` — readiness check defined in `health.py`
 * `GET /api/v1/status` — detailed status
-* `GET /gateway` — WebSocket gateway defined in `gateway.py` (`gateway_endpoint`)
+* `/gateway` — WebSocket gateway defined in `gateway.py` (`gateway_endpoint`)
 
 ## Configuration overview
 

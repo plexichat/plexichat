@@ -27,7 +27,7 @@ Common scopes:
 |---|---|
 | `users.read` | View users and activity reports |
 | `users.edit` | Edit profiles, cancel or delay deletions |
-| `users.lock` | Lock and unlock accounts |
+| `users.lock` | Declared lock/unlock scope; the current `/security/lock-user` and `/security/unlock-user` routes check `admin.security.sessions` |
 | `users.force_username_change` | Force username changes and credential resets |
 | `users.tier` | Change account tiers |
 | `users.storage` | Set or clear per-user storage-quota overrides |
@@ -66,14 +66,9 @@ The profile endpoint is `GET <admin-base>/users/{user_id}`.
 
 ## Edit user profiles
 
-1. Open the user profile.
-2. Click **Edit Profile**.
-3. Update allowed fields such as display name, email, bio, and profile settings.
-4. Click **Save**.
+The standalone admin API has no profile-edit route or "Edit Profile" admin screen. Users update their own profile fields (display name, email, bio, settings) through the public API with `PATCH /api/v1/users/@me`; admins can read a profile with `GET <admin-base>/users/{user_id}` and act on the targeted resources below.
 
-Required permission: `users.edit`.
-
-The API endpoint is `PATCH` or `PUT` on the user resource as exposed by the admin users router (`src/api/routes/admin/users/__init__.py`).
+Admin-side per-user writes are the targeted routes below: tier (`users.tier`), storage quota (`users.storage`), badges (`users.badges`), notes (`users.notes`) and the lifecycle actions (`users.edit`, `users.force_username_change`, `users.force_purge`).
 
 ## Lock and unlock accounts
 
@@ -86,7 +81,7 @@ Locking prevents login without deleting data.
 3. Enter a reason for the lock.
 4. Confirm the action.
 
-Required permission: `users.lock`. The action is `POST <admin-base>/security/lock-user`.
+Required permission: `admin.security.sessions`; the route also requires password re-authentication (`confirm_password`). The action is `POST <admin-base>/security/lock-user`.
 
 ### Unlock an account
 
@@ -94,7 +89,7 @@ Required permission: `users.lock`. The action is `POST <admin-base>/security/loc
 2. Click **Unlock Account**.
 3. Confirm the action.
 
-Required permission: `users.lock`. The action is `POST <admin-base>/security/unlock-user`.
+Required permission: `admin.security.sessions`; like locking, the route requires password re-authentication (`confirm_password`). The action is `POST <admin-base>/security/unlock-user`.
 
 ## Force a username change
 
@@ -159,12 +154,7 @@ To verify erasure on your deployment, see [Account-purge residue check](purge-re
 
 ### Delete an account directly
 
-1. Open the user profile.
-2. Click **Delete Account**.
-3. Enter a reason.
-4. Confirm the action.
-
-Required permission: `users.delete` (typically requires approval).
+There is no separate admin user-deletion endpoint: immediate deletion is the force purge above (`users.force_purge`, approval-gated). Deleting an **admin** account is `DELETE <admin-base>/admin-users/{user_id}`: it requires `admin.edit`, passes the position-hierarchy checks, and consumes an approval for the canonical `users.delete` action.
 
 ## Manage tiers and badges
 
@@ -256,16 +246,7 @@ Required permission: Depends on the selected action.
 
 ### Import users from CSV
 
-1. Go to **User Management**.
-2. Click **Import Users**.
-3. Upload a CSV file with the required columns.
-4. Map the CSV columns to user fields.
-5. Review the preview.
-6. Confirm the import.
-
-Required permission: `admin.edit` (there is no `users.create` scope; creating
-accounts through the admin API is gated by `admin.edit` in
-`src/api/routes/admin/users/admin_users.py`).
+The admin API exposes no CSV user-import endpoint. The closest admin account operation is creating an admin account with `POST <admin-base>/admin-users` (`admin.edit`; there is no `users.create` scope) in `src/api/routes/admin/users/admin_users.py`.
 
 ## Monitor activity
 
