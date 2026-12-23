@@ -16,7 +16,7 @@ Every migration module must export `up(db)`; reversible ones also export `down(d
 
 ## 2. Migration index
 
-The committed directory contains versions `000` through `040`:
+The committed directory contains versions `000` through `041`:
 
 | Version | File | What it does | Reversible |
 | --- | --- | --- | --- |
@@ -61,6 +61,7 @@ The committed directory contains versions `000` through `040`:
 | `038` | [`038_search_listings_category_members_index.py`](../src/core/migrations/migrations/038_search_listings_category_members_index.py) | Composite `search_server_listings(category, member_count)` index for discovery. | Yes |
 | `039` | [`039_conversation_activity_index.py`](../src/core/migrations/migrations/039_conversation_activity_index.py) | Expression/partial index for the activity-ordered conversation list. | Yes |
 | `040` | [`040_participants_user_conversation_index.py`](../src/core/migrations/migrations/040_participants_user_conversation_index.py) | Covering `msg_participants(user_id, conversation_id)` index for the participant scope reads. | Yes |
+| `041` | [`041_admin_session_last_seen.py`](../src/core/migrations/migrations/041_admin_session_last_seen.py) | Adds `admin_sessions.last_seen_at` so the documented admin idle timeout is enforceable; legacy rows fall back to `created_at`. | Yes |
 
 ## 3. What each migration does
 

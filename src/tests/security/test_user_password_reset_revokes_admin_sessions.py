@@ -37,7 +37,12 @@ class _WorkerDB:
         return self.conn.execute(sql, params).fetchone()
 
     def execute(self, sql, params=()):
-        return self.conn.execute(sql, params)
+        cursor = self.conn.execute(sql, params)
+        # The production Database executes in autocommit mode; without the
+        # commit this "second worker" would hold a write lock after the
+        # sliding idle-deadline refresh.
+        self.conn.commit()
+        return cursor
 
 
 def _db_path():

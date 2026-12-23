@@ -30,6 +30,10 @@ def _row_value(row, key: str, index: int, default=None):
 #: (``admin_ui.session_timeout_minutes``) when it is missing or malformed.
 DEFAULT_SESSION_TIMEOUT_MINUTES = 480
 
+#: Documented fallback for the admin session idle timeout
+#: (``admin_ui.security.session.timeout_idle_minutes``).
+DEFAULT_IDLE_TIMEOUT_MINUTES = 30
+
 
 def _configured_session_timeout_minutes() -> int:
     """Admin session lifetime in minutes (``admin_ui.session_timeout_minutes``).
@@ -56,6 +60,36 @@ def _configured_session_timeout_minutes() -> int:
     except (TypeError, ValueError):
         return DEFAULT_SESSION_TIMEOUT_MINUTES
     return minutes if minutes > 0 else DEFAULT_SESSION_TIMEOUT_MINUTES
+
+
+def _configured_idle_timeout_seconds() -> int:
+    """Admin session idle timeout in seconds.
+
+    ``admin_ui.security.session.timeout_idle_minutes`` is declared in the
+    config defaults and documented as the idle timeout, but nothing enforced
+    it: ``validate_session`` only checked the absolute ``expires_at``, so an
+    unused or stolen admin bearer stayed valid for the full absolute lifetime.
+    A missing or malformed value falls back to the documented default rather
+    than disabling the deadline (0/negative) or failing every request.
+    """
+    try:
+        import utils.config as config
+
+        admin_ui = config.get("admin_ui", {}) or {}
+        security = admin_ui.get("security", {}) or {}
+        session = security.get("session", {}) or {}
+        raw = session.get("timeout_idle_minutes", DEFAULT_IDLE_TIMEOUT_MINUTES)
+    except Exception:
+        return DEFAULT_IDLE_TIMEOUT_MINUTES * 60
+    # bool is an int subclass and a float would be silently truncated; neither
+    # is a meaningful minute count.
+    if isinstance(raw, (bool, float)):
+        return DEFAULT_IDLE_TIMEOUT_MINUTES * 60
+    try:
+        minutes = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_IDLE_TIMEOUT_MINUTES * 60
+    return (minutes if minutes > 0 else DEFAULT_IDLE_TIMEOUT_MINUTES) * 60
 
 
 class SessionMixin:
@@ -119,8 +153,8 @@ class SessionMixin:
         expires = now + ttl_seconds
         sid = generate_snowflake_id()
         self._db.execute(
-            "INSERT INTO admin_sessions (id, admin_id, token, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-            (sid, admin_id, token_hash, now, expires),
+            "INSERT INTO admin_sessions (id, admin_id, token, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (sid, admin_id, token_hash, now, expires, now),
         )
         return token
 
@@ -147,9 +181,16 @@ class SessionMixin:
         session. The admin row is resolved by BOTH mappings used elsewhere:
         id equality (``auth_users.id = admin_sessions.admin_id``) and the
         username link (``admin_users.username = auth_users.username``).
+
+        The absolute ``expires_at`` is capped by the configured lifetime, and
+        ``COALESCE(last_seen_at, created_at)`` additionally enforces the
+        documented idle timeout (``admin_ui.security.session.timeout_idle_
+        minutes``). A successful validation slides ``last_seen_at`` forward,
+        never ``expires_at``, so activity cannot extend the absolute cap.
         """
         now = int(time.time())
         token_hash = _hash_admin_token(token)
+        idle_cutoff = now - _configured_idle_timeout_seconds()
         rows = self._db.fetch_all(
             """
             SELECT s.admin_id, r.permissions
@@ -158,6 +199,7 @@ class SessionMixin:
             LEFT JOIN admin_role_assignments a ON a.admin_id = s.admin_id
             LEFT JOIN admin_roles r ON r.id = a.role_id
             WHERE s.token = ? AND s.expires_at > ?
+              AND COALESCE(s.last_seen_at, s.created_at) > ?
               AND NOT EXISTS (
                   SELECT 1 FROM auth_users u
                   WHERE (
@@ -171,7 +213,7 @@ class SessionMixin:
                   )
               )
             """,
-            (token_hash, now),
+            (token_hash, now, idle_cutoff),
         )
         if not rows:
             # Raw bearer values from pre-hardened deployments are deliberately
@@ -196,6 +238,14 @@ class SessionMixin:
         # role-grant cache can partition grants by caller. The raw token never
         # leaves this method.
         remember_session_credential(token_hash)
+        # Sliding idle deadline: authenticated use counts as activity. Only
+        # last_seen_at moves; the absolute expires_at set at mint time is never
+        # extended, so a busy session still dies at its absolute cap.
+        self._db.execute(
+            "UPDATE admin_sessions SET last_seen_at = ? "
+            "WHERE token = ? AND expires_at > ?",
+            (now, token_hash, now),
+        )
         return admin_id
 
     def logout(self, token: str) -> bool:

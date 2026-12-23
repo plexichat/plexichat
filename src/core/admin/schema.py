@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     token TEXT UNIQUE NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
+    -- Last authenticated use, for the documented idle timeout
+    -- (admin_ui.security.session.timeout_idle_minutes). NULL on rows minted
+    -- before the column existed; readers fall back to created_at.
+    last_seen_at INTEGER,
     ip_address TEXT,
     user_agent TEXT,
     FOREIGN KEY (admin_id) REFERENCES admin_users(id)

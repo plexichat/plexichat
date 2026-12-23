@@ -54,6 +54,10 @@ class _CountingDB:
                 return row
         return None
 
+    def execute(self, sql, params=()):
+        self.calls.append(("execute", " ".join(sql.split()), tuple(params)))
+        return None
+
 
 def _session_db(permission_payload, *, tuple_rows=False, rows_override=None):
     if rows_override is None:
@@ -104,14 +108,22 @@ def test_validate_session_uses_one_query_and_caches_role_payloads():
     db = _session_db(payload)
 
     assert _validate(db) == 42
-    assert len(db.calls) == 1
+    # One role-joined session read plus the sliding idle-deadline refresh.
+    assert len(db.calls) == 2
     kind, sql, params = db.calls[0]
     assert kind == "fetch_all"
     assert "FROM admin_sessions s" in sql
     assert "LEFT JOIN admin_role_assignments" in sql
     assert "LEFT JOIN admin_roles" in sql
     assert "s.token = ? AND s.expires_at > ?" in sql
-    assert params[0] and params[1]  # hashed token + expiry
+    assert "COALESCE(s.last_seen_at, s.created_at) > ?" in sql
+    assert params[0] and params[1] and params[2]  # hashed token + clock + idle cutoff
+    refresh_kind, refresh_sql, refresh_params = db.calls[1]
+    assert refresh_kind == "execute"
+    assert "UPDATE admin_sessions SET last_seen_at = ?" in refresh_sql
+    assert "expires_at > ?" in refresh_sql, "refresh must not revive an expired row"
+    assert refresh_params[0] == params[1]
+    assert refresh_params[1] == params[0]
     assert request_roles.cached_session_roles(db, 42) == (payload,)
 
 
@@ -142,7 +154,7 @@ def test_admin_without_roles_still_validates_but_grants_nothing():
     db = _session_db(None, rows_override=[{"admin_id": 42, "permissions": None}])
     assert _validate(db) == 42
     assert perm_core.check_permission(42, "admin.read", db).has_permission is False
-    assert db.calls[-1][1].startswith("SELECT s.admin_id")
+    assert db.calls[0][1].startswith("SELECT s.admin_id")
 
 
 # --- permission gate reuse -------------------------------------------------
@@ -210,7 +222,7 @@ def test_cached_roles_are_not_reused_for_a_different_admin_or_db():
         perm_core.check_permission(42, "admin.read", other_db).has_permission is False
     )
     # The fallback paths each issue exactly one role query.
-    assert len(db.calls) == 2
+    assert len(db.calls) == 3
     assert len(other_db.calls) == 1
 
 
@@ -238,10 +250,11 @@ def test_two_permission_gates_on_one_request_share_a_single_session_query(monkey
     request = _request()
 
     assert admin_utils.require_admin_permission(request, "admin.read") == 42
-    assert len(db.calls) == 1
+    # Session read + idle refresh.
+    assert len(db.calls) == 2
     assert admin_utils.require_admin_permission(request, "admin.roles") == 42
     # Admin id and roles are both cached on the request; no further reads.
-    assert len(db.calls) == 1
+    assert len(db.calls) == 2
 
 
 # --- target endpoint read paths --------------------------------------------
@@ -349,7 +362,7 @@ def test_target_read_paths_issue_auth_plus_one_query(monkeypatch):
         _patch_auth(monkeypatch, db)
         request_roles.clear_session_roles()
         call()
-        assert len(db.calls) == 2, (
+        assert len(db.calls) == 3, (
             f"{label} issued {len(db.calls)} queries: {[c[1] for c in db.calls]}"
         )
         assert "admin_sessions s" in db.calls[0][1]

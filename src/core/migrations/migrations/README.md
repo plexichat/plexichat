@@ -4,7 +4,7 @@ This document describes the migration directory layout, schema policy, and file 
 
 ## Overview
 
-The directory holds the ordered migration set `000` through `040`. Migration `000` creates the full canonical schema, so fresh installations are deterministic; the numbered migrations after it upgrade databases that already exist. The sequence currently ends at `040_participants_user_conversation_index.py`:
+The directory holds the ordered migration set `000` through `041`. Migration `000` creates the full canonical schema, so fresh installations are deterministic; the numbered migrations after it upgrade databases that already exist. The sequence currently ends at `041_admin_session_last_seen.py`:
 
 | Version | File | Purpose |
 |---------|------|---------|
@@ -22,6 +22,7 @@ The directory holds the ordered migration set `000` through `040`. Migration `00
 | `038` | `038_search_listings_category_members_index.py` | Composite index for category-filtered server discovery. |
 | `039` | `039_conversation_activity_index.py` | Expression/partial index for the activity-ordered conversation list. |
 | `040` | `040_participants_user_conversation_index.py` | Covering `(user_id, conversation_id)` index for the participant scope reads. |
+| `041` | `041_admin_session_last_seen.py` | Add `admin_sessions.last_seen_at` for the documented admin idle timeout. |
 
 The migration runner discovers every `NNN_*.py` file in this directory except `__init__.py`, sorted by numeric version. See `get_migration_files()` in `plexichat/src/core/migrations/validator.py`.
 
