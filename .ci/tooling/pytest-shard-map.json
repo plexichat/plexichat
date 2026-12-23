@@ -1590,6 +1590,7 @@
     "src/tests/messaging/test_unread_cache_key_delimiter_escaping.py": 1,
     "src/tests/messaging/test_unread_count_aggregation_cache.py": 1,
     "src/tests/messaging/test_unread_count_delete_invalidation.py": 1,
+    "src/tests/messaging/test_unread_count_range_plan.py": 0,
     "src/tests/messaging/test_unwired_servers_bookmark_read_gate.py": 0,
     "src/tests/messaging/test_unwired_servers_edit_history_view_gate.py": 0,
     "src/tests/messaging/test_unwired_servers_forwarding_view_gate.py": 0,

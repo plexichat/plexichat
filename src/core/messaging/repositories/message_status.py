@@ -355,6 +355,18 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                 counts[row["conversation_id"]] += 1
         return counts
 
+    # Unread counts used to guard the read position with
+    # ``(p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)``.
+    # The planner cannot derive an index constraint from an OR, so it fell
+    # back to the ``(conversation_id, created_at)`` index and walked each
+    # conversation's whole history from ``joined_at``, discarding the
+    # already-read prefix row by row -- the exact defect
+    # ``batch_mark_read_bulk`` had. ``COALESCE(last_read_message_id, ?)`` with
+    # the int64 minimum keeps the predicate a plain ``m.id > ?`` range, so
+    # ``(conversation_id, id, deleted)`` bounds the count to the unread window
+    # (both SQLite and PostgreSQL accept the parameter inside COALESCE; a
+    # NULL read position means "everything is unread", which the minimum
+    # reproduces for every snowflake id).
     def get_unread_count(
         self, user_id: SnowflakeID, conversation_id: SnowflakeID
     ) -> int:
@@ -366,9 +378,9 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                WHERE p.user_id = ? AND p.conversation_id = ?
                AND m.author_id != ? AND m.deleted = 0
                AND m.message_type != 'system'
-               AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)
+               AND m.id > COALESCE(p.last_read_message_id, ?)
                AND m.created_at >= p.joined_at""",
-            (user_id, conversation_id, user_id),
+            (user_id, conversation_id, user_id, _MIN_MESSAGE_ID_BOUND),
         )
         return row["unread_count"] if row else 0
 
@@ -381,10 +393,10 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                WHERE p.user_id = ? 
                AND m.author_id != ? AND m.deleted = 0
                AND m.message_type != 'system'
-               AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)
+               AND m.id > COALESCE(p.last_read_message_id, ?)
                AND m.created_at >= p.joined_at
                GROUP BY p.conversation_id""",
-            (user_id, user_id),
+            (user_id, user_id, _MIN_MESSAGE_ID_BOUND),
         )
         return {row["conversation_id"]: row["unread_count"] for row in rows}
 
