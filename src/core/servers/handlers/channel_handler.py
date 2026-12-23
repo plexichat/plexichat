@@ -532,6 +532,7 @@ class ChannelHandler:
         slowmode_seconds: Optional[int] = None,
         read_receipts_enabled: Optional[bool] = None,
         category_id: Optional[SnowflakeID] = None,
+        position: Optional[int] = None,
     ) -> Channel:
         """Update channel settings."""
         channel = self.manager.get_channel(channel_id, user_id)
@@ -644,6 +645,21 @@ class ChannelHandler:
             params.append(new_category)
             changes["category_id"] = {"old": channel.category_id, "new": category_id}
 
+        if position is not None:
+            # The route schema bounds position to >= 0, but internal callers
+            # bypass the schema; enforce the same floor at the handler so no
+            # entry point can persist a negative display position. ``bool`` is
+            # an int subclass and is never a legitimate position.
+            if isinstance(position, bool) or not isinstance(position, int):
+                raise InvalidChannelSettingError("position must be an integer")
+            if position < 0:
+                raise InvalidChannelSettingError("position must be >= 0")
+            if position != channel.position:
+                changed = True
+            updates.append("position = ?")
+            params.append(position)
+            changes["position"] = {"old": channel.position, "new": position}
+
         if updates and changed:
             allowed_columns = {
                 "name",
@@ -652,6 +668,7 @@ class ChannelHandler:
                 "slowmode_seconds",
                 "read_receipts_enabled",
                 "category_id",
+                "position",
             }
 
             # Single atomic UPDATE: one statement assigns every changed

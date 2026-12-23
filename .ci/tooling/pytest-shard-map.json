@@ -165,6 +165,7 @@
     "src/tests/api/test_capability_catalog_warmup.py": 1,
     "src/tests/api/test_channel_api_cache_revocation_invalidation.py": 1,
     "src/tests/api/test_channel_attachment_send_channel_row_reuse.py": 1,
+    "src/tests/api/test_channel_crud_http_contract.py": 0,
     "src/tests/api/test_channel_detail_authz_before_cache.py": 1,
     "src/tests/api/test_channel_message_list_parallel_reads.py": 0,
     "src/tests/api/test_channel_message_search_requires_read_access.py": 1,

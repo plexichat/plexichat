@@ -94,7 +94,7 @@ def get_channels_by_conversations(
     return _get_manager().get_channels_by_conversations(conversation_ids)
 
 
-def channel_exists(channel_id: SnowflakeID) -> bool:
+def channel_exists(channel_id: SnowflakeID, include_deleted: bool = True) -> bool:
     """Membership-agnostic existence probe.
 
     Returns ``True`` if the channel row exists at all, regardless
@@ -106,8 +106,11 @@ def channel_exists(channel_id: SnowflakeID) -> bool:
     existing channel as ``403``. Single ``SELECT 1`` query — cheap
     enough to call on every PATCH / invite request without load
     concerns.
+
+    ``include_deleted=False`` ignores soft-deleted tombstones, for
+    callers deciding ``404``-vs-``403`` on a live channel.
     """
-    return _get_manager().channel_exists(channel_id)
+    return _get_manager().channel_exists(channel_id, include_deleted=include_deleted)
 
 
 def get_channels(
@@ -128,6 +131,7 @@ def update_channel(
     slowmode_seconds: Optional[int] = None,
     read_receipts_enabled: Optional[bool] = None,
     category_id: Optional[SnowflakeID] = None,
+    position: Optional[int] = None,
 ) -> Channel:
     """Update channel settings."""
     return _get_manager().update_channel(
@@ -139,6 +143,7 @@ def update_channel(
         slowmode_seconds,
         read_receipts_enabled,
         category_id,
+        position,
     )
 
 

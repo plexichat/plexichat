@@ -56,7 +56,7 @@ class _Servers:
         self.get_channel_calls = []
         self.channel_exists_calls = []
 
-    def channel_exists(self, cid):
+    def channel_exists(self, cid, include_deleted=True):
         self.channel_exists_calls.append(int(cid))
         return self.exists
 
@@ -118,7 +118,7 @@ async def test_denied_channel_still_denied_with_one_resolution(monkeypatch):
 @pytest.mark.asyncio
 async def test_gate_failure_propagates_and_is_not_memoised(monkeypatch):
     class Broken:
-        def channel_exists(self, cid):
+        def channel_exists(self, cid, include_deleted=True):
             raise RuntimeError("store down")
 
         def get_channel(self, cid, uid):

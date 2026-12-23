@@ -105,7 +105,7 @@ class _Servers:
         self._channel = channel
         self.get_channel_calls = 0
 
-    def channel_exists(self, cid):
+    def channel_exists(self, cid, include_deleted=True):
         return True
 
     def get_channel(self, cid, uid):
@@ -172,7 +172,7 @@ def test_gate_fails_closed_when_module_missing():
 
 def test_gate_fails_closed_when_probe_raises():
     class Broken:
-        def channel_exists(self, cid):
+        def channel_exists(self, cid, include_deleted=True):
             raise RuntimeError("db down")
 
     with patch.object(channel_crud.api, "get_servers", return_value=Broken()):

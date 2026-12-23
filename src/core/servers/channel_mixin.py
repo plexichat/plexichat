@@ -16,9 +16,11 @@ class ChannelMixin:
 
     _manager: Any = None
 
-    def channel_exists(self, channel_id: SnowflakeID) -> bool:
+    def channel_exists(
+        self, channel_id: SnowflakeID, include_deleted: bool = True
+    ) -> bool:
         """Check if a channel exists by ID (membership-agnostic)."""
-        return self._manager.channel_exists(channel_id)
+        return self._manager.channel_exists(channel_id, include_deleted=include_deleted)
 
     def get_channel_conversation_id(
         self, channel_id: SnowflakeID
@@ -128,6 +130,7 @@ class ChannelMixin:
         slowmode_seconds: Optional[int] = None,
         read_receipts_enabled: Optional[bool] = None,
         category_id: Optional[SnowflakeID] = None,
+        position: Optional[int] = None,
     ) -> Channel:
         """Update channel settings."""
         return self._manager.update_channel(
@@ -139,6 +142,7 @@ class ChannelMixin:
             slowmode_seconds,
             read_receipts_enabled,
             category_id,
+            position,
         )
 
     def delete_channel(self, user_id: SnowflakeID, channel_id: SnowflakeID) -> bool:

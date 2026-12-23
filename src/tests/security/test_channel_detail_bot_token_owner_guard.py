@@ -135,7 +135,7 @@ def test_bot_cannot_replay_owner_warm_cache(monkeypatch):
     """A warm owner entry must not serve a bot token on a cache hit."""
 
     class _Servers:
-        def channel_exists(self, cid):
+        def channel_exists(self, cid, include_deleted=True):
             return True
 
         def get_channel(self, cid, user_id):

@@ -333,7 +333,9 @@ class ServerManager(
             return False
         return self.has_permission(user_id, server_id, "channels.view", channel_id)
 
-    def channel_exists(self, channel_id: SnowflakeID) -> bool:
+    def channel_exists(
+        self, channel_id: SnowflakeID, include_deleted: bool = True
+    ) -> bool:
         """Membership-AGNOSTIC existence probe.
 
         Returns ``True`` if a channel exists at all, regardless of
@@ -346,17 +348,29 @@ class ServerManager(
         can return distinct status codes for the two failure
         modes the auto-loop / selftest care about.
 
+        ``include_deleted`` defaults to ``True`` to keep the raw
+        "row exists at all" semantics (a soft-deleted channel is
+        still a row). Callers that use the probe to decide
+        ``404``-vs-``403`` for a live resource pass ``False``: a
+        tombstoned channel is gone for them, and counting the
+        tombstone made a deleted channel answer ``403`` (it exists
+        but you are blocked) instead of the same ``404`` as an id
+        that never existed.
+
         Single ``SELECT 1`` query against ``srv_channels``; no
         membership or permission joins, no row hydration. Cheap
         enough to call on every PATCH / invite request without
         load concerns.
         """
+        deleted_clause = "" if include_deleted else " AND deleted = 0"
         row = self._db.fetch_one(
             # ``exists`` is reserved in both SQLite and Postgres, so
             # we double-quote the alias. The cursor returns the
             # UN-quoted name ``exists`` so ``row["exists"]`` below
             # works on both backends without translation.
-            'SELECT EXISTS(SELECT 1 FROM srv_channels WHERE id = ?) AS "exists"',
+            "SELECT EXISTS(SELECT 1 FROM srv_channels WHERE id = ?"
+            + deleted_clause
+            + ') AS "exists"',
             (channel_id,),
         )
         if row is None:
@@ -516,6 +530,7 @@ class ServerManager(
         slowmode_seconds: Optional[int] = None,
         read_receipts_enabled: Optional[bool] = None,
         category_id: Optional[SnowflakeID] = None,
+        position: Optional[int] = None,
     ) -> Channel:
         """Update channel settings."""
         return self.channel_handler.update_channel(
@@ -527,6 +542,7 @@ class ServerManager(
             slowmode_seconds,
             read_receipts_enabled,
             category_id,
+            position,
         )
 
     def delete_channel(self, user_id: SnowflakeID, channel_id: SnowflakeID) -> bool:

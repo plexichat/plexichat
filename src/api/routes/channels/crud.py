@@ -65,7 +65,9 @@ def _channel_detail_exists(servers_mod, channel_id: int) -> bool:
     return bool(
         coalesced_cache_get(
             _channel_detail_exists_key(channel_id),
-            loader=lambda: servers_mod.channel_exists(channel_id),
+            loader=lambda: servers_mod.channel_exists(
+                channel_id, include_deleted=False
+            ),
         )
     )
 
@@ -394,7 +396,7 @@ class ChannelCRUDMixin(ChannelBase):
                         # a member, which surfaced as 500 or was
                         # being conflated with 404 by the auto-loop
                         # when the channel itself had been deleted.
-                        if not servers_mod.channel_exists(cid):
+                        if not servers_mod.channel_exists(cid, include_deleted=False):
                             raise HTTPException(
                                 status_code=404,
                                 detail={
@@ -618,7 +620,7 @@ class ChannelCRUDMixin(ChannelBase):
                 # fetching with membership-aware get_channel so the
                 # endpoint distinguishes 404 (channel gone) from 403
                 # (exists, caller blocked). Same pattern as PATCH.
-                if not servers_mod.channel_exists(cid):
+                if not servers_mod.channel_exists(cid, include_deleted=False):
                     raise HTTPException(
                         status_code=404,
                         detail={"error": {"code": 404, "message": "Channel not found"}},

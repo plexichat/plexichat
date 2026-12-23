@@ -58,7 +58,7 @@ class _Servers:
         self.channel = channel
         self.deleted = []
 
-    def channel_exists(self, cid):
+    def channel_exists(self, cid, include_deleted=True):
         return True
 
     def get_channel(self, cid, user_id):

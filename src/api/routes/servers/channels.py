@@ -16,6 +16,11 @@ from src.core.database import (
     cached,
 )
 from src.core.servers.models import ChannelType
+from src.core.servers.exceptions import (
+    ChannelTypeError,
+    InvalidChannelNameError,
+    InvalidChannelSettingError,
+)
 from src.core.security.hardening import parse_id
 
 import utils.logger as logger
@@ -361,6 +366,22 @@ async def create_server_channel(
             raise HTTPException(
                 status_code=403,
                 detail={"error": {"code": 403, "message": "Access denied"}},
+            )
+        elif isinstance(
+            e,
+            (
+                InvalidChannelNameError,
+                InvalidChannelSettingError,
+                ChannelTypeError,
+            ),
+        ):
+            # Malformed channel data is a client error (the docs list 400
+            # "Invalid server ID or channel data"). These used to fall
+            # through to the generic 500 below, so a blank or
+            # punctuation-only name looked like a server fault.
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"code": 400, "message": "Invalid channel data"}},
             )
 
         logger.error(

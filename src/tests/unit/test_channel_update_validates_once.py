@@ -57,7 +57,7 @@ def test_update_channel_validates_body_once(monkeypatch):
     channel = _Channel()
 
     class _Servers:
-        def channel_exists(self, cid):
+        def channel_exists(self, cid, include_deleted=True):
             return True
 
         def get_channel(self, cid, uid):
