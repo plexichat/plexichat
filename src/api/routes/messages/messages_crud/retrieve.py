@@ -22,6 +22,7 @@ from src.core.servers.exceptions import (
 )
 from src.api.routes.messages.helpers import (
     _message_to_response,
+    require_bot_server_channel_scope,
     require_snowflake,
 )
 from .base import MessagesCRUDBase
@@ -232,6 +233,12 @@ class RetrieveMixin(MessagesCRUDBase):
                     status_code=400,
                     detail={"error": {"code": 400, "message": "Invalid ID format"}},
                 )
+
+            # A bot token's user_id is its human owner, so the messaging
+            # participation gate below would serve the owner's DM/group
+            # messages (and attachment URLs) to a bot. Server-channel
+            # content stays available within the bot's declared scope.
+            require_bot_server_channel_scope(current_user, cid, api.get_servers())
 
             message = await run_in_threadpool(
                 messaging.get_message, current_user.user_id, mid

@@ -27,6 +27,7 @@ from .helpers import (
     batch_attachment_file_ids,
     batch_embed_suppressed_ids,
     batch_poll_results,
+    require_bot_server_channel_scope,
 )
 
 router = APIRouter(tags=["Messages"])
@@ -382,7 +383,11 @@ async def search_messages(
             conv_id = getattr(channel, "conversation_id", None) or cid
         else:
             # DM / group conversation: no separate channel grant applies; the
-            # participant gate below is the visibility boundary.
+            # participant gate below is the visibility boundary. A bot token
+            # carries its owner's user_id, so that gate would treat the bot as
+            # its owner -- deny bot credentials on private conversations (and
+            # enforce the bot's declared read scope) before searching.
+            require_bot_server_channel_scope(current_user, cid, servers_mod)
             conv_id = cid
 
         # LIVE GATE before the cached read. The participant check used to live

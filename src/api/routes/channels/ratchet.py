@@ -123,7 +123,7 @@ def _server_is_tombstoned(servers_mod: Any, server_id: Any) -> bool:
     return not bool(exists_probe(server_id))
 
 
-def _require_channel_access(cid: int, user_id: int) -> None:
+def _require_channel_access(cid: int, user_id: int, token_type: str = "user") -> None:
     """Raise ``HTTPException`` unless ``user_id`` can still see the channel.
 
     Fail-closed live-authority gate for both ratchet key reads. ``get_channel``
@@ -248,6 +248,24 @@ def _require_channel_access(cid: int, user_id: int) -> None:
                                 }
                             },
                         )
+                # A genuine DM/group conversation (no backing server
+                # channel). A bot token's ``user_id`` is its human owner, so
+                # participation here would hand the bot the owner's wrapped
+                # interval keys -- and with them the ability to decrypt the
+                # owner's private messages. Bot credentials must not read
+                # private-conversation key material.
+                if token_type != "user":
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": {
+                                "code": 403,
+                                "message": (
+                                    "A user token is required for direct messages"
+                                ),
+                            }
+                        },
+                    )
                 return
 
         raise HTTPException(
@@ -292,7 +310,7 @@ async def get_channel_ratchet(
     without a separate config call.
     """
     cid = _parse_channel_id(channel_id)
-    _require_channel_access(cid, current_user.user_id)
+    _require_channel_access(cid, current_user.user_id, current_user.token_type)
 
     db = _resolve_db()
     enabled = ratchet_encryption_licensed()
@@ -330,7 +348,7 @@ async def get_channel_ratchet_intervals(
     safe_sort = require_sort(sort, RATCHET_SORT_FIELDS)
     safe_order = require_order(order)
     cid = _parse_channel_id(channel_id)
-    _require_channel_access(cid, current_user.user_id)
+    _require_channel_access(cid, current_user.user_id, current_user.token_type)
 
     db = _resolve_db()
     enabled = ratchet_encryption_licensed()

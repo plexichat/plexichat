@@ -4,6 +4,7 @@ from typing import Optional, List, Dict, Any, cast
 from fastapi import HTTPException
 
 from src.core.security.hardening import parse_id
+from src.core.auth.permissions import has_permission
 
 import src.api as api
 import utils.logger as logger
@@ -36,6 +37,58 @@ def require_snowflake(value, field: str = "id", message: str = "Invalid ID") -> 
             status_code=400,
             detail={"error": {"code": 400, "message": message}},
         ) from exc
+
+
+def require_bot_server_channel_scope(
+    current_user, channel_id: int, servers_mod
+) -> None:
+    """Authorize a bot credential on a message-content read.
+
+    A bot token carries its owner's ``user_id`` (the bot's own account lives
+    in ``account_id``), so the messaging participation gate would otherwise
+    treat the bot as its human owner and serve the owner's DM/group
+    conversations -- private message content and, on the ratchet routes, the
+    wrapped interval keys that decrypt it. Server channels stay available to
+    bots: there the owner's server permissions are the authorization boundary
+    and the credential only has to carry its declared ``messages.read`` scope.
+    Human credentials are unaffected.
+    """
+    if getattr(current_user, "token_type", "user") == "user":
+        return
+    if not has_permission(getattr(current_user, "permissions", None), "messages.read"):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": 403,
+                    "message": "Missing required permission: messages.read",
+                }
+            },
+        )
+    if servers_mod is not None:
+        exists = getattr(servers_mod, "channel_exists", None)
+        if callable(exists):
+            try:
+                if exists(channel_id):
+                    return
+            except Exception:
+                pass
+        reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+        if callable(reverse):
+            try:
+                if reverse(channel_id) is not None:
+                    return
+            except Exception:
+                pass
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "error": {
+                "code": 403,
+                "message": "A user token is required for direct messages",
+            }
+        },
+    )
 
 
 # BEFORE: ``_message_to_response`` called ``are_embeds_suppressed()`` once per

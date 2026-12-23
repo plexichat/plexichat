@@ -16,7 +16,7 @@ Every endpoint in this document requires a token. Send it in the `Authorization`
 Authorization: Bearer YOUR_SESSION_TOKEN
 ```
 
-The gateway also accepts `Bot <token>` for bot credentials on most routes. A missing, malformed or expired credential returns `401`. Some write endpoints (for example adding a reaction and `GET /users/@me/unread`) explicitly require a user token and reject bot credentials.
+The gateway also accepts `Bot <token>` for bot credentials on most routes. A missing, malformed or expired credential returns `401`. Some write endpoints (for example adding a reaction and `GET /users/@me/unread`) explicitly require a user token and reject bot credentials. Bot credentials are also confined to server-channel content: direct-message and group conversations (message list, single message, pins, search and ratchet keys) are user-token only, and a bot must carry the `messages.read` scope to read a server channel.
 
 Beyond authentication, access is checked at two levels:
 

@@ -37,6 +37,7 @@ from .helpers import (
     batch_attachment_file_ids,
     batch_embed_suppressed_ids,
     batch_poll_results,
+    require_bot_server_channel_scope,
     require_snowflake,
 )
 
@@ -313,12 +314,28 @@ async def get_channel_messages(
             require_snowflake(after, "after", "Invalid after ID") if after else None
         )
 
+        # A bot credential must be authorized BEFORE the in-process render
+        # cache: that cache is keyed by user_id, and a bot token carries its
+        # owner's user_id, so a warm owner page would otherwise be replayed to
+        # the bot with the owner's viewer-bound fields (read receipts,
+        # reaction "me", poll results, signed attachment URLs) -- and an
+        # unscoped or DM-reading bot would bypass its guard entirely.
+        require_bot_server_channel_scope(current_user, cid, servers_mod)
+
         # Bounded in-process LRU of fully normalized pages. The conversation's
         # generation is part of the key, so any message write in this
         # conversation (which bumps it) makes every cached page miss at once.
+        # The credential is part of the key too: bot tokens share their
+        # owner's user_id, and a page rendered for one credential embeds
+        # viewer-bound data that must never be served to the other.
+        render_credential = (
+            ("bot", str(current_user.account_id), str(current_user.user_id))
+            if getattr(current_user, "token_type", "user") == "bot"
+            else ("user", str(current_user.user_id))
+        )
         render_key = (
             "messages_api",
-            current_user.user_id,
+            render_credential,
             cid,
             limit,
             before_id,
@@ -857,6 +874,11 @@ async def get_pinned_messages(
                     messages = await run_in_threadpool(_get_pins_sync) or []
 
         if not messages and not resolved_server_channel and messaging:
+            # This branch is only reached for ids that did not resolve to a
+            # server channel the caller can view: a genuine DM/group (or an
+            # unprovable id). Bot credentials must not read the owner's
+            # private conversations here.
+            require_bot_server_channel_scope(current_user, cid, servers_mod)
 
             def _get_pins_sync():
                 import src.api as api_module

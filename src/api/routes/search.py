@@ -221,6 +221,11 @@ async def search_messages(
     Search messages across accessible conversations.
     Supports advanced query filters (e.g., from:user, has:image).
     """
+    # A bot token carries its owner's user_id, so this cross-conversation
+    # search would return the owner's DM/group messages to the bot (the
+    # server_id filter does not exclude DMs in the core search). Bots get
+    # server-channel search through the per-channel route instead.
+    require_user_token(current_user)
     search_mod = api.get_search()
     if not search_mod:
         raise HTTPException(status_code=500, detail="Search module not available")

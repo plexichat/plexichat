@@ -20,8 +20,11 @@ token as `Authorization: Bearer <token>`, or a bot token as
 `get_current_user` dependency. Missing, malformed or expired credentials
 return `401`.
 
-`GET /search/suggestions` is the exception: it needs a **human user token**
-and rejects bot credentials with `403`.
+`GET /search/suggestions` and `GET /search/messages` are the exceptions: they
+need a **human user token** and reject bot credentials with `403`. Message
+search spans the caller's private conversations, and a bot token carries its
+owner's user id, so it must not search them; bots search server channels
+through the per-channel route instead.
 
 There is no search-specific OAuth scope. Authorization comes from the
 caller's identity and live visibility data (see [Access control](#access-control));
