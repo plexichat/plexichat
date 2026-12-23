@@ -27,6 +27,22 @@ from ..models import Presence, UserStatus, CustomStatus, Activity, ActivityType
 # ordering in the returned list.
 _PRESENCE_BULK_CHUNK_SIZE = 500
 
+# One EVAL reads the transient focus hash for a whole chunk. ``get_presences``
+# used to issue one HGETALL per member, so a 200-member roster paid 200 serial
+# shared-store round trips before it could render a single status (the
+# per-member cache writes on a cold miss are a separate fan-out). The script
+# returns a flat [channel_id, server_id, ...] array in KEYS order; an absent
+# field is the empty string, which the Python side treats exactly like a
+# missing hash field.
+_FOCUS_BULK_LUA = r"""
+local out = {}
+for i = 1, #KEYS do
+    out[#out + 1] = redis.call('HGET', KEYS[i], 'channel_id') or ''
+    out[#out + 1] = redis.call('HGET', KEYS[i], 'server_id') or ''
+end
+return out
+"""
+
 
 def _chunk_user_ids(user_ids: List[int]):
     """Yield bounded slices of ``user_ids``, preserving first-seen order."""
@@ -152,6 +168,25 @@ class PresenceMixin(PresenceManagerBase):
 
         return presence
 
+    @staticmethod
+    def _focus_text(value: Any) -> Any:
+        """Decode an EVAL reply value; GLIDE may hand back bytes."""
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return value
+
+    @staticmethod
+    def _merge_focus(presence: Presence, channel_value: Any, server_value: Any) -> None:
+        """Apply one focus pair to ``presence``, ignoring malformed values."""
+        try:
+            if channel_value is not None:
+                presence.current_channel_id = int(channel_value) or None
+            if server_value is not None:
+                presence.current_server_id = int(server_value) or None
+        except Exception as server_error:
+            # A malformed server id leaves the presence row without one.
+            logger.debug(f"presence current_server_id parse failed: {server_error}")
+
     def _apply_focus(self, presence: Presence, user_id: int) -> Presence:
         """Merge transient focused-channel state from Valkey into presence."""
         if not valkey_available():
@@ -171,15 +206,74 @@ class PresenceMixin(PresenceManagerBase):
                 server_value = focus_data.get("server_id") or focus_data.get(
                     b"server_id"
                 )
-                if channel_value is not None:
-                    presence.current_channel_id = int(channel_value) or None
-                if server_value is not None:
-                    presence.current_server_id = int(server_value) or None
+                self._merge_focus(presence, channel_value, server_value)
         except Exception as server_error:
             # A malformed server id leaves the presence row without one.
             logger.debug(f"presence current_server_id parse failed: {server_error}")
 
         return presence
+
+    def _apply_focus_bulk(self, presences: Dict[int, Presence]) -> None:
+        """Merge focus for a chunk in ONE shared-store round trip.
+
+        The bulk presence reader is used by the member roster, gateway
+        fan-out and DM hydration. Before this helper it called
+        ``_apply_focus`` once per user, so the focus read alone scaled with
+        the page size even though it is transient notification-suppression
+        state. Clients with ``eval_lua`` (the production Valkey client) read
+        every hash in one script; limited/legacy clients keep the per-key
+        fallback, and a failed EVAL falls back rather than dropping focus.
+        """
+        if not presences or not valkey_available():
+            return
+
+        client = get_valkey_client()
+        if not client:
+            return
+
+        user_ids = list(presences)
+        keys = [f"presence:focus:{uid}" for uid in user_ids]
+        eval_lua = getattr(client, "eval_lua", None)
+        values = None
+        if callable(eval_lua):
+            try:
+                values = eval_lua(_FOCUS_BULK_LUA, keys=keys)
+            except Exception as bulk_error:
+                logger.debug(f"bulk presence focus read failed: {bulk_error}")
+                values = None
+
+        try:
+            flat = list(values) if values is not None else []
+        except TypeError:
+            flat = []
+        if len(flat) >= 2 * len(user_ids):
+            for index, uid in enumerate(user_ids):
+                channel_value = self._focus_text(flat[2 * index]) or None
+                server_value = self._focus_text(flat[2 * index + 1]) or None
+                self._merge_focus(presences[uid], channel_value, server_value)
+            return
+
+        if values is not None:
+            # A short reply cannot be mapped positionally without attaching one
+            # member's focus to another; fall back to the isolated per-key read.
+            logger.debug("bulk presence focus reply was shorter than the key set")
+
+        # Preserve the old behaviour for clients without EVAL (and on an EVAL
+        # failure): one bounded HGETALL per key, each failure isolated.
+        for uid, key in zip(user_ids, keys):
+            try:
+                focus = client.hgetall(key)
+            except Exception as server_error:
+                logger.debug(f"presence current_server_id parse failed: {server_error}")
+                continue
+            if not focus:
+                continue
+            focus_data = cast(Dict[Any, Any], focus)
+            self._merge_focus(
+                presences[uid],
+                focus_data.get("channel_id") or focus_data.get(b"channel_id"),
+                focus_data.get("server_id") or focus_data.get(b"server_id"),
+            )
 
     def get_presences(self, user_ids: List[int]) -> List[Presence]:
         """Get presence information for multiple users efficiently with batch queries and Valkey caching."""
@@ -244,6 +338,7 @@ class PresenceMixin(PresenceManagerBase):
                 tuple(chunk),
             )
             row_map = {row["user_id"]: row for row in rows}
+            chunk_presences: Dict[int, Presence] = {}
 
             for uid in chunk:
                 row = row_map.get(uid)
@@ -298,12 +393,17 @@ class PresenceMixin(PresenceManagerBase):
                         updated_at=row["updated_at"],
                     )
 
-                # CORRECTNESS FIX: merge the transient focused-channel state into
-                # each bulk result so the cached dict is schema-identical to the
-                # one written by ``get_presence`` (focused channel/server would
-                # otherwise be silently dropped from the cache).
-                presence = self._apply_focus(presence, uid)
+                chunk_presences[uid] = presence
 
+            # CORRECTNESS FIX: merge the transient focused-channel state into
+            # each bulk result so the cached dict is schema-identical to the
+            # one written by ``get_presence`` (focused channel/server would
+            # otherwise be silently dropped from the cache). One EVAL covers
+            # the whole chunk instead of one HGETALL per member.
+            self._apply_focus_bulk(chunk_presences)
+
+            for uid in chunk:
+                presence = chunk_presences[uid]
                 results_map[uid] = presence
 
                 try:
