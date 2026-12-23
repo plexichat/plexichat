@@ -298,9 +298,32 @@ def ensure_serializable(obj: Any) -> Any:
 
     model_dump = getattr(obj, "model_dump", None)
     if callable(model_dump):
+        type_tag = _serialized_type_tag(type(obj))
+        # A model outside the reconstruction allowlist is only ever read back
+        # as a plain dict (reconstruct_object drops the tag), so the cached
+        # tree only has to be JSON-native, not a faithful python-mode dump.
+        # JSON mode produces exactly that tree in the Rust core; walking the
+        # python-mode output a second time just to convert the few non-JSON
+        # leaves (enums, datetimes, ...) was the dominant cost of caching a
+        # large response page. Allowlisted models keep the python-mode walk:
+        # their enum/datetime fields are rebuilt as real objects on a hit.
+        if not is_reconstructable(type_tag):
+            try:
+                data = model_dump(mode="json")
+            except (TypeError, ValueError) as dump_error:
+                # A duck-typed ``model_dump`` without ``mode``, or an ``Any``
+                # value the JSON serializer cannot infer. The legacy walk
+                # below never raises for those, so keep it as the fallback.
+                logger.debug(
+                    f"JSON-mode cache serialization failed for {type_tag}: {dump_error}"
+                )
+            else:
+                if isinstance(data, dict):
+                    data["__type__"] = type_tag
+                return data
         data = ensure_serializable(model_dump())
         if isinstance(data, dict):
-            data["__type__"] = _serialized_type_tag(type(obj))
+            data["__type__"] = type_tag
         return data
     dict_method = getattr(obj, "dict", None)
     if callable(dict_method):
