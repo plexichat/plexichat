@@ -597,7 +597,11 @@ class TestRealValkeyLuaInvariants:
         # The refused request rolled its primary token back, never past the
         # capacity, and never left a negative balance behind.
         assert state["tokens"] == self.CAPACITY
-        assert state["hourly_count"] == 1
+        # A denied request refunds the hourly slot too (rollback parity with
+        # apply_secondary_limits), so the raw negative counter is restored;
+        # the bounded read then normalises it to zero. The oversized daily
+        # counter is likewise restored and then clamped to its limit on read.
+        assert state["hourly_count"] == 0
         assert state["daily_count"] == 10
         # Corrupt future deadlines are bounded by the skew horizon.
         assert state["hourly_reset"] <= wall + 60.0 + 3600.0

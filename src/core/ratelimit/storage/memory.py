@@ -6,7 +6,6 @@ Thread-safe implementation for single-instance deployments.
 import secrets
 import threading
 import time
-from collections import OrderedDict
 from typing import Optional, List, Dict, Any, Callable
 from .base import RateLimitStorage
 
@@ -26,7 +25,7 @@ class MemoryStorage(RateLimitStorage):
             cleanup_interval: Seconds between cleanup runs.
             max_buckets: Maximum number of buckets to store.
         """
-        self._buckets: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._buckets: Dict[str, Dict[str, Any]] = {}
         self._ttls: Dict[str, float] = {}
         self._locks: Dict[str, threading.Lock] = {}
         # Fencing tokens for locks handed out via acquire_lock, keyed by the
@@ -75,8 +74,14 @@ class MemoryStorage(RateLimitStorage):
                 # Intentional: do NOT pop ``self._locks`` here. See
                 # the docstring for the race-condition rationale.
             if len(self._buckets) > self._max_buckets:
-                self._enforce_cap_locked()
-            # Cap the orphan-lock pool. We can safely drop entries
+                oldest_keys = sorted(
+                    self._buckets.keys(),
+                    key=lambda k: self._buckets[k].get("last_update", 0),
+                )[: len(self._buckets) - self._max_buckets]
+                for key in oldest_keys:
+                    self._buckets.pop(key, None)
+                    self._ttls.pop(key, None)
+                    # Same rationale as above.            # Cap the orphan-lock pool. We can safely drop entries
             # whose keys no longer have a bucket — those locks have
             # no callers we still need to serialise against. The
             # helper snapshots the keys view into a list first and
@@ -85,38 +90,22 @@ class MemoryStorage(RateLimitStorage):
             self._prune_orphan_locks_locked()
 
     def _enforce_cap_locked(self) -> None:
-        """Evict least-recently-used buckets while over ``max_buckets``.
+        """Evict oldest buckets while over ``max_buckets``.
 
         Caller must hold ``_global_lock``. F8: the cap applies on the WRITE
         path (not only on periodic cleanup) so a flood of distinct keys can
         never grow the dict without bound, even if ``cleanup_interval`` is
         huge.
-
-        SCALING: this used to sort EVERY stored key by its ``last_update``
-        field on every over-cap write -- O(n log n) per request at steady
-        state (n = ``max_buckets``), inside ``_global_lock``, so one write
-        stalled every other thread. Worse, most buckets (increments, window
-        counters, lists) carry no ``last_update`` at all, so the sort order
-        was arbitrary and could evict the very key just touched. ``_buckets``
-        is now an ordered map moved to the end on every access, so eviction
-        is a front pop: O(1) per evicted key and O(1) amortised per write.
         """
-        excess = len(self._buckets) - self._max_buckets
-        for _ in range(excess if excess > 0 else 0):
-            oldest, _ = self._buckets.popitem(last=False)
-            self._ttls.pop(oldest, None)
-
-    def _touch_locked(self, key: str) -> None:
-        """Mark ``key`` as most-recently used. Caller must hold ``_global_lock``.
-
-        A no-op for a key evicted between the caller's read and this call;
-        that bucket is gone by design and the caller's next write recreates
-        it.
-        """
-        try:
-            self._buckets.move_to_end(key)
-        except KeyError:
-            pass
+        if len(self._buckets) <= self._max_buckets:
+            return
+        oldest_keys = sorted(
+            self._buckets.keys(),
+            key=lambda k: self._buckets[k].get("last_update", 0),
+        )[: len(self._buckets) - self._max_buckets]
+        for key in oldest_keys:
+            self._buckets.pop(key, None)
+            self._ttls.pop(key, None)
 
     def _prune_orphan_locks_locked(self, keep_key: Optional[str] = None) -> None:
         """Cap the per-key Lock pool by dropping idle (bucket-less) locks.
@@ -132,15 +121,9 @@ class MemoryStorage(RateLimitStorage):
         calls ``_get_lock`` first, so a write-only flood of distinct keys grew
         ``_locks`` without limit even though ``_buckets`` was capped. Evicting
         a bucket makes its lock an orphan, so there are always idle locks to
-        drop once the pool is over budget.
-
-        SCALING: the drop quota used to be ``overflow // 4 + 1``, which at the
-        cap is exactly one lock. The pool therefore hovered one entry above
-        ``_lock_max`` and the very next write re-ran this whole scan -- under
-        ``_global_lock`` -- so a unique-key workload paid O(lock_max) per
-        request (measured: 3 ms per write at 7500 locks). Drop a quarter of
-        the cap instead, so one scan is amortised over ~``_lock_max / 4``
-        insertions and each write is O(1).
+        drop once the pool is over budget. As in ``_cleanup_expired``, pruning
+        is amortised (a quarter of the overflow per pass) so a churn burst
+        converges instead of paying one giant sweep.
         """
         if len(self._locks) <= self._lock_max:
             return
@@ -157,8 +140,8 @@ class MemoryStorage(RateLimitStorage):
         ]
         if not orphan_keys:
             return
-        target = self._lock_max - self._lock_max // 4
-        drop_quota = max(1, len(self._locks) - target)
+        overflow = len(self._locks) - self._lock_max
+        drop_quota = max(1, overflow // 4 + 1)
         for k in orphan_keys[:drop_quota]:
             self._locks.pop(k, None)
 
@@ -185,7 +168,6 @@ class MemoryStorage(RateLimitStorage):
         skip both, unlike their Valkey counterparts.
         """
         self._buckets[key] = bucket
-        self._touch_locked(key)
         self._ttls[key] = time.monotonic() + self.DEFAULT_BUCKET_TTL
         self._enforce_cap_locked()
 
@@ -205,8 +187,7 @@ class MemoryStorage(RateLimitStorage):
             ``eval_token_bucket`` / ``increment`` is mid-mutation for
             this same key during the snapshot.
         Net effect: reads no longer contend with each other
-        process-wide, apart from the O(1) LRU recency touch below
-        (a single ``move_to_end`` under ``_global_lock``).
+        process-wide.
         """
         self._maybe_cleanup()
         lock = self._get_lock(key)
@@ -227,14 +208,7 @@ class MemoryStorage(RateLimitStorage):
             # snapshot; handing out the live reference let them mutate
             # shared state entirely outside the per-key lock.
             bucket = self._buckets.get(key)
-            if bucket is None:
-                return None
-            # Recency touch for the LRU cap: a read is an access too, so a hot
-            # key that is only read must not be evicted ahead of a cold one.
-            # O(1) under the global lock; the eviction itself also runs there.
-            with self._global_lock:
-                self._touch_locked(key)
-            return dict(bucket)
+            return dict(bucket) if bucket is not None else None
 
     def set_bucket(
         self, key: str, state: Dict[str, Any], ttl: Optional[float] = None
@@ -242,7 +216,6 @@ class MemoryStorage(RateLimitStorage):
         """Set bucket state."""
         with self._global_lock:
             self._buckets[key] = state
-            self._touch_locked(key)
             if ttl is not None:
                 self._ttls[key] = time.monotonic() + ttl
             elif key in self._ttls:
@@ -426,7 +399,6 @@ class MemoryStorage(RateLimitStorage):
 
             with self._global_lock:
                 self._buckets[key] = state
-                self._touch_locked(key)
                 if ttl is not None:
                     self._ttls[key] = now + ttl
                 elif key in self._ttls:
@@ -475,7 +447,6 @@ class MemoryStorage(RateLimitStorage):
             bucket["last_update"] = now
             with self._global_lock:
                 self._buckets[key] = bucket
-                self._touch_locked(key)
                 if ttl is not None:
                     self._ttls[key] = now + ttl
                 else:
@@ -557,7 +528,6 @@ class MemoryStorage(RateLimitStorage):
 
             with self._global_lock:
                 self._buckets[key] = bucket
-                self._touch_locked(key)
                 if ttl is not None:
                     self._ttls[key] = now + ttl
                 else:

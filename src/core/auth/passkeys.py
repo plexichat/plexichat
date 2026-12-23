@@ -118,6 +118,23 @@ PublicKeyCredentialDescriptor: Any = None
 ResidentKeyRequirement: Any = None
 UserVerificationRequirement: Any = None
 
+# Every symbol the lazy loader must provide. Tests patch a single name and
+# monkeypatch restores the original ``None`` placeholder afterwards while the
+# loaded flag stays set, so the flag alone cannot prove the module state is
+# complete; re-check the names on each call instead of trusting it blindly.
+_WEBAUTHN_SYMBOL_NAMES = (
+    "generate_authentication_options",
+    "generate_registration_options",
+    "verify_authentication_response",
+    "verify_registration_response",
+    "options_to_json",
+    "AttestationConveyancePreference",
+    "AuthenticatorSelectionCriteria",
+    "PublicKeyCredentialDescriptor",
+    "ResidentKeyRequirement",
+    "UserVerificationRequirement",
+)
+
 _webauthn_symbols_loaded = False
 
 
@@ -130,7 +147,9 @@ def _ensure_webauthn_symbols() -> None:
     global AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor
     global ResidentKeyRequirement, UserVerificationRequirement
 
-    if _webauthn_symbols_loaded:
+    if _webauthn_symbols_loaded and all(
+        globals()[name] is not None for name in _WEBAUTHN_SYMBOL_NAMES
+    ):
         return
 
     try:
