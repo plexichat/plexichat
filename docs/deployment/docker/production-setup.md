@@ -225,7 +225,7 @@ docker compose exec backup /scripts/backup.sh stats
 # Verify repository integrity
 docker compose exec backup /scripts/backup.sh check
 # Restore the database from the latest snapshot
-docker compose exec backup /scripts/backup.sh restore-db latest
+docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db latest
 # Restore all files to /tmp/restore inside the backup container
 docker compose exec backup /scripts/backup.sh restore latest /tmp/restore
 ```
@@ -299,7 +299,7 @@ docker compose exec backend python main.py migrate-db
 
 ```bash
 docker compose stop backend
-docker compose exec backup /scripts/backup.sh restore-db <pre-upgrade-snapshot-id>
+docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db <pre-upgrade-snapshot-id>
 docker compose up -d
 ```
 

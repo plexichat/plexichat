@@ -133,7 +133,7 @@ docker exec plexichat-backup-1 /scripts/backup.sh stats
 docker exec plexichat-backup-1 /scripts/backup.sh check
 
 # Restore the database from the latest snapshot
-docker exec plexichat-backup-1 /scripts/backup.sh restore-db latest
+docker exec -e RESTORE_CONFIRM=yes plexichat-backup-1 /scripts/backup.sh restore-db latest
 
 # Restore every file from a snapshot (defaults to /restore inside the container)
 docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore
@@ -145,7 +145,7 @@ docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore --
 docker exec plexichat-backup-1 /scripts/backup.sh unlock
 ```
 
-`restore-db` streams the dump through `gunzip` into `psql -h db ... -U "$POSTGRES_USER" -d "$POSTGRES_DBNAME"`, so run it from the backup container (which is on the Compose network). `restore` calls `restic restore` and accepts extra restic options such as `--include`.
+`restore-db` requires `RESTORE_CONFIRM=yes` (or an interactive `yes`), stages the snapshot dump in a private directory, validates it (gzip integrity, complete `pg_dump` plain-format payload, `BACKUP_RESTORE_MAX_BYTES` cap) before `psql` runs, then applies it in a single transaction with `ON_ERROR_STOP` so a failure rolls back instead of partially overwriting the database. It logs `AUDIT database-restore ...` lines (also appended to `BACKUP_AUDIT_LOG` when set), so run it from the backup container (which is on the Compose network). `restore` calls `restic restore` and accepts extra restic options such as `--include`.
 
 **Verify restores, not just snapshots.** Run `check` regularly and perform a full restore into staging before relying on production backups. Keys supplied only as environment variables (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY`) are **not** in the restic snapshot; store them in a secrets manager. See [disaster recovery](../deployment/disaster-recovery.md) for a fresh-host restore and KEK guidance.
 

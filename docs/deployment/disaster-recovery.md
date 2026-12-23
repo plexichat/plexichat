@@ -77,16 +77,16 @@ docker compose exec backup /scripts/backup.sh list
 #### Restore the database
 
 ```bash
-docker compose exec backup /scripts/backup.sh restore-db latest
+docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db latest
 ```
 
 To restore a specific snapshot:
 
 ```bash
-docker compose exec backup /scripts/backup.sh restore-db <snapshot-id>
+docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db <snapshot-id>
 ```
 
-`restore-db` streams the dump into the database named by `POSTGRES_DBNAME` on the `db` service; it does not drop or recreate the database. Stop the backend first, and restore into an empty database (or drop and recreate it) when the target already has a schema, otherwise the dump's `CREATE` statements collide with the existing objects.
+`restore-db` first dumps the snapshot into a private temporary directory and validates it (gzip integrity, a complete `pg_dump` plain-format payload, and a decompressed-size cap) before `psql` runs; a truncated or malformed snapshot is rejected with the database untouched. It then applies the dump in a single transaction with `ON_ERROR_STOP`, so a failure rolls back instead of leaving a partially restored database. A restore overwrites live state, so it requires the explicit `RESTORE_CONFIRM=yes` (or an interactive `yes`) and writes `AUDIT database-restore ...` lines to the container log (and to `BACKUP_AUDIT_LOG` when set). It does not drop or recreate the database: stop the backend first, and restore into an empty database (or drop and recreate it) when the target already has a schema, otherwise the dump's `CREATE` statements collide with the existing objects.
 
 #### Restore files (config, keyrings, and media)
 
@@ -175,6 +175,7 @@ If you lose the primary host, use this procedure:
     ```bash
     docker compose run --rm \
       -e RESTIC_REPOSITORY=<secondary-uri> -e RESTIC_PASSWORD=<restic-password> \
+      -e RESTORE_CONFIRM=yes \
       backup /scripts/backup.sh restore-db latest
     ```
 
@@ -233,7 +234,7 @@ If you lose the primary host, use this procedure:
 3.  Restore from the restic backup. Prefer the restic `restore-db` command:
 
     ```bash
-    docker compose exec backup /scripts/backup.sh restore-db latest
+    docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db latest
     ```
 
     For manual restores from a legacy file backup:
@@ -282,7 +283,7 @@ If you lose the primary host, use this procedure:
     docker compose exec backup /scripts/backup.sh list
 
     # Restore that snapshot
-    docker compose exec backup /scripts/backup.sh restore-db <snapshot-id>
+    docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db <snapshot-id>
     ```
 
 3.  For PostgreSQL point-in-time recovery with WAL, restore the base backup and let PostgreSQL replay WAL up to the target time. `pg_restore` has no recovery-target option; this is server recovery, not a dump restore:

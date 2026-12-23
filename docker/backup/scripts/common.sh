@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+# Backup material contains the full database dump and keyrings: everything
+# these scripts create (staging dumps, audit logs, repo metadata) must be
+# private to the backup user.
+umask 077
+
 export RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-/repo}"
 export RESTIC_PASSWORD="${RESTIC_PASSWORD:-}"
 RESTIC_HOST="${RESTIC_HOST:-plexichat}"
@@ -20,6 +25,12 @@ BACKUP_SECONDARY_REPO="${BACKUP_SECONDARY_REPO:-}"
 BACKUP_SECONDARY_PASSWORD="${BACKUP_SECONDARY_PASSWORD:-}"
 
 BACKUP_DB_DUMP_PATH="${BACKUP_DB_DUMP_PATH:-/tmp/backup/db}"
+
+# Restore safety: a database restore overwrites live state, so it requires an
+# explicit operator confirmation, a decompressed-size cap, and an audit sink.
+RESTORE_CONFIRM="${RESTORE_CONFIRM:-}"
+BACKUP_RESTORE_MAX_BYTES="${BACKUP_RESTORE_MAX_BYTES:-10737418240}"
+BACKUP_AUDIT_LOG="${BACKUP_AUDIT_LOG:-}"
 
 BACKUP_SUCCESS_HOOK="${BACKUP_SUCCESS_HOOK:-}"
 BACKUP_FAILURE_HOOK="${BACKUP_FAILURE_HOOK:-}"

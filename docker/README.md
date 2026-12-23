@@ -118,6 +118,9 @@ The `backup` container uses restic to create deduplicated, encrypted snapshots c
 | `BACKUP_SECONDARY_PASSWORD` | *(empty)* | Password for secondary repo |
 | `BACKUP_SUCCESS_HOOK` | *(empty)* | Hook on success |
 | `BACKUP_FAILURE_HOOK` | *(empty)* | Hook on failure |
+| `RESTORE_CONFIRM` | *(empty)* | Must be `yes` to allow `restore-db` to overwrite the live database (or type `yes` interactively) |
+| `BACKUP_RESTORE_MAX_BYTES` | `10737418240` | Maximum decompressed dump size accepted by `restore-db` (10 GiB) |
+| `BACKUP_AUDIT_LOG` | *(empty)* | Optional file that also receives `AUDIT database-restore ...` lines |
 
 ### Back up and restore commands
 
@@ -126,7 +129,7 @@ The `backup` container uses restic to create deduplicated, encrypted snapshots c
 docker exec plexichat-backup-1 /scripts/backup.sh list
 
 # Restore the database from the latest snapshot
-docker exec plexichat-backup-1 /scripts/backup.sh restore-db latest
+docker exec -e RESTORE_CONFIRM=yes plexichat-backup-1 /scripts/backup.sh restore-db latest
 
 # Restore files to /tmp/restore
 docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore

@@ -130,7 +130,7 @@ Losing `~/.plexichat` key material makes encrypted data unrecoverable. The Compo
 
 ```bash
 docker exec plexichat-backup-1 /scripts/backup.sh list
-docker exec plexichat-backup-1 /scripts/backup.sh restore-db latest
+docker exec -e RESTORE_CONFIRM=yes plexichat-backup-1 /scripts/backup.sh restore-db latest
 ```
 
 For production, set `PLEXICHAT_SYSTEM_KEY` instead of relying on `.machine_key`. See `docs/security.md`.

@@ -151,7 +151,7 @@ Automated encrypted and deduplicated backups.
 *   **CLI:**
     ```bash
     docker compose exec backup /scripts/backup.sh list
-    docker compose exec backup /scripts/backup.sh restore-db
+    docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db
     docker compose exec backup /scripts/backup.sh restore <snapshot> /tmp/restore
     ```
 

@@ -662,7 +662,7 @@ docker compose exec backup /scripts/backup.sh list
 docker compose stop backend
 
 # Restore the database from the latest snapshot
-docker compose exec backup /scripts/backup.sh restore-db latest
+docker compose exec -e RESTORE_CONFIRM=yes backup /scripts/backup.sh restore-db latest
 
 # Or restore files to a temporary location
 docker compose exec backup /scripts/backup.sh restore latest /tmp/restore
