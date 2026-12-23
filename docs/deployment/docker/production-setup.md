@@ -2,12 +2,12 @@
 
 This guide deploys the Docker Compose stack defined by `docker/docker-compose.yml` in this repository to a single production host. It covers pinned images, secret handling, TLS, network exposure, backups, scaling, and upgrades. Read [Docker architecture](architecture.md) for the service topology and [Access points](index.md#access-points) for the port map before continuing.
 
-All commands below are run from `plexichat/`, the directory that contains `docker/docker-compose.yml`.
+All commands below are run from `plexichat/`, the directory that contains `docker/docker-compose.yml`. Because the Compose file is not at the repository root, prefix `docker compose` with `--project-directory . -f docker/docker-compose.yml` (from a deploy-script install directory, where `docker-compose.yml` sits next to `.env`, the short form works).
 
 ## Prerequisites
 
 - Docker Engine 20.10 or later with Docker Compose 2.0 or later.
-- At least 4 GB RAM and 10 GB free disk space; 8 GB RAM is recommended. ClamAV keeps roughly 1.2 GB of signatures at rest and uses about 2.4 GB during a signature reload, so a host with scanning enabled needs the larger figure.
+- At least 5 GB RAM and 10 GB free disk space; 8 GB RAM is recommended. ClamAV keeps roughly 1.2 GB of signatures at rest and uses about 2.4 GB during a signature reload, so a host with scanning enabled needs the larger figure.
 - A DNS name and a valid TLS certificate for real users. The stack generates a self-signed certificate on first boot; replace it before going public.
 - Pinned release tags for both `BACKEND_VERSION` and `CLIENT_VERSION`. Both variables are **required** by `docker/docker-compose.yml`; deploy and config verification reject `latest`, `dev`, and other floating tags unless `ALLOW_UNPINNED_IMAGES=1` is explicitly set for audited, non-production use.
 - A backup destination. The local `backup_repo` volume is convenient for fast recovery but is deleted by `docker compose down -v`; configure `BACKUP_SECONDARY_REPO` for off-site snapshots.
@@ -261,7 +261,7 @@ BACKEND_REPLICAS=4 docker compose up --scale backend=4 -d
 
 Plain `docker compose up` uses `--scale`; it ignores `deploy.replicas` and `deploy.update_config`. Under Docker Swarm, `BACKEND_SWARM_REPLICAS` (default `1`) sets the replica count and `update_config` rolls one worker at a time with `start-first` and rollback on failure. Remember that resource limits are per replica.
 
-For deployments beyond a single host, run multiple backend replicas behind your own TLS ingress, use a managed PostgreSQL and Valkey service, and store media in S3-compatible object storage with persistent volumes. The Compose file in this repository is the single-host reference deployment; see [Architecture](architecture.md) for the data flows such an setup must preserve.
+For deployments beyond a single host, run multiple backend replicas behind your own TLS ingress, use a managed PostgreSQL and Valkey service, and store media in S3-compatible object storage with persistent volumes. The Compose file in this repository is the single-host reference deployment; see [Architecture](architecture.md) for the data flows such a setup must preserve.
 
 ## Upgrades
 

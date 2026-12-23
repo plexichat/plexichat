@@ -5,6 +5,8 @@ repository's `docker/docker-compose.yml`. It covers where values come from, whic
 variables the services actually read, how Compose profiles change the stack,
 and how to verify the result.
 
+Commands on this page are shown as plain `docker compose`. When you run them from the repository checkout, select the file explicitly: `docker compose --project-directory . -f docker/docker-compose.yml …` (the project directory keeps `.env` and the `./config` mount anchored at the checkout rather than at `docker/`).
+
 All defaults below were taken from the committed
 [`.env.example`](../../../.env.example),
 [`docker/docker-compose.yml`](../../../docker/docker-compose.yml),

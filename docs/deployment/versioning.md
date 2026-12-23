@@ -171,12 +171,12 @@ curl https://your-server.com/api/v1/version
 #### Docker update
 
 ```bash
-docker pull plexichat:latest
+docker compose pull
 docker compose down
 # Update your compose file if the release notes list new variables.
 docker compose up -d
-docker compose exec plexichat python -m src.core.migrations.cli apply_migrations
-docker compose exec plexichat curl http://localhost:8000/api/v1/version
+docker compose exec backend python -m src.core.migrations.cli apply_migrations
+docker compose exec backend curl http://localhost:8000/api/v1/version
 ```
 
 ### After you update

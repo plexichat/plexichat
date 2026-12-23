@@ -117,8 +117,11 @@ api:
     - 10.0.0.0/8
     - 172.16.0.0/12
     - 127.0.0.1
-  trust_x_forwarded_for: false
 ```
+
+`api.trust_x_forwarded_for` exists in the defaults but no committed code consumes
+it: proxy trust is implemented through `api.trusted_proxies` (`src/utils/net.py`,
+`src/server/lifecycle.py`).
 
 If you do not configure trusted proxies:
 
@@ -228,7 +231,6 @@ api:
   trusted_proxies:
     - 10.0.0.0/8
     - 172.16.0.0/12
-  trust_x_forwarded_for: true
   docs_url: null
   redoc_url: null
   openapi_url: null

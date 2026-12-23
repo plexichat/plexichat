@@ -1,6 +1,6 @@
 # Operations guide
 
-This guide covers day-to-day operation of a Plexichat deployment: health checks, routine maintenance, backups, database migrations, monitoring, upgrades, and incident response. Commands assume the Docker Compose stack unless a source-install alternative is noted; Compose service names come from the [Docker Compose stack](../../docker/README.md). Keep the [admin index](index.md) open for related topics.
+This guide covers day-to-day operation of a Plexichat deployment: health checks, routine maintenance, backups, database migrations, monitoring, upgrades, and incident response. Commands assume the Docker Compose stack unless a source-install alternative is noted (from a repository checkout, prefix `docker compose` with `--project-directory . -f docker/docker-compose.yml`); Compose service names come from the [Docker Compose stack](../../docker/README.md). Keep the [admin index](index.md) open for related topics.
 
 ## Before you begin
 
@@ -271,7 +271,7 @@ curl https://your-server.com/api/v1/version
 Docker:
 
 ```bash
-docker pull plexichat:latest
+docker compose pull
 docker compose down
 # Update the compose file if the release notes list new variables.
 docker compose up -d

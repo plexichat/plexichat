@@ -51,7 +51,7 @@ flowchart TB
     Browser -->|HTTPS 443| Nginx
     Nginx -->|/api/, /gateway, /docs, /admin → backend:8000| API
     Browser -.->|WSS /gateway| Nginx
-    API -->|SQLAlchemy pool| PG
+    API -->|in-tree pool (src/core/database/engines/pool.py)| PG
     API -->|cache, sessions, presence, pub/sub| RD
     API -->|presigned URLs / media| S3
     API -->|scan uploads| AV
@@ -143,7 +143,7 @@ curl -sSL https://plexichat.com/deploy.sh | bash
 irm https://plexichat.com/deploy.ps1 | iex
 ```
 
-The scripts are interactive by default; pass `--non-interactive` (`-NonInteractive` on Windows) to accept defaults. Optional Compose profiles can be enabled with `--profile ai` (local Shieldstral moderation) or `--profile search-meilisearch` / `--profile search-elastic` (external search). See [Docker configuration](docker/configuration.md).
+The scripts are interactive by default; pass `--non-interactive` (`-NonInteractive` on Windows) to accept defaults. With Docker Compose, optional profiles can be enabled with `--profile ai` (local Shieldstral moderation) or `--profile search-meilisearch` / `--profile search-elastic` (external search); the deploy script enables local AI moderation with `--ai-automod` instead of a raw profile flag. See [Docker configuration](docker/configuration.md).
 
 To run the canonical stack from a clone instead:
 
@@ -154,7 +154,9 @@ cp .env.example .env
 chmod 600 .env
 
 # 2. Start with pinned, immutable release tags (latest/dev are refused by default).
-BACKEND_VERSION=1.0.0a253 CLIENT_VERSION=1.0.0a154 docker compose up -d
+#    The Compose file lives in docker/, so select it explicitly.
+BACKEND_VERSION=1.0.0a253 CLIENT_VERSION=1.0.0a154 \
+  docker compose --project-directory . -f docker/docker-compose.yml up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. The Compose file pins third-party images by digest and refuses floating tags unless explicitly overridden for audited, non-production use. See [Docker configuration](docker/configuration.md#environment-variable-reference) and [Versioning and updates](versioning.md).
@@ -164,7 +166,7 @@ Verify the deployment with the health endpoints:
 ```bash
 curl -sf http://localhost:8000/api/v1/ready
 curl -sf http://localhost:8000/api/v1/health
-docker compose ps
+docker compose --project-directory . -f docker/docker-compose.yml ps
 ```
 
 ## Scaling and Valkey
@@ -180,7 +182,7 @@ To scale the Compose stack:
 # different signing keys and broken signed media URLs.
 
 # Then set the pool-budget hint and scale:
-BACKEND_REPLICAS=4 docker compose up --scale backend=4 -d
+BACKEND_REPLICAS=4 docker compose --project-directory . -f docker/docker-compose.yml up --scale backend=4 -d
 ```
 
 Key rules, all reflected in `docker/docker-compose.yml`:
@@ -200,7 +202,7 @@ Nginx proxies `/api/`, `/gateway`, `/docs`, `/openapi.json`, `/redoc`, and `/adm
 
 Two patterns are supported:
 
-1. **TLS at the edge** (default and recommended). Keep the backend unpublishable to the internet and set `api.trust_x_forwarded_for` / `api.trusted_proxies` to your proxy addresses.
+1. **TLS at the edge** (default and recommended). Keep the backend unpublishable to the internet and set `api.trusted_proxies` to your proxy addresses (`api.trust_x_forwarded_for` exists in the defaults but is not consumed by the committed code).
 2. **TLS at the backend**. Set `tls.enabled: true` with `tls.cert_path` and `tls.key_path` if you terminate TLS in the application itself.
 
 For a concrete, hardened baseline — real certificates, strict origins/CORS, an admin allowlist, required ClamAV scanning, least-privilege credentials, and audit settings — use the [hardened deployment profile](hardened.md) and its reference `hardened/nginx.hardened.conf`. Review [Security best practices](../security.md) as well.

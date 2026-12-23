@@ -35,8 +35,7 @@ how config is kept identical, and what happens on failure. Read
   closes.
 - HAProxy `server-template` + Docker DNS `resolvers` re-reads replica IPs; run
   `systemctl reload haproxy` (SIGHUP) after `--scale backend=N`.
-- Sticky matters most for **voice** (UDP `30000-30100`) and WebSocket RESUME;
-  ordinary HTTP is safe on any worker because state is shared.
+- Sticky sessions matter for WebSocket RESUME (and for the HTTP/WS voice signalling plane); raw WebRTC media uses the UDP `30000-30100` range directly and is not balanced by HAProxy. Ordinary HTTP is safe on any worker because state is shared.
 
 ## Config equality across nodes
 

@@ -31,7 +31,7 @@ All services share a single Docker bridge network (`plexichat_default`) and incl
 
 - Docker 20.10 or later
 - Docker Compose 2.0 or later
-- 4 GB RAM minimum, 8 GB recommended
+- 5 GB RAM minimum, 8 GB recommended (ClamAV alone keeps ~1.2 GB of signatures and peaks near 2.4 GB during a reload)
 - 10 GB free disk space
 - Linux, macOS, or Windows with Docker Desktop
 
@@ -82,7 +82,7 @@ docker compose --project-directory . -f docker/docker-compose.yml logs -f db
 | Start all services | `docker compose --project-directory . -f docker/docker-compose.yml up` |
 | Start in background | `docker compose --project-directory . -f docker/docker-compose.yml up -d` |
 | View logs | `docker compose --project-directory . -f docker/docker-compose.yml logs -f <service>` |
-| Run a command in the backend | `docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test` |
+| Run a command in the backend | `docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py version` |
 | Stop all services | `docker compose --project-directory . -f docker/docker-compose.yml down` |
 | Remove volumes and delete all data | `docker compose --project-directory . -f docker/docker-compose.yml down -v` |
 
@@ -125,7 +125,7 @@ Direct backend access:
 
 ## First-time setup
 
-1. Generate a secure `.env` file with the [environment generator](/docs/api/deployment/env-generator) and save it as `.env` in `plexichat/`. See `.env.example:1` for all variables.
+1. Generate a secure `.env` file with the [environment generator](/docs/api/deployment/env-generator) and save it as `.env` in `plexichat/`. `.env.example` lists the common variables; [Docker configuration](configuration.md) documents the full set the stack reads.
 2. Start the stack with a pinned release pair:
 
    ```bash
@@ -141,7 +141,7 @@ For detailed steps, see [Quick start](quick-start.md).
 
 ## Startup times
 
-- First build: 2–3 minutes (downloads the `python:3.14.8-slim-trixie` base image and installs dependencies from `plexichat/docker/Dockerfile:46`).
+- First build: 2–3 minutes (downloads the `python:3.14.8-slim-trixie` base image and installs dependencies from `plexichat/docker/Dockerfile:46-47`).
 - Subsequent starts: 10–30 seconds.
 - Database initialization: 5–10 seconds on first run.
 - Backend `healthy` (migrations and module initialization): 15–30 seconds.
@@ -172,7 +172,7 @@ Volumes persist across container restarts. `docker compose --project-directory .
 
 ## Networking
 
-`plexichat/docker/docker-compose.yml` creates a single default bridge network. Services reach each other by service name, for example `backend` reaches `db` at `db:5432` and `valkey` at `valkey:6379`. The `client` Nginx reaches the API at `http://backend:8000` (`plexichat-client/docker/nginx/default.conf.template:134`) and keeps WebSocket sessions sticky with `ip_hash` (`plexichat-client/docker/nginx/default.conf.template:17`).
+`plexichat/docker/docker-compose.yml` creates a single default bridge network. Services reach each other by service name, for example `backend` reaches `db` at `db:5432` and `valkey` at `valkey:6379`. The `client` Nginx reaches the API at `http://backend:8000` (the `/api/` location in `plexichat-client/docker/nginx/default.conf.template`) and keeps WebSocket sessions sticky with `ip_hash` (the `upstream backend` block in the same file).
 
 When you scale the backend (`docker compose --project-directory . -f docker/docker-compose.yml up --scale backend=4`), remove the `ports` mapping on `backend` (`plexichat/docker/docker-compose.yml`) and rely on Nginx at `:443`.
 

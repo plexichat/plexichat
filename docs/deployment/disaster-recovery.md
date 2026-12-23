@@ -288,13 +288,17 @@ If you lose the primary host, use this procedure:
 3.  For PostgreSQL point-in-time recovery with WAL, restore the base backup and let PostgreSQL replay WAL up to the target time. `pg_restore` has no recovery-target option; this is server recovery, not a dump restore:
 
     ```bash
-    # PostgreSQL 12+: server stopped, base backup in place
-    touch /var/lib/postgresql/data/recovery.signal
-    cat >> /var/lib/postgresql/data/postgresql.conf <<'EOF'
+    # PostgreSQL 12+: server stopped, base backup in place.
+    # PGDATA is the cluster's data directory; the postgres:18 image (and this
+    # Compose stack) keeps it under /var/lib/postgresql/18/docker, while Debian
+    # packages use /var/lib/postgresql/18/main. Set it for your install.
+    PGDATA=/var/lib/postgresql/18/docker
+    touch "$PGDATA/recovery.signal"
+    cat >> "$PGDATA/postgresql.conf" <<'EOF'
     restore_command = 'cp /backups/wal/%f %p'
     recovery_target_time = '2024-01-01 12:30:00'
     EOF
-    pg_ctl -D /var/lib/postgresql/data start
+    pg_ctl -D "$PGDATA" start
     ```
 
     The restic snapshots in this guide are periodic dumps, not a WAL archive. Point-in-time recovery requires archiving WAL separately (`archive_mode` and `archive_command`).
@@ -324,15 +328,18 @@ If you lose the primary host, use this procedure:
 Set up a standby:
 
 ```bash
-# On the standby host
-sudo -u postgres pg_basebackup -h primary-server -D /var/lib/postgresql/data -P -U replicator -R
+# On the standby host. PGDATA is the cluster's data directory: the
+# postgres:18 image uses /var/lib/postgresql/18/docker, Debian packages
+# /var/lib/postgresql/18/main.
+PGDATA=/var/lib/postgresql/18/docker
+sudo -u postgres pg_basebackup -h primary-server -D "$PGDATA" -P -U replicator -R
 ```
 
 Promote the standby:
 
 ```bash
 # On the standby host
-sudo -u postgres pg_ctl promote -D /var/lib/postgresql/data
+sudo -u postgres pg_ctl promote -D "$PGDATA"
 ```
 
 Update Plexichat configuration:

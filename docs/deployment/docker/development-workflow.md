@@ -91,32 +91,33 @@ docker compose --project-directory . -f docker/docker-compose.yml logs -f
 
 ### Unit tests
 
-The runtime image deliberately ships no test framework: `pytest` and its
-plugins live in `requirements/dev.txt`. Install the dev lock into the running
-container once, then run the suite:
+Run tests from a checkout on the host, not inside the runtime container:
+`.dockerignore` excludes `src/tests`, and the image ships no test framework
+(`pytest` and its plugins live in `requirements/dev.txt`). Install the dev lock
+in your host environment once, then run the suite:
 
 ```bash
-docker compose --project-directory . -f docker/docker-compose.yml exec backend pip install --require-hashes -r requirements/dev.txt
-docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest src/tests
+pip install --require-hashes -r requirements/dev.txt
+NO_STRICT_CONFIG=false python -m pytest src/tests
 ```
 
 With coverage:
 
 ```bash
-docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest src/tests --cov=src
+python -m pytest src/tests --cov=src
 ```
 
 Run a specific file:
 
 ```bash
-docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest src/tests/auth/test_login.py
+python -m pytest src/tests/auth/test_login.py
 ```
 
 Watch mode (`pytest-watch` is not in the dev lock, so install it first):
 
 ```bash
-docker compose --project-directory . -f docker/docker-compose.yml exec backend pip install pytest-watch
-docker compose --project-directory . -f docker/docker-compose.yml exec backend ptw src/tests
+pip install pytest-watch
+ptw src/tests
 ```
 
 ### Self-test (API verification)
@@ -124,10 +125,10 @@ docker compose --project-directory . -f docker/docker-compose.yml exec backend p
 Run a comprehensive connectivity check that covers authentication, messaging, servers, media, and WebSocket:
 
 ```bash
-docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test
+docker compose --project-directory . -f docker/docker-compose.yml run --rm backend python main.py self-test
 ```
 
-This exercises real endpoints. It is non-destructive: cleanup only removes rows owned by its own `selftest_%` test accounts, so it is safe to run against a live deployment.
+This exercises real endpoints. Use `run` rather than `exec`: the self-test boots its own server on port 8000, which the running `backend` container already holds. It is non-destructive: cleanup only removes rows owned by its own `selftest_%` test accounts, so it is safe to run against a live deployment.
 
 ## Database operations
 

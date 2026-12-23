@@ -112,7 +112,7 @@ Do not use the stale values `60` requests, `10` burst, `1800` hourly, or `10000`
 
 Per-IP limits are stricter than per-user limits because a single IP should not generate high unauthenticated traffic.
 
-If you run Plexichat behind a reverse proxy, configure `api.trusted_proxies` and `api.trust_x_forwarded_for`. Otherwise all traffic appears to come from the proxy IP and legitimate users share a single rate-limit bucket. See [API and server configuration](config-api.md).
+If you run Plexichat behind a reverse proxy, configure `api.trusted_proxies`. Otherwise all traffic appears to come from the proxy IP and legitimate users share a single rate-limit bucket. (`api.trust_x_forwarded_for` exists in the defaults but is not consumed by the committed code.) See [API and server configuration](config-api.md).
 
 If many users share one IP through NAT, such as in a corporate or educational network, consider increasing the per-IP limit to `10000`–`12000` per minute.
 

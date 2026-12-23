@@ -38,7 +38,7 @@ Docker Compose is the recommended way to deploy Plexichat:
 - [Quick start](docker/quick-start.md) — Get running in 5 minutes.
 - [Configuration](docker/configuration.md) — Environment variables and profiles.
 - [Development workflow](docker/development-workflow.md) — Hot reload, testing, and debugging.
-- [Production setup](docker/production-setup.md) — Security, TLS, scaling, and Proxmox.
+- [Production setup](docker/production-setup.md) — Security, TLS, and scaling.
 - [Connection pooling](docker/connection-pooling.md) — Database tuning.
 - [Health checks](docker/healthchecks.md) — Service monitoring.
 - [Troubleshooting](docker/troubleshooting.md) — Common issues and solutions.

@@ -8,7 +8,7 @@ You need the following:
 
 - Docker 20.10 or later
 - Docker Compose 2.0 or later
-- 4 GB RAM available
+- 5 GB RAM available (8 GB recommended when ClamAV is enabled)
 - 10 GB free disk space
 
 Check your versions:
@@ -100,7 +100,7 @@ plexichat-client-1  gitlab.plexichat.com/plexichat/plexichat-client/nginx:1.0.0a
 
 | Resource | URL | Notes |
 |----------|-----|-------|
-| Web client | https://localhost | Self-signed cert on first run; `http://localhost` redirects to HTTPS (`plexichat-client/docker/nginx/default.conf.template:8`) |
+| Web client | https://localhost | Self-signed cert on first run; `http://localhost` redirects to HTTPS (the `listen 80` server block in `plexichat-client/docker/nginx/default.conf.template`) |
 | API through Nginx | https://localhost/api/v1 | Proxied to `backend:8000` |
 | API directly | http://localhost:8000/api/v1 | Requires `backend` port 8000 published (default) |
 | Swagger UI | https://localhost/docs | Proxied from `backend` |
@@ -144,10 +144,10 @@ Expected fields include `status`, `version`, and `cross_worker_listener` (`src/a
 Verify API endpoints:
 
 ```bash
-docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test
+docker compose --project-directory . -f docker/docker-compose.yml run --rm backend python main.py self-test
 ```
 
-This command runs automated checks for authentication, messaging, and server management.
+This command runs automated checks for authentication, messaging, and server management. Use `run` rather than `exec`: the self-test boots its own server on port 8000, which the running `backend` container already holds.
 
 ## Next steps
 
@@ -160,11 +160,11 @@ This command runs automated checks for authentication, messaging, and server man
    docker compose --project-directory . -f docker/docker-compose.yml logs -f backend
    ```
 
-3. Run tests (the runtime image ships no test framework, so install the dev lock first):
+3. Run tests from a checkout, not inside the runtime container: `.dockerignore` excludes `src/tests`, and the image ships no test framework. Install the dev lock on the host and run:
 
    ```bash
-   docker compose --project-directory . -f docker/docker-compose.yml exec backend pip install --require-hashes -r requirements/dev.txt
-   docker compose --project-directory . -f docker/docker-compose.yml exec backend pytest src/tests
+   pip install --require-hashes -r requirements/dev.txt
+   NO_STRICT_CONFIG=false python -m pytest src/tests
    ```
 
 See [Development workflow](development-workflow.md) for details.

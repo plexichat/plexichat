@@ -2,6 +2,8 @@
 
 Fix common Docker issues.
 
+Commands below are shown as plain `docker compose`. From a repository checkout, select the file explicitly: `docker compose --project-directory . -f docker/docker-compose.yml …`.
+
 ## Services do not start
 
 ### Error: `port already in use`
@@ -385,7 +387,7 @@ docker compose restart db
 502 Bad Gateway
 ```
 
-**Cause:** Backend is not healthy or Nginx cannot reach `backend:8000` (`plexichat-client/docker/nginx/default.conf.template:134`).
+**Cause:** Backend is not healthy or Nginx cannot reach `backend:8000` (the `/api/` location in `plexichat-client/docker/nginx/default.conf.template`).
 
 **Fix:**
 
@@ -412,7 +414,7 @@ docker compose logs backend --tail 50
 WebSocket: connection refused
 ```
 
-**Cause:** Backend gateway is not ready or Nginx WebSocket proxy is misconfigured (`plexichat-client/docker/nginx/default.conf.template:185`).
+**Cause:** Backend gateway is not ready or Nginx WebSocket proxy is misconfigured (the `location /gateway` block in `plexichat-client/docker/nginx/default.conf.template`).
 
 **Fix:**
 

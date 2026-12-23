@@ -2,6 +2,8 @@
 
 Understand and monitor health for each Plexichat Docker service.
 
+Commands below are shown as plain `docker compose`. From a repository checkout, select the file explicitly: `docker compose --project-directory . -f docker/docker-compose.yml …`.
+
 ## What are healthchecks
 
 Healthchecks continuously verify that a service is running and responsive. Docker uses them to enforce startup order and to mark unhealthy containers.
@@ -238,12 +240,12 @@ docker compose ps
 docker compose config | grep -A 5 "depends_on"
 ```
 
-Check dependencies directly:
+Check dependencies directly (the backend image ships neither `redis-cli` nor `nc`, so query the datastores from their own containers):
 
 ```bash
-docker compose exec backend sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli -h valkey ping'
+docker compose exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli -h valkey ping'
 docker compose exec backend curl -f http://rustfs:9000/health
-docker compose exec backend sh -c 'echo PING | nc -w 2 clamav 3310 | grep PONG'
+docker compose exec clamav sh -c 'echo PING | nc -w 2 localhost 3310 | grep PONG'
 ```
 
 **Fix:**

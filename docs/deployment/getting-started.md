@@ -88,7 +88,7 @@ The stack starts these services:
 
 Startup order is enforced with `depends_on` conditions (`service_healthy` and `service_completed_successfully`). The backend runs as non-root UID 10001 and publishes unprivileged ports only. See the [Docker architecture](docker/architecture.md) and [health checks](docker/healthchecks.md) for the full topology.
 
-To override ports or add host mounts, place a `docker-compose.override.yml` next to `docker/docker-compose.yml`.
+To override ports or add host mounts, create a `docker-compose.override.yml` and pass it explicitly (`docker compose --project-directory . -f docker/docker-compose.yml -f docker-compose.override.yml up -d`). Compose only auto-loads an override file when it discovers the default Compose file itself, so it is ignored when `-f` is given.
 
 ### First boot
 
@@ -114,10 +114,10 @@ Bootstrap the stack **once with a single backend** before scaling. Starting seve
 docker compose --project-directory . -f docker/docker-compose.yml ps
 curl -sf http://localhost:8000/api/v1/ready
 curl -sf http://localhost:8000/api/v1/health | jq .
-docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test --status
+docker compose --project-directory . -f docker/docker-compose.yml exec backend python main.py self-test --status --base-url http://localhost:8000
 ```
 
-`docker compose --project-directory . -f docker/docker-compose.yml ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, and `backup`; the `client` container has no Docker healthcheck, so verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
+`docker compose --project-directory . -f docker/docker-compose.yml ps` should report `healthy` for `db`, `valkey`, `rustfs`, `clamav`, `backend`, `client`, and `backup`. The `client` healthcheck comes from the client image (`curl -kfsS -o /dev/null https://127.0.0.1/health`), so you can also verify it with a request. `/api/v1/ready` returns `{"status":"ready"}`. `/api/v1/health` returns `status` and `version` plus advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. A healthy response looks like:
 
 ```json
 {"status":"healthy","version":"1.0.0a253"}
@@ -146,10 +146,10 @@ A root-level `GET /health` alias is also available. The Compose `backend` servic
 ```yaml
 # Healthcheck in Dockerfile (image default)
 test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/v1/ready"]
-interval: 15s
-timeout: 5s
-retries: 3
-start_period: 10s
+interval: 20s
+timeout: 10s
+retries: 5
+start_period: 20s
 ```
 
 ```yaml
@@ -238,7 +238,7 @@ For large deployments, use shared PostgreSQL, shared Valkey, and shared media st
 
 - Keep `.env` at mode 0600, never commit it, and use the strong values set in Step 1.
 - The self-signed certificate from `cert-init` is for first boot only. Replace it with a CA-issued certificate before production; the [hardened deployment profile](hardened.md) provides a concrete overlay with nginx, TLS, strict origins/CORS, an admin allowlist, ClamAV, least privilege, auditing, and secrets.
-- Prefer TLS at the edge and keep the backend unpublished. When you terminate TLS at a proxy, configure `api.trust_x_forwarded_for` and `api.trusted_proxies` accordingly; see [API and server configuration](configuration/config-api.md).
+- Prefer TLS at the edge and keep the backend unpublished. When you terminate TLS at a proxy, configure `api.trusted_proxies` with the proxy address (`api.trust_x_forwarded_for` exists in the defaults but is not consumed by the committed code); see [API and server configuration](configuration/config-api.md).
 - If the web client reaches the API on a different origin, set `PLEXICHAT_CONNECT_SRC` to that origin so the client's CSP `connect-src` allows it (the default is `'self'`).
 - Enable 2FA for operator accounts and review [Security best practices](../security.md) before exposing the server.
 
@@ -285,7 +285,7 @@ python main.py --host 0.0.0.0 --port 8000 start
 
 `main.py` is a thin wrapper that delegates to `src.cli.main`; with no subcommand it runs `start`. Useful subcommands are `version`, `self-test` (`--status` for read-only checks), `migrate-db` (`--dry-run`), `rotate-secrets`, `reset-admin-password`, and `create-config`. Global options (`--config`, `--host`, `--port`) must appear before the subcommand.
 
-A minimal systemd unit for a source install:
+A minimal systemd unit for a source install (save it as `/etc/systemd/system/plexichat.service`):
 
 ```ini
 [Unit]
@@ -297,6 +297,9 @@ Type=simple
 User=plexichat
 Group=plexichat
 WorkingDirectory=/opt/plexichat
+# Key material and other settings (mode 0600, owned by plexichat). The server
+# refuses to start without a secure key source such as PLEXICHAT_SYSTEM_KEY.
+EnvironmentFile=-/opt/plexichat/.env
 ExecStart=/opt/plexichat/.venv/bin/python main.py start
 Restart=always
 RestartSec=10
