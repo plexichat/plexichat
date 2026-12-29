@@ -118,7 +118,7 @@ Frequently used variables include `PLEXICHAT_CONFIG`, `HOST`, `PORT`, `DATABASE_
 
 ## Runtime endpoints
 
-With the defaults (`server.host` `127.0.0.1`, `server.port` `8000`, `api.api_prefix` `/api/v1`), the server itself listens on `http://127.0.0.1:8000`, and the gateway on `ws://127.0.0.1:8000/gateway`. In documentation pages, `{{BASE_URL}}` and `{{WEBSOCKET_URL}}` render `docs.base_url` and `docs.websocket_url` instead (defaults in the [documentation README](README.md)); set those keys when the public origin differs from the listening address.
+With the defaults (`server.host` `127.0.0.1`, `server.port` `8000`, `api.api_prefix` `/api/v1`), the server itself listens on `http://127.0.0.1:8000`, and the gateway on `ws://127.0.0.1:8000/gateway`. In documentation pages, `{{BASE_URL}}` and `{{WEBSOCKET_URL}}` render `docs.base_url` and `docs.websocket_url` instead (defaults in `docs/README.md`); set those keys when the public origin differs from the listening address.
 
 | Endpoint | Method | Description |
 | --- | --- | --- |

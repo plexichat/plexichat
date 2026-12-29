@@ -964,6 +964,17 @@ BULK_OPS: tuple[BulkOp, ...] = (
         "map. No row, file or user record is touched, so there is nothing to "
         "authorize and no request-scoped state can be widened.",
     ),
+    BulkOp(
+        "presence focus bulk merge",
+        "src/core/presence/manager/presence.py",
+        "_apply_focus_bulk",
+        "allowlist",
+        ("_apply_focus_bulk", "_FOCUS_BULK_LUA"),
+        "Read-only transient focus read: one EVAL fetches the requested keys "
+        "and the results are merged into the caller's in-memory Presence "
+        "objects only. No database row, cache key or user record is written, "
+        "so there is no state change to authorize.",
+    ),
 )
 
 REGISTRY: dict[tuple[str, str], BulkOp] = {

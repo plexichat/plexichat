@@ -234,7 +234,7 @@ class PresenceMixin(PresenceManagerBase):
         user_ids = list(presences)
         keys = [f"presence:focus:{uid}" for uid in user_ids]
         eval_lua = getattr(client, "eval_lua", None)
-        values = None
+        values: Any = None
         if callable(eval_lua):
             try:
                 values = eval_lua(_FOCUS_BULK_LUA, keys=keys)
@@ -243,7 +243,7 @@ class PresenceMixin(PresenceManagerBase):
                 values = None
 
         try:
-            flat = list(values) if values is not None else []
+            flat: List[Any] = list(values) if values is not None else []
         except TypeError:
             flat = []
         if len(flat) >= 2 * len(user_ids):

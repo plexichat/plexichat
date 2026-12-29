@@ -123,6 +123,7 @@ The following files are present in the committed tree:
 | `038` | `038_search_listings_category_members_index.py` | Composite index for category-filtered server discovery. |
 | `039` | `039_conversation_activity_index.py` | Activity-ordered expression index for the conversation list. |
 | `040` | `040_participants_user_conversation_index.py` | Covering `(user_id, conversation_id)` index for the participant scope reads. |
+| `041` | `041_admin_session_last_seen.py` | Admin session `last_seen_at` column for the idle timeout; legacy rows fall back to `created_at`. |
 
 `validator.RETIRED_MIGRATIONS = {"002", "003", "004"}` records that those versions were consolidated into `000`: if an upgraded database has history rows for them but no source file, integrity validation treats the rows as retired rather than missing. Their source files are present in this tree and are checksum-validated like any other migration when present.
 
