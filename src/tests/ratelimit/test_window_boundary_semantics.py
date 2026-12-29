@@ -114,8 +114,10 @@ class TestFractionalRefill:
         assert state is not None
         assert state["tokens"] == pytest.approx(0.99, abs=1e-9)
 
-        # The hundredth 1% step completes the token and admits exactly one.
-        rate_limit_clock.advance(0.01)
+        # One more small step crosses the token threshold and admits exactly
+        # one. The extra 1ms absorbs float round-off from the clock starting at
+        # the real monotonic value (a literal 0.01 can land a few ulps short).
+        rate_limit_clock.advance(0.011)
         allowed, remaining, reset_after = memory_storage.eval_token_bucket(
             key, capacity=capacity, refill_rate=refill_rate, cost=1
         )
