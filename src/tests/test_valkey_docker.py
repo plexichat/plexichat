@@ -600,9 +600,13 @@ class TestRealValkeyLuaInvariants:
         # A denied request refunds the hourly slot too (rollback parity with
         # apply_secondary_limits), so the raw negative counter is restored;
         # the bounded read then normalises it to zero. The oversized daily
-        # counter is likewise restored and then clamped to its limit on read.
+        # counter is likewise restored raw and clamped to the peer-state
+        # ceiling on read; the next Lua evaluation clamps it to daily_limit
+        # and refuses the request.
+        from src.core.ratelimit.state_bounds import MAX_STATE_COUNTER
+
         assert state["hourly_count"] == 0
-        assert state["daily_count"] == 10
+        assert state["daily_count"] == MAX_STATE_COUNTER
         # Corrupt future deadlines are bounded by the skew horizon.
         assert state["hourly_reset"] <= wall + 60.0 + 3600.0
         assert state["daily_reset"] <= wall + 60.0 + 86400.0
