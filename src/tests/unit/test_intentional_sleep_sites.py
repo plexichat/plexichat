@@ -627,6 +627,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "yield to the loop so the slow consumer stall is observed",
     ),
+    "api/test_membership_moderation_http_contract.py": (
+        2,
+        "yield to the loop so scheduled join/ban membership fan-out tasks run before events are asserted",
+    ),
 }
 
 

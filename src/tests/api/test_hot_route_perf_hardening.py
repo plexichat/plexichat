@@ -300,14 +300,12 @@ def test_attachment_range_on_warm_hit_is_bounded(
 def test_attachment_conditional_range_304_releases_the_storage_stream(
     attachment_media_dir, test_client, db, auth_manager
 ):
-    """A matching If-None-Match wins over Range but must not leak the handle.
+    """A matching If-None-Match wins over Range and opens no storage stream.
 
-    The route opens the storage stream before it evaluates the validator. A
-    304 carries no body, so nothing downstream consumes (and therefore
-    closes) that stream: returning early used to strand one open handle per
-    revalidation -- an fd locally, a GET response body on S3. Range clients
-    send If-None-Match together with Range when resuming a download, so this
-    path is the range path with a validator.
+    The route evaluates the validator from the uploaded row before it opens
+    storage, so a matching revalidation returns 304 without touching the
+    backend at all. Range clients send If-None-Match together with Range when
+    resuming a download, so this path is the range path with a validator.
     """
     stored, _payload, signed_url, _ = _prepare_attachment(auth_manager, db)
     endpoint = _attachment_endpoint(test_client.app)
@@ -334,8 +332,9 @@ def test_attachment_conditional_range_304_releases_the_storage_stream(
         resp = asyncio.run(endpoint(stored, req))
 
     assert resp.status_code == 304
-    assert tracking.stream is not None
-    assert tracking.stream.closed is True
+    assert tracking.stream is None, (
+        "a matching validator must short-circuit before opening storage"
+    )
 
 
 @pytest.mark.parametrize(

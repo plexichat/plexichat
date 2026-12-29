@@ -360,10 +360,22 @@ def analyse_command(
 
     if command in {"docker", "docker-compose"}:
         if args[:1] == ["exec"]:
-            # docker exec <container> <command...>
+            # docker exec [options] <container> <command...>
             rest = args[1:]
-            if rest:
-                container = rest[0]
+            index = 0
+            while index < len(rest):
+                token = rest[index]
+                if token in COMPOSE_VALUE_FLAGS:
+                    # -e/--env sets a command-local variable (e.g. a restore
+                    # confirmation); it is not repo configuration.
+                    index += 2
+                    continue
+                if token.startswith("-"):
+                    index += 1
+                    continue
+                break
+            if index < len(rest):
+                container = rest[index]
                 service = container
                 match = re.match(r"^plexichat-([a-z0-9_-]+)-\d+$", container)
                 if match:
@@ -374,7 +386,7 @@ def analyse_command(
                 if service not in services:
                     findings.append(Finding(doc, line, "compose service", container))
                 analyse_command(
-                    rest[1:],
+                    rest[index + 1 :],
                     findings,
                     doc,
                     line,
@@ -468,13 +480,22 @@ def analyse_command(
         if verb not in SERVICE_VERBS or not services:
             return
         if verb in EXEC_VERBS:
-            positionals = [token for token in verb_args if not token.startswith("-")]
-            if positionals:
-                service = positionals[0]
+            pos_index = 0
+            while pos_index < len(verb_args):
+                token = verb_args[pos_index]
+                if token in COMPOSE_VALUE_FLAGS:
+                    pos_index += 2
+                    continue
+                if token.startswith("-"):
+                    pos_index += 1
+                    continue
+                break
+            if pos_index < len(verb_args):
+                service = verb_args[pos_index]
                 if service not in services:
                     findings.append(Finding(doc, line, "compose service", service))
                 analyse_command(
-                    positionals[1:],
+                    verb_args[pos_index + 1 :],
                     findings,
                     doc,
                     line,

@@ -103,4 +103,11 @@ def test_sample_route_headers_are_byte_identical(test_client, auth_headers):
         headers = auth_headers if path == "/api/v1/users/@me" else {}
         response = test_client.get(path, headers=headers)
         assert response.status_code == 200, (path, response.text[:300])
-        assert response.headers.multi_items() == expected, path
+        # Content-Length follows the generated body (random ids/usernames), so
+        # pin its value against the actual bytes and the header order/presence
+        # against the snapshot without hard-coding a host-dependent length.
+        actual = response.headers.multi_items()
+        assert [h for h in actual if h[0] != "content-length"] == [
+            h for h in expected if h[0] != "content-length"
+        ], path
+        assert response.headers["content-length"] == str(len(response.content)), path

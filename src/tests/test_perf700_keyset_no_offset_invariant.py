@@ -31,7 +31,10 @@ KEYSET_FUNCTIONS = {
     "src/core/suite/stash/stash_manager_items/listing.py": "_query_item_page_keyset",
 }
 
-_SEEK = re.compile(r"id\s*<\s*\?|id\s*>\s*\?")
+_SEEK = re.compile(
+    r"(?:id\s*<\s*\?|id\s*>\s*\?|"
+    r"\(\s*created_at\s*,\s*id\s*\)\s*(?:<=|>=|<|>)\s*\(\s*\?\s*,\s*\?\s*\))"
+)
 
 
 def _parse(source):

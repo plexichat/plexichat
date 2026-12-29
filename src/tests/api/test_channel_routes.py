@@ -157,7 +157,7 @@ def test_ratchet_intervals_endpoint_resolves_a_rotated_interval(monkeypatch):
             offset=0,
             sort=None,
             order=None,
-            current_user=cast(TokenInfo, SimpleNamespace(user_id=7)),
+            current_user=cast(TokenInfo, SimpleNamespace(user_id=7, token_type="user")),
         )
     )
 
