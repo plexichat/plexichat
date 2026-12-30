@@ -44,7 +44,11 @@ class Seeder:
     type = "sqlite"
 
     def __init__(self, path, gate):
-        self._conn = sqlite3.connect(path, timeout=10)
+        # The two connections contend on the same SQLite file while the shared
+        # runner is loaded; a 10s busy wait can expire before the first commit
+        # is scheduled, failing the race test with "database is locked" rather
+        # than exercising the seed logic. Give the lock wait CI-safe headroom.
+        self._conn = sqlite3.connect(path, timeout=60)
         self._gate = gate
         self._gated = False
 
