@@ -14,6 +14,7 @@ measurement is O(n) in both versions and would otherwise mask the difference.
 A deque-based eviction keeps exact FIFO order and stays linear.
 """
 
+import gc
 import time
 
 import src.api.websocket.session as smod
@@ -44,10 +45,19 @@ def test_hydration_sanitize_is_linear_not_quadratic(monkeypatch):
 
     # CPU time on this thread: measure the eviction loop's own cost, not
     # xdist preemption or CPU burned by sibling background threads in the
-    # same pytest worker process.
-    start = time.thread_time()
-    kept = Session.sanitize_replay_events(events, N)
-    elapsed = time.thread_time() - start
+    # same pytest worker process. Pause the cyclic GC around the measurement:
+    # this worker has loaded thousands of test modules by the time it runs
+    # here, and a full collection triggered by the 20k temporary dicts can
+    # add seconds of CPU time that has nothing to do with the eviction loop.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        start = time.thread_time()
+        kept = Session.sanitize_replay_events(events, N)
+        elapsed = time.thread_time() - start
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
     # Non-vacuity + order contract: the newest N events must survive, in their
     # original left-to-right order.  An early bail-out cannot pass by accident.
