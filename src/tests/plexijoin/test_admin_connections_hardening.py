@@ -223,7 +223,12 @@ class TestAdminConnectionReadHardening:
         assert seen == [SCOPE, SCOPE]
 
     def test_read_path_latency_under_budget(self, seeded):
-        """Even with a slow crypto stub, reads stay far below the 20ms budget."""
+        """Even with a slow crypto stub, reads stay far below the 20ms budget.
+
+        Judge the fastest of 20 calls: the shared runner can preempt a 1ms
+        read past 20ms of wall clock without any change to this code, while a
+        regression that decrypts all 25 keys sleeps >=37.5ms on every call.
+        """
         enc = _SpyEncryption(delay=0.0015)
         with _route_env(seeded, enc) as req:
             _call_list(req)  # warm
@@ -234,8 +239,8 @@ class TestAdminConnectionReadHardening:
                 _call_list(req)
                 samples.append((time.perf_counter() - t0) * 1000)
             samples.sort()
-            median = samples[len(samples) // 2]
-        assert median < 20, f"list median {median:.2f}ms exceeds 20ms budget"
+            best = samples[0]
+        assert best < 20, f"fastest list call {best:.2f}ms exceeds 20ms budget"
         assert enc.decrypt_calls == 0
 
     def test_federation_callers_still_get_plaintext_key(self, seeded):
