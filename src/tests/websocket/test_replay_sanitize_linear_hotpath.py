@@ -42,10 +42,12 @@ def test_hydration_sanitize_is_linear_not_quadratic(monkeypatch):
     monkeypatch.setattr(smod, "payload_size", lambda _event: 1)
     events = [{"s": i, "d": {"body": ""}} for i in range(2 * N)]
 
-    # CPU time: measure the eviction loop's own cost, not xdist preemption.
-    start = time.process_time()
+    # CPU time on this thread: measure the eviction loop's own cost, not
+    # xdist preemption or CPU burned by sibling background threads in the
+    # same pytest worker process.
+    start = time.thread_time()
     kept = Session.sanitize_replay_events(events, N)
-    elapsed = time.process_time() - start
+    elapsed = time.thread_time() - start
 
     # Non-vacuity + order contract: the newest N events must survive, in their
     # original left-to-right order.  An early bail-out cannot pass by accident.

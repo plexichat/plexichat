@@ -563,6 +563,52 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         8.0,
         "5.02s at load factor 1 on the shared runner (#2932), 0.1s locally",
     ),
+    # Tests introduced with the 1.0.0a253 hardening work that do real work
+    # rather than waiting: they scan the committed tree, build the app with
+    # SQLite fixtures, or collect a capped 100k-row export under tracemalloc.
+    # Their idle cost is 1.8-15.9s on the build box and pipeline #3562 measured
+    # 8.0-31.3s on the shared runner, above the flat 5s ceiling. Budgets carry
+    # the measured cost with headroom; a real slowdown still crosses them.
+    "src.tests.dsar.test_dsar_export_streaming_bounded_memory::test_collection_issues_sql_limit_and_peak_is_subject_independent": (
+        40.0,
+        "collects the 100k-row cap twice under tracemalloc: 9.34s idle, 31.31s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_membership_moderation_http_contract::test_membership_changes_dispatch_gateway_member_events": (
+        24.0,
+        "drives real membership/moderation HTTP routes with gateway dispatch: 15.89s idle, 16.31s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_every_family_declares_bounded_pagination[audit_log]": (
+        18.0,
+        "builds the app and walks every family: 3.30s idle, 12.20s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_every_family_declares_bounded_pagination[messages]": (
+        16.0,
+        "builds the app and walks every family: 1.75s idle, 11.07s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_every_family_declares_bounded_pagination[search]": (
+        16.0,
+        "builds the app and walks every family: 1.92s idle, 10.74s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_every_family_declares_bounded_pagination[sessions]": (
+        15.0,
+        "builds the app and walks every family: 2.98s idle, 9.63s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_every_family_declares_bounded_pagination[members]": (
+        15.0,
+        "builds the app and walks every family: 1.80s idle, 9.54s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_every_family_declares_bounded_pagination[notifications]": (
+        20.0,
+        "builds the app and walks every family: 1.82s idle, 14.53s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.api.test_pagination_contract::test_envelopes_stay_documented_shape": (
+        20.0,
+        "builds the app and checks every envelope shape: 3.04s idle, 15.01s at a 1.58 load factor (#3562)",
+    ),
+    "src.tests.security.test_sec_config_shadowing_static_guard::test_every_declared_ip_access_list_is_consumed": (
+        15.0,
+        "scans every declared IP access list in the tree: 2.90s idle, 10.03s at a 1.58 load factor (#3562)",
+    ),
 }
 
 
